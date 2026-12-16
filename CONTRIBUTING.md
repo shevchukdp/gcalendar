@@ -46,8 +46,8 @@ Run these before opening a pull request. They mirror `.github/workflows/ci.yml`.
 | Frontend build | `npm run build` |
 
 Current totals behind that matrix (v0.1.0): the root workspace
-(`cargo test --workspace`) runs **core 156, db 49, google 97, i18n 24,
-native 42 (plus 1 ignored), sync 28, eframe binary 5** — **401 passed** in
+(`cargo test --workspace`) runs **core 158, db 49, google 97, i18n 24,
+native 42 (plus 1 ignored), sync 28, eframe binary 5** — **403 passed** in
 total; the Tauri shell (`cargo test` in `src-tauri`) runs **40**; the
 frontend (`npx vitest run`) runs **79**.
 
