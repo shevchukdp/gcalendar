@@ -1,7 +1,7 @@
 //! Edge-case coverage for the conflict/LWW policy, time-zone helpers and the
 //! small pure policies in `gcalendar_core::policy`.
 
-use chrono::{Datelike, DateTime, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
+use chrono::{Datelike, DateTime, NaiveDate, TimeZone, Utc};
 use gcalendar_core::clock::{Clock, FixedClock, SystemClock};
 use gcalendar_core::models::{Event, EventStatus, Visibility};
 use gcalendar_core::policy::{
@@ -9,8 +9,13 @@ use gcalendar_core::policy::{
     local_naive, lww_resolve, reminder_key, same_identity, snap_minutes,
 };
 
+/// UTC instant with an explicit second.
+fn dts(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(y, mo, d, h, mi, s).unwrap()
+}
+
 fn dt(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
+    dts(y, mo, d, h, mi, 0)
 }
 
 fn date(y: i32, mo: u32, d: u32) -> NaiveDate {
@@ -173,7 +178,11 @@ fn lww_full_matrix_has_no_other_shape() {
         (true, changed, remote, LwwDecision::Conflict),
     ];
     for (pending, local, remote_at, want) in expected {
-        assert_eq!(lww_resolve(pending, local, remote_at, sync()), want, "case {pending} {local:?} {remote_at:?}");
+        assert_eq!(
+            lww_resolve(pending, local, remote_at, sync()),
+            want,
+            "case {pending} {local:?} {remote_at:?}"
+        );
     }
 }
 
@@ -275,25 +284,32 @@ fn unknown_and_missing_zones_fall_back_to_the_utc_reading() {
 fn day_bounds_are_local_midnight_to_local_end_of_day() {
     let d = date(2026, 12, 15);
     // UTC: exactly the calendar day.
-    assert_eq!(day_bounds(Some("UTC"), d), (dt(2026, 12, 15, 0, 0), dt(2026, 12, 15, 23, 59).with_second(59).unwrap()));
-    assert_eq!(day_bounds(None, d), (dt(2026, 12, 15, 0, 0), dt(2026, 12, 15, 23, 59).with_second(59).unwrap()));
+    let utc_day = (dt(2026, 12, 15, 0, 0), dts(2026, 12, 15, 23, 59, 59));
+    assert_eq!(day_bounds(Some("UTC"), d), utc_day);
+    assert_eq!(day_bounds(None, d), utc_day);
 
     // Berlin (UTC+1 in winter): local midnight is 23:00Z the day before.
     let (b0, b1) = day_bounds(Some("Europe/Berlin"), d);
     assert_eq!(b0, dt(2026, 12, 14, 23, 0));
-    assert_eq!(b1, dt(2026, 12, 15, 22, 59).with_second(59).unwrap());
+    assert_eq!(b1, dts(2026, 12, 15, 22, 59, 59));
 
     // New York (UTC-5): local midnight is 05:00Z the same day.
     let (n0, n1) = day_bounds(Some("America/New_York"), d);
     assert_eq!(n0, dt(2026, 12, 15, 5, 0));
-    assert_eq!(n1, dt(2026, 12, 16, 4, 59).with_second(59).unwrap());
+    assert_eq!(n1, dts(2026, 12, 16, 4, 59, 59));
 
     // Tokyo (UTC+9, no DST).
     let (t0, t1) = day_bounds(Some("Asia/Tokyo"), d);
     assert_eq!(t0, dt(2026, 12, 14, 15, 0));
-    assert_eq!(t1, dt(2026, 12, 15, 14, 59).with_second(59).unwrap());
+    assert_eq!(t1, dts(2026, 12, 15, 14, 59, 59));
 
-    for (start, end) in [day_bounds(Some("UTC"), d), day_bounds(Some("Europe/Berlin"), d), day_bounds(Some("America/New_York"), d), day_bounds(Some("Asia/Tokyo"), d)] {
+    let all_days = [
+        day_bounds(Some("UTC"), d),
+        day_bounds(Some("Europe/Berlin"), d),
+        day_bounds(Some("America/New_York"), d),
+        day_bounds(Some("Asia/Tokyo"), d),
+    ];
+    for (start, end) in all_days {
         assert!(end > start);
         assert!(end - start >= chrono::Duration::hours(23) + chrono::Duration::seconds(59));
         assert!(end - start <= chrono::Duration::hours(25));
@@ -326,7 +342,7 @@ fn day_bounds_follow_dst_spring_and_autumn() {
     // Berlin springs forward on 2026-03-29: the local day is 23 hours long.
     let (s0, s1) = day_bounds(Some("Europe/Berlin"), date(2026, 3, 29));
     assert_eq!(s0, dt(2026, 3, 28, 23, 0)); // 00:00 CET
-    assert_eq!(s1, dt(2026, 3, 29, 21, 59).with_second(59).unwrap()); // 23:59:59 CEST
+    assert_eq!(s1, dts(2026, 3, 29, 21, 59, 59)); // 23:59:59 CEST
     assert_eq!(
         s1 - s0,
         chrono::Duration::hours(22) + chrono::Duration::minutes(59) + chrono::Duration::seconds(59)
@@ -335,7 +351,7 @@ fn day_bounds_follow_dst_spring_and_autumn() {
     // Berlin falls back on 2026-10-25: the local day is 25 hours long.
     let (a0, a1) = day_bounds(Some("Europe/Berlin"), date(2026, 10, 25));
     assert_eq!(a0, dt(2026, 10, 24, 22, 0)); // 00:00 CEST
-    assert_eq!(a1, dt(2026, 10, 25, 22, 59).with_second(59).unwrap()); // 23:59:59 EET
+    assert_eq!(a1, dts(2026, 10, 25, 22, 59, 59)); // 23:59:59 EET
     assert_eq!(
         a1 - a0,
         chrono::Duration::hours(24) + chrono::Duration::minutes(59) + chrono::Duration::seconds(59)
@@ -344,10 +360,10 @@ fn day_bounds_follow_dst_spring_and_autumn() {
     // New York: 2026-03-08 is 23 hours, 2026-11-01 is 25 hours.
     let (ns0, ns1) = day_bounds(Some("America/New_York"), date(2026, 3, 8));
     assert_eq!(ns0, dt(2026, 3, 8, 5, 0));
-    assert_eq!(ns1, dt(2026, 3, 9, 3, 59).with_second(59).unwrap());
+    assert_eq!(ns1, dts(2026, 3, 9, 3, 59, 59));
     let (na0, na1) = day_bounds(Some("America/New_York"), date(2026, 11, 1));
     assert_eq!(na0, dt(2026, 11, 1, 4, 0));
-    assert_eq!(na1, dt(2026, 11, 2, 4, 59).with_second(59).unwrap());
+    assert_eq!(na1, dts(2026, 11, 2, 4, 59, 59));
 
     // A zone without DST keeps a constant 24 h day all year.
     for month in 1..=12 {
@@ -525,7 +541,10 @@ fn reminder_key_is_stable_and_scoped_per_instance_and_index() {
     assert_ne!(reminder_key("a", "c1", "e", at, 0), reminder_key("a", "c2", "e", at, 0));
     assert_ne!(reminder_key("a", "c", "e1", at, 0), reminder_key("a", "c", "e2", at, 0));
     assert_ne!(reminder_key("a", "c", "e", at, 0), reminder_key("a", "c", "e", at, 1));
-    assert_ne!(reminder_key("a", "c", "e", at, 0), reminder_key("a", "c", "e", at + chrono::Duration::minutes(1), 0));
+    assert_ne!(
+        reminder_key("a", "c", "e", at, 0),
+        reminder_key("a", "c", "e", at + chrono::Duration::minutes(1), 0)
+    );
     // the documented shape
     assert_eq!(
         reminder_key("a", "c", "e", dt(2026, 12, 15, 9, 0), 2),
@@ -566,10 +585,4 @@ fn system_clock_never_goes_backwards() {
     let a = SystemClock.now();
     let b = SystemClock.now();
     assert!(b >= a);
-}
-
-/// Helper kept next to the tests so the naive literals stay readable.
-#[allow(dead_code)]
-fn naive(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> NaiveDateTime {
-    date(y, mo, d).and_hms_opt(h, mi, 0).unwrap()
 }

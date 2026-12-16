@@ -910,6 +910,37 @@ fn exdate_is_trimmed_and_case_of_the_z_does_not_matter() {
 }
 
 #[test]
+fn exdate_rfc3339_with_a_non_utc_offset_is_applied_before_matching() {
+    // `2026-12-20T09:00:00+02:00` denotes the 07:00Z instant. The series runs
+    // at 07:00Z every Sunday, so the cancelled one is 12-20 — not 09:00Z.
+    let mut ev = event(
+        "FREQ=WEEKLY;BYDAY=SU",
+        utc(2026, 12, 13, 7, 0),
+        utc(2026, 12, 13, 7, 30),
+    );
+    ev.exdates = vec!["2026-12-20T09:00:00+02:00".into()];
+    let got = expand_occurrences(&ev, utc(2026, 12, 13, 0, 0), utc(2026, 12, 31, 23, 59));
+    assert_eq!(rendered_utc(&got), vec!["12-13T07:00", "12-27T07:00"]);
+}
+
+#[test]
+fn rdate_rfc3339_with_a_non_utc_offset_is_applied_before_matching() {
+    // `2026-12-15T21:00:00+02:00` denotes 19:00Z; the extra occurrence must be
+    // placed at that instant and kept in sorted order.
+    let mut ev = event(
+        "FREQ=WEEKLY;BYDAY=SU",
+        utc(2026, 12, 13, 7, 0),
+        utc(2026, 12, 13, 7, 30),
+    );
+    ev.rdates = vec!["2026-12-15T21:00:00+02:00".into()];
+    let got = expand_occurrences(&ev, utc(2026, 12, 13, 0, 0), utc(2026, 12, 31, 23, 59));
+    assert_eq!(
+        rendered_utc(&got),
+        vec!["12-13T07:00", "12-15T19:00", "12-20T07:00", "12-27T07:00"]
+    );
+}
+
+#[test]
 fn rdate_adds_an_extra_occurrence_and_keeps_the_sorted_order() {
     let mut ev = event(
         "FREQ=WEEKLY;BYDAY=SU",
@@ -918,7 +949,10 @@ fn rdate_adds_an_extra_occurrence_and_keeps_the_sorted_order() {
     );
     ev.rdates = vec!["20261222T090000Z".into()];
     let got = expand_occurrences(&ev, utc(2026, 12, 13, 0, 0), utc(2026, 12, 31, 23, 59));
-    assert_eq!(rendered_utc(&got), vec!["12-13T09:00", "12-20T09:00", "12-22T09:00", "12-27T09:00"]);
+    assert_eq!(
+        rendered_utc(&got),
+        vec!["12-13T09:00", "12-20T09:00", "12-22T09:00", "12-27T09:00"]
+    );
 }
 
 #[test]
@@ -1061,7 +1095,11 @@ fn timed_event_in_a_zone_still_expands_on_the_wall_clock_time_of_that_zone() {
     let got = expand_occurrences(&ev, utc(2026, 12, 1, 0, 0), utc(2027, 1, 31, 23, 59));
     let wall = got
         .iter()
-        .map(|d| gcalendar_core::local_naive(ev.start_timezone.as_deref(), d).format("%H:%M").to_string())
+        .map(|d| {
+            gcalendar_core::local_naive(ev.start_timezone.as_deref(), d)
+                .format("%H:%M")
+                .to_string()
+        })
         .collect::<Vec<_>>();
     assert_eq!(wall, vec!["09:00"; got.len()], "every hit reads 09:00 in Berlin");
     assert_eq!(got.len(), 7, "Mondays 14/21/28 Dec and 4/11/18/25 Jan");
@@ -1122,7 +1160,12 @@ fn split_clears_an_existing_until_instead_of_leaving_two() {
 fn split_never_emits_a_doubled_separator() {
     // A sloppy source rule (`FREQ=DAILY;`, trailing/embedded empties) must not
     // produce `FREQ=DAILY;;UNTIL=...`.
-    for master_rule in ["FREQ=DAILY;", "FREQ=DAILY;;", "FREQ=DAILY; ", "FREQ=DAILY ;UNTIL=20261231T090000Z;"] {
+    for master_rule in [
+        "FREQ=DAILY;",
+        "FREQ=DAILY;;",
+        "FREQ=DAILY; ",
+        "FREQ=DAILY ;UNTIL=20261231T090000Z;",
+    ] {
         let master = event(master_rule, utc(2026, 12, 13, 9, 0), utc(2026, 12, 13, 9, 30));
         let edits = Event { summary: "Edited".into(), ..master.clone() };
         let r = split_this_and_following(&master, utc(2026, 12, 16, 9, 0), edits);
@@ -1232,7 +1275,11 @@ fn split_keeps_the_edit_fields_and_the_master_other_fields() {
         summary: "Renamed".into(),
         location: Some("Berlin".into()),
         color_id: Some(3),
-        reminders: vec![Reminder { method: ReminderMethod::Popup, amount: 15, unit: ReminderUnit::Minute }],
+        reminders: vec![Reminder {
+        method: ReminderMethod::Popup,
+        amount: 15,
+        unit: ReminderUnit::Minute,
+    }],
         ..master.clone()
     };
     let r = split_this_and_following(&master, utc(2026, 12, 20, 9, 0), edits);

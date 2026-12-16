@@ -80,7 +80,18 @@ pub fn expand_occurrences(ev: &Event, from: DateTime<Utc>, to: DateTime<Utc>) ->
 }
 
 fn parse_naive(s: &str) -> Option<NaiveDateTime> {
-    let s = s.trim().trim_end_matches(['Z', 'z']);
+    let s = s.trim();
+    // RFC 3339 with an explicit offset (`Z` or `±hh:mm`): apply the offset so
+    // the stamp lands on the UTC instant it denotes. Google's `exDate`/`rDate`
+    // carry RFC 3339 values; a `+02:00` offset must match the occurrence at
+    // that same instant, not the local wall-clock time read as UTC.
+    if let Ok(dt) = s.parse::<chrono::DateTime<chrono::FixedOffset>>() {
+        return Some(dt.naive_utc());
+    }
+    if let Ok(dt) = s.parse::<chrono::DateTime<Utc>>() {
+        return Some(dt.naive_utc());
+    }
+    let s = s.trim_end_matches(['Z', 'z']);
     chrono::NaiveDateTime::parse_from_str(s, "%Y%m%dT%H%M%S")
         .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f"))
         .or_else(|_| {
