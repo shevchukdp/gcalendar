@@ -80,10 +80,14 @@ pub fn expand_occurrences(ev: &Event, from: DateTime<Utc>, to: DateTime<Utc>) ->
 }
 
 fn parse_naive(s: &str) -> Option<NaiveDateTime> {
-    let s = s.trim().trim_end_matches('Z');
+    let s = s.trim().trim_end_matches(['Z', 'z']);
     chrono::NaiveDateTime::parse_from_str(s, "%Y%m%dT%H%M%S")
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f"))
         .or_else(|_| {
             chrono::NaiveDate::parse_from_str(s, "%Y%m%d").map(|d| d.and_hms_opt(0, 0, 0).unwrap())
+        })
+        .or_else(|_| {
+            chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").map(|d| d.and_hms_opt(0, 0, 0).unwrap())
         })
         .ok()
 }

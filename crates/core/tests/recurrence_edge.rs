@@ -221,6 +221,11 @@ fn weekly_wkst_mo_does_not_move_the_byday_hits() {
 
 // ---------------------------------------------------------------- monthly
 
+/// (year, day) pairs of a naive expansion.
+fn naive_days(starts: &[NaiveDateTime]) -> Vec<(i32, u32)> {
+    starts.iter().map(|d| (d.year(), d.month())).collect()
+}
+
 #[test]
 fn monthly_on_the_31st_skips_months_without_a_31st() {
     // RFC 5545: a BYMONTHDAY that a month does not have yields no occurrence
@@ -232,7 +237,7 @@ fn monthly_on_the_31st_skips_months_without_a_31st() {
         naive(2027, 1, 31, 23, 59),
     );
     assert_eq!(
-        days(&rendered_to_dates(&got)),
+        naive_days(&got),
         vec![
             (2026, 1),
             (2026, 3),
@@ -301,7 +306,11 @@ fn monthly_bymonthday_minus_one_in_a_leap_year() {
         naive(2028, 2, 1, 0, 0),
         naive(2028, 3, 31, 23, 59),
     );
-    assert_eq!(rendered(&got), vec!["02-29T10:00"]);
+    assert_eq!(
+        rendered(&got),
+        vec!["02-29T10:00", "03-31T10:00"],
+        "last day of each month inside Feb 1 .. Mar 31 2028"
+    );
 }
 
 #[test]
@@ -564,4 +573,396 @@ fn rrule_prefixed_string_still_expands() {
         naive(2027, 1, 1, 0, 0),
     );
     assert_eq!(rendered(&got), vec!["12-15T09:00", "12-16T09:00", "12-17T09:00"]);
+}
+
+// ---------------------------------------------------------------- COUNT / UNTIL
+
+#[test]
+fn count_is_absolute_from_dtstart_not_from_the_window() {
+    // RFC 5545: COUNT limits the whole series; a window starting late only sees
+    // the tail of the COUNT occurrences.
+    let got = occurrence_starts(
+        "FREQ=DAILY;COUNT=5",
+        naive(2026, 12, 15, 8, 0),
+        naive(2026, 12, 18, 0, 0),
+        naive(2026, 12, 31, 23, 59),
+    );
+    assert_eq!(rendered(&got), vec!["12-18T08:00", "12-19T08:00"]);
+}
+
+#[test]
+fn count_series_is_empty_for_a_window_before_dtstart() {
+    let got = occurrence_starts(
+        "FREQ=DAILY;COUNT=5",
+        naive(2026, 12, 15, 8, 0),
+        naive(2026, 12, 1, 0, 0),
+        naive(2026, 12, 10, 23, 59),
+    );
+    assert!(got.is_empty(), "the whole COUNT series lies after the window");
+}
+
+#[test]
+fn count_one_yields_exactly_the_anchor() {
+    let got = occurrence_starts(
+        "FREQ=DAILY;COUNT=1",
+        naive(2026, 12, 15, 8, 0),
+        naive(2026, 12, 15, 0, 0),
+        naive(2027, 1, 1, 0, 0),
+    );
+    assert_eq!(rendered(&got), vec!["12-15T08:00"]);
+}
+
+#[test]
+fn count_zero_is_degenerate_and_yields_the_anchor_only() {
+    // documented: COUNT=0 is invalid RFC 5545 (COUNT must be >= 1); the expander
+    // keeps the anchor visible instead of returning nothing, so the event still
+    // renders rather than disappearing from the grid.
+    let got = occurrence_starts(
+        "FREQ=DAILY;COUNT=0",
+        naive(2026, 12, 15, 8, 0),
+        naive(2026, 12, 15, 0, 0),
+        naive(2027, 1, 1, 0, 0),
+    );
+    assert_eq!(rendered(&got), vec!["12-15T08:00"]);
+}
+
+#[test]
+fn count_negative_is_degenerate_and_yields_the_anchor_only() {
+    let got = occurrence_starts(
+        "FREQ=DAILY;COUNT=-1",
+        naive(2026, 12, 15, 8, 0),
+        naive(2026, 12, 15, 0, 0),
+        naive(2026, 12, 25, 0, 0),
+    );
+    assert_eq!(rendered(&got), vec!["12-15T08:00"]);
+}
+
+#[test]
+fn until_is_inclusive_at_the_exact_occurrence_time() {
+    // RFC 5545: UNTIL is inclusive. 20 Dec 09:00 == UNTIL must still appear.
+    let got = occurrence_starts(
+        "FREQ=DAILY;UNTIL=20261220T090000Z",
+        naive(2026, 12, 15, 9, 0),
+        naive(2026, 12, 15, 0, 0),
+        naive(2026, 12, 31, 23, 59),
+    );
+    assert_eq!(got.len(), 6, "15..=20 Dec");
+    assert_eq!(got[5], naive(2026, 12, 20, 9, 0));
+}
+
+#[test]
+fn until_one_second_early_excludes_that_occurrence() {
+    let got = occurrence_starts(
+        "FREQ=DAILY;UNTIL=20261220T085959Z",
+        naive(2026, 12, 15, 9, 0),
+        naive(2026, 12, 15, 0, 0),
+        naive(2026, 12, 31, 23, 59),
+    );
+    assert_eq!(got.len(), 5);
+    assert_eq!(got[4], naive(2026, 12, 19, 9, 0));
+}
+
+#[test]
+fn until_mid_day_cuts_a_multi_byday_week_after_the_last_matching_hit() {
+    // 16 Dec 12:00 UNTIL keeps the 09:00 hit of that day and stops there.
+    let got = occurrence_starts(
+        "FREQ=WEEKLY;BYDAY=MO,WE,FR;UNTIL=20261216T120000Z",
+        naive(2026, 12, 13, 9, 0),
+        naive(2026, 12, 13, 0, 0),
+        naive(2026, 12, 31, 23, 59),
+    );
+    assert_eq!(rendered(&got), vec!["12-14T09:00", "12-16T09:00"]);
+}
+
+#[test]
+fn until_before_dtstart_yields_the_anchor_only() {
+    // documented: the guard keeps the anchor visible even though the rule is
+    // closed before it starts; nothing after it can appear.
+    let got = occurrence_starts(
+        "FREQ=DAILY;UNTIL=20261210T090000Z",
+        naive(2026, 12, 15, 9, 0),
+        naive(2026, 12, 15, 0, 0),
+        naive(2026, 12, 31, 23, 59),
+    );
+    assert_eq!(rendered(&got), vec!["12-15T09:00"]);
+}
+
+#[test]
+fn until_date_only_is_rejected_and_falls_back_to_the_anchor() {
+    // documented: rrule 0.14 requires UNTIL to carry a time when DTSTART has
+    // one, so `UNTIL=20261220` fails validation and the event shows its single
+    // DTSTART instead of a truncated series. Google and the editor always write
+    // the full `%Y%m%dT%H%M%SZ` form (see the split tests below).
+    let got = occurrence_starts(
+        "FREQ=DAILY;UNTIL=20261220",
+        naive(2026, 12, 15, 9, 0),
+        naive(2026, 12, 15, 0, 0),
+        naive(2026, 12, 31, 23, 59),
+    );
+    assert_eq!(rendered(&got), vec!["12-15T09:00"]);
+}
+
+#[test]
+fn until_and_count_together_the_earlier_bound_wins() {
+    let got = occurrence_starts(
+        "FREQ=DAILY;COUNT=7;UNTIL=20261217T090000Z",
+        naive(2026, 12, 13, 9, 0),
+        naive(2026, 1, 1, 0, 0),
+        naive(2027, 12, 31, 23, 59),
+    );
+    assert_eq!(got.len(), 5, "UNTIL closes the series before COUNT=7 runs out");
+}
+
+// ---------------------------------------------------------------- window bounds
+
+#[test]
+fn window_that_starts_at_the_anchor_keeps_the_first_occurrence() {
+    let got = occurrence_starts(
+        "FREQ=WEEKLY;BYDAY=SU",
+        naive(2026, 12, 13, 9, 0),
+        naive(2026, 12, 13, 9, 0),
+        naive(2026, 12, 13, 9, 0),
+    );
+    assert_eq!(rendered(&got), vec!["12-13T09:00"]);
+}
+
+#[test]
+fn window_opening_mid_day_after_the_anchor_suppresses_only_the_anchor() {
+    // from 10:00 on the anchor's own day: the anchor (09:00) is outside the
+    // window, the next Sunday is; nothing must be invented for 13 Dec.
+    let got = occurrence_starts(
+        "FREQ=WEEKLY;BYDAY=SU",
+        naive(2026, 12, 13, 9, 0),
+        naive(2026, 12, 13, 10, 0),
+        naive(2026, 12, 20, 8, 59),
+    );
+    assert!(got.is_empty(), "next hit 20 Dec 09:00 is outside the window");
+    let got2 = occurrence_starts(
+        "FREQ=WEEKLY;BYDAY=SU",
+        naive(2026, 12, 13, 9, 0),
+        naive(2026, 12, 13, 10, 0),
+        naive(2026, 12, 20, 9, 0),
+    );
+    assert_eq!(rendered(&got2), vec!["12-20T09:00"]);
+}
+
+#[test]
+fn window_entirely_before_dtstart_is_empty() {
+    let got = occurrence_starts(
+        "FREQ=DAILY",
+        naive(2026, 12, 15, 9, 0),
+        naive(2026, 12, 1, 0, 0),
+        naive(2026, 12, 14, 23, 59),
+    );
+    assert!(got.is_empty());
+}
+
+#[test]
+fn inverted_window_is_empty_and_never_panics() {
+    let got = occurrence_starts(
+        "FREQ=DAILY",
+        naive(2026, 12, 15, 9, 0),
+        naive(2026, 12, 20, 0, 0),
+        naive(2026, 12, 10, 0, 0),
+    );
+    assert!(got.is_empty());
+}
+
+#[test]
+fn long_running_series_still_expands_in_a_recent_window() {
+    // Regression: a daily series started 3 years ago has >1000 occurrences
+    // before Dec 2026. It must still fill the whole queried month.
+    let got = occurrence_starts(
+        "FREQ=DAILY",
+        naive(2024, 1, 1, 9, 0),
+        naive(2026, 12, 1, 0, 0),
+        naive(2026, 12, 31, 23, 59),
+    );
+    assert_eq!(got.len(), 31, "every day of Dec 2026");
+    assert_eq!(got[0], naive(2026, 12, 1, 9, 0));
+    assert_eq!(got[30], naive(2026, 12, 31, 9, 0));
+
+    // The same for an even older series, and for the weekly/monthly shapes.
+    let older = occurrence_starts(
+        "FREQ=DAILY",
+        naive(2015, 1, 1, 9, 0),
+        naive(2026, 12, 10, 0, 0),
+        naive(2026, 12, 20, 23, 59),
+    );
+    assert_eq!(older.len(), 11);
+    let weekly = occurrence_starts(
+        "FREQ=WEEKLY;BYDAY=SU",
+        naive(2024, 1, 7, 9, 0),
+        naive(2026, 12, 1, 0, 0),
+        naive(2026, 12, 31, 23, 59),
+    );
+    assert_eq!(weekly.len(), 4, "Sundays 6, 13, 20, 27 Dec; 3 Jan is outside");
+    let monthly = occurrence_starts(
+        "FREQ=MONTHLY;BYMONTHDAY=15",
+        naive(2015, 1, 15, 9, 0),
+        naive(2026, 12, 1, 0, 0),
+        naive(2026, 12, 31, 23, 59),
+    );
+    assert_eq!(rendered(&monthly), vec!["12-15T09:00"]);
+}
+
+#[test]
+fn occurrence_limit_caps_a_huge_window() {
+    // documented: `OCCURRENCE_LIMIT` is the hard materialisation cap; an
+    // unclosed daily series over an enormous window stops at exactly 1000.
+    let from = naive(2026, 12, 15, 9, 0);
+    let got = occurrence_starts("FREQ=DAILY", from, from, naive(2100, 1, 1, 0, 0));
+    assert_eq!(got.len(), usize::from(OCCURRENCE_LIMIT));
+    assert_eq!(got[0], from);
+}
+
+#[test]
+fn invalid_or_empty_rules_fall_back_to_the_anchor() {
+    let from = naive(2026, 12, 1, 0, 0);
+    let to = naive(2026, 12, 31, 23, 59);
+    for rule in ["", "   ", "NOT-A-RULE", "FREQ=WEEKLY;BYDAY=XX", "FREQ=NOPE;COUNT=3"] {
+        let got = occurrence_starts(rule, naive(2026, 12, 15, 8, 0), from, to);
+        assert_eq!(rendered(&got), vec!["12-15T08:00"], "rule {rule:?}");
+    }
+}
+
+// ---------------------------------------------------------------- EXDATE / RDATE
+
+#[test]
+fn exdate_removes_exactly_one_occurrence() {
+    let mut ev = event(
+        "FREQ=WEEKLY;BYDAY=SU",
+        utc(2026, 12, 13, 9, 0),
+        utc(2026, 12, 13, 9, 30),
+    );
+    ev.exdates = vec!["20261220T090000Z".into()];
+    let got = expand_occurrences(&ev, utc(2026, 12, 13, 0, 0), utc(2026, 12, 31, 23, 59));
+    assert_eq!(rendered_utc(&got), vec!["12-13T09:00", "12-27T09:00"]);
+}
+
+#[test]
+fn several_exdates_remove_several_occurrences() {
+    let mut ev = event(
+        "FREQ=WEEKLY;BYDAY=SU",
+        utc(2026, 12, 13, 9, 0),
+        utc(2026, 12, 13, 9, 30),
+    );
+    ev.exdates = vec!["20261220T090000Z".into(), "20261227T090000Z".into()];
+    let got = expand_occurrences(&ev, utc(2026, 12, 13, 0, 0), utc(2026, 12, 31, 23, 59));
+    assert_eq!(rendered_utc(&got), vec!["12-13T09:00"]);
+}
+
+#[test]
+fn exdate_needs_the_exactly_matching_start_time() {
+    // A wrong time does not remove the 09:00 occurrence (no fuzzy matching).
+    let mut ev = event(
+        "FREQ=WEEKLY;BYDAY=SU",
+        utc(2026, 12, 13, 9, 0),
+        utc(2026, 12, 13, 9, 30),
+    );
+    ev.exdates = vec!["20261220T090001Z".into()];
+    let got = expand_occurrences(&ev, utc(2026, 12, 13, 0, 0), utc(2026, 12, 31, 23, 59));
+    assert_eq!(rendered_utc(&got), vec!["12-13T09:00", "12-20T09:00", "12-27T09:00"]);
+}
+
+#[test]
+fn exdate_in_the_basic_date_only_form_removes_the_anchor_occurrence() {
+    // documented: a date-only EXDATE is read as midnight, so it only removes a
+    // midnight (all-day style) occurrence.
+    let mut ev = event(
+        "FREQ=DAILY;COUNT=3",
+        utc(2026, 12, 13, 0, 0),
+        utc(2026, 12, 13, 23, 59),
+    );
+    ev.exdates = vec!["20261214".into()];
+    let got = expand_occurrences(&ev, utc(2026, 12, 12, 0, 0), utc(2026, 12, 20, 0, 0));
+    assert_eq!(rendered_utc(&got), vec!["12-13T00:00", "12-15T00:00"]);
+}
+
+#[test]
+fn exdate_accepts_rfc3339_values_from_the_google_exdate_field() {
+    // Regression: Google's `exDate` field carries RFC 3339 stamps
+    // (`2026-12-20T09:00:00Z`) and `gcalendar-google` copies them verbatim into
+    // `Event::exdates`. They used to fail the iCal parser and silently left the
+    // cancelled occurrence on the grid.
+    let mut ev = event(
+        "FREQ=WEEKLY;BYDAY=SU",
+        utc(2026, 12, 13, 9, 0),
+        utc(2026, 12, 13, 9, 30),
+    );
+    ev.exdates = vec!["2026-12-20T09:00:00Z".into()];
+    let got = expand_occurrences(&ev, utc(2026, 12, 13, 0, 0), utc(2026, 12, 31, 23, 59));
+    assert_eq!(rendered_utc(&got), vec!["12-13T09:00", "12-27T09:00"]);
+}
+
+#[test]
+fn exdate_is_trimmed_and_case_of_the_z_does_not_matter() {
+    let mut ev = event(
+        "FREQ=WEEKLY;BYDAY=SU",
+        utc(2026, 12, 13, 9, 0),
+        utc(2026, 12, 13, 9, 30),
+    );
+    ev.exdates = vec![" 20261220T090000z ".into()];
+    let got = expand_occurrences(&ev, utc(2026, 12, 13, 0, 0), utc(2026, 12, 31, 23, 59));
+    assert_eq!(rendered_utc(&got), vec!["12-13T09:00", "12-27T09:00"]);
+}
+
+#[test]
+fn rdate_adds_an_extra_occurrence_and_keeps_the_sorted_order() {
+    let mut ev = event(
+        "FREQ=WEEKLY;BYDAY=SU",
+        utc(2026, 12, 13, 9, 0),
+        utc(2026, 12, 13, 9, 30),
+    );
+    ev.rdates = vec!["20261222T090000Z".into()];
+    let got = expand_occurrences(&ev, utc(2026, 12, 13, 0, 0), utc(2026, 12, 31, 23, 59));
+    assert_eq!(rendered_utc(&got), vec!["12-13T09:00", "12-20T09:00", "12-22T09:00", "12-27T09:00"]);
+}
+
+#[test]
+fn rdate_does_not_duplicate_an_existing_occurrence() {
+    let mut ev = event(
+        "FREQ=WEEKLY;BYDAY=SU",
+        utc(2026, 12, 13, 9, 0),
+        utc(2026, 12, 13, 9, 30),
+    );
+    ev.rdates = vec!["20261213T090000Z".into(), "20261213T090000Z".into()];
+    let got = expand_occurrences(&ev, utc(2026, 12, 13, 0, 0), utc(2026, 12, 31, 23, 59));
+    assert_eq!(rendered_utc(&got), vec!["12-13T09:00", "12-20T09:00", "12-27T09:00"]);
+}
+
+#[test]
+fn rdate_outside_the_window_is_not_added() {
+    let mut ev = event(
+        "FREQ=WEEKLY;BYDAY=SU",
+        utc(2026, 12, 13, 9, 0),
+        utc(2026, 12, 13, 9, 30),
+    );
+    ev.rdates = vec!["20270110T090000Z".into()];
+    let got = expand_occurrences(&ev, utc(2026, 12, 13, 0, 0), utc(2026, 12, 31, 23, 59));
+    assert_eq!(got.len(), 3);
+}
+
+#[test]
+fn exdate_and_rdate_combined_on_the_same_day_cancel_out() {
+    let mut ev = event(
+        "FREQ=WEEKLY;BYDAY=SU",
+        utc(2026, 12, 13, 9, 0),
+        utc(2026, 12, 13, 9, 30),
+    );
+    ev.exdates = vec!["20261220T090000Z".into()];
+    ev.rdates = vec!["20261220T090000Z".into()];
+    let got = expand_occurrences(&ev, utc(2026, 12, 13, 0, 0), utc(2026, 12, 31, 23, 59));
+    // documented: EXDATE is applied first, then RDATE re-adds the moved day —
+    // the Google “moved occurrence” shape (EXDATE + RDATE on the new date).
+    assert_eq!(rendered_utc(&got), vec!["12-13T09:00", "12-20T09:00", "12-27T09:00"]);
+}
+
+#[test]
+fn exdate_can_cancel_the_anchor_of_a_non_recurring_event() {
+    let mut ev = event(" ", utc(2026, 12, 13, 9, 0), utc(2026, 12, 13, 9, 30));
+    ev.rrule = None;
+    ev.exdates = vec!["20261213T090000Z".into()];
+    let got = expand_occurrences(&ev, utc(2026, 12, 13, 0, 0), utc(2026, 12, 31, 23, 59));
+    assert!(got.is_empty());
 }
