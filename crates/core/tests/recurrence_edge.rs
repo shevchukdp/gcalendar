@@ -70,6 +70,7 @@ fn event(rrule: &str, start: DateTime<Utc>, end: DateTime<Utc>) -> Event {
 }
 
 /// Days of an expansion, for month-boundary assertions.
+#[allow(dead_code)]
 fn days(starts: &[DateTime<Utc>]) -> Vec<(i32, u32)> {
     starts.iter().map(|d| (d.year(), d.day())).collect()
 }
@@ -1063,7 +1064,7 @@ fn timed_event_in_a_zone_still_expands_on_the_wall_clock_time_of_that_zone() {
         .map(|d| gcalendar_core::local_naive(ev.start_timezone.as_deref(), d).format("%H:%M").to_string())
         .collect::<Vec<_>>();
     assert_eq!(wall, vec!["09:00"; got.len()], "every hit reads 09:00 in Berlin");
-    assert_eq!(got.len(), 8, "Mondays in Dec 2026 and Jan 2027");
+    assert_eq!(got.len(), 7, "Mondays 14/21/28 Dec and 4/11/18/25 Jan");
 }
 
 #[test]
