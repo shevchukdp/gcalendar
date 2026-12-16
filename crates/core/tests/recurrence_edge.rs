@@ -9,6 +9,7 @@ use gcalendar_core::models::{Event, EventStatus, Visibility};
 use gcalendar_core::recurrence::{
     OCCURRENCE_LIMIT, expand_occurrences, occurrence_starts, split_this_and_following,
 };
+use gcalendar_core::{Reminder, ReminderMethod, ReminderUnit};
 
 fn naive(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> NaiveDateTime {
     NaiveDate::from_ymd_opt(y, mo, d)
@@ -965,4 +966,312 @@ fn exdate_can_cancel_the_anchor_of_a_non_recurring_event() {
     ev.exdates = vec!["20261213T090000Z".into()];
     let got = expand_occurrences(&ev, utc(2026, 12, 13, 0, 0), utc(2026, 12, 31, 23, 59));
     assert!(got.is_empty());
+}
+
+#[test]
+fn unparseable_exdate_or_rdate_is_ignored_not_fatal() {
+    let mut ev = event(
+        "FREQ=WEEKLY;BYDAY=SU",
+        utc(2026, 12, 13, 9, 0),
+        utc(2026, 12, 13, 9, 30),
+    );
+    ev.exdates = vec!["not-a-date".into(), "".into()];
+    ev.rdates = vec!["20261332T990000Z".into()];
+    let got = expand_occurrences(&ev, utc(2026, 12, 13, 0, 0), utc(2026, 12, 31, 23, 59));
+    assert_eq!(rendered_utc(&got), vec!["12-13T09:00", "12-20T09:00", "12-27T09:00"]);
+}
+
+// ---------------------------------------------------------------- non-recurring
+
+#[test]
+fn single_event_outside_the_window_is_not_expanded() {
+    let mut ev = event("", utc(2026, 12, 13, 9, 0), utc(2026, 12, 13, 9, 30));
+    ev.rrule = None;
+    let got = expand_occurrences(&ev, utc(2026, 12, 14, 0, 0), utc(2026, 12, 31, 23, 59));
+    assert!(got.is_empty());
+    // touching the interval counts
+    let got2 = expand_occurrences(&ev, utc(2026, 12, 13, 9, 30), utc(2026, 12, 31, 23, 59));
+    assert_eq!(rendered_utc(&got2), vec!["12-13T09:00"]);
+}
+
+#[test]
+fn multi_day_single_event_expands_once_not_per_day() {
+    let mut ev = event("", utc(2026, 12, 13, 9, 0), utc(2026, 12, 16, 17, 0));
+    ev.rrule = None;
+    ev.all_day = true;
+    let got = expand_occurrences(&ev, utc(2026, 12, 1, 0, 0), utc(2026, 12, 31, 23, 59));
+    assert_eq!(rendered_utc(&got), vec!["12-13T09:00"]);
+}
+
+#[test]
+fn blank_rrule_is_treated_as_non_recurring() {
+    let ev = event("   ", utc(2026, 12, 13, 9, 0), utc(2026, 12, 13, 9, 30));
+    assert!(!ev.is_recurring());
+    let got = expand_occurrences(&ev, utc(2026, 12, 13, 0, 0), utc(2026, 12, 31, 23, 59));
+    assert_eq!(rendered_utc(&got), vec!["12-13T09:00"]);
+}
+
+// ---------------------------------------------------------------- time zones
+
+#[test]
+fn expansion_uses_the_stored_utc_instant_and_ignores_the_zone_fields() {
+    // documented: the expander works on the UTC instants stored in `start`/`end`
+    // (`Event::start_timezone` is metadata for rendering, see `policy::local_naive`
+    // and `policy::day_bounds`). A Berlin all-day event whose UTC start is
+    // midnight therefore expands on midnight UTC steps: the wall clock the grid
+    // shows is produced by `local_naive`, which maps them back onto Berlin dates.
+    let mut ev = event(
+        "FREQ=DAILY;COUNT=3",
+        utc(2026, 12, 13, 0, 0),
+        utc(2026, 12, 15, 0, 0),
+    );
+    ev.all_day = true;
+    ev.start_timezone = Some("Europe/Berlin".into());
+    ev.end_timezone = Some("Europe/Berlin".into());
+    let got = expand_occurrences(&ev, utc(2026, 12, 12, 0, 0), utc(2026, 12, 20, 0, 0));
+    assert_eq!(got, vec![
+        utc(2026, 12, 13, 0, 0),
+        utc(2026, 12, 14, 0, 0),
+        utc(2026, 12, 15, 0, 0),
+    ]);
+    // Rendered in the event's own zone each occurrence is a Berlin calendar date.
+    let dates = got
+        .iter()
+        .map(|d| gcalendar_core::local_date(ev.start_timezone.as_deref(), d))
+        .collect::<Vec<_>>();
+    assert_eq!(dates, vec![
+        NaiveDate::from_ymd_opt(2026, 12, 13).unwrap(),
+        NaiveDate::from_ymd_opt(2026, 12, 14).unwrap(),
+        NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
+    ]);
+}
+
+#[test]
+fn timed_event_in_a_zone_still_expands_on_the_wall_clock_time_of_that_zone() {
+    // 09:00 Europe/Berlin in winter is 08:00Z; the series keeps the same UTC
+    // offset every week, so the Berlin wall clock reads 09:00 for every hit.
+    let mut ev = event(
+        "FREQ=WEEKLY;BYDAY=MO",
+        utc(2026, 12, 14, 8, 0),
+        utc(2026, 12, 14, 8, 45),
+    );
+    ev.start_timezone = Some("Europe/Berlin".into());
+    ev.end_timezone = Some("Europe/Berlin".into());
+    let got = expand_occurrences(&ev, utc(2026, 12, 1, 0, 0), utc(2027, 1, 31, 23, 59));
+    let wall = got
+        .iter()
+        .map(|d| gcalendar_core::local_naive(ev.start_timezone.as_deref(), d).format("%H:%M").to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(wall, vec!["09:00"; got.len()], "every hit reads 09:00 in Berlin");
+    assert_eq!(got.len(), 8, "Mondays in Dec 2026 and Jan 2027");
+}
+
+#[test]
+fn a_zone_named_event_still_expands_when_the_zone_is_unknown() {
+    // documented: an unparseable zone never affects expansion (it is not used
+    // there) and `local_naive` falls back to the UTC reading.
+    let mut ev = event(
+        "FREQ=WEEKLY;BYDAY=MO",
+        utc(2026, 12, 14, 8, 0),
+        utc(2026, 12, 14, 8, 45),
+    );
+    ev.start_timezone = Some("Mars/Nicosia".into());
+    let got = expand_occurrences(&ev, utc(2026, 12, 1, 0, 0), utc(2026, 12, 31, 23, 59));
+    assert_eq!(got.len(), 3);
+    assert_eq!(got[0], utc(2026, 12, 14, 8, 0));
+}
+
+// ---------------------------------------------------------------- split
+
+#[test]
+fn split_keeps_the_series_rrule_when_the_edit_omits_it() {
+    let master = event("FREQ=WEEKLY;BYDAY=SU", utc(2026, 12, 13, 9, 0), utc(2026, 12, 13, 9, 30));
+    let edits = Event { summary: "Edited".into(), ..master.clone() };
+    let r = split_this_and_following(&master, utc(2026, 12, 20, 9, 0), edits);
+    assert_eq!(r.new_master.rrule.as_deref(), Some("FREQ=WEEKLY;BYDAY=SU;UNTIL=20261220T090000Z"));
+    assert_eq!(r.old_until, "20261220T090000Z");
+}
+
+#[test]
+fn split_uses_the_edit_rrule_when_the_edit_provides_one() {
+    let master = event("FREQ=WEEKLY;BYDAY=SU", utc(2026, 12, 13, 9, 0), utc(2026, 12, 13, 9, 30));
+    let edits = Event { rrule: Some("FREQ=MONTHLY;BYMONTHDAY=1".into()), ..master.clone() };
+    let r = split_this_and_following(&master, utc(2026, 12, 20, 9, 0), edits);
+    assert_eq!(
+        r.new_master.rrule.as_deref(),
+        Some("FREQ=MONTHLY;BYMONTHDAY=1;UNTIL=20261220T090000Z")
+    );
+}
+
+#[test]
+fn split_clears_an_existing_until_instead_of_leaving_two() {
+    let master = event(
+        "FREQ=WEEKLY;BYDAY=SU;UNTIL=20261231T090000Z",
+        utc(2026, 12, 13, 9, 0),
+        utc(2026, 12, 13, 9, 30),
+    );
+    let edits = Event { summary: "E2".into(), ..master.clone() };
+    let r = split_this_and_following(&master, utc(2026, 12, 20, 9, 0), edits);
+    let rr = r.new_master.rrule.as_deref().unwrap();
+    assert_eq!(rr.matches("UNTIL").count(), 1, "old UNTIL must be replaced: {rr}");
+    assert_eq!(rr, "FREQ=WEEKLY;BYDAY=SU;UNTIL=20261220T090000Z");
+}
+
+#[test]
+fn split_never_emits_a_doubled_separator() {
+    // A sloppy source rule (`FREQ=DAILY;`, trailing/embedded empties) must not
+    // produce `FREQ=DAILY;;UNTIL=...`.
+    for master_rule in ["FREQ=DAILY;", "FREQ=DAILY;;", "FREQ=DAILY; ", "FREQ=DAILY ;UNTIL=20261231T090000Z;"] {
+        let master = event(master_rule, utc(2026, 12, 13, 9, 0), utc(2026, 12, 13, 9, 30));
+        let edits = Event { summary: "Edited".into(), ..master.clone() };
+        let r = split_this_and_following(&master, utc(2026, 12, 16, 9, 0), edits);
+        let rr = r.new_master.rrule.as_deref().unwrap();
+        assert!(!rr.contains(";;"), "doubled separator for {master_rule:?}: {rr}");
+        assert!(!rr.starts_with(';'), "leading separator for {master_rule:?}: {rr}");
+        assert!(rr.ends_with(";UNTIL=20261216T090000Z"), "{rr}");
+        assert!(rr.starts_with("FREQ=DAILY"), "{rr}");
+    }
+}
+
+#[test]
+fn split_new_master_expands_only_from_the_cut_to_the_cut() {
+    // The new master starts at the cut and its UNTIL is the cut itself: the old
+    // series' occurrences before the cut never appear on the new master.
+    let master = event("FREQ=DAILY", utc(2026, 12, 10, 9, 0), utc(2026, 12, 10, 9, 30));
+    let edits = Event { summary: "Edited".into(), ..master.clone() };
+    let r = split_this_and_following(&master, utc(2026, 12, 16, 9, 0), edits);
+    let got = expand_occurrences(&r.new_master, utc(2026, 12, 1, 0, 0), utc(2027, 1, 31, 23, 59));
+    assert_eq!(rendered_utc(&got), vec!["12-16T09:00"]);
+    // and the old master is untouched by the split
+    assert_eq!(master.rrule.as_deref(), Some("FREQ=DAILY"));
+    let old = expand_occurrences(&master, utc(2026, 12, 14, 0, 0), utc(2026, 12, 20, 23, 59));
+    assert_eq!(old.len(), 7);
+}
+
+#[test]
+fn split_until_is_the_cut_itself_not_the_day_before() {
+    // documented: `UNTIL` equals the cut instant, which makes the new master a
+    // single closed occurrence of the cut; combined with `this` (which carries
+    // the cut occurrence detached from the old series) the FR-7 semantics hold,
+    // and the old series is not doubled by a second UNTIL.
+    let master = event("FREQ=WEEKLY;BYDAY=SU", utc(2026, 12, 13, 9, 0), utc(2026, 12, 13, 9, 30));
+    let edits = Event { summary: "Edited".into(), ..master.clone() };
+    let cut = utc(2026, 12, 20, 9, 0);
+    let r = split_this_and_following(&master, cut, edits);
+    assert_eq!(r.old_until, "20261220T090000Z");
+    assert_eq!(r.new_master.start, cut);
+    let rr = r.new_master.rrule.as_deref().unwrap();
+    assert!(rr.contains("UNTIL=20261220T090000Z"), "{rr}");
+    assert_eq!(rr.matches("UNTIL").count(), 1);
+    assert_eq!(r.new_master.rrule.as_deref().unwrap().matches(';').count(), 2, "BYDAY + UNTIL");
+}
+
+#[test]
+fn split_detached_rows_clear_google_identity() {
+    let master = event("FREQ=WEEKLY;BYDAY=SU", utc(2026, 12, 13, 9, 0), utc(2026, 12, 13, 9, 30));
+    assert!(master.external_id.is_some() && master.etag.is_some() && master.source_key.is_some());
+    let edits = Event { summary: "Edited".into(), ..master.clone() };
+    let r = split_this_and_following(&master, utc(2026, 12, 20, 9, 0), edits);
+
+    for row in [&r.this, &r.new_master] {
+        assert!(row.external_id.is_none(), "{} keeps external_id", row.id);
+        assert!(row.etag.is_none(), "{} keeps etag", row.id);
+        assert!(row.source_key.is_none(), "{} keeps source_key", row.id);
+        assert!(row.deleted_at.is_none());
+    }
+    // the master keeps its Google identity
+    assert_eq!(master.external_id.as_deref(), Some("g-e1"));
+    assert_eq!(master.etag.as_deref(), Some("etag-1"));
+}
+
+#[test]
+fn split_links_this_to_the_master_and_clears_the_new_master_link() {
+    let master = event("FREQ=WEEKLY;BYDAY=SU", utc(2026, 12, 13, 9, 0), utc(2026, 12, 13, 9, 30));
+    let edits = Event { summary: "Edited".into(), ..master.clone() };
+    let cut = utc(2026, 12, 20, 9, 0);
+    let r = split_this_and_following(&master, cut, edits);
+
+    assert_eq!(r.this.id, "e1-this");
+    assert_eq!(r.new_master.id, "e1-next");
+    assert_eq!(r.this.recurring_event_id.as_deref(), Some("e1"));
+    assert_eq!(r.this.original_start_time.as_deref(), Some("20261220T090000Z"));
+    assert!(r.new_master.recurring_event_id.is_none());
+    assert!(r.new_master.original_start_time.is_none());
+    assert!(r.this.rrule.is_none(), "`this` is a single occurrence");
+}
+
+#[test]
+fn split_preserves_the_master_duration_on_both_rows() {
+    let master = event("FREQ=WEEKLY;BYDAY=SU", utc(2026, 12, 13, 9, 0), utc(2026, 12, 13, 10, 15));
+    let edits = Event { summary: "Edited".into(), ..master.clone() };
+    let cut = utc(2026, 12, 20, 9, 0);
+    let r = split_this_and_following(&master, cut, edits);
+    assert_eq!((r.this.end - r.this.start).num_minutes(), 75);
+    assert_eq!((r.new_master.end - r.new_master.start).num_minutes(), 75);
+    assert_eq!(r.this.start, cut);
+    assert_eq!(r.new_master.start, cut);
+}
+
+#[test]
+fn split_clamps_a_negative_master_duration_to_zero() {
+    // An inverted row (end before start) must not move the detached rows back in
+    // time.
+    let master = event("FREQ=DAILY", utc(2026, 12, 13, 9, 0), utc(2026, 12, 13, 8, 0));
+    let edits = Event { summary: "Edited".into(), ..master.clone() };
+    let cut = utc(2026, 12, 16, 9, 0);
+    let r = split_this_and_following(&master, cut, edits);
+    assert_eq!(r.this.end, cut);
+    assert_eq!(r.new_master.end, cut);
+}
+
+#[test]
+fn split_keeps_the_edit_fields_and_the_master_other_fields() {
+    let master = event("FREQ=WEEKLY;BYDAY=SU", utc(2026, 12, 13, 9, 0), utc(2026, 12, 13, 9, 30));
+    let edits = Event {
+        summary: "Renamed".into(),
+        location: Some("Berlin".into()),
+        color_id: Some(3),
+        reminders: vec![Reminder { method: ReminderMethod::Popup, amount: 15, unit: ReminderUnit::Minute }],
+        ..master.clone()
+    };
+    let r = split_this_and_following(&master, utc(2026, 12, 20, 9, 0), edits);
+    assert_eq!(r.new_master.summary, "Renamed");
+    assert_eq!(r.new_master.location.as_deref(), Some("Berlin"));
+    assert_eq!(r.new_master.color_id, Some(3));
+    assert_eq!(r.new_master.reminders[0].minutes_before(), 15);
+    // `this` keeps the master's own text, not the edit
+    assert_eq!(r.this.summary, "Series");
+    assert!(r.this.reminders.is_empty());
+}
+
+#[test]
+fn split_new_master_validates_clean() {
+    let master = event("FREQ=WEEKLY;BYDAY=SU", utc(2026, 12, 13, 9, 0), utc(2026, 12, 13, 9, 30));
+    let edits = Event { summary: "Edited".into(), ..master.clone() };
+    let r = split_this_and_following(&master, utc(2026, 12, 20, 9, 0), edits);
+    assert_eq!(r.new_master.validate(), Vec::<String>::new());
+    assert_eq!(r.this.validate(), Vec::<String>::new());
+}
+
+#[test]
+fn split_of_a_count_series_keeps_count_and_adds_until() {
+    // documented: COUNT survives, UNTIL closes it at the cut. The new master then
+    // yields the cut only, because COUNT is counted from the new DTSTART.
+    let master = event("FREQ=DAILY;COUNT=7", utc(2026, 12, 13, 9, 0), utc(2026, 12, 13, 9, 30));
+    let edits = Event { summary: "E3".into(), ..master.clone() };
+    let r = split_this_and_following(&master, utc(2026, 12, 16, 9, 0), edits);
+    let rr = r.new_master.rrule.as_deref().unwrap();
+    assert_eq!(rr, "FREQ=DAILY;COUNT=7;UNTIL=20261216T090000Z");
+    let got = expand_occurrences(&r.new_master, utc(2026, 12, 1, 0, 0), utc(2027, 1, 31, 23, 59));
+    assert_eq!(rendered_utc(&got), vec!["12-16T09:00"]);
+}
+
+#[test]
+fn split_of_a_master_without_rrule_stays_non_recurring() {
+    let mut master = event("", utc(2026, 12, 13, 9, 0), utc(2026, 12, 13, 9, 30));
+    master.rrule = None;
+    let edits = Event { summary: "Edited".into(), ..master.clone() };
+    let r = split_this_and_following(&master, utc(2026, 12, 20, 9, 0), edits);
+    assert!(r.new_master.rrule.is_none());
+    assert_eq!(r.old_until, "20261220T090000Z");
 }
