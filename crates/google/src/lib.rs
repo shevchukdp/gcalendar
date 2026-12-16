@@ -1,0 +1,9 @@
+//! Google Calendar v3 / Tasks v1 DTO mapping + contract tests (spec §5.2).
+
+pub mod auth;
+pub mod client;
+pub mod dto;
+
+pub use auth::{OAuthTokens, Pkce, build_authorize_url, make_state, parse_redirect};
+pub use client::{GoogleApi, HttpGoogle, PullOutcome};
+pub use dto::{GCalendarItem, GEvent, GTask, GTaskList, map_calendar, map_event, map_task, map_task_list};

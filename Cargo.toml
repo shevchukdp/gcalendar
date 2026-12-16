@@ -1,0 +1,67 @@
+[package]
+name = "gcalendar"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[[bin]]
+name = "gcalendar"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+gcalendar-core = { path = "crates/core" }
+gcalendar-db = { path = "crates/db" }
+gcalendar-google = { path = "crates/google" }
+gcalendar-sync.workspace = true
+gcalendar-native.workspace = true
+gcalendar-i18n.workspace = true
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+png = "0.18"
+keyring.workspace = true
+tokio = { version = "1", features = ["rt", "time", "macros"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/core",
+    "crates/db",
+    "crates/google",
+    "crates/sync",
+    "crates/native",
+    "crates/i18n",
+]
+exclude = ["src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[profile.release]
+opt-level = 2
+
+[workspace.dependencies]
+gcalendar-core = { path = "crates/core" }
+gcalendar-db = { path = "crates/db" }
+gcalendar-google = { path = "crates/google" }
+gcalendar-sync = { path = "crates/sync" }
+gcalendar-native = { path = "crates/native" }
+gcalendar-i18n = { path = "crates/i18n" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+rusqlite = { version = "0.43", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["rt", "time", "macros"] }
+keyring = "4"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.9"
+rrule = "0.14"

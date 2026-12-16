@@ -1,0 +1,23 @@
+/target
+/src-tauri/target
+node_modules
+dist
+.svelte-kit
+release
+shots
+*.log
+.DS_Store
+*.db
+*.db.bak
+*.db-wal
+*.db-shm
+*.db-journal
+# never commit credentials or local secrets
+.env
+.env.*
+*.pem
+*.p12
+*.pfx
+client_secret*
+*secret*.json
+gh_token*

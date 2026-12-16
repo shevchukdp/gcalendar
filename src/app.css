@@ -1,0 +1,77 @@
+/* GM3 "Operate" surface — same token values as DESIGN.md and src/ui.rs. */
+:root {
+  --bg-canvas: #ffffff;
+  --bg-surface: #f8fafd;
+  --bg-surface-hover: #eef3fc;
+  --bg-elevated: #ffffff;
+  --border-subtle: #dadce0;
+  --border-grid: #e8eaed;
+  --text-primary: #1f1f1f;
+  --text-secondary: #444746;
+  --text-muted: #5f6368;
+  --accent: #1a73e8;
+  --accent-hover: #1765cc;
+  --accent-container: #d3e3fd;
+  --on-accent-container: #041e49;
+  --now-line: #ea4335;
+
+  /* motion grammar: GPU-only properties, no `transition: all` */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --t-palette: 0ms; /* Ctrl+K, Quick Add, day jumps: instant */
+  --t-drawer: 240ms; /* slide-over detail */
+  --t-pop: 170ms; /* tray popover, undo toast */
+
+  font-family: "Plus Jakarta Sans", "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg-canvas: #131314;
+    --bg-surface: #1e1f20;
+    --bg-surface-hover: #2a2c2e;
+    --bg-elevated: #282a2c;
+    --border-subtle: #3c4043;
+    --border-grid: #2d2f31;
+    --text-primary: #e3e3e3;
+    --text-secondary: #c4c7c5;
+    --text-muted: #9aa0a6;
+    --accent: #8ab4f8;
+    --accent-hover: #aecbfa;
+    --accent-container: #004a77;
+    --on-accent-container: #d3e3fd;
+    --now-line: #f28b82;
+  }
+}
+
+/* motion tiers: data-motion="full" | "minimal" | "off" on <html> */
+html[data-motion="off"] {
+  --t-palette: 0ms;
+  --t-drawer: 0ms;
+  --t-pop: 0ms;
+}
+html[data-motion="minimal"] {
+  --t-drawer: 120ms;
+  --t-pop: 90ms;
+}
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --t-drawer: 0ms;
+    --t-pop: 0ms;
+  }
+}
+
+/* time gutters, countdown badges, mini-calendar and month numerals */
+.nums,
+time,
+.gutter,
+.month-num {
+  font-variant-numeric: tabular-nums;
+}
+
+body {
+  margin: 0;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+}

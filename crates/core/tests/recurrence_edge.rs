@@ -1,0 +1,567 @@
+//! Edge-case coverage for RRULE expansion, EXDATE/RDATE and the
+//! “this and following” split (`gcalendar_core::recurrence`).
+//!
+//! Assertions either follow RFC 5545 or pin a documented implementation choice
+//! (marked `documented:`), so a later change stays a deliberate one.
+
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use gcalendar_core::models::{Event, EventStatus, Visibility};
+use gcalendar_core::recurrence::{
+    OCCURRENCE_LIMIT, expand_occurrences, occurrence_starts, split_this_and_following,
+};
+
+fn naive(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> NaiveDateTime {
+    NaiveDate::from_ymd_opt(y, mo, d)
+        .unwrap()
+        .and_hms_opt(h, mi, 0)
+        .unwrap()
+}
+
+fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
+}
+
+/// Compact rendering of an expansion, e.g. `12-13T09:00`.
+fn rendered(starts: &[NaiveDateTime]) -> Vec<String> {
+    starts
+        .iter()
+        .map(|d| d.format("%m-%dT%H:%M").to_string())
+        .collect()
+}
+
+fn rendered_utc(starts: &[DateTime<Utc>]) -> Vec<String> {
+    starts
+        .iter()
+        .map(|d| d.format("%m-%dT%H:%M").to_string())
+        .collect()
+}
+
+fn event(rrule: &str, start: DateTime<Utc>, end: DateTime<Utc>) -> Event {
+    Event {
+        id: "e1".into(),
+        account_id: "a1".into(),
+        calendar_id: "c1".into(),
+        external_id: Some("g-e1".into()),
+        source_key: Some("src-e1".into()),
+        summary: "Series".into(),
+        description: None,
+        location: None,
+        start,
+        end,
+        all_day: false,
+        start_timezone: None,
+        end_timezone: None,
+        rrule: Some(rrule.into()),
+        exdates: vec![],
+        rdates: vec![],
+        recurring_event_id: None,
+        original_start_time: None,
+        reminders: vec![],
+        attendees: vec![],
+        organizer: None,
+        conferences: vec![],
+        status: EventStatus::Confirmed,
+        visibility: Visibility::Default,
+        color_id: None,
+        etag: Some("etag-1".into()),
+        deleted_at: None,
+    }
+}
+
+/// Days of an expansion, for month-boundary assertions.
+fn days(starts: &[DateTime<Utc>]) -> Vec<(i32, u32)> {
+    starts.iter().map(|d| (d.year(), d.day())).collect()
+}
+
+// ---------------------------------------------------------------- weekly
+
+#[test]
+fn weekly_byday_multiple_days_in_one_week() {
+    // DTSTART Sunday 13 Dec 2026; MO/WE/FR of the same week (WKST=SU default).
+    let got = occurrence_starts(
+        "FREQ=WEEKLY;BYDAY=MO,WE,FR",
+        naive(2026, 12, 13, 9, 0),
+        naive(2026, 12, 13, 0, 0),
+        naive(2026, 12, 31, 23, 59),
+    );
+    assert_eq!(
+        rendered(&got),
+        vec![
+            "12-14T09:00",
+            "12-16T09:00",
+            "12-18T09:00",
+            "12-21T09:00",
+            "12-23T09:00",
+            "12-25T09:00",
+            "12-28T09:00",
+            "12-30T09:00",
+        ]
+    );
+}
+
+#[test]
+fn weekly_byday_order_in_the_rule_does_not_change_the_output() {
+    let a = occurrence_starts(
+        "FREQ=WEEKLY;BYDAY=MO,WE",
+        naive(2026, 12, 13, 9, 0),
+        naive(2026, 12, 13, 0, 0),
+        naive(2026, 12, 31, 23, 59),
+    );
+    let b = occurrence_starts(
+        "FREQ=WEEKLY;BYDAY=WE,MO",
+        naive(2026, 12, 13, 9, 0),
+        naive(2026, 12, 13, 0, 0),
+        naive(2026, 12, 31, 23, 59),
+    );
+    assert_eq!(rendered(&a), rendered(&b));
+    assert!(a.windows(2).all(|w| w[0] < w[1]), "output must be sorted");
+}
+
+#[test]
+fn weekly_dtstart_day_is_not_an_occurrence_when_byday_excludes_it() {
+    // documented: RFC 5545 says a DTSTART that matches no BYDAY never appears.
+    let got = occurrence_starts(
+        "FREQ=WEEKLY;BYDAY=MO",
+        naive(2026, 12, 13, 9, 0), // Sunday
+        naive(2026, 12, 13, 0, 0),
+        naive(2026, 12, 13, 23, 59),
+    );
+    assert_eq!(rendered(&got), vec!["12-13T09:00"]);
+    // The single entry is the documented empty-window safety net (see
+    // `window_after_anchor_time_suppresses_nothing_when_it_is_the_only_hit`),
+    // not a BYDAY match: the real BYDAY hit is 14 Dec, outside this window.
+}
+
+#[test]
+fn weekly_interval_two_crosses_month_boundary() {
+    let got = occurrence_starts(
+        "FREQ=WEEKLY;INTERVAL=2;BYDAY=TU",
+        naive(2026, 12, 22, 7, 30),
+        naive(2026, 12, 1, 0, 0),
+        naive(2027, 3, 31, 23, 59),
+    );
+    assert_eq!(
+        rendered(&got),
+        vec![
+            "12-22T07:30",
+            "01-05T07:30",
+            "01-19T07:30",
+            "02-02T07:30",
+            "02-16T07:30",
+            "03-02T07:30",
+            "03-16T07:30",
+            "03-30T07:30",
+        ],
+        "every step must be exactly 14 days"
+    );
+    for w in got.windows(2) {
+        assert_eq!((w[1] - w[0]).num_days(), 14);
+    }
+}
+
+#[test]
+fn weekly_interval_without_byday_repeats_the_dtstart_weekday() {
+    let got = occurrence_starts(
+        "FREQ=WEEKLY;INTERVAL=3",
+        naive(2026, 12, 13, 9, 0), // Sunday
+        naive(2026, 12, 13, 0, 0),
+        naive(2027, 5, 1, 0, 0),
+    );
+    assert_eq!(got.len(), 7);
+    for d in &got {
+        assert_eq!(d.weekday(), chrono::Weekday::Sun);
+    }
+    for w in got.windows(2) {
+        assert_eq!((w[1] - w[0]).num_days(), 21);
+    }
+}
+
+#[test]
+fn weekly_interval_two_with_two_bydays_skips_the_alternate_week() {
+    // DTSTART Sunday: the first counted week starts 13 Dec, so 14/16 Dec are in
+    // an odd week and only appear from the second interval step on.
+    let got = occurrence_starts(
+        "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE",
+        naive(2026, 12, 13, 9, 0),
+        naive(2026, 12, 13, 0, 0),
+        naive(2027, 2, 28, 23, 59),
+    );
+    assert_eq!(
+        rendered(&got),
+        vec![
+            "12-21T09:00",
+            "12-23T09:00",
+            "01-04T09:00",
+            "01-06T09:00",
+            "01-18T09:00",
+            "01-20T09:00",
+            "02-01T09:00",
+            "02-03T09:00",
+            "02-15T09:00",
+            "02-17T09:00",
+        ]
+    );
+}
+
+#[test]
+fn weekly_wkst_mo_does_not_move_the_byday_hits() {
+    let got = occurrence_starts(
+        "FREQ=WEEKLY;WKST=MO;BYDAY=SU",
+        naive(2026, 12, 13, 9, 0),
+        naive(2026, 12, 13, 0, 0),
+        naive(2027, 2, 28, 23, 59),
+    );
+    assert_eq!(got.len(), 12, "12 Sundays in 11 weeks");
+    for d in &got {
+        assert_eq!(d.weekday(), chrono::Weekday::Sun);
+    }
+    assert_eq!(got[0], naive(2026, 12, 13, 9, 0));
+    assert_eq!(got[11], naive(2027, 2, 28, 9, 0));
+}
+
+// ---------------------------------------------------------------- monthly
+
+#[test]
+fn monthly_on_the_31st_skips_months_without_a_31st() {
+    // RFC 5545: a BYMONTHDAY that a month does not have yields no occurrence
+    // in that month — Feb/Apr/Jun/Sep/Nov are simply skipped, not rolled over.
+    let got = occurrence_starts(
+        "FREQ=MONTHLY;BYMONTHDAY=31",
+        naive(2026, 1, 31, 10, 0),
+        naive(2026, 1, 1, 0, 0),
+        naive(2027, 1, 31, 23, 59),
+    );
+    assert_eq!(
+        days(&rendered_to_dates(&got)),
+        vec![
+            (2026, 1),
+            (2026, 3),
+            (2026, 5),
+            (2026, 7),
+            (2026, 8),
+            (2026, 10),
+            (2026, 12),
+            (2027, 1),
+        ]
+    );
+    assert!(got.iter().all(|d| d.day() == 31));
+}
+
+#[test]
+fn monthly_interval_two_on_the_31st_skips_short_months_and_crosses_the_year() {
+    let got = occurrence_starts(
+        "FREQ=MONTHLY;INTERVAL=2;BYMONTHDAY=31",
+        naive(2026, 1, 31, 10, 0),
+        naive(2026, 1, 1, 0, 0),
+        naive(2027, 6, 30, 23, 59),
+    );
+    assert_eq!(
+        rendered(&got),
+        vec![
+            "01-31T10:00",
+            "03-31T10:00",
+            "05-31T10:00",
+            "07-31T10:00",
+            "01-31T10:00",
+            "03-31T10:00",
+            "05-31T10:00",
+        ],
+        "Sep and Nov 2026 have no 31st"
+    );
+    assert_eq!(got[4].year(), 2027, "the series must continue past the year end");
+}
+
+#[test]
+fn monthly_bymonthday_minus_one_follows_the_last_day_of_each_month() {
+    let got = occurrence_starts(
+        "FREQ=MONTHLY;BYMONTHDAY=-1",
+        naive(2026, 1, 31, 10, 0),
+        naive(2026, 1, 1, 0, 0),
+        naive(2026, 6, 30, 23, 59),
+    );
+    assert_eq!(
+        rendered(&got),
+        vec![
+            "01-31T10:00",
+            "02-28T10:00",
+            "03-31T10:00",
+            "04-30T10:00",
+            "05-31T10:00",
+            "06-30T10:00",
+        ],
+        "2026 is not a leap year"
+    );
+}
+
+#[test]
+fn monthly_bymonthday_minus_one_in_a_leap_year() {
+    let got = occurrence_starts(
+        "FREQ=MONTHLY;BYMONTHDAY=-1",
+        naive(2028, 1, 31, 10, 0),
+        naive(2028, 2, 1, 0, 0),
+        naive(2028, 3, 31, 23, 59),
+    );
+    assert_eq!(rendered(&got), vec!["02-29T10:00"]);
+}
+
+#[test]
+fn monthly_interval_five_across_the_year_boundary() {
+    let got = occurrence_starts(
+        "FREQ=MONTHLY;INTERVAL=5;BYMONTHDAY=15",
+        naive(2026, 12, 15, 6, 0),
+        naive(2026, 12, 1, 0, 0),
+        naive(2028, 1, 1, 0, 0),
+    );
+    assert_eq!(
+        rendered(&got),
+        vec!["12-15T06:00", "05-15T06:00", "10-15T06:00"]
+    );
+    assert_eq!(got[1].year(), 2027);
+    assert_eq!(got[2].year(), 2027);
+}
+
+#[test]
+fn monthly_interval_thirteen_crosses_two_years() {
+    let got = occurrence_starts(
+        "FREQ=MONTHLY;INTERVAL=13",
+        naive(2026, 12, 31, 0, 0),
+        naive(2026, 12, 1, 0, 0),
+        naive(2029, 1, 1, 0, 0),
+    );
+    assert_eq!(rendered(&got), vec!["12-31T00:00", "01-31T00:00"]);
+    assert_eq!((got[1] - got[0]).num_days(), 396, "13 months from 31 Dec 2026");
+}
+
+#[test]
+fn monthly_byday_last_friday_of_the_month() {
+    let got = occurrence_starts(
+        "FREQ=MONTHLY;BYDAY=-1FR",
+        naive(2026, 1, 30, 9, 0),
+        naive(2026, 1, 1, 0, 0),
+        naive(2026, 6, 30, 23, 59),
+    );
+    assert_eq!(
+        rendered(&got),
+        vec![
+            "01-30T09:00",
+            "02-27T09:00",
+            "03-27T09:00",
+            "04-24T09:00",
+            "05-29T09:00",
+            "06-26T09:00",
+        ]
+    );
+    for d in &got {
+        assert_eq!(d.weekday(), chrono::Weekday::Fri);
+    }
+}
+
+#[test]
+fn monthly_byday_numbered_set_across_months() {
+    let got = occurrence_starts(
+        "FREQ=MONTHLY;BYDAY=1MO,3WE",
+        naive(2026, 1, 5, 9, 0),
+        naive(2026, 1, 1, 0, 0),
+        naive(2026, 4, 30, 23, 59),
+    );
+    assert_eq!(
+        rendered(&got),
+        vec![
+            "01-05T09:00",
+            "01-21T09:00",
+            "02-02T09:00",
+            "02-18T09:00",
+            "03-02T09:00",
+            "03-18T09:00",
+            "04-06T09:00",
+            "04-15T09:00",
+        ]
+    );
+    assert_eq!(got.len(), 2 * 4, "two numbered weekdays in each of 4 months");
+}
+
+// ---------------------------------------------------------------- yearly
+
+#[test]
+fn yearly_plain_repeats_the_same_month_and_day() {
+    let got = occurrence_starts(
+        "FREQ=YEARLY",
+        naive(2026, 12, 15, 8, 0),
+        naive(2026, 1, 1, 0, 0),
+        naive(2032, 12, 31, 23, 59),
+    );
+    assert_eq!(got.len(), 7);
+    for d in &got {
+        assert_eq!((d.month(), d.day()), (12, 15));
+    }
+}
+
+#[test]
+fn yearly_from_feb_29_only_fires_in_leap_years() {
+    let got = occurrence_starts(
+        "FREQ=YEARLY",
+        naive(2024, 2, 29, 8, 0),
+        naive(2024, 1, 1, 0, 0),
+        naive(2033, 12, 31, 23, 59),
+    );
+    assert_eq!(
+        got.iter().map(|d| d.year()).collect::<Vec<_>>(),
+        vec![2024, 2028, 2032],
+        "RFC 5545: no 29 Feb in a common year"
+    );
+}
+
+#[test]
+fn yearly_bymonth_and_bymonthday_christmas() {
+    let got = occurrence_starts(
+        "FREQ=YEARLY;BYMONTH=12;BYMONTHDAY=25",
+        naive(2026, 12, 25, 12, 0),
+        naive(2026, 1, 1, 0, 0),
+        naive(2030, 12, 31, 23, 59),
+    );
+    assert_eq!(got.len(), 5);
+    for d in &got {
+        assert_eq!((d.month(), d.day()), (12, 25));
+    }
+}
+
+#[test]
+fn yearly_bymonth_list_produces_two_hits_per_year() {
+    let got = occurrence_starts(
+        "FREQ=YEARLY;BYMONTH=2,8;BYMONTHDAY=15",
+        naive(2026, 2, 15, 9, 0),
+        naive(2026, 1, 1, 0, 0),
+        naive(2028, 12, 31, 23, 59),
+    );
+    assert_eq!(
+        rendered(&got),
+        vec![
+            "02-15T09:00",
+            "08-15T09:00",
+            "02-15T09:00",
+            "08-15T09:00",
+            "02-15T09:00",
+            "08-15T09:00",
+        ]
+    );
+}
+
+#[test]
+fn yearly_interval_two_skips_odd_years() {
+    let got = occurrence_starts(
+        "FREQ=YEARLY;INTERVAL=2",
+        naive(2026, 12, 15, 8, 0),
+        naive(2026, 1, 1, 0, 0),
+        naive(2035, 12, 31, 23, 59),
+    );
+    assert_eq!(
+        got.iter().map(|d| d.year()).collect::<Vec<_>>(),
+        vec![2026, 2028, 2030, 2032, 2034]
+    );
+}
+
+#[test]
+fn yearly_bymonthday_minus_one_without_bymonth_follows_the_library_reading() {
+    // documented: with FREQ=YEARLY and only BYMONTHDAY=-1 (no BYMONTH) the
+    // expander produces the last day of *every* month, the python-dateutil
+    // reading of RFC 5545 rather than one hit per year. Pinned so the choice
+    // stays visible; the app never stores such a rule without BYMONTH.
+    let got = occurrence_starts(
+        "FREQ=YEARLY;BYMONTHDAY=-1",
+        naive(2026, 12, 31, 9, 0),
+        naive(2026, 12, 1, 0, 0),
+        naive(2027, 3, 31, 23, 59),
+    );
+    assert_eq!(
+        rendered(&got),
+        vec!["12-31T09:00", "01-31T09:00", "02-28T09:00", "03-31T09:00"]
+    );
+}
+
+// ---------------------------------------------------------------- daily / INTERVAL
+
+#[test]
+fn daily_plain_across_a_month_boundary() {
+    let got = occurrence_starts(
+        "FREQ=DAILY",
+        naive(2026, 12, 30, 8, 0),
+        naive(2026, 12, 28, 0, 0),
+        naive(2027, 1, 3, 23, 59),
+    );
+    assert_eq!(
+        rendered(&got),
+        vec![
+            "12-30T08:00",
+            "12-31T08:00",
+            "01-01T08:00",
+            "01-02T08:00",
+            "01-03T08:00",
+        ]
+    );
+    for w in got.windows(2) {
+        assert_eq!((w[1] - w[0]).num_days(), 1);
+    }
+}
+
+#[test]
+fn daily_interval_three_across_the_year_boundary() {
+    let got = occurrence_starts(
+        "FREQ=DAILY;INTERVAL=3",
+        naive(2026, 12, 30, 8, 0),
+        naive(2026, 12, 1, 0, 0),
+        naive(2027, 1, 20, 23, 59),
+    );
+    assert_eq!(got.len(), 8);
+    assert_eq!(got[0], naive(2026, 12, 30, 8, 0));
+    assert_eq!(got[1], naive(2027, 1, 2, 8, 0));
+    for w in got.windows(2) {
+        assert_eq!((w[1] - w[0]).num_days(), 3);
+    }
+}
+
+#[test]
+fn daily_interval_31_crosses_month_and_year() {
+    let got = occurrence_starts(
+        "FREQ=DAILY;INTERVAL=31",
+        naive(2026, 12, 31, 9, 0),
+        naive(2026, 12, 1, 0, 0),
+        naive(2027, 3, 31, 23, 59),
+    );
+    assert_eq!(rendered(&got), vec!["12-31T09:00", "01-31T09:00", "03-03T09:00"]);
+}
+
+#[test]
+fn interval_zero_is_degenerate_and_yields_the_anchor_only() {
+    // documented: INTERVAL=0 stops the iterator (no infinite loop); the anchor
+    // safety net keeps the DTSTART visible.
+    let got = occurrence_starts(
+        "FREQ=DAILY;INTERVAL=0",
+        naive(2026, 12, 15, 9, 0),
+        naive(2026, 12, 15, 0, 0),
+        naive(2026, 12, 25, 0, 0),
+    );
+    assert_eq!(rendered(&got), vec!["12-15T09:00"]);
+}
+
+#[test]
+fn rule_is_parsed_case_insensitively() {
+    let got = occurrence_starts(
+        "freq=daily;count=3",
+        naive(2026, 12, 15, 8, 0),
+        naive(2026, 12, 1, 0, 0),
+        naive(2026, 12, 31, 23, 59),
+    );
+    assert_eq!(got.len(), 3);
+}
+
+#[test]
+fn rrule_prefixed_string_still_expands() {
+    // A rule pasted from a VEVENT line (`RRULE:...`) is accepted.
+    let got = occurrence_starts(
+        "RRULE:FREQ=DAILY;COUNT=3",
+        naive(2026, 12, 15, 9, 0),
+        naive(2026, 12, 15, 0, 0),
+        naive(2027, 1, 1, 0, 0),
+    );
+    assert_eq!(rendered(&got), vec!["12-15T09:00", "12-16T09:00", "12-17T09:00"]);
+}

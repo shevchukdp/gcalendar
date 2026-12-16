@@ -1,0 +1,308 @@
+# gcalendar
+
+[![CI](https://github.com/shevchukdp/gcalendar/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/shevchukdp/gcalendar/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/shevchukdp/gcalendar?sort=semver&display_name=tag)](https://github.com/shevchukdp/gcalendar/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-edition%202024-orange.svg)](https://www.rust-lang.org/)
+[![eframe](https://img.shields.io/badge/UI-eframe%200.31-5c6bc0.svg)](https://github.com/emilk/egui)
+
+**gcalendar** is a fast, offline-first desktop client for **Google Calendar** and
+**Google Tasks** — multi-account, multi-locale, and built in Rust with
+[eframe/egui](https://github.com/emilk/egui). One native window for your whole
+schedule: Month, Week, Day and Agenda views, recurring events with reminders
+and conference links, tasks, Quick Add, a command palette, background sync and
+a durable outbox that keeps working when the network doesn't.
+
+![gcalendar — Week view](docs/screenshot-week.png)
+
+## Contents
+
+- [Highlights](#highlights)
+- [Screenshots](#screenshots)
+- [Download](#download)
+- [Connect your Google account](#connect-your-google-account)
+- [How sync works](#how-sync-works)
+- [Architecture](#architecture)
+- [Build from source](#build-from-source)
+- [Packaging](#packaging)
+- [Versioning](#versioning)
+- [Privacy & security](#privacy--security)
+- [Documentation](#documentation)
+- [Credits](#credits)
+- [License](#license)
+
+## Highlights
+
+- **Four views, one window** — Month grid, Monday-first Week and Day time grids
+  with side-by-side lanes for overlapping events and a live "now" line, plus a
+  21-day Agenda listing events and tasks that are due.
+- **Real calendar editing** — RRULE recurrence (edit *this*, *this & following*,
+  or *all*), popup/email reminders with snooze (1 → 5 → 10 → 30 min), 11 Google
+  palette colours, attendees with response status, conference join links and
+  Google Maps links built from the event location.
+- **Google Tasks** — per-list task checkboxes, task due dates in the Agenda
+  view, and task creation straight from Quick Add.
+- **Quick Add & command palette** — `Ctrl+Alt+N` / `C` for an event (time range
+  or all-day) or a task; `Ctrl+K` or the header search to jump to any event.
+- **Multi-account by design** — every calendar, event, task, reminder, outbox
+  entry and sync cursor is scoped to its account. A failure or re-auth on one
+  account never stops the others.
+- **Offline-first sync** — durable per-account outbox, `syncToken` incremental
+  pull, `410 Gone` full resync, `401` → single refresh, `429`/`Retry-After`
+  honoured, per-account backoff, and last-writer-wins conflicts kept for 30
+  days.
+- **Private by default** — OAuth 2.0 Authorization Code + PKCE (S256) over an
+  ephemeral loopback redirect; tokens live only in the OS keyring, never in
+  SQLite or logs. The SQLite store is a plain local file with a last-known-good
+  backup.
+- **Four locales** — full `en`, `ru` and `uk` catalogs, an additive partial `de`
+  overlay, with locale-aware dates, week start and 12 h/24 h clocks. Every
+  visible string goes through one catalog.
+- **Runs immediately** — first launch seeds a neutral demo snapshot (two
+  accounts, sample calendars, events and tasks) so every view is usable with no
+  network and no sign-in.
+
+## Screenshots
+
+| Month | Day |
+| --- | --- |
+| ![Month view](docs/screenshot-month.png) | ![Day view](docs/screenshot-day.png) |
+
+| Agenda | Localized UI (`--locale ru`) |
+| --- | --- |
+| ![Agenda view](docs/screenshot-agenda.png) | ![Russian locale](docs/screenshot-ru.png) |
+
+All screenshots are rendered headlessly by the release binary itself:
+
+```powershell
+.\target\release\gcalendar.exe --screenshot docs\screenshot.png --view week --locale en
+.\target\release\gcalendar.exe --screenshot docs\screenshot-month.png --view month --locale en
+.\target\release\gcalendar.exe --screenshot docs\screenshot-day.png --view day --locale en
+.\target\release\gcalendar.exe --screenshot docs\screenshot-agenda.png --view agenda --locale en
+.\target\release\gcalendar.exe --screenshot docs\screenshot-ru.png --view week --locale ru
+```
+
+`--view` accepts `month`, `week`, `day` or `agenda`; `--locale` accepts `en`,
+`ru`, `uk` or `de`; `--data-dir <dir>` overrides the storage location. An
+invalid `--view` value or a missing/empty `--screenshot` path exits with code
+2. Screenshot mode renders the pristine demo snapshot from an in-memory store,
+never auto-syncs and never touches the keyring or your database.
+
+## Download
+
+Grab the latest Windows x64 build from
+[**Releases**](https://github.com/shevchukdp/gcalendar/releases/latest):
+
+```
+gcalendar-0.1.0-win-x64.zip
+├── gcalendar.exe
+├── README.md
+└── LICENSE
+```
+
+Unzip anywhere and run `gcalendar.exe`. It is a single self-contained
+executable; there is no installer and nothing is written to Program Files. The
+first run asks for a storage location with three choices — per-user
+`%LOCALAPPDATA%\gcalendar`, machine-wide `%PROGRAMDATA%\gcalendar`, or a
+portable `gcalendar-data` folder next to the executable — and remembers the
+choice in the pointer file `%APPDATA%\gcalendar\location.json`. `--data-dir
+<dir>` (CLI) and `GCAL_DATA_DIR` (environment) override the chooser. Fresh
+stores are seeded with the demo snapshot.
+
+> The executable is not code-signed, so Windows SmartScreen may show a warning
+> on first launch ("More info" → "Run anyway").
+
+## Connect your Google account
+
+gcalendar talks to Google Calendar API v3 and Google Tasks API v1 with your own
+OAuth client — no shared client, no middleman server.
+
+1. Open the [Google Cloud Console](https://console.cloud.google.com/), create
+   (or pick) a project, and enable **Google Calendar API** and **Google Tasks
+   API**.
+2. Configure the OAuth consent screen (External is fine; add your own Google
+   account as a test user if the app is in *Testing*).
+3. Create an OAuth client ID of type **Desktop app**.
+4. Provide the client to gcalendar through the environment — put these in your
+   user environment variables or launch from a shell that sets them:
+
+   ```powershell
+   $env:GOOGLE_CLIENT_ID     = "<your-client-id>"
+   $env:GOOGLE_CLIENT_SECRET = "<your-client-secret>"
+   gcalendar.exe
+   ```
+
+   A Desktop app client always has a secret; for a public-client setup the
+   secret may be left empty.
+5. Click **Add account** in the sidebar. The browser opens Google's consent
+   page; gcalendar listens on an ephemeral `127.0.0.1` port for the loopback
+   redirect (`http://localhost:<port>`), validates `state`, exchanges the code
+   with PKCE, reads your profile, stores the account row in SQLite and the
+   tokens in the OS keyring under the service `com.gcalendar.desktop`
+   (key `account:<uuid>/oauth_tokens`).
+6. Repeat **Add account** for every Google account you want in the app. Use
+   **All accounts** or pick one account in the sidebar to scope the whole UI.
+
+Requested scopes: Calendar (read/write events and calendars), Tasks (read/write
+task lists and tasks), and basic profile (`userinfo.email`,
+`userinfo.profile`). Without the environment variables the app keeps running
+on the demo snapshot and sign-in reports what is missing.
+
+## How sync works
+
+- **Outbox** — every local change is written to SQLite and queued in the
+  per-account outbox in the same transaction; the outbox is flushed on the next
+  sync in sequence order. A failed op stops that account's pass and is retried
+  later; other accounts are unaffected.
+- **Incremental pull** — each calendar stores its Google `nextSyncToken`. Pulls
+  are incremental until Google answers `410 Gone`: the cursor is cleared, a
+  full resync runs, and the fresh cursor is stored.
+- **Errors** — `401` triggers one token refresh and one retry; `403` with
+  `invalid_grant` (or a rejected refresh) marks only that account as needing
+  re-authorization; `429`/`503` with `Retry-After` is honoured ahead of the
+  backoff ladder.
+- **Cadence** — background poll every 180 s, pulls throttled to one per 15 s,
+  per-account backoff `[10, 30, 120, 600, 1800]` s.
+- **Conflicts** — last-writer-wins keyed on `updated_at`; when both sides
+  changed since the last pull, a conflict record is kept (30-day retention) and
+  shown in the detail panel with **Restore local** / **Dismiss**.
+- **Reminders** — deduplicated firings, snooze ladder 1 → 5 → 10 → 30 min.
+- **Backup** — after each sync cycle the store is backed up next to the
+  database as `gcalendar.db.bak` (SQLite `VACUUM INTO`).
+
+## Architecture
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│  gcalendar.exe  (eframe/egui 0.31 · GM3 "Operate" surface)          │
+│  src/main.rs  app shell · state · OAuth loopback · sync thread       │
+│  src/ui.rs    month / week / day / agenda · editor · palette · QAdd  │
+└───────────────┬──────────────────────────────────────────────────────┘
+                │
+     ┌──────────┼───────────┬────────────┬─────────────┐
+     ▼          ▼           ▼            ▼             ▼
+ gcalendar-  gcalendar-  gcalendar-  gcalendar-    gcalendar-
+   core        db         google       sync          i18n
+ (models,   (SQLite,    (DTOs,      (outbox,      (en/ru/uk
+  RRULE,     outbox,     OAuth PKCE,  pull 410,     + de overlay,
+  LWW)       conflicts)  reqwest)     LWW)          formatting)
+     │
+     ▼
+ gcalendar-native
+ (keyring tokens · launch-at-startup · taskbar/reminder/tray model)
+```
+
+| Path | What it is |
+| --- | --- |
+| `src/` (root, Rust) | The shipped eframe/egui desktop app (`gcalendar` binary) |
+| `crates/core` | Pure domain models, RRULE expansion, validation, LWW policy, time-zone helpers |
+| `crates/db` | Bundled SQLite store (rusqlite): accounts, calendars, events, tasks, outbox, conflicts, reminders, settings, FTS search |
+| `crates/google` | Calendar v3 / Tasks v1 wire DTOs, OAuth 2.0 PKCE S256 + loopback redirect, async `reqwest` client, error mapping |
+| `crates/sync` | `SyncEngine`: outbox flush, incremental pull, 410 resync, refresh/reauth, backoff, conflict handling |
+| `crates/native` | Pure, testable native-surface models: keyring token storage, autostart, taskbar/tray/reminder schedules, shortcuts |
+| `crates/i18n` | Single message catalog (`en`/`ru`/`uk` full + `de` overlay), plural rules, locale date/time formatting |
+| `src-tauri/` | Alternative Tauri v2 shell (tray, global shortcut, autostart, single instance) — a standalone workspace |
+| `src/lib/` (TypeScript) | SvelteKit/TypeScript mirror of the UI helpers and i18n catalog, covered by Vitest |
+| `mechanics.json` | Tracked 43-value behaviour sheet with provenance for tuned constants |
+| `scripts/package.ps1` | Release packaging script (`release/gcalendar-<version>-win-x64.zip`) |
+
+## Build from source
+
+Requirements: Rust **stable** (edition 2024), and Node.js 22 + npm for the
+frontend mirror. Windows is the primary target.
+
+```powershell
+# Main desktop app (eframe)
+cargo build --release              # -> target\release\gcalendar.exe
+cargo test --workspace             # unit + HTTP-level E2E tests
+
+# Tauri v2 shell (standalone workspace)
+cd src-tauri; cargo test --locked; cargo build --release
+
+# SvelteKit / TypeScript mirror
+npm ci; npx vitest run; npm run check; npm run build
+```
+
+Optional live smoke tests call real Google APIs and are skipped unless
+`GCAL_LIVE=1` is set with a valid OAuth client:
+
+```powershell
+$env:GCAL_LIVE = "1"
+cargo test -p gcalendar-google --test live_smoke
+```
+
+CI (`.github/workflows/ci.yml`) runs the full matrix on `windows-latest`:
+workspace tests + release build, Tauri shell tests + release build, and the
+frontend tests, type-check and build.
+
+## Packaging
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\package.ps1
+```
+
+Builds the release binary and stages `release\gcalendar-0.1.0-win-x64\`
+(`gcalendar.exe`, `README.md`, `LICENSE`) plus
+`release\gcalendar-0.1.0-win-x64.zip`. Pass `-SkipBuild` to reuse an existing
+`target\release\gcalendar.exe`. Release artifacts are uploaded to GitHub
+Releases; they are not committed to the repository.
+
+## Versioning
+
+gcalendar follows [Semantic Versioning](https://semver.org/) and
+[Keep a Changelog](https://keepachangelog.com/). All packages in the repository
+— the root `gcalendar` crate, every `gcalendar-*` workspace crate, the Tauri
+shell (`src-tauri/Cargo.toml`, `tauri.conf.json`) and `package.json` — share
+the same version, currently **0.1.0**.
+
+| Change | Version bump |
+| --- | --- |
+| Bug fixes, docs, dependency or translation patches in the 0.1 line | `0.1.x` patch |
+| New user-facing features, new locales, behaviour changes | `0.2.0` minor |
+| Stable public behaviour and data format | `1.0.0` |
+
+Releases are tagged `vX.Y.Z` on `main` with notes from
+[CHANGELOG.md](CHANGELOG.md).
+
+## Privacy & security
+
+- OAuth tokens are stored only in the OS keyring (service
+  `com.gcalendar.desktop`); the SQLite store never contains tokens, and tokens
+  are never logged or shown in the UI.
+- Local data lives in the chosen storage location (default
+  `%LOCALAPPDATA%\gcalendar\gcalendar.db`, plus `gcalendar.db.bak`); the
+  pointer file `%APPDATA%\gcalendar\location.json` records the choice. Remove
+  those to reset the app.
+- The app only contacts Google OAuth and API endpoints (`accounts.google.com`,
+  `oauth2.googleapis.com`, `www.googleapis.com`, `openidconnect.googleapis.com`).
+- No telemetry, no analytics, no gcalendar-operated servers.
+- Please report vulnerabilities as described in [SECURITY.md](SECURITY.md).
+
+## Documentation
+
+- [User Guide](docs/USER-GUIDE.md) — views, editing, tasks, Quick Add, sync,
+  shortcuts, troubleshooting.
+- [Changelog](CHANGELOG.md) — notable changes per version.
+- [Contributing](CONTRIBUTING.md) — development setup, test matrix, PR
+  checklist, conventions.
+- [Security Policy](SECURITY.md)
+- [Mechanics sheet](mechanics.json) / [MECHANICS.md](MECHANICS.md) — tuned
+  constants and how they were derived.
+
+## Credits
+
+The product idea and the original two-locale reference implementation were
+inspired by [Tempora](https://github.com/Raincl-oud/Tempora). gcalendar is an
+independent Rust-first rebuild focused on multi-account isolation and an
+extensible locale system; it shares no code or branding with the reference.
+
+Built with [eframe/egui](https://github.com/emilk/egui),
+[rusqlite](https://github.com/rusqlite/rusqlite),
+[reqwest](https://github.com/seanmonstar/reqwest),
+[chrono](https://github.com/chrono-rs/chrono),
+[keyring](https://github.com/hwchen/keyring-rs),
+[Tauri](https://tauri.app/) and [SvelteKit](https://svelte.dev/).
+
+## License
+
+[MIT](LICENSE) © 2026 shevchukdp

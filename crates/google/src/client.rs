@@ -1,0 +1,440 @@
+//! Async clients over reqwest + a trait so `gcalendar-sync` can be tested
+//! against a fake Google (spec §7.4 integration layer).
+
+use serde::Deserialize;
+use thiserror::Error;
+
+use super::auth::OAuthTokens;
+use super::dto::{GCalendarItem, GEvent, GTask, GTaskList};
+
+pub const CALENDAR_BASE: &str = "https://www.googleapis.com/calendar/v3";
+pub const TASKS_BASE: &str = "https://tasks.googleapis.com/tasks/v1";
+pub const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+pub const REVOKE_URL: &str = "https://oauth2.googleapis.com/revoke";
+
+#[derive(Debug, Error)]
+pub enum GoogleError {
+    #[error("http: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("status {status}: {message}")]
+    Api {
+        status: u16,
+        message: String,
+        /// `Retry-After` in seconds when the API sent one (spec §5.6).
+        retry_after: Option<u64>,
+    },
+    #[error("auth: {0}")]
+    Auth(String),
+    /// `invalid_grant` → the refresh token is dead; that account needs reauth
+    /// and the other accounts keep working (spec §5.5).
+    #[error("reauth: {0}")]
+    Reauth(String),
+    #[error("db: {0}")]
+    Db(#[from] gcalendar_db::DbError),
+}
+
+impl GoogleError {
+    /// Seconds to wait before the next attempt for this error.
+    pub fn retry_in(&self) -> Option<u64> {
+        match self {
+            GoogleError::Api { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
+}
+
+/// Result of an incremental events pull.
+#[derive(Debug, Clone)]
+pub enum PullOutcome {
+    Full { items: Vec<GEvent>, next_sync_token: Option<String> },
+    Incremental { items: Vec<GEvent>, next_sync_token: Option<String> },
+    /// 410 Gone → clear the cursor and do a full resync (spec §5.6).
+    Gone,
+}
+
+pub trait GoogleApi: Send + Sync {
+    fn calendar_list(
+        &self,
+        tokens: &OAuthTokens,
+        sync_token: Option<&str>,
+    ) -> impl std::future::Future<Output = Result<(Vec<GCalendarItem>, Option<String>), GoogleError>> + Send;
+
+    fn events_list(
+        &self,
+        tokens: &OAuthTokens,
+        calendar_id: &str,
+        sync_token: Option<&str>,
+    ) -> impl std::future::Future<Output = Result<PullOutcome, GoogleError>> + Send;
+
+    fn event_upsert(
+        &self,
+        tokens: &OAuthTokens,
+        calendar_id: &str,
+        payload: serde_json::Value,
+        event_id: Option<&str>,
+    ) -> impl std::future::Future<Output = Result<GEvent, GoogleError>> + Send;
+
+    fn event_delete(
+        &self,
+        tokens: &OAuthTokens,
+        calendar_id: &str,
+        event_id: &str,
+    ) -> impl std::future::Future<Output = Result<(), GoogleError>> + Send;
+
+    /// events.move between calendars of the same account.
+    fn event_move(
+        &self,
+        tokens: &OAuthTokens,
+        calendar_id: &str,
+        event_id: &str,
+        destination: &str,
+    ) -> impl std::future::Future<Output = Result<GEvent, GoogleError>> + Send;
+
+    fn task_lists(
+        &self,
+        tokens: &OAuthTokens,
+    ) -> impl std::future::Future<Output = Result<Vec<GTaskList>, GoogleError>> + Send;
+
+    fn tasks(
+        &self,
+        tokens: &OAuthTokens,
+        task_list_id: &str,
+    ) -> impl std::future::Future<Output = Result<Vec<GTask>, GoogleError>> + Send;
+
+    fn task_upsert(
+        &self,
+        tokens: &OAuthTokens,
+        task_list_id: &str,
+        payload: serde_json::Value,
+        task_id: Option<&str>,
+    ) -> impl std::future::Future<Output = Result<GTask, GoogleError>> + Send;
+
+    fn refresh(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+        refresh_token: &str,
+    ) -> impl std::future::Future<Output = Result<OAuthTokens, GoogleError>> + Send;
+
+    /// Revokes a refresh token at Google (spec §5.5 account removal).
+    fn revoke(
+        &self,
+        refresh_token: &str,
+    ) -> impl std::future::Future<Output = Result<(), GoogleError>> + Send;
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    #[serde(default)]
+    expires_in: i64,
+    #[serde(default)]
+    refresh_token: Option<String>,
+}
+
+pub struct HttpGoogle {
+    http: reqwest::Client,
+    calendar: String,
+    tasks: String,
+    token: String,
+    revoke: String,
+}
+
+impl HttpGoogle {
+    pub fn new() -> Self {
+        Self {
+            http: reqwest::Client::builder()
+                .use_rustls_tls()
+                .build()
+                .expect("reqwest client"),
+            calendar: CALENDAR_BASE.into(),
+            tasks: TASKS_BASE.into(),
+            token: TOKEN_URL.into(),
+            revoke: REVOKE_URL.into(),
+        }
+    }
+
+    /// Point at other bases (e.g. a local mock Google) — used by the HTTP E2E
+    /// tests; behaviour is identical, only the URLs change.
+    pub fn with_bases(calendar: &str, tasks: &str, token: &str, revoke: &str) -> Self {
+        Self {
+            http: reqwest::Client::builder()
+                .use_rustls_tls()
+                .build()
+                .expect("reqwest client"),
+            calendar: calendar.into(),
+            tasks: tasks.into(),
+            token: token.into(),
+            revoke: revoke.into(),
+        }
+    }
+
+    fn bearer(&self, req: reqwest::RequestBuilder, t: &OAuthTokens) -> reqwest::RequestBuilder {
+        req.bearer_auth(&t.access_token)
+    }
+
+    async fn check(resp: reqwest::Response) -> Result<reqwest::Response, GoogleError> {
+        let status = resp.status();
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let code = status.as_u16();
+        if code == 410 {
+            return Err(GoogleError::Api { status: 410, message: "gone".into(), retry_after });
+        }
+        if !status.is_success() {
+            let body: serde_json::Value = resp.json().await.unwrap_or_default();
+            let msg = body
+                .get("error")
+                .map(|e| match e {
+                    serde_json::Value::Object(_) => e
+                        .get("message")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("error")
+                        .to_string(),
+                    serde_json::Value::String(s) => s.clone(),
+                    _ => "error".to_string(),
+                })
+                .unwrap_or_else(|| "error".to_string());
+            return Err(GoogleError::Api { status: code, message: msg, retry_after });
+        }
+        Ok(resp)
+    }
+}
+
+impl Default for HttpGoogle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GoogleApi for HttpGoogle {
+    async fn calendar_list(
+        &self,
+        tokens: &OAuthTokens,
+        sync_token: Option<&str>,
+    ) -> Result<(Vec<GCalendarItem>, Option<String>), GoogleError> {
+        let mut req = self
+            .http
+            .get(format!("{}/users/me/calendarList", self.calendar))
+            .query(&[("maxResults", "250")]);
+        if let Some(t) = sync_token {
+            req = req.query(&[("syncToken", t)]);
+        }
+        let resp = Self::check(self.bearer(req, tokens).send().await?).await?;
+        let body: serde_json::Value = resp.json().await?;
+        let items: Vec<GCalendarItem> =
+            serde_json::from_value(body.get("items").cloned().unwrap_or(serde_json::json!([])))
+                .unwrap_or_default();
+        Ok((items, body.get("nextSyncToken").and_then(|v| v.as_str()).map(str::to_string)))
+    }
+
+    async fn events_list(
+        &self,
+        tokens: &OAuthTokens,
+        calendar_id: &str,
+        sync_token: Option<&str>,
+    ) -> Result<PullOutcome, GoogleError> {
+        let mut req = self
+            .http
+            .get(format!("{}/calendars/{calendar_id}/events", self.calendar))
+            .query(&[("maxResults", "250"), ("singleEvents", "false")]);
+        let incremental = sync_token.is_some();
+        if let Some(t) = sync_token {
+            req = req.query(&[("syncToken", t)]);
+        }
+        let resp = match self.bearer(req, tokens).send().await {
+            Ok(r) => r,
+            Err(e) => return Err(GoogleError::Http(e)),
+        };
+        let status = resp.status().as_u16();
+        if status == 410 {
+            return Ok(PullOutcome::Gone);
+        }
+        let resp = Self::check(resp).await?;
+        let body: serde_json::Value = resp.json().await?;
+        let items: Vec<GEvent> =
+            serde_json::from_value(body.get("items").cloned().unwrap_or(serde_json::json!([])))
+                .unwrap_or_default();
+        let next = body.get("nextSyncToken").and_then(|v| v.as_str()).map(str::to_string);
+        Ok(if incremental {
+            PullOutcome::Incremental { items, next_sync_token: next }
+        } else {
+            PullOutcome::Full { items, next_sync_token: next }
+        })
+    }
+
+    async fn event_upsert(
+        &self,
+        tokens: &OAuthTokens,
+        calendar_id: &str,
+        payload: serde_json::Value,
+        event_id: Option<&str>,
+    ) -> Result<GEvent, GoogleError> {
+        let req = match event_id {
+            Some(id) => self.http.patch(format!("{}/calendars/{calendar_id}/events/{id}", self.calendar)),
+            None => self.http.post(format!("{}/calendars/{calendar_id}/events", self.calendar)),
+        };
+        let resp = Self::check(self.bearer(req.json(&payload), tokens).send().await?).await?;
+        Ok(resp.json().await?)
+    }
+
+    async fn event_delete(
+        &self,
+        tokens: &OAuthTokens,
+        calendar_id: &str,
+        event_id: &str,
+    ) -> Result<(), GoogleError> {
+        let req = self
+            .http
+            .delete(format!("{}/calendars/{calendar_id}/events/{event_id}", self.calendar));
+        Self::check(self.bearer(req, tokens).send().await?).await?;
+        Ok(())
+    }
+
+    async fn event_move(
+        &self,
+        tokens: &OAuthTokens,
+        calendar_id: &str,
+        event_id: &str,
+        destination: &str,
+    ) -> Result<GEvent, GoogleError> {
+        let req = self.http.post(format!(
+            "{}/calendars/{calendar_id}/events/{event_id}/move",
+            self.calendar
+        )).query(&[("destination", destination)]);
+        let resp = Self::check(self.bearer(req, tokens).send().await?).await?;
+        Ok(resp.json().await?)
+    }
+
+    async fn task_lists(
+        &self,
+        tokens: &OAuthTokens,
+    ) -> Result<Vec<GTaskList>, GoogleError> {
+        let resp = Self::check(
+            self.bearer(self.http.get(format!("{}/users/me/lists", self.tasks)), tokens)
+                .send()
+                .await?,
+        )
+        .await?;
+        let body: serde_json::Value = resp.json().await?;
+        Ok(serde_json::from_value(
+            body.get("items").cloned().unwrap_or(serde_json::json!([])),
+        )
+        .unwrap_or_default())
+    }
+
+    async fn tasks(
+        &self,
+        tokens: &OAuthTokens,
+        task_list_id: &str,
+    ) -> Result<Vec<GTask>, GoogleError> {
+        let resp = Self::check(
+            self.bearer(
+                self.http.get(format!("{}/lists/{task_list_id}/tasks", self.tasks)),
+                tokens,
+            )
+            .send()
+            .await?,
+        )
+        .await?;
+        let body: serde_json::Value = resp.json().await?;
+        Ok(serde_json::from_value(
+            body.get("items").cloned().unwrap_or(serde_json::json!([])),
+        )
+        .unwrap_or_default())
+    }
+
+    async fn task_upsert(
+        &self,
+        tokens: &OAuthTokens,
+        task_list_id: &str,
+        payload: serde_json::Value,
+        task_id: Option<&str>,
+    ) -> Result<GTask, GoogleError> {
+        let req = match task_id {
+            Some(id) => self.http.patch(format!("{}/lists/{task_list_id}/tasks/{id}", self.tasks)),
+            None => self.http.post(format!("{}/lists/{task_list_id}/tasks", self.tasks)),
+        };
+        let resp = Self::check(self.bearer(req.json(&payload), tokens).send().await?).await?;
+        Ok(resp.json().await?)
+    }
+
+    async fn refresh(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+        refresh_token: &str,
+    ) -> Result<OAuthTokens, GoogleError> {
+        let resp = self
+            .http
+            .post(&self.token)
+            .form(&[
+                ("client_id", client_id),
+                ("client_secret", client_secret),
+                ("refresh_token", refresh_token),
+                ("grant_type", "refresh_token"),
+            ])
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let body: serde_json::Value = resp.json().await.unwrap_or_default();
+        if status != 200 {
+            let code = body
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("error")
+                .to_string();
+            return Err(if code == "invalid_grant" {
+                GoogleError::Reauth(code)
+            } else {
+                GoogleError::Api { status, message: code, retry_after }
+            });
+        }
+        let tr: TokenResponse =
+            serde_json::from_value(body).map_err(|e| GoogleError::Auth(e.to_string()))?;
+        Ok(OAuthTokens {
+            access_token: tr.access_token,
+            refresh_token: tr.refresh_token,
+            expires_at: chrono::Utc::now().timestamp() + tr.expires_in,
+        })
+    }
+
+    async fn revoke(&self, refresh_token: &str) -> Result<(), GoogleError> {
+        let resp = self
+            .http
+            .post(&self.revoke)
+            .query(&[("token", refresh_token)])
+            .send()
+            .await?;
+        Self::check(resp).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pull_outcome_variants() {
+        let o = PullOutcome::Gone;
+        matches!(o, PullOutcome::Gone);
+    }
+
+    #[test]
+    fn token_response_deser() {
+        let tr: TokenResponse =
+            serde_json::from_str(r#"{"access_token":"a","expires_in":3599,"refresh_token":"r"}"#)
+                .unwrap();
+        assert_eq!(tr.access_token, "a");
+        assert_eq!(tr.expires_in, 3599);
+    }
+}

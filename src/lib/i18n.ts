@@ -1,0 +1,333 @@
+// Frontend mirror of the shared message IDs (single ID source in Rust,
+// spec §5.7). Missing keys fall back to `en`, then the key itself.
+
+export type Locale = "en" | "ru" | "uk" | "de";
+export const SUPPORTED: Locale[] = ["en", "ru", "uk", "de"];
+export const LAUNCH_LOCALES: Locale[] = ["en", "ru", "uk"];
+
+type Cat = Record<string, string>;
+
+// Key names mirror the Rust catalog (gcalendar-i18n) exactly — single ID source.
+export const EN: Cat = {
+  "app.title": "gcalendar",
+  "view.month": "Month", "view.week": "Week", "view.day": "Day", "view.agenda": "Agenda",
+  today: "Today", all_accounts: "All accounts", accounts: "Accounts",
+  add_account: "Add account", remove_account: "Remove account",
+  default_account: "Default account",
+  quickadd: "Quick Add", "quickadd.time": "Time range", "quickadd.all_day": "All day",
+  "quickadd.task": "Task", search: "Search", events: "Events", tasks: "Tasks",
+  up_next: "Up next", no_events: "No events",
+  join: "Join", snooze: "Snooze", location: "Location", open_map: "Open in Google Maps",
+  "conflict.title": "Conflict detected", "conflict.restore": "Restore local",
+  "conflict.dismiss": "Dismiss",
+  settings: "Settings", quit: "Quit",
+  sync_now: "Sync now", "sync.pending": "{} pending change(s)",
+  "sync.offline": "Offline — changes saved locally", "sync.error": "Sync error",
+  "sync.reauth": "Account needs re-authorization",
+  minutes_short: "min", hours_short: "h", days_short: "d", weeks_short: "wk",
+  "panel.calendars": "Calendar", "panel.shortcuts": "Shortcuts", "panel.sync": "Sync",
+  "panel.operate": "Operate", "panel.theme": "Theme", "panel.sidebar": "Sidebar",
+  "nav.prev": "Previous", "nav.next": "Next",
+  "rrule.scope": "this / this & following / all",
+  "reminder.email": "email", "reminder.popup": "popup",
+  "editor.summary": "summary", "quickadd.enter": "Enter",
+  "login.needs_creds": "sign-in needs GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET in the environment",
+  "login.waiting": "waiting for Google sign-in…",
+  "login.timeout": "sign-in timed out or was cancelled",
+  "login.csrf": "state mismatch (expected {}, got {}) — possible CSRF, sign in again",
+  "login.exchange_failed": "token exchange failed: {}",
+  "login.userinfo_failed": "could not resolve the signed-in profile: {}",
+  "login.store_busy": "sign-in ok but the store is busy: {}",
+  "login.ok": "signed in {}",
+  "login.no_db": "no database",
+  "login.no_port": "no free loopback port",
+  "shortcut.quick_add": "Quick Add", "shortcut.search": "Search", "shortcut.create": "Create event",
+  "shortcut.view_day": "Day view", "shortcut.view_week": "Week view", "shortcut.view_month": "Month view",
+  "shortcut.view_agenda": "Agenda view", "shortcut.today": "Today", "shortcut.toggle_sidebar": "Toggle sidebar",
+  "shortcut.sync_now": "Sync now", "shortcut.dismiss": "Dismiss",
+  "period.agenda": "{} +{}d",
+  "status.line": "{} | poll {}s | throttle {}s | backoff {} | outbox {} | conflicts {} ({}d) | snap {}′ | agenda {}d | tz {} | taskbar {} | policy {} | colors {}",
+  "status.taskbar.on": "on", "status.taskbar.off": "off", "status.snoozed": "{} (+{} min)",
+  "policy.incremental": "incremental", "policy.manual": "manual",
+  "sync.syncing": "Syncing…", "sync.done": "synced {} ({})", "sync.failed": "{} failed",
+  "sync.db_error": "sync store error: {}", "sync.runtime_error": "sync runtime error: {}",
+  "sync.revoked": "Access revoked",
+  "detail.snap_motion": "Snap {} min · motion {}",
+  "motion.full": "full", "motion.minimal": "minimal", "motion.off": "off",
+  "conflict.reason.both": "both sides changed since the last pull",
+  "validation.summary": "summary is required",
+  "validation.end_before_start": "end must not be before start",
+  "validation.reminders_max": "at most 5 reminders per event",
+  "validation.reminder_amount": "reminder amount must be 0..=40320 minutes",
+  "validation.color": "color_id must be within the 11-color Google palette",
+  "palette.tasks": "open tasks",
+  "storage.title": "Where should gcalendar keep your data?",
+  "storage.option.global": "App data (all users)",
+  "storage.option.user": "User app data",
+  "storage.option.portable": "Next to the app",
+  "storage.desc.global": "Shared by every Windows user: {}",
+  "storage.desc.user": "Only for your Windows account: {}",
+  "storage.desc.portable": "A subfolder beside gcalendar.exe — good for a USB stick: {}",
+  "storage.confirm": "Use this location",
+  "storage.cancel": "Cancel",
+  "storage.current": "Data folder: {}",
+  "storage.change": "Change…",
+  "storage.moved": "Data moved to {}",
+  "storage.move_failed": "Could not move the data folder: {}",
+  "storage.note": "Calendar data stays in that folder; sign-in tokens always stay in the OS keyring.",
+  "storage.warning": "The chosen folder is not writable: {}",
+  "response.accepted": "accepted",
+  "response.declined": "declined",
+  "response.tentative": "tentative",
+  "response.needs_action": "no reply yet",
+};
+
+export const RU: Cat = {
+  "app.title": "gcalendar",
+  "view.month": "Месяц", "view.week": "Неделя", "view.day": "День", "view.agenda": "Повестка",
+  today: "Сегодня", all_accounts: "Все аккаунты", accounts: "Аккаунты",
+  add_account: "Добавить аккаунт", remove_account: "Удалить аккаунт",
+  default_account: "Аккаунт по умолчанию",
+  quickadd: "Быстрое добавление", "quickadd.time": "Диапазон времени",
+  "quickadd.all_day": "Весь день", "quickadd.task": "Задача", search: "Поиск",
+  events: "События", tasks: "Задачи",
+  up_next: "Далее", no_events: "Нет событий", join: "Подключиться", snooze: "Отложить",
+  location: "Место", open_map: "Открыть в Google Maps",
+  "conflict.title": "Обнаружен конфликт", "conflict.restore": "Восстановить локальное",
+  "conflict.dismiss": "Закрыть",
+  settings: "Настройки", quit: "Выход",
+  sync_now: "Синхронизировать", "sync.pending": "Ожидают отправки: {}",
+  "sync.offline": "Автономно — изменения сохранены локально", "sync.error": "Ошибка синхронизации",
+  "sync.reauth": "Требуется повторная авторизация",
+  minutes_short: "мин", hours_short: "ч", days_short: "д", weeks_short: "нед",
+  "panel.calendars": "Календарь", "panel.shortcuts": "Горячие клавиши", "panel.sync": "Синхронизация",
+  "panel.operate": "Управление", "panel.theme": "Тема", "panel.sidebar": "Боковая панель",
+  "nav.prev": "Назад", "nav.next": "Вперёд",
+  "rrule.scope": "это / это и следующие / все",
+  "reminder.email": "эл. почта", "reminder.popup": "всплывающее",
+  "editor.summary": "название", "quickadd.enter": "Ввод",
+  "login.needs_creds": "для входа нужны GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET в переменных окружения",
+  "login.waiting": "ожидание входа через Google…",
+  "login.timeout": "вход не выполнен или отменён",
+  "login.csrf": "несовпадение state (ожидалось {}, получено {}) — возможна CSRF-атака, войдите снова",
+  "login.exchange_failed": "не удалось обменять код на токен: {}",
+  "login.userinfo_failed": "не удалось получить профиль вошедшего пользователя: {}",
+  "login.store_busy": "вход выполнен, но хранилище занято: {}",
+  "login.ok": "выполнен вход: {}",
+  "login.no_db": "нет базы данных",
+  "login.no_port": "нет свободного локального порта",
+  "shortcut.quick_add": "Быстрое добавление", "shortcut.search": "Поиск", "shortcut.create": "Создать событие",
+  "shortcut.view_day": "Дневной режим", "shortcut.view_week": "Недельный режим", "shortcut.view_month": "Месячный режим",
+  "shortcut.view_agenda": "Режим повестки", "shortcut.today": "Сегодня", "shortcut.toggle_sidebar": "Боковая панель",
+  "shortcut.sync_now": "Синхронизировать", "shortcut.dismiss": "Закрыть",
+  "period.agenda": "{} +{} дн.",
+  "status.line": "{} | опрос {} с | троттлинг {} с | backoff {} | исходящие {} | конфликты {} ({} дн.) | snap {}′ | повестка {} дн. | часовой пояс {} | панель задач {} | политика {} | цвета {}",
+  "status.taskbar.on": "вкл", "status.taskbar.off": "выкл", "status.snoozed": "{} (+{} мин)",
+  "policy.incremental": "инкрементально", "policy.manual": "вручную",
+  "sync.syncing": "Синхронизация…", "sync.done": "синхронизировано {} ({})", "sync.failed": "ошибки: {}",
+  "sync.db_error": "ошибка хранилища синхронизации: {}", "sync.runtime_error": "ошибка среды выполнения синхронизации: {}",
+  "sync.revoked": "Доступ отозван",
+  "detail.snap_motion": "шаг {} мин · анимация {}",
+  "motion.full": "полная", "motion.minimal": "минимальная", "motion.off": "выкл",
+  "conflict.reason.both": "обе стороны изменялись после последней синхронизации",
+  "validation.summary": "название обязательно",
+  "validation.end_before_start": "конец не может быть раньше начала",
+  "validation.reminders_max": "не более 5 напоминаний на событие",
+  "validation.reminder_amount": "значение напоминания должно быть в диапазоне 0..=40320 минут",
+  "validation.color": "color_id должен входить в палитру Google из 11 цветов",
+  "palette.tasks": "открытых задач",
+  "storage.title": "Где gcalendar будет хранить данные?",
+  "storage.option.global": "Данные приложения (все пользователи)",
+  "storage.option.user": "Данные пользователя",
+  "storage.option.portable": "Рядом с приложением",
+  "storage.desc.global": "Общие для всех пользователей Windows: {}",
+  "storage.desc.user": "Только для вашей учётной записи Windows: {}",
+  "storage.desc.portable": "Подпапка рядом с gcalendar.exe — удобно для флешки: {}",
+  "storage.confirm": "Использовать это место",
+  "storage.cancel": "Отмена",
+  "storage.current": "Папка данных: {}",
+  "storage.change": "Изменить…",
+  "storage.moved": "Данные перенесены в {}",
+  "storage.move_failed": "Не удалось перенести папку данных: {}",
+  "storage.note": "Данные календаря остаются в этой папке; токены входа всегда остаются в системном хранилище ключей.",
+  "storage.warning": "Выбранная папка недоступна для записи: {}",
+  "response.accepted": "принято",
+  "response.declined": "отклонено",
+  "response.tentative": "возможно",
+  "response.needs_action": "нет ответа",
+};
+
+export const UK: Cat = {
+  "app.title": "gcalendar",
+  "view.month": "Місяць", "view.week": "Тиждень", "view.day": "День", "view.agenda": "Порядок денний",
+  today: "Сьогодні", all_accounts: "Усі акаунти", accounts: "Акаунти",
+  add_account: "Додати акаунт", remove_account: "Видалити акаунт",
+  default_account: "Акаунт за замовчуванням",
+  quickadd: "Швидке додавання", "quickadd.time": "Часовий діапазон",
+  "quickadd.all_day": "Весь день", "quickadd.task": "Завдання", search: "Пошук",
+  events: "Події", tasks: "Завдання",
+  up_next: "Далі", no_events: "Немає подій", join: "Приєднатися", snooze: "Відкласти",
+  location: "Місце", open_map: "Відкрити в Google Maps",
+  "conflict.title": "Виявлено конфлікт", "conflict.restore": "Відновити локальне",
+  "conflict.dismiss": "Закрити",
+  settings: "Налаштування", quit: "Вихід",
+  sync_now: "Синхронізувати", "sync.pending": "Очікують надсилання: {}",
+  "sync.offline": "Офлайн — зміни збережено локально", "sync.error": "Помилка синхронізації",
+  "sync.reauth": "Потрібна повторна авторизація",
+  minutes_short: "хв", hours_short: "год", days_short: "д", weeks_short: "тиж",
+  "panel.calendars": "Календар", "panel.shortcuts": "Гарячі клавіші", "panel.sync": "Синхронізація",
+  "panel.operate": "Керування", "panel.theme": "Тема", "panel.sidebar": "Бічна панель",
+  "nav.prev": "Назад", "nav.next": "Вперед",
+  "rrule.scope": "це / це та наступні / усі",
+  "reminder.email": "ел. пошта", "reminder.popup": "спливаюче",
+  "editor.summary": "назва", "quickadd.enter": "Введення",
+  "login.needs_creds": "для входу потрібні GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET у змінних середовища",
+  "login.waiting": "очікування входу через Google…",
+  "login.timeout": "вхід не виконано або скасовано",
+  "login.csrf": "невідповідність state (очікувалося {}, отримано {}) — можлива CSRF-атака, увійдіть знову",
+  "login.exchange_failed": "не вдалося обміняти код на токен: {}",
+  "login.userinfo_failed": "не вдалося отримати профіль користувача: {}",
+  "login.store_busy": "вхід виконано, але сховище зайняте: {}",
+  "login.ok": "виконано вхід: {}",
+  "login.no_db": "немає бази даних",
+  "login.no_port": "немає вільного локального порту",
+  "shortcut.quick_add": "Швидке додавання", "shortcut.search": "Пошук", "shortcut.create": "Створити подію",
+  "shortcut.view_day": "Денний режим", "shortcut.view_week": "Тижневий режим", "shortcut.view_month": "Місячний режим",
+  "shortcut.view_agenda": "Режим порядку денного", "shortcut.today": "Сьогодні", "shortcut.toggle_sidebar": "Бічна панель",
+  "shortcut.sync_now": "Синхронізувати", "shortcut.dismiss": "Закрити",
+  "period.agenda": "{} +{} дн.",
+  "status.line": "{} | опитування {} с | тротлінг {} с | backoff {} | вихідні {} | конфлікти {} ({} дн.) | snap {}′ | порядок {} дн. | часовий пояс {} | панель завдань {} | політика {} | кольори {}",
+  "status.taskbar.on": "увімк", "status.taskbar.off": "вимк", "status.snoozed": "{} (+{} хв)",
+  "policy.incremental": "інкрементально", "policy.manual": "вручну",
+  "sync.syncing": "Синхронізація…", "sync.done": "синхронізовано {} ({})", "sync.failed": "помилки: {}",
+  "sync.db_error": "помилка сховища синхронізації: {}", "sync.runtime_error": "помилка середовища виконання синхронізації: {}",
+  "sync.revoked": "Доступ відкликано",
+  "detail.snap_motion": "крок {} хв · анімація {}",
+  "motion.full": "повна", "motion.minimal": "мінімальна", "motion.off": "вимк",
+  "conflict.reason.both": "обидві сторони змінювались після останньої синхронізації",
+  "validation.summary": "назва обов’язкова",
+  "validation.end_before_start": "кінець не може бути раніше початку",
+  "validation.reminders_max": "не більше 5 нагадувань на подію",
+  "validation.reminder_amount": "значення нагадування має бути в діапазоні 0..=40320 хвилин",
+  "validation.color": "color_id має належати до палітри Google з 11 кольорів",
+  "palette.tasks": "відкритих завдань",
+  "storage.title": "Де gcalendar зберігатиме дані?",
+  "storage.option.global": "Дані програми (усі користувачі)",
+  "storage.option.user": "Дані користувача",
+  "storage.option.portable": "Поряд із застосунком",
+  "storage.desc.global": "Спільні для всіх користувачів Windows: {}",
+  "storage.desc.user": "Лише для вашого облікового запису Windows: {}",
+  "storage.desc.portable": "Тека поруч із gcalendar.exe — зручно для флешки: {}",
+  "storage.confirm": "Використовувати це місце",
+  "storage.cancel": "Скасувати",
+  "storage.current": "Тека даних: {}",
+  "storage.change": "Змінити…",
+  "storage.moved": "Дані перенесено до {}",
+  "storage.move_failed": "Не вдалося перенести теку даних: {}",
+  "storage.note": "Дані календаря залишаються в тій теці; токени входу завжди залишаються в системному сховищі ключів.",
+  "storage.warning": "Вибрану теку не вдалося відкрити для запису: {}",
+  "response.accepted": "прийнято",
+  "response.declined": "відхилено",
+  "response.tentative": "можливо",
+  "response.needs_action": "немає відповіді",
+};
+
+// `de` is an additive partial overlay on top of en, exactly as in Rust `table()`.
+export const DE: Cat = {
+  ...EN,
+  "view.month": "Monat", "view.week": "Woche", "view.day": "Tag", today: "Heute",
+  "panel.calendars": "Kalender", "panel.shortcuts": "Tastenkürzel",
+  events: "Ereignisse", tasks: "Aufgaben",
+  "panel.sync": "Synchronisierung", "panel.operate": "Bedienung",
+  "panel.theme": "Thema", "panel.sidebar": "Seitenleiste",
+  "nav.prev": "Zurück", "nav.next": "Weiter",
+  "rrule.scope": "dieser / dieser und folgende / alle",
+  "reminder.email": "E-Mail", "reminder.popup": "Pop-up",
+  "editor.summary": "Titel", "quickadd.enter": "Enter",
+  "shortcut.quick_add": "Schnell hinzufügen", "shortcut.search": "Suchen", "shortcut.create": "Termin erstellen",
+  "shortcut.view_day": "Tagesansicht", "shortcut.view_week": "Wochenansicht", "shortcut.view_month": "Monatsansicht",
+  "shortcut.view_agenda": "Agenda-Ansicht", "shortcut.today": "Heute", "shortcut.toggle_sidebar": "Seitenleiste umschalten",
+  "shortcut.sync_now": "Jetzt synchronisieren", "shortcut.dismiss": "Schließen",
+  "period.agenda": "{} +{} T.",
+  "status.line": "{} | Abruf {} s | Drosselung {} s | Backoff {} | Outbox {} | Konflikte {} ({} T.) | Raster {}′ | Agenda {} T. | Zeitzone {} | Taskleiste {} | Richtlinie {} | Farben {}",
+  "status.taskbar.on": "ein", "status.taskbar.off": "aus", "status.snoozed": "{} (+{} Min.)",
+  "policy.incremental": "inkrementell", "policy.manual": "manuell",
+  "sync.syncing": "Synchronisiere…", "sync.done": "synchronisiert {} ({})", "sync.failed": "Fehler: {}",
+  "sync.db_error": "Fehler im Synchronisierungsspeicher: {}", "sync.runtime_error": "Laufzeitfehler der Synchronisierung: {}",
+  "sync.revoked": "Zugriff widerrufen",
+  "detail.snap_motion": "Raster {} Min. · Bewegung {}",
+  "motion.full": "voll", "motion.minimal": "minimal", "motion.off": "aus",
+  "conflict.reason.both": "beide Seiten haben sich seit dem letzten Abruf geändert",
+  "validation.summary": "Titel ist erforderlich",
+  "validation.end_before_start": "Ende darf nicht vor Beginn liegen",
+  "validation.reminders_max": "höchstens 5 Erinnerungen pro Termin",
+  "validation.reminder_amount": "Erinnerungswert muss zwischen 0..=40320 Minuten liegen",
+  "validation.color": "color_id muss innerhalb der 11-Farben-Google-Palette liegen",
+  "palette.tasks": "offene Aufgaben",
+  "storage.title": "Wo soll gcalendar Ihre Daten speichern?",
+  "storage.option.global": "Programm Daten (alle Benutzer)",
+  "storage.option.user": "Benutzer Daten",
+  "storage.option.portable": "Neben der App",
+  "storage.desc.global": "Für alle Windows-Benutzer: {}",
+  "storage.desc.user": "Nur für Ihr Windows-Konto: {}",
+  "storage.desc.portable": "Unterordner neben gcalendar.exe — praktisch für einen USB-Stick: {}",
+  "storage.confirm": "Diesen Ort verwenden",
+  "storage.cancel": "Abbrechen",
+  "storage.current": "Datenordner: {}",
+  "storage.change": "Ändern…",
+  "storage.moved": "Daten verschoben nach {}",
+  "storage.move_failed": "Datenordner konnte nicht verschoben werden: {}",
+  "storage.note": "Kalenderdaten bleiben in diesem Ordner; Anmelde-Tokens bleiben immer im Betriebssystem-Schlüsselbund.",
+  "storage.warning": "Der gewählte Ordner ist nicht beschreibbar: {}",
+};
+
+const TABLES: Record<string, Cat> = { en: EN, ru: RU, uk: UK, de: DE };
+
+export function resolveLocale(tag: string | null | undefined): Locale {
+  const base = (tag ?? "en").split("-")[0];
+  return (SUPPORTED as string[]).includes(base) ? (base as Locale) : "en";
+}
+
+export function tr(locale: Locale, key: string): string {
+  const t = TABLES[locale];
+  return t?.[key] ?? EN[key] ?? key;
+}
+
+// CLDR plural categories for ru/uk (one/few/many), en-style otherwise.
+export function pluralForm(n: number): "one" | "few" | "many" | "other" {
+  const n10 = n % 10, n100 = n % 100;
+  if (n10 === 1 && n100 !== 11) return "one";
+  if (n10 >= 2 && n10 <= 4 && !(n100 >= 12 && n100 <= 14)) return "few";
+  if (n10 === 0 || (n10 >= 5 && n10 <= 9) || (n100 >= 11 && n100 <= 14)) return "many";
+  return "other";
+}
+
+export function eventsCount(locale: Locale, n: number): string {
+  const forms: Record<string, Record<string, string>> = {
+    ru: { one: "событие", few: "события", many: "событий", other: "события" },
+    uk: { one: "подія", few: "події", many: "подій", other: "події" },
+    en: { other: n === 1 ? "event" : "events" },
+  };
+  const f = forms[locale] ?? forms.en;
+  return `${n} ${f[pluralForm(n)] ?? f.other}`;
+}
+
+export function fmtTime(d: Date, locale: Locale): string {
+  // 24 h follows the locale convention, same table as `prefers_24h` in Rust.
+  // 12 h uses a numeric hour and an upper-case meridiem so the output is
+  // byte-identical to `format_datetime(.., DateFormat::Short)` in Rust.
+  const h24 = locale === "ru" || locale === "uk" || locale === "de";
+  return d
+    .toLocaleTimeString(locale === "en" ? "en-GB" : locale, {
+      hour: h24 ? "2-digit" : "numeric",
+      minute: "2-digit",
+      hour12: !h24,
+    })
+    .toUpperCase();
+}
+
+export function fmtDate(d: Date, locale: Locale): string {
+  return d.toLocaleDateString(locale === "en" ? "en-GB" : locale, {
+    year: "numeric", month: "2-digit", day: "2-digit",
+  });
+}

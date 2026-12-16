@@ -1,0 +1,19 @@
+[package]
+name = "gcalendar-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gcalendar-core.workspace = true
+gcalendar-db.workspace = true
+gcalendar-google.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+rusqlite.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+rusqlite.workspace = true

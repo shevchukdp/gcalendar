@@ -1,0 +1,228 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { invoke } from "./lib/ipc";
+  import { tr, fmtTime, resolveLocale, type Locale } from "./lib/i18n";
+  import { monthMatrix, weekDays, dayBounds } from "./lib/time";
+  import QuickAddPanel from "./lib/QuickAddPanel.svelte";
+
+  interface Account { id: string; account_email: string; is_primary: boolean; status: string }
+  interface Ev {
+    id: string; account: string; calendar: string; summary: string;
+    start: string; end: string; allDay: boolean; location?: string;
+    mapsUrl?: string; conferences: { name: string; uri: string }[]; rrule?: string;
+  }
+
+  let accounts = $state<Account[]>([]);
+  let events = $state<Ev[]>([]);
+  let selected = $state<string | null>(null); // null = All accounts
+  let view = $state<"month" | "week" | "day" | "agenda">("week");
+  let palette = $state(false);
+  let query = $state("");
+  let locale = $state<Locale>(resolveLocale(document.documentElement.lang));
+  let quick = $state(false);
+  let conflicts = $state<{ id: string; field: string; local: string; remote: string }[]>([]);
+
+  const filtered = $derived(
+    events.filter((e) => !selected || e.account === selected)
+  );
+  const found = $derived(
+    query
+      ? filtered.filter(
+          (e) =>
+            e.summary.toLowerCase().includes(query.toLowerCase()) ||
+            (e.location ?? "").toLowerCase().includes(query.toLowerCase())
+        )
+      : filtered
+  );
+
+  const WINDOW_DAYS = { month: 31, week: 7, day: 1, agenda: 21 } as const;
+
+  async function load() {
+    accounts = (await invoke<Account[]>("accounts_list")) ?? [];
+    // the command needs an explicit window (spec §6.1)
+    const from = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    const to = new Date(from.getTime() + WINDOW_DAYS[view] * 86400000);
+    events =
+      (await invoke<Ev[]>("events_list", {
+        accountIds: selected ? [selected] : null,
+        from: from.toISOString(),
+        to: to.toISOString(),
+      })) ?? [];
+    conflicts =
+      (await invoke<{ id: string; field: string; local: string; remote: string }[]>(
+        "conflicts_list"
+      )) ?? [];
+  }
+
+  onMount(() => {
+    load();
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.ctrlKey && ev.key.toLowerCase() === "k") { palette = !palette; ev.preventDefault(); }
+      if (!palette && !quick) {
+        switch (ev.key.toLowerCase()) {
+          case "d": view = "day"; break;
+          case "w": view = "week"; break;
+          case "m": view = "month"; break;
+          case "a": view = "agenda"; break;
+          case "t": load(); break;
+          case "n": quick = true; break;
+        }
+      }
+      if (ev.key === "Escape") { palette = false; quick = false; }
+    };
+    const onSettings = () => {
+      palette = true;
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("gcalendar:settings", onSettings);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("gcalendar:settings", onSettings);
+    };
+  });
+
+  function select(id: string | null) { selected = id; load(); }
+
+  // §6 Demo Mode: keep the chosen side, drop the conflict, then refresh.
+  async function resolve(id: string, side: "local" | "remote") {
+    await invoke("resolve_conflict", { id, side });
+    conflicts = (await invoke<{ id: string; field: string; local: string; remote: string }[]>(
+      "conflicts_list"
+    )) ?? [];
+    load();
+  }
+
+  // §5.7: day columns bucket by the display zone, not UTC midnight.
+  const displayTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  function onDay(d: Date, list: Ev[]) {
+    const [a, b] = dayBounds(displayTz, d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate());
+    return list.filter((e) => {
+      const t = Date.parse(e.start);
+      return t >= a && t <= b;
+    });
+  }
+
+  const now = new Date();
+  const month = $derived(monthMatrix(now.getUTCFullYear(), now.getUTCMonth() + 1, locale));
+  const monday = $derived(weekDays(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - ((now.getUTCDay() + 6) % 7)))));
+</script>
+
+<header>
+  <strong>{tr(locale, "app.title") === "app.title" ? "gcalendar" : tr(locale, "app.title")}</strong>
+  <nav>
+    {#each ["month", "week", "day", "agenda"] as v}
+      <button class:active={view === v} onclick={() => (view = v as "month")}>{tr(locale, `view.${v}`)}</button>
+    {/each}
+    <button onclick={() => (palette = true)}>{tr(locale, "search")} (Ctrl+K)</button>
+  </nav>
+  <select value={selected ?? ""} onchange={(e) => select((e.target as HTMLSelectElement).value || null)}>
+    <option value="">{tr(locale, "all_accounts")}</option>
+    {#each accounts as a}<option value={a.id}>{a.account_email}</option>{/each}
+  </select>
+</header>
+
+{#if conflicts.length}
+  <section class="conflicts" role="status">
+    <b>{tr(locale, "conflict.title")}</b>
+    {#each conflicts as c}
+      <div class="crow">
+        <span>{c.field}: {c.local} / {c.remote}</span>
+        <button onclick={() => resolve(c.id, "local")}>{tr(locale, "conflict.restore")}</button>
+        <button onclick={() => resolve(c.id, "remote")}>B</button>
+      </div>
+    {/each}
+    <button onclick={() => (conflicts = [])}>{tr(locale, "conflict.dismiss")}</button>
+  </section>
+{/if}
+
+<main>
+  {#if view === "month"}
+    <table class="month">
+      <tbody>
+      {#each month as w}
+        <tr>
+          {#each w as d}
+            <td class:today={d.toISOString().slice(0, 10) === now.toISOString().slice(0, 10)}>
+              <span>{d.getUTCDate()}</span>
+              {#each onDay(d, filtered) as e}
+                <div class="chip">{fmtTime(new Date(e.start), locale)} {e.summary}</div>
+              {/each}
+            </td>
+          {/each}
+        </tr>
+      {/each}
+      </tbody>
+    </table>
+  {:else if view === "week" || view === "day"}
+    <div class="cols">
+      {#each (view === "day" ? monday.slice(0, 1) : monday) as d}
+        <div class="col">
+          <h4>{d.toISOString().slice(0, 10)}</h4>
+          {#each onDay(d, filtered) as e}
+            <article class="ev">
+              <b>{fmtTime(new Date(e.start), locale)}</b> {e.summary}
+              {#if e.allDay}<i>· all-day</i>{/if}
+              {#if e.mapsUrl}<a href={e.mapsUrl} target="_blank" rel="noreferrer">{tr(locale, "location")}</a>{/if}
+              {#each e.conferences as c}<a href={c.uri} target="_blank" rel="noreferrer">{c.name}</a>{/each}
+            </article>
+          {/each}
+        </div>
+      {/each}
+    </div>
+  {:else}
+    <ol class="agenda">
+      {#each filtered as e}
+        <li>{e.start.slice(0, 16).replace("T", " ")} — {e.summary}</li>
+      {:else}
+        <li>{tr(locale, "no_events")}</li>
+      {/each}
+    </ol>
+  {/if}
+</main>
+
+{#if palette}
+  <div class="overlay" role="dialog" aria-label="search">
+    <!-- svelte-ignore a11y_autofocus -->
+    <input autofocus placeholder={tr(locale, "search")} bind:value={query} />
+    <ul>{#each found as e}<li>{e.summary} · {e.account}</li>{/each}</ul>
+  </div>
+{/if}
+
+{#if quick}
+  <QuickAddPanel {locale} accounts={accounts} onDone={() => { quick = false; load(); }} />
+{/if}
+
+<style>
+  /* GM3 tokens come from src/app.css (same values as src/ui.rs). */
+  header { display: flex; gap: 8px; align-items: center; padding: 8px; border-bottom: 1px solid var(--border-subtle); }
+  nav { display: flex; gap: 4px; }
+  button {
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    border-radius: 16px;
+    padding: 2px 10px;
+    transition: background var(--t-pop) var(--ease-out), color var(--t-pop) var(--ease-out);
+  }
+  button:hover { background: var(--bg-surface-hover); }
+  button.active { color: var(--accent); font-weight: 700; background: var(--accent-container); }
+  select { border: 1px solid var(--border-subtle); background: var(--bg-elevated); color: var(--text-primary); border-radius: 8px; padding: 2px 6px; }
+  .cols { display: flex; gap: 8px; }
+  .col { flex: 1; min-width: 0; }
+  .col h4 { font-variant-numeric: tabular-nums; color: var(--text-muted); }
+  .ev { border-left: 3px solid var(--accent); padding: 2px 6px; margin: 4px 0; background: var(--bg-surface); }
+  .ev b, .chip, td { font-variant-numeric: tabular-nums; }
+  .ev a { color: var(--accent); }
+  .chip { font-size: 11px; background: var(--accent-container); color: var(--on-accent-container); padding: 0 4px; border-radius: 6px; }
+  td.today { background: var(--bg-surface-hover); }
+  .agenda { color: var(--text-secondary); }
+  .agenda li { font-variant-numeric: tabular-nums; }
+  .conflicts { display: grid; gap: 4px; padding: 6px 8px; background: var(--bg-surface); border-bottom: 1px solid var(--border-subtle); }
+  .crow { display: flex; gap: 6px; align-items: center; color: var(--text-secondary); }
+  .overlay {
+    position: fixed; inset: 0; background: rgba(0, 0, 0, 0.4);
+    display: grid; place-items: center;
+    opacity: 1; transition: opacity var(--t-drawer) var(--ease-drawer);
+  }
+  .overlay input, .overlay ul { background: var(--bg-elevated); color: var(--text-primary); }
+</style>
