@@ -124,12 +124,31 @@ fn lww_first_sync_without_last_sync() {
 fn lww_local_stamp_exactly_at_last_sync_is_not_a_change() {
     assert_eq!(
         lww_resolve(true, sync(), Some(dt(2026, 12, 15, 10, 1)), sync()),
-        LwwDecision::Upsert
+        LwwDecision::Upsert,
+        "local stamp == last_sync"
     );
-    // One second newer and it is a change.
+    // One second newer and it is a local change -> conflict.
     assert_eq!(
-        lww_resolve(true, Some(dt(2026, 12, 15, 10, 0)), sync(), sync()),
-        LwwDecision::Upsert
+        lww_resolve(
+            true,
+            Some(dt(2026, 12, 15, 10, 0) + chrono::Duration::seconds(1)),
+            Some(dt(2026, 12, 15, 10, 1)),
+            sync()
+        ),
+        LwwDecision::Conflict
+    );
+    // A remote stamp is judged by presence, not by age: any `Some` remote stamp
+    // next to a newer local stamp is a two-sided change, even when the remote
+    // row itself is exactly at last_sync.
+    assert_eq!(
+        lww_resolve(true, Some(dt(2026, 12, 15, 11, 0)), sync(), sync()),
+        LwwDecision::Conflict,
+        "local moved and a remote stamp exists"
+    );
+    assert_eq!(
+        lww_resolve(true, Some(dt(2026, 12, 15, 11, 0)), None, sync()),
+        LwwDecision::Upsert,
+        "no remote stamp at all"
     );
 }
 

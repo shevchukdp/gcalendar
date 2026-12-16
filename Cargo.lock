@@ -1128,6 +1128,7 @@ dependencies = [
  "chrono-tz",
  "rrule",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
