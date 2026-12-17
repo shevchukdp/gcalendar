@@ -342,6 +342,22 @@ fn en() -> HashMap<&'static str, &'static str> {
         "rec.hide_raw" => "hide raw",
         "rec.raw_hint" => "raw RRULE string",
         "rec.clear" => "Clear",
+        // Calendar reminders editor (C4)
+        "reminder_editor.open" => "Reminders…",
+        "reminder_editor.title" => "Calendar Default Reminders",
+        "reminder_editor.timed" => "Timed reminders",
+        "reminder_editor.all_day" => "All-day reminders",
+        "reminder_editor.add" => "Add",
+        "reminder_editor.remove" => "Remove",
+        "reminder_editor.staged" => "Staged (pending sync)",
+        "reminder_editor.saved" => "Saved",
+        "reminder_editor.use_default" => "Use calendar default reminders",
+        "reminder_editor.save" => "Save",
+        "reminder_editor.cancel" => "Cancel",
+        "reminder_editor.preview" => "Preview: ",
+        "reminder_editor.minutes" => "Minutes before",
+        "reminder_editor.method_popup" => "Popup",
+        "reminder_editor.method_email" => "Email",
     }
 }
 
@@ -591,6 +607,22 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "rec.hide_raw" => "скрыть RRULE",
         "rec.raw_hint" => "исходная строка RRULE",
         "rec.clear" => "Очистить",
+        // Calendar reminders editor (C4)
+        "reminder_editor.open" => "Напоминания…",
+        "reminder_editor.title" => "Напоминания календаря по умолчанию",
+        "reminder_editor.timed" => "Временные напоминания",
+        "reminder_editor.all_day" => "Напоминания на весь день",
+        "reminder_editor.add" => "Добавить",
+        "reminder_editor.remove" => "Удалить",
+        "reminder_editor.staged" => "В очереди на синхронизацию",
+        "reminder_editor.saved" => "Сохранено",
+        "reminder_editor.use_default" => "Использовать напоминания календаря по умолчанию",
+        "reminder_editor.save" => "Сохранить",
+        "reminder_editor.cancel" => "Отмена",
+        "reminder_editor.preview" => "Предпросмотр: ",
+        "reminder_editor.minutes" => "Минут до начала",
+        "reminder_editor.method_popup" => "Всплывающее",
+        "reminder_editor.method_email" => "Эл. почта",
     }
 }
 
@@ -840,6 +872,22 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "rec.hide_raw" => "сховати RRULE",
         "rec.raw_hint" => "вихідний рядок RRULE",
         "rec.clear" => "Очистити",
+        // Calendar reminders editor (C4)
+        "reminder_editor.open" => "Нагадування…",
+        "reminder_editor.title" => "Нагадування календаря за замовчуванням",
+        "reminder_editor.timed" => "Часові нагадування",
+        "reminder_editor.all_day" => "Нагадування на весь день",
+        "reminder_editor.add" => "Додати",
+        "reminder_editor.remove" => "Видалити",
+        "reminder_editor.staged" => "У черзі на синхронізацію",
+        "reminder_editor.saved" => "Збережено",
+        "reminder_editor.use_default" => "Використовувати нагадування календаря за замовчуванням",
+        "reminder_editor.save" => "Зберегти",
+        "reminder_editor.cancel" => "Скасувати",
+        "reminder_editor.preview" => "Попередній перегляд: ",
+        "reminder_editor.minutes" => "Хвилин до початку",
+        "reminder_editor.method_popup" => "Спливаюче",
+        "reminder_editor.method_email" => "Ел. пошта",
     }
 }
 
@@ -1172,6 +1220,22 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "rec.hide_raw" => "RRULE verbergen",
         "rec.raw_hint" => "Rohe RRULE-Zeichenkette",
         "rec.clear" => "Entfernen",
+        // Calendar reminders editor (C4)
+        "reminder_editor.open" => "Erinnerungen…",
+        "reminder_editor.title" => "Standard-Erinnerungen des Kalenders",
+        "reminder_editor.timed" => "Zeitgesteuerte Erinnerungen",
+        "reminder_editor.all_day" => "Ganztägige Erinnerungen",
+        "reminder_editor.add" => "Hinzufügen",
+        "reminder_editor.remove" => "Entfernen",
+        "reminder_editor.staged" => "Vorgemerkt (wartet auf Sync)",
+        "reminder_editor.saved" => "Gespeichert",
+        "reminder_editor.use_default" => "Standard-Erinnerungen des Kalenders verwenden",
+        "reminder_editor.save" => "Speichern",
+        "reminder_editor.cancel" => "Abbrechen",
+        "reminder_editor.preview" => "Vorschau: ",
+        "reminder_editor.minutes" => "Minuten vor Beginn",
+        "reminder_editor.method_popup" => "Pop-up",
+        "reminder_editor.method_email" => "E-Mail",
     }
 }
 
