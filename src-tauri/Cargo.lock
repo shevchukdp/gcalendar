@@ -1283,6 +1283,7 @@ dependencies = [
  "tauri-plugin-global-shortcut",
  "tauri-plugin-single-instance",
  "tokio",
+ "windows",
 ]
 
 [[package]]
