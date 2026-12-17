@@ -1102,7 +1102,7 @@ dependencies = [
 
 [[package]]
 name = "gcalendar"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "eframe",
@@ -1122,7 +1122,7 @@ dependencies = [
 
 [[package]]
 name = "gcalendar-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -1133,7 +1133,7 @@ dependencies = [
 
 [[package]]
 name = "gcalendar-db"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "gcalendar-core",
@@ -1145,12 +1145,14 @@ dependencies = [
 
 [[package]]
 name = "gcalendar-google"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
  "gcalendar-core",
  "gcalendar-db",
+ "gcalendar-native",
+ "keyring",
  "rand 0.9.5",
  "reqwest",
  "serde",
@@ -1162,7 +1164,7 @@ dependencies = [
 
 [[package]]
 name = "gcalendar-i18n"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "serde",
@@ -1170,7 +1172,7 @@ dependencies = [
 
 [[package]]
 name = "gcalendar-native"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "gcalendar-core",
@@ -1180,7 +1182,7 @@ dependencies = [
 
 [[package]]
 name = "gcalendar-sync"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "gcalendar-core",
