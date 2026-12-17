@@ -2427,20 +2427,48 @@ fn detail(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: &Event) {
             t.text2,
         ));
     }
-    for c in &ev.conferences {
-        ui.horizontal(|ui| {
-            ui.label(txt(c.name.clone(), 11.0, t.muted));
-            if ui
-                .small_button(txt(gcalendar_i18n::tr(&app.locale, "join").unwrap_or_default(), 11.0, t.accent))
-                .clicked()
-            {
-                // only https conference links are opened (no javascript:/file:)
-                if crate::open_https(&c.entry_point) {
-                    app.status_line =
-                        gcalendar_i18n::fmt_msg(&gcalendar_i18n::tr(&app.locale, "sync.done").unwrap_or_default(), &[&c.name, ""]);
+    if !ev.conferences.is_empty() {
+        let join_label = gcalendar_i18n::tr(&app.locale, "join.button").unwrap_or_default();
+        let copy_label = gcalendar_i18n::tr(&app.locale, "join.copy").unwrap_or_default();
+        for c in ev.conferences.iter().take(3) {
+            let provider = gcalendar_core::providers::classify_meeting(
+                &c.entry_point,
+                (!c.name.trim().is_empty()).then_some(c.name.as_str()),
+            );
+            let label = conference_join_label(provider, &join_label);
+            ui.horizontal(|ui| {
+                if ui
+                    .small_button(txt(label.clone(), 11.0, t.accent))
+                    .on_hover_text(c.entry_point.clone())
+                    .clicked()
+                {
+                    // Reuse the app's existing per-OS browser helper. It admits
+                    // HTTPS only (remote conference data must never launch
+                    // javascript:/file:/data:); unsupported schemes fall back
+                    // to the raw URI in the status line.
+                    if !crate::open_https(&c.entry_point) {
+                        app.status_line = c.entry_point.clone();
+                    }
                 }
-            }
-        });
+                if ui
+                    .small_button(txt(copy_label.clone(), 11.0, t.muted))
+                    .on_hover_text(c.entry_point.clone())
+                    .clicked()
+                {
+                    // egui 0.38 copies through a CopyText output command.
+                    ui.ctx().copy_text(c.entry_point.clone());
+                    app.status_line =
+                        gcalendar_i18n::tr(&app.locale, "join.copied").unwrap_or_default();
+                }
+            });
+        }
+        if ev.conferences.len() > 3 {
+            ui.label(txt(
+                gcalendar_i18n::tr(&app.locale, "join.more").unwrap_or_default(),
+                11.0,
+                t.muted,
+            ));
+        }
     }
     if let Some(loc) = &ev.location {
         ui.label(txt(format!("{}: {}", gcalendar_i18n::tr(&app.locale, "location").unwrap_or_default(), loc), 11.0, t.text2));
@@ -2527,6 +2555,61 @@ fn detail(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: &Event) {
                 app.resolve_conflict(&cf.id, false);
             }
         });
+    }
+}
+
+/// Builds the provider-specific action label from the shared meeting
+/// classifier. Brand names stay in Rust (they are product names); the action
+/// word itself comes from the localized `join.button` message.
+fn conference_join_label(
+    provider: gcalendar_core::providers::MeetingProvider,
+    join_label: &str,
+) -> String {
+    use gcalendar_core::providers::MeetingProvider;
+
+    let brand = match provider {
+        MeetingProvider::GoogleMeet => "Meet",
+        MeetingProvider::MicrosoftTeams => "Teams",
+        MeetingProvider::Zoom => "Zoom",
+        MeetingProvider::Webex => "Webex",
+        MeetingProvider::Slack => "Slack",
+        MeetingProvider::Jitsi => "Jitsi",
+        MeetingProvider::Whereby => "Whereby",
+        MeetingProvider::GoToMeeting => "GoToMeeting",
+        MeetingProvider::BlueJeans => "BlueJeans",
+        MeetingProvider::Discord => "Discord",
+        MeetingProvider::Hangouts => "Hangouts",
+        MeetingProvider::MicrosoftLoop => "Loop",
+        MeetingProvider::Other => "meeting",
+    };
+    format!("{join_label} {brand}")
+}
+
+#[cfg(test)]
+mod conference_join_tests {
+    use super::conference_join_label;
+    use gcalendar_core::providers::MeetingProvider;
+
+    #[test]
+    fn maps_every_provider_to_its_join_label() {
+        let cases = [
+            (MeetingProvider::GoogleMeet, "Join Meet"),
+            (MeetingProvider::MicrosoftTeams, "Join Teams"),
+            (MeetingProvider::Zoom, "Join Zoom"),
+            (MeetingProvider::Webex, "Join Webex"),
+            (MeetingProvider::Slack, "Join Slack"),
+            (MeetingProvider::Jitsi, "Join Jitsi"),
+            (MeetingProvider::Whereby, "Join Whereby"),
+            (MeetingProvider::GoToMeeting, "Join GoToMeeting"),
+            (MeetingProvider::BlueJeans, "Join BlueJeans"),
+            (MeetingProvider::Discord, "Join Discord"),
+            (MeetingProvider::Hangouts, "Join Hangouts"),
+            (MeetingProvider::MicrosoftLoop, "Join Loop"),
+            (MeetingProvider::Other, "Join meeting"),
+        ];
+        for (provider, expected) in cases {
+            assert_eq!(conference_join_label(provider, "Join"), expected);
+        }
     }
 }
 
