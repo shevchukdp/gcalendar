@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use gcalendar_db::Db;
 use gcalendar_google::auth::OAuthTokens;
 use gcalendar_google::client::{GoogleApi, GoogleError, PullOutcome};
+use gcalendar_core::models::Conference;
 
 pub fn de<E: std::fmt::Display>(e: E) -> GoogleError {
     GoogleError::Auth(e.to_string())
@@ -17,6 +18,11 @@ pub const POLL_INTERVAL_SECS: u64 = 180;
 pub const PULL_THROTTLE_SECS: u64 = 15;
 /// Exponential backoff ladder, reused from the reference baseline.
 pub const BACKOFF: [u64; 5] = [10, 30, 120, 600, 1800];
+/// Sync-owned settings-kv key prefix for the per-calendar best-effort push
+/// state (backoff instant + last error), keyed by local calendar id — same
+/// convention as `last_sync:<account_id>`. Value: JSON
+/// `{"notBefore": <rfc3339>, "error": <msg>}`; the empty string clears it.
+const CAL_PUSH_STATE_PREFIX: &str = "cal_defaults_push:";
 
 pub fn backoff_secs(attempt: usize) -> u64 {
     BACKOFF[attempt.min(BACKOFF.len() - 1)]
@@ -129,6 +135,25 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
         ) -> Result<(), GoogleError> {
             match (entity, action) {
                 ("event", "insert") => {
+                    // Tombstone guard: if the local event was deleted before the flush
+                    // ran, discard the create op without calling Google so a
+                    // delete-before-first-flush never produces a Google event that
+                    // must then be deleted.
+                    let deleted_at: Option<String> = eng
+                        .db
+                        .conn()
+                        .query_row(
+                            "SELECT deleted_at FROM events WHERE id=?1",
+                            rusqlite::params![entity_id],
+                            |r| r.get::<_, Option<String>>(0),
+                        )
+                        .ok()
+                        .flatten();
+                    if deleted_at.is_some() {
+                        // Local row deleted → skip the create, mark op as done
+                        // (the caller's flush_outbox will complete the op)
+                        return Ok(());
+                    }
                     let cal = payload.get("calendarId").and_then(|v| v.as_str()).unwrap_or("primary");
                     let mut body = payload.clone();
                     if let Some(o) = body.as_object_mut() {
@@ -141,6 +166,15 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
                             .and_then(|v| v.into_iter().find(|e| e.id == entity_id))
                         {
                             e.external_id = Some(ext);
+                            // Map conference_data from Google create response to local conferences
+                            if let Some(cd) = &g.conference_data {
+                                e.conferences = cd.entry_points.iter().filter_map(|ep| {
+                                    ep.uri.clone().map(|uri| Conference {
+                                        name: ep.label.clone().or_else(|| ep.entry_point_type.clone()).unwrap_or_else(|| "Conference".into()),
+                                        entry_point: uri,
+                                    })
+                                }).collect();
+                            }
                             eng.db.upsert_event(&e)?;
                         }
                     }
@@ -227,6 +261,51 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
         }
     }
 
+    /// Proactive pre-sync refresh (spec §5.5): if the account's token is
+    /// expired — or inside the 30 s early-refresh margin — run the *same*
+    /// refresh grant the reactive 401 path uses (`refresh_once`, one
+    /// implementation) and adopt the new tokens in place.
+    ///
+    /// Best-effort and strictly per-account. The return value drives the
+    /// caller:
+    /// - `Ok(true)`  — a refresh happened; `*tokens` now holds the fresh pair.
+    /// - `Ok(false)` — no refresh was needed, or the refresh *failed*
+    ///   transiently. On failure the caller must keep the old token and proceed
+    ///   with the sync; the reactive 401 path (which reuses this same grant)
+    ///   will recover if the old token really is dead. A proactive failure
+    ///   therefore never blocks the cycle.
+    /// - `Err(Reauth)` — the refresh token is dead. This is *not* swallowed:
+    ///   `refresh_once` already marked the account `Reauth`, and the caller
+    ///   should treat it exactly like the 401 path does (record the account as
+    ///   needing reauth), so a dead grant is never papered over with an old
+    ///   access token.
+    ///
+    /// Pinned current behavior: `OAuthTokens::is_expired` returns `true` for
+    /// `expires_at == 0` ("unknown → refresh"). Tokens saved without a recorded
+    /// expiry therefore refresh on every cycle rather than being trusted until
+    /// the first 401.
+    pub async fn maybe_refresh(
+        &self,
+        account_id: &str,
+        tokens: &mut OAuthTokens,
+        client_id: &str,
+        client_secret: &str,
+    ) -> Result<bool, GoogleError> {
+        if !tokens.is_expired(Utc::now().timestamp()) {
+            return Ok(false);
+        }
+        match self.refresh_once(account_id, tokens, client_id, client_secret).await {
+            Ok(()) => Ok(true),
+            // A dead refresh token must surface exactly as the 401 path does:
+            // the account is flagged Reauth (done inside `refresh_once`) and the
+            // error propagates so the caller stops using that account this pass.
+            Err(GoogleError::Reauth(_)) => Err(GoogleError::Reauth("proactive refresh".into())),
+            // Any other transient grant failure (network, 500, …) is swallowed:
+            // keep the old token and let the sync run; a real 401 will refresh.
+            Err(_) => Ok(false),
+        }
+    }
+
     /// Writes one account's status without touching the others.
     fn mark_status(&self, account_id: &str, status: gcalendar_core::models::AccountStatus) {
         if let Ok(list) = self.db.list_accounts()
@@ -235,6 +314,20 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
             a.status = status;
             let _ = self.db.upsert_account(&a);
         }
+    }
+
+    /// Tick-start maintenance: drop conflict snapshots past their 30-day
+    /// retention (spec §5.6). This is the *production caller* of
+    /// `Db::prune_conflicts` — the Tauri/eframe shells invoke it once at the
+    /// start of each sync cycle, before any account is flushed or pulled.
+    ///
+    /// Sweeping here (rather than letting reads filter) keeps `sync_conflicts`
+    /// from growing without bound: the engine writes a new row on every LWW
+    /// conflict, and nothing else removes the ones that outlive the TTL. The
+    /// sweep is global (all accounts) because it runs once per cycle, before
+    /// the per-account loop, and `prune_conflicts` is not account-scoped.
+    pub fn prune_expired_conflicts(&self, now: DateTime<Utc>) -> Result<usize, GoogleError> {
+        Ok(self.db.prune_conflicts(now)?)
     }
 
     /// Pull path for one account: calendars → selected calendars' events →
@@ -246,6 +339,17 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
         client_id: &str,
         client_secret: &str,
     ) -> Result<AccountSyncState, GoogleError> {
+        // Cycle start, best-effort (B8): push staged per-calendar default
+        // reminders. Every failure except a dead grant (Reauth) is recorded in
+        // the per-calendar push state and swallowed, so the pull below always
+        // runs (a failed push does NOT block the rest of the cycle).
+        if let Err(e @ GoogleError::Reauth(_)) =
+            self.push_staged_calendar_default_reminders(account_id, tokens, client_id, client_secret).await
+        {
+            // refresh_once already flagged the account; a dead grant surfaces
+            // here exactly as the pull's own 401 path would surface it.
+            return Err(e);
+        }
         match self.pull_once(tokens, account_id).await {
             Ok(()) => Ok(AccountSyncState {
                 account_id: account_id.to_string(),
@@ -287,6 +391,13 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
                 }
             }
             self.db.upsert_calendar(&cal)?;
+            // B8: store the pulled per-calendar default reminders (timed +
+            // all-day) into the existing columns. These are the LAST-PULLED
+            // values the push direction compares against; a field missing on
+            // the wire maps to `[]`.
+            let defaults = gcalendar_google::reminders_from_wire(&it.default_reminders);
+            let all_day = gcalendar_google::reminders_from_wire(&it.all_day_default_reminders);
+            self.db.set_calendar_default_reminders(&cal.id, &defaults, &all_day)?;
         }
         let _ = next;
 
@@ -347,6 +458,186 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
         let now = Utc::now();
         self.db.set_setting(&format!("last_sync:{account_id}"), &now.to_rfc3339())?;
         Ok(())
+    }
+
+    // ---------- push: per-calendar default reminders (B8, best-effort) ----------
+
+    /// Best-effort push of staged per-calendar default reminders.
+    ///
+    /// Trigger condition (pinned): for every calendar staged via
+    /// `Db::stage_calendar_default_reminders` (the calendar-reminders modal's
+    /// write path) whose staged `defaultReminders`/`allDayDefaultReminders`
+    /// DIFFER from the last-pulled values in the db columns, exactly ONE
+    /// `PATCH /calendars/{external_id}` is issued — body carries only the two
+    /// reminder fields, `If-Match` set from the calendar row's stored `etag`
+    /// when it has one. Staged values equal to the last-pulled ones clear the
+    /// marker with zero PATCHes (nothing to push).
+    ///
+    /// Error handling reuses the engine's existing machinery (no new backoff):
+    /// 401 → `refresh_once`, then a single retry — the exact event-op shape;
+    /// 429 and every other failure → the next delay from the existing
+    /// `next_delay` (server `Retry-After` wins over the ladder) is stamped
+    /// into the sync-owned `cal_defaults_push:<id>` kv record together with
+    /// the error string (the durable "log"; this crate has no logger) and the
+    /// push is retried on a LATER cycle once that instant has passed. A 410
+    /// Gone mirrors the event-pull `PullOutcome::Gone` path: the calendar's
+    /// sync cursor is dropped so the pull in this same cycle full-resyncs it,
+    /// and the staged edit is dropped with it (the remote state won).
+    ///
+    /// Best-effort contract: a failed push NEVER blocks the rest of the cycle —
+    /// failures are recorded and swallowed. Only a dead grant (`Reauth`,
+    /// already marked on the account by `refresh_once`) propagates, because
+    /// this account's pull would fail identically.
+    pub async fn push_staged_calendar_default_reminders(
+        &self,
+        account_id: &str,
+        tokens: &mut OAuthTokens,
+        client_id: &str,
+        client_secret: &str,
+    ) -> Result<usize, GoogleError> {
+        let staged = self.db.staged_calendar_default_reminders()?;
+        let mut pushed = 0;
+        for (cal_id, defaults, all_day) in staged {
+            // The stored row supplies identity, etag and the last-pulled
+            // values to compare against.
+            let Some((stored_defaults, stored_all_day)) = self.db.calendar_default_reminders(&cal_id)?
+            else {
+                // The calendar row is gone (removed or soft-deleted): the
+                // staged edit can never be pushed — drop the marker
+                // (self-healing; the scan must not grow forever).
+                self.clear_push_state(&cal_id);
+                self.db.clear_staged_calendar_default_reminders(&cal_id)?;
+                continue;
+            };
+            let Some(cal) = self
+                .db
+                .list_calendars(Some(&[account_id.to_string()]))?
+                .into_iter()
+                .find(|c| c.id == cal_id)
+            else {
+                // Another account owns this calendar; its own cycle pushes it.
+                continue;
+            };
+            // Backoff gate: a prior failure stamped `notBefore`; skip until it
+            // has passed (the next delay came from the existing ladder).
+            if !self.push_backoff_elapsed(&cal_id) {
+                continue;
+            }
+            // Trigger: staged values must differ from the last-pulled ones.
+            if defaults == stored_defaults && all_day == stored_all_day {
+                self.clear_push_state(&cal_id);
+                self.db.clear_staged_calendar_default_reminders(&cal_id)?;
+                continue;
+            }
+            // PATCH body = only the CHANGED fields. A field changed to empty
+            // is still included (an explicit `[]` clears the remote defaults);
+            // an unchanged field is omitted so the patch stays minimal.
+            let mut body = serde_json::Map::new();
+            if defaults != stored_defaults {
+                body.insert(
+                    "defaultReminders".into(),
+                    serde_json::to_value(gcalendar_google::reminders_to_wire(&defaults))
+                        .map_err(de)?,
+                );
+            }
+            if all_day != stored_all_day {
+                body.insert(
+                    "allDayDefaultReminders".into(),
+                    serde_json::to_value(gcalendar_google::reminders_to_wire(&all_day))
+                        .map_err(de)?,
+                );
+            }
+            let payload = serde_json::Value::Object(body);
+            let ext = cal.external_id.clone().unwrap_or_else(|| cal.id.clone());
+            match self
+                .client
+                .calendar_patch(tokens, &ext, payload.clone(), cal.etag.as_deref())
+                .await
+            {
+                Ok(()) => {
+                    self.clear_push_state(&cal_id);
+                    self.db.clear_staged_calendar_default_reminders(&cal_id)?;
+                    pushed += 1;
+                }
+                Err(GoogleError::Api { status: 401, .. }) => {
+                    // one refresh per pass, then a single retry (event-op shape)
+                    match self.refresh_once(account_id, tokens, client_id, client_secret).await {
+                        Ok(()) => {
+                            match self
+                                .client
+                                .calendar_patch(tokens, &ext, payload.clone(), cal.etag.as_deref())
+                                .await
+                            {
+                                Ok(()) => {
+                                    self.clear_push_state(&cal_id);
+                                    self.db.clear_staged_calendar_default_reminders(&cal_id)?;
+                                    pushed += 1;
+                                }
+                                Err(e) => self.stamp_push_failure(&cal_id, &e)?,
+                            }
+                        }
+                        // A transient grant failure is swallowed: the reactive
+                        // 401 path of the pull can still recover on the old
+                        // token (same contract as `maybe_refresh`).
+                        Err(GoogleError::Reauth(m)) => return Err(GoogleError::Reauth(m)),
+                        Err(e) => self.stamp_push_failure(&cal_id, &e)?,
+                    }
+                }
+                Err(GoogleError::Api { status: 410, .. }) => {
+                    // Mirror the event-pull 410: drop the cursor so the pull
+                    // in this cycle full-resyncs the calendar. The staged edit
+                    // is dropped too — the remote state won.
+                    self.db.set_calendar_sync_token(&cal.id, None)?;
+                    self.clear_push_state(&cal_id);
+                    self.db.clear_staged_calendar_default_reminders(&cal_id)?;
+                }
+                Err(e) => self.stamp_push_failure(&cal_id, &e)?,
+            }
+        }
+        Ok(pushed)
+    }
+
+    /// Whether the per-calendar push backoff (`notBefore`) has elapsed (or no
+    /// failure was ever recorded).
+    fn push_backoff_elapsed(&self, calendar_id: &str) -> bool {
+        match self.push_state(calendar_id) {
+            Some((not_before, _)) => Utc::now() >= not_before,
+            None => true,
+        }
+    }
+
+    /// `(not_before, last_error)` from the sync-owned push-state record, if
+    /// any. Also the test-facing view of the best-effort "log".
+    fn push_state(&self, calendar_id: &str) -> Option<(DateTime<Utc>, String)> {
+        let raw = self
+            .db
+            .setting(&format!("{CAL_PUSH_STATE_PREFIX}{calendar_id}"))
+            .ok()??;
+        let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let not_before = v.get("notBefore").and_then(|s| s.as_str()).map(parse_rfc3339_utc)?;
+        let error = v.get("error").and_then(|s| s.as_str()).unwrap_or("").to_string();
+        Some((not_before, error))
+    }
+
+    /// Record a best-effort failure: the next delay comes from the existing
+    /// `next_delay` (server `Retry-After` wins over the ladder; attempt 0 —
+    /// cycles are `POLL_INTERVAL_SECS` apart in production anyway), and the
+    /// error string is kept as the durable log.
+    fn stamp_push_failure(&self, calendar_id: &str, err: &GoogleError) -> Result<(), GoogleError> {
+        let delay = next_delay(0, err);
+        let record = serde_json::json!({
+            "notBefore": (Utc::now() + chrono::Duration::seconds(delay as i64)).to_rfc3339(),
+            "error": err.to_string(),
+        });
+        self.db
+            .set_setting(&format!("{CAL_PUSH_STATE_PREFIX}{calendar_id}"), &record.to_string())?;
+        Ok(())
+    }
+
+    fn clear_push_state(&self, calendar_id: &str) {
+        let _ = self
+            .db
+            .set_setting(&format!("{CAL_PUSH_STATE_PREFIX}{calendar_id}"), "");
     }
 
     /// Account removal (spec §5.5): revoke the refresh token at Google, clear
@@ -521,7 +812,7 @@ fn parse_rfc3339_utc(s: &str) -> DateTime<Utc> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gcalendar_google::dto::{GCalendarItem, GEvent, GTask, GTaskList};
+    use gcalendar_google::dto::{GCalendarItem, GEvent, GOverride, GTask, GTaskList};
     use chrono::TimeZone;
 
     fn dt(mi: i64) -> DateTime<Utc> {
@@ -560,6 +851,22 @@ mod tests {
         fail_deletes_left: std::sync::atomic::AtomicUsize,
         /// `event_delete` fails with 429 + `Retry-After: 7`
         fail_deletes_429: bool,
+        /// calendarList entries serve these per-calendar default reminders (B8)
+        cal_defaults: Vec<GOverride>,
+        /// same, for all-day events (B8)
+        cal_all_day_defaults: Vec<GOverride>,
+        /// every successful `calendar_patch`: (calendar_id, payload, etag)
+        patches: std::sync::Mutex<Vec<(String, serde_json::Value, Option<String>)>>,
+        /// every `calendar_patch` attempt, successful or not
+        patch_attempts: std::sync::atomic::AtomicUsize,
+        /// `calendar_patch` fails with a 401 this many times, then succeeds
+        fail_patches_401_left: std::sync::atomic::AtomicUsize,
+        /// `calendar_patch` always fails with this status (0 = never fails)
+        fail_patch_status: std::sync::atomic::AtomicUsize,
+        /// how many times `refresh` was called
+        refreshes: std::sync::atomic::AtomicUsize,
+        /// `refresh` fails with `invalid_grant` (dead grant → Reauth)
+        fail_refresh_reauth: bool,
     }
 
     impl Default for Fake {
@@ -574,6 +881,14 @@ mod tests {
                 revoked: std::sync::Mutex::new(vec![]),
                 fail_deletes_left: std::sync::atomic::AtomicUsize::new(0),
                 fail_deletes_429: false,
+                cal_defaults: vec![],
+                cal_all_day_defaults: vec![],
+                patches: std::sync::Mutex::new(vec![]),
+                patch_attempts: std::sync::atomic::AtomicUsize::new(0),
+                fail_patches_401_left: std::sync::atomic::AtomicUsize::new(0),
+                fail_patch_status: std::sync::atomic::AtomicUsize::new(0),
+                refreshes: std::sync::atomic::AtomicUsize::new(0),
+                fail_refresh_reauth: false,
             }
         }
     }
@@ -589,6 +904,11 @@ mod tests {
 
         fn revoked(&self) -> Vec<String> {
             self.revoked.lock().unwrap().clone()
+        }
+
+        /// Successful `calendar_patch` calls: (calendar_id, payload, etag).
+        fn patches(&self) -> Vec<(String, serde_json::Value, Option<String>)> {
+            self.patches.lock().unwrap().clone()
         }
     }
 
@@ -606,6 +926,8 @@ mod tests {
                     primary: Some(true),
                     selected: Some(true),
                     etag: None,
+                    default_reminders: self.cal_defaults.clone(),
+                    all_day_default_reminders: self.cal_all_day_defaults.clone(),
                 }],
                 Some("CL1".into()),
             ))
@@ -677,6 +999,38 @@ mod tests {
             Ok(GEvent { id: Some(format!("{id}@{dst}")), ..Default::default() })
         }
 
+        async fn calendar_patch(
+            &self,
+            _t: &OAuthTokens,
+            calendar_id: &str,
+            payload: serde_json::Value,
+            etag: Option<&str>,
+        ) -> Result<(), GoogleError> {
+            self.patch_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // always-failing mode (status 0 = disabled)
+            let status = self.fail_patch_status.load(std::sync::atomic::Ordering::SeqCst);
+            if status > 0 {
+                return Err(GoogleError::Api {
+                    status: status as u16,
+                    message: "patch boom".into(),
+                    retry_after: if status == 429 { Some(7) } else { None },
+                });
+            }
+            // transient 401s before success (the reactive refresh path)
+            let left = self.fail_patches_401_left.load(std::sync::atomic::Ordering::SeqCst);
+            if left > 0 {
+                self.fail_patches_401_left.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                return Err(GoogleError::Api { status: 401, message: "exp".into(), retry_after: None });
+            }
+            self.patches.lock().unwrap().push((
+                calendar_id.to_string(),
+                payload,
+                etag.map(str::to_string),
+            ));
+            self.calls.lock().unwrap().push(format!("patch:{calendar_id}"));
+            Ok(())
+        }
+
         async fn task_lists(&self, _t: &OAuthTokens) -> Result<Vec<GTaskList>, GoogleError> {
             Ok(vec![GTaskList { id: "l1".into(), title: Some("Work".into()), etag: None }])
         }
@@ -710,6 +1064,10 @@ mod tests {
             _s: &str,
             rt: &str,
         ) -> Result<OAuthTokens, GoogleError> {
+            self.refreshes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_refresh_reauth {
+                return Err(GoogleError::Reauth("invalid_grant".into()));
+            }
             Ok(OAuthTokens { access_token: format!("fresh-{rt}"), refresh_token: Some(rt.into()), expires_at: 999 })
         }
 
@@ -985,6 +1343,7 @@ mod tests {
             }
             async fn event_delete(&self, _: &OAuthTokens, _: &str, _: &str) -> Result<(), GoogleError> { Ok(()) }
             async fn event_move(&self, _: &OAuthTokens, _: &str, _: &str, _: &str) -> Result<GEvent, GoogleError> { Ok(GEvent::default()) }
+            async fn calendar_patch(&self, _: &OAuthTokens, _: &str, _: serde_json::Value, _: Option<&str>) -> Result<(), GoogleError> { Ok(()) }
             async fn task_lists(&self, _: &OAuthTokens) -> Result<Vec<GTaskList>, GoogleError> { Ok(vec![]) }
             async fn tasks(&self, _: &OAuthTokens, _: &str) -> Result<Vec<GTask>, GoogleError> { Ok(vec![]) }
             async fn task_upsert(&self, _: &OAuthTokens, _: &str, _: serde_json::Value, _: Option<&str>) -> Result<GTask, GoogleError> { Ok(GTask::default()) }
@@ -1029,6 +1388,7 @@ mod tests {
             async fn event_upsert(&self, _: &OAuthTokens, _: &str, _: serde_json::Value, _: Option<&str>) -> Result<GEvent, GoogleError> { Ok(GEvent::default()) }
             async fn event_delete(&self, _: &OAuthTokens, _: &str, _: &str) -> Result<(), GoogleError> { Ok(()) }
             async fn event_move(&self, _: &OAuthTokens, _: &str, _: &str, _: &str) -> Result<GEvent, GoogleError> { Ok(GEvent::default()) }
+            async fn calendar_patch(&self, _: &OAuthTokens, _: &str, _: serde_json::Value, _: Option<&str>) -> Result<(), GoogleError> { Ok(()) }
             async fn task_lists(&self, _: &OAuthTokens) -> Result<Vec<GTaskList>, GoogleError> { Ok(vec![]) }
             async fn tasks(&self, _: &OAuthTokens, _: &str) -> Result<Vec<GTask>, GoogleError> { Ok(vec![]) }
             async fn task_upsert(&self, _: &OAuthTokens, _: &str, _: serde_json::Value, _: Option<&str>) -> Result<GTask, GoogleError> { Ok(GTask::default()) }
@@ -1252,6 +1612,7 @@ mod tests {
             async fn event_upsert(&self, _: &OAuthTokens, _: &str, _: serde_json::Value, _: Option<&str>) -> Result<GEvent, GoogleError> { Ok(GEvent::default()) }
             async fn event_delete(&self, _: &OAuthTokens, _: &str, _: &str) -> Result<(), GoogleError> { Ok(()) }
             async fn event_move(&self, _: &OAuthTokens, _: &str, _: &str, _: &str) -> Result<GEvent, GoogleError> { Ok(GEvent::default()) }
+            async fn calendar_patch(&self, _: &OAuthTokens, _: &str, _: serde_json::Value, _: Option<&str>) -> Result<(), GoogleError> { Ok(()) }
             async fn task_lists(&self, _: &OAuthTokens) -> Result<Vec<GTaskList>, GoogleError> { Ok(vec![]) }
             async fn tasks(&self, _: &OAuthTokens, _: &str) -> Result<Vec<GTask>, GoogleError> { Ok(vec![]) }
             async fn task_upsert(&self, _: &OAuthTokens, _: &str, _: serde_json::Value, _: Option<&str>) -> Result<GTask, GoogleError> { Ok(GTask::default()) }
@@ -1450,6 +1811,503 @@ mod tests {
         let discarded = engine.remove_account("a2", &tokens("a", None)).await.unwrap();
         assert_eq!(discarded, 0);
         assert!(fake.revoked().len() == 1, "revoke must not fire without a refresh token");
+    }
+
+    // ---- tick start: conflict pruning (spec §5.6 30-day retention) ----
+
+    /// The tick-start step deletes exactly the conflicts past their
+    /// `expires_at` and leaves live ones in place. This is the engine-level
+    /// test for the sweep the shells run once per cycle; the HTTP-level
+    /// end-to-end version lives in `tests/conflict_prune.rs` (it cannot reach
+    /// the DB through the mock Google, so it drives the same engine step
+    /// directly against a real store).
+    #[tokio::test]
+    async fn prune_expired_conflicts_deletes_only_expired() {
+        let db = seeded();
+        let fake = Fake::default();
+        let engine = SyncEngine::new(&db, &fake);
+        let now = Utc::now();
+        let expired = gcalendar_core::policy::ConflictRecord {
+            id: "cf-expired".into(),
+            account_id: "a1".into(),
+            entity: "event:g0".into(),
+            reason: "both changed".into(),
+            local_json: "{}".into(),
+            remote_json: "{}".into(),
+            created_at: now - chrono::Duration::days(31),
+            expires_at: now - chrono::Duration::hours(1),
+        };
+        let live = gcalendar_core::policy::ConflictRecord {
+            id: "cf-live".into(),
+            account_id: "a1".into(),
+            entity: "event:g1".into(),
+            reason: "both changed".into(),
+            local_json: "{}".into(),
+            remote_json: "{}".into(),
+            created_at: now - chrono::Duration::days(1),
+            expires_at: now + chrono::Duration::days(29),
+        };
+        db.put_conflict(&expired).unwrap();
+        db.put_conflict(&live).unwrap();
+        assert_eq!(db.list_conflicts(Some("a1")).unwrap().len(), 2);
+
+        let pruned = engine.prune_expired_conflicts(now).unwrap();
+        assert_eq!(pruned, 1, "only the expired row is swept");
+        let rest = db.list_conflicts(Some("a1")).unwrap();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].id, "cf-live");
+
+        // idempotent: a second sweep with nothing expired removes nothing
+        assert_eq!(engine.prune_expired_conflicts(now).unwrap(), 0);
+        assert_eq!(db.list_conflicts(Some("a1")).unwrap().len(), 1);
+    }
+
+    // ---- tick start: proactive token refresh (spec §5.5) ----
+
+    /// Records the call order — `"token:rt=<refresh>"` for the grant,
+    /// `"api:<bearer>"` for every API call — so tests can assert the grant
+    /// lands *before* the first API call of the sync and which token each
+    /// call went out with.
+    struct RefreshOrder {
+        order: std::sync::Mutex<Vec<String>>,
+        grant: FakeGrant,
+    }
+
+    #[derive(Clone, Copy)]
+    enum FakeGrant {
+        /// The grant succeeds and hands out a fresh access token.
+        Fresh,
+        /// The grant fails transiently (server 500) — must not block the sync.
+        Transient,
+        /// The grant fails with invalid_grant — the refresh token is dead.
+        InvalidGrant,
+    }
+
+    impl RefreshOrder {
+        fn new(grant: FakeGrant) -> Self {
+            RefreshOrder { order: std::sync::Mutex::new(vec![]), grant }
+        }
+
+        fn order(&self) -> Vec<String> {
+            self.order.lock().unwrap().clone()
+        }
+    }
+
+    impl GoogleApi for RefreshOrder {
+        async fn calendar_list(&self, t: &OAuthTokens, _: Option<&str>) -> Result<(Vec<GCalendarItem>, Option<String>), GoogleError> {
+            self.order.lock().unwrap().push(format!("api:{}", t.access_token));
+            Ok((vec![], None))
+        }
+        async fn events_list(&self, t: &OAuthTokens, _: &str, _: Option<&str>) -> Result<PullOutcome, GoogleError> {
+            self.order.lock().unwrap().push(format!("api:{}", t.access_token));
+            Ok(PullOutcome::Full { items: vec![], next_sync_token: None })
+        }
+        async fn event_upsert(&self, t: &OAuthTokens, _: &str, _: serde_json::Value, _: Option<&str>) -> Result<GEvent, GoogleError> {
+            self.order.lock().unwrap().push(format!("api:{}", t.access_token));
+            Ok(GEvent::default())
+        }
+        async fn event_delete(&self, t: &OAuthTokens, _: &str, _: &str) -> Result<(), GoogleError> {
+            self.order.lock().unwrap().push(format!("api:{}", t.access_token));
+            Ok(())
+        }
+        async fn event_move(&self, t: &OAuthTokens, _: &str, _: &str, _: &str) -> Result<GEvent, GoogleError> {
+            self.order.lock().unwrap().push(format!("api:{}", t.access_token));
+            Ok(GEvent::default())
+        }
+        async fn calendar_patch(&self, t: &OAuthTokens, _: &str, _: serde_json::Value, _: Option<&str>) -> Result<(), GoogleError> {
+            self.order.lock().unwrap().push(format!("api:{}", t.access_token));
+            Ok(())
+        }
+        async fn task_lists(&self, t: &OAuthTokens) -> Result<Vec<GTaskList>, GoogleError> {
+            self.order.lock().unwrap().push(format!("api:{}", t.access_token));
+            Ok(vec![])
+        }
+        async fn tasks(&self, t: &OAuthTokens, _: &str) -> Result<Vec<GTask>, GoogleError> {
+            self.order.lock().unwrap().push(format!("api:{}", t.access_token));
+            Ok(vec![])
+        }
+        async fn task_upsert(&self, t: &OAuthTokens, _: &str, _: serde_json::Value, _: Option<&str>) -> Result<GTask, GoogleError> {
+            self.order.lock().unwrap().push(format!("api:{}", t.access_token));
+            Ok(GTask::default())
+        }
+        async fn refresh(&self, _: &str, _: &str, rt: &str) -> Result<OAuthTokens, GoogleError> {
+            self.order.lock().unwrap().push(format!("token:rt={rt}"));
+            match self.grant {
+                FakeGrant::Fresh => Ok(OAuthTokens {
+                    access_token: format!("fresh-{rt}"),
+                    refresh_token: Some(rt.into()),
+                    expires_at: Utc::now().timestamp() + 3599,
+                }),
+                FakeGrant::Transient => Err(GoogleError::Api { status: 500, message: "grant down".into(), retry_after: None }),
+                FakeGrant::InvalidGrant => Err(GoogleError::Reauth("invalid_grant".into())),
+            }
+        }
+        async fn revoke(&self, _: &str) -> Result<(), GoogleError> {
+            Ok(())
+        }
+    }
+
+    fn status_of(db: &Db, id: &str) -> gcalendar_core::models::AccountStatus {
+        db.list_accounts().unwrap().into_iter().find(|a| a.id == id).unwrap().status
+    }
+
+    /// Token near/past expiry → `maybe_refresh` performs the grant, adopts the
+    /// new token in place, and reports it. The following pull then goes out on
+    /// the *fresh* token — the grant strictly precedes the first API call.
+    #[tokio::test]
+    async fn proactive_refresh_adopts_token_before_any_api_call() {
+        let db = seeded();
+        let fake = RefreshOrder::new(FakeGrant::Fresh);
+        let engine = SyncEngine::new(&db, &fake);
+        let now = Utc::now().timestamp();
+        let mut t = OAuthTokens { access_token: "old".into(), refresh_token: Some("r".into()), expires_at: now - 100 };
+
+        let refreshed = engine.maybe_refresh("a1", &mut t, "cid", "sec").await.unwrap();
+        assert!(refreshed, "an expired token must be refreshed");
+        assert_eq!(t.access_token, "fresh-r", "the granted token is adopted in place");
+        assert_eq!(t.refresh_token.as_deref(), Some("r"));
+
+        // the sync then runs on the adopted token, and the grant came first
+        engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+        let order = fake.order();
+        assert!(order.first().map(|s| s.starts_with("token:rt=r")).unwrap_or(false),
+            "the grant must precede every API call: {order:?}");
+        assert!(order.iter().skip(1).all(|c| c == "api:fresh-r"),
+            "every API call must carry the fresh token: {order:?}");
+    }
+
+    /// Token still valid (beyond the 30 s early-refresh margin) → no grant is
+    /// attempted and the tokens are untouched.
+    #[tokio::test]
+    async fn proactive_refresh_skips_a_fresh_token() {
+        let db = seeded();
+        let fake = RefreshOrder::new(FakeGrant::Fresh);
+        let engine = SyncEngine::new(&db, &fake);
+        let mut t = OAuthTokens { access_token: "ok".into(), refresh_token: Some("r".into()), expires_at: Utc::now().timestamp() + 3600 };
+
+        let refreshed = engine.maybe_refresh("a1", &mut t, "cid", "sec").await.unwrap();
+        assert!(!refreshed, "a token outside the 30 s margin must not be refreshed");
+        assert_eq!(t.access_token, "ok");
+        assert!(fake.order().is_empty(), "no grant, no API call: {order:?}", order = fake.order());
+    }
+
+    /// Pinned current behavior: `expires_at == 0` means "unknown expiry" and
+    /// `OAuthTokens::is_expired` treats that as expired, so such a token is
+    /// refreshed on every tick rather than trusted until the first 401.
+    #[tokio::test]
+    async fn proactive_refresh_triggers_on_unknown_expiry() {
+        let db = seeded();
+        let fake = RefreshOrder::new(FakeGrant::Fresh);
+        let engine = SyncEngine::new(&db, &fake);
+        let mut t = OAuthTokens { access_token: "old".into(), refresh_token: Some("r".into()), expires_at: 0 };
+
+        let refreshed = engine.maybe_refresh("a1", &mut t, "cid", "sec").await.unwrap();
+        assert!(refreshed, "unknown expiry (0) refreshes, per `is_expired`");
+        assert_eq!(t.access_token, "fresh-r");
+    }
+
+    /// A *transient* grant failure must not block the sync (spec: best-effort,
+    /// per-account): the old token is kept, the account stays Connected, and
+    /// the pull runs on the old token — where the reactive 401 path can still
+    /// recover if the token really is dead.
+    #[tokio::test]
+    async fn proactive_refresh_transient_failure_keeps_old_token() {
+        let db = seeded();
+        let fake = RefreshOrder::new(FakeGrant::Transient);
+        let engine = SyncEngine::new(&db, &fake);
+        let mut t = OAuthTokens { access_token: "old".into(), refresh_token: Some("r".into()), expires_at: Utc::now().timestamp() - 100 };
+
+        let refreshed = engine.maybe_refresh("a1", &mut t, "cid", "sec").await.unwrap();
+        assert!(!refreshed, "a transient failure reports 'no fresh token'");
+        assert_eq!(t.access_token, "old", "the old token must be kept");
+        assert_eq!(status_of(&db, "a1"), gcalendar_core::models::AccountStatus::Connected,
+            "a transient grant failure is not a reauth condition");
+
+        // the cycle proceeds with the old token; the reactive 401 path is intact
+        engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+        let order = fake.order();
+        assert!(order.first().map(|s| s.starts_with("token:rt=r")).unwrap_or(false), "{order:?}");
+        assert!(order.iter().skip(1).all(|c| c == "api:old"),
+            "the pull must run on the old token: {order:?}");
+    }
+
+    /// A *dead* refresh token (invalid_grant) is not swallowed: the account is
+    /// flagged Reauth — exactly as the reactive 401 path would do — and the
+    /// error surfaces so the caller stops using that account this pass.
+    #[tokio::test]
+    async fn proactive_refresh_dead_grant_marks_reauth() {
+        let db = seeded();
+        let fake = RefreshOrder::new(FakeGrant::InvalidGrant);
+        let engine = SyncEngine::new(&db, &fake);
+        let mut t = OAuthTokens { access_token: "old".into(), refresh_token: Some("r-dead".into()), expires_at: Utc::now().timestamp() - 100 };
+
+        let err = engine.maybe_refresh("a1", &mut t, "cid", "sec").await.unwrap_err();
+        assert!(matches!(err, GoogleError::Reauth(_)), "{err:?}");
+        assert_eq!(status_of(&db, "a1"), gcalendar_core::models::AccountStatus::Reauth);
+        assert_eq!(t.access_token, "old", "a failed grant must not touch the token");
+    }
+
+    // ---- B8: per-calendar default reminders (pull + best-effort push) ----
+
+    use gcalendar_core::models::{Reminder, ReminderMethod, ReminderUnit};
+
+    fn r(method: ReminderMethod, amount: i64) -> Reminder {
+        Reminder { method, amount, unit: ReminderUnit::Minute }
+    }
+
+    /// Set the stored etag of a calendar row (the helper only takes a cursor).
+    fn set_etag(db: &Db, id: &str, etag: &str) {
+        db.conn()
+            .execute(
+                "UPDATE calendars SET etag=?2 WHERE id=?1",
+                rusqlite::params![id, etag],
+            )
+            .unwrap();
+    }
+
+    /// Pull mapping: a calendarList entry with `defaultReminders` /
+    /// `allDayDefaultReminders` lands in the db columns as canonical
+    /// core-Reminder JSON (missing on the wire → `[]`).
+    #[tokio::test]
+    async fn pull_stores_calendar_default_reminders_columns() {
+        let db = seeded();
+        let fake = Fake {
+            cal_defaults: vec![GOverride { method: "popup".into(), minutes: 10 }],
+            cal_all_day_defaults: vec![GOverride { method: "email".into(), minutes: 1440 }],
+            ..Default::default()
+        };
+        let engine = SyncEngine::new(&db, &fake);
+        let mut t = tokens("a", Some("r"));
+        engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+
+        let (d, ad) = db.calendar_default_reminders("cal-a1-0").unwrap().unwrap();
+        assert_eq!(d, vec![r(ReminderMethod::Popup, 10)]);
+        assert_eq!(ad, vec![r(ReminderMethod::Email, 1440)]);
+
+        // the raw columns hold the same canonical JSON shape as events' reminder_json
+        let raw: (String, String) = db
+            .conn()
+            .query_row(
+                "SELECT default_reminders_json, all_day_default_reminders_json FROM calendars WHERE id='cal-a1-0'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(raw.0, r#"[{"method":"popup","amount":10,"unit":"minute"}]"#);
+        assert_eq!(raw.1, r#"[{"method":"email","amount":1440,"unit":"minute"}]"#);
+    }
+
+    /// Trigger condition: staged values differ from the last-pulled ones →
+    /// exactly one PATCH carrying the changed field, addressed to the
+    /// calendar's external id; marker cleared afterwards.
+    #[tokio::test]
+    async fn push_staged_defaults_changed_issues_exactly_one_patch() {
+        let db = seeded();
+        db.upsert_calendar(&calendar_row("cal-a1-0", "a1", None)).unwrap();
+        // last-pulled values in the columns
+        db.set_calendar_default_reminders("cal-a1-0", &[r(ReminderMethod::Popup, 10)], &[]).unwrap();
+        // the user (calendar-reminders modal) stages a local edit
+        db.stage_calendar_default_reminders("cal-a1-0", &[r(ReminderMethod::Popup, 20)], &[]).unwrap();
+
+        let fake = Fake::default();
+        let engine = SyncEngine::new(&db, &fake);
+        let mut t = tokens("a", Some("r"));
+        engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+
+        let patches = fake.patches();
+        assert_eq!(patches.len(), 1, "exactly one PATCH: {:?}", fake.calls());
+        let (cal_id, payload, etag) = &patches[0];
+        assert_eq!(cal_id, "primary"); // the calendar's external id
+        assert_eq!(etag, &None); // no stored etag → no If-Match
+        // only the CHANGED field is in the body (all-day was not touched)
+        assert_eq!(
+            payload["defaultReminders"],
+            serde_json::json!([{"method": "popup", "minutes": 20}])
+        );
+        assert!(payload.get("allDayDefaultReminders").is_none());
+        // success clears the staged marker
+        assert!(db.staged_calendar_default_reminders().unwrap().is_empty());
+    }
+
+    /// A stored etag reaches the PATCH as the conditional `If-Match` argument.
+    #[tokio::test]
+    async fn push_staged_defaults_sends_stored_etag() {
+        let db = seeded();
+        db.upsert_calendar(&calendar_row("cal-a1-0", "a1", None)).unwrap();
+        set_etag(&db, "cal-a1-0", "\"cal-etag-1\"");
+        db.set_calendar_default_reminders("cal-a1-0", &[], &[]).unwrap();
+        db.stage_calendar_default_reminders("cal-a1-0", &[r(ReminderMethod::Popup, 5)], &[]).unwrap();
+
+        let fake = Fake::default();
+        let engine = SyncEngine::new(&db, &fake);
+        let mut t = tokens("a", Some("r"));
+        engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+
+        let patches = fake.patches();
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].2.as_deref(), Some("\"cal-etag-1\""));
+    }
+
+    /// Trigger condition, negative side: staged values equal to the last-pulled
+    /// ones → zero PATCHes and the marker is cleared (nothing to push).
+    #[tokio::test]
+    async fn push_staged_defaults_unchanged_skips_patch_and_clears_marker() {
+        let db = seeded();
+        db.upsert_calendar(&calendar_row("cal-a1-0", "a1", None)).unwrap();
+        db.set_calendar_default_reminders("cal-a1-0", &[r(ReminderMethod::Popup, 10)], &[]).unwrap();
+        // staged == stored (the user saved without changing anything)
+        db.stage_calendar_default_reminders("cal-a1-0", &[r(ReminderMethod::Popup, 10)], &[]).unwrap();
+
+        let fake = Fake::default();
+        let engine = SyncEngine::new(&db, &fake);
+        let mut t = tokens("a", Some("r"));
+        engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+
+        assert!(fake.patches().is_empty(), "no PATCH for unchanged values");
+        assert!(fake.calls().is_empty());
+        assert!(db.staged_calendar_default_reminders().unwrap().is_empty(), "marker cleared");
+    }
+
+    /// 401 → exactly one refresh, then a single successful retry (the event-op
+    /// shape); the staged marker is cleared by the retry.
+    #[tokio::test]
+    async fn push_staged_defaults_401_refreshes_once_then_retries() {
+        let db = seeded();
+        db.upsert_calendar(&calendar_row("cal-a1-0", "a1", None)).unwrap();
+        db.set_calendar_default_reminders("cal-a1-0", &[], &[]).unwrap();
+        db.stage_calendar_default_reminders("cal-a1-0", &[r(ReminderMethod::Popup, 20)], &[]).unwrap();
+
+        let fake = Fake { fail_patches_401_left: std::sync::atomic::AtomicUsize::new(1), ..Default::default() };
+        let engine = SyncEngine::new(&db, &fake);
+        let mut t = tokens("old", Some("r"));
+        engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+
+        assert_eq!(fake.refreshes.load(std::sync::atomic::Ordering::SeqCst), 1, "one refresh");
+        assert_eq!(t.access_token, "fresh-r", "the retry ran on the refreshed token");
+        let patches = fake.patches();
+        assert_eq!(patches.len(), 1, "401 once, then the retry succeeded");
+        assert!(db.staged_calendar_default_reminders().unwrap().is_empty());
+    }
+
+    /// 429 → the engine's `next_delay` (server `Retry-After` wins) is stamped
+    /// into the push state; an immediate next cycle does NOT re-attempt, the
+    /// marker survives, and once the backoff has passed the push retries.
+    #[tokio::test]
+    async fn push_staged_defaults_429_backs_off_and_retries_later() {
+        let db = seeded();
+        db.upsert_calendar(&calendar_row("cal-a1-0", "a1", None)).unwrap();
+        db.set_calendar_default_reminders("cal-a1-0", &[], &[]).unwrap();
+        db.stage_calendar_default_reminders("cal-a1-0", &[r(ReminderMethod::Popup, 20)], &[]).unwrap();
+
+        let fake = Fake { fail_patch_status: std::sync::atomic::AtomicUsize::new(429), ..Default::default() };
+        let engine = SyncEngine::new(&db, &fake);
+        let mut t = tokens("a", Some("r"));
+        // the cycle still completes (best-effort) despite the 429
+        engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+        assert_eq!(fake.patch_attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // the failure is recorded: Retry-After 7 → notBefore ~7s out, error kept
+        let (not_before, err) = engine.push_state("cal-a1-0").expect("failure recorded");
+        let delta = not_before.timestamp() - Utc::now().timestamp();
+        assert!((6..=8).contains(&delta), "Retry-After 7s recorded, got {delta}s");
+        assert!(err.contains("429"), "{err}");
+        assert_eq!(db.staged_calendar_default_reminders().unwrap().len(), 1, "marker kept for retry");
+
+        // an immediate next cycle is gated: no second PATCH
+        engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+        assert_eq!(
+            fake.patch_attempts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "backoff gates the immediate retry"
+        );
+
+        // once the backoff has passed, the push retries (and fails again)
+        db.set_setting(
+            "cal_defaults_push:cal-a1-0",
+            &serde_json::json!({"notBefore": (Utc::now() - chrono::Duration::seconds(1)).to_rfc3339(), "error": "stale"}).to_string(),
+        )
+        .unwrap();
+        engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+        assert_eq!(
+            fake.patch_attempts.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "retried after the backoff elapsed"
+        );
+    }
+
+    /// 410 Gone during the PATCH degrades to the existing full-resync path:
+    /// the calendar's sync cursor is dropped, the same cycle's pull re-pulls
+    /// without a cursor, and the staged edit is dropped (the remote won).
+    #[tokio::test]
+    async fn push_staged_defaults_410_clears_cursor_and_full_resyncs() {
+        let db = seeded();
+        db.upsert_calendar(&calendar_row("cal-a1-0", "a1", Some("ST1"))).unwrap();
+        db.set_calendar_default_reminders("cal-a1-0", &[], &[]).unwrap();
+        db.stage_calendar_default_reminders("cal-a1-0", &[r(ReminderMethod::Popup, 20)], &[]).unwrap();
+
+        let fake = Fake { fail_patch_status: std::sync::atomic::AtomicUsize::new(410), ..Default::default() };
+        let engine = SyncEngine::new(&db, &fake);
+        let mut t = tokens("a", Some("r"));
+        engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+
+        // the pull in the SAME cycle re-pulled without a cursor (full resync)
+        assert!(
+            fake.seen().iter().any(|s| s.is_none()),
+            "the calendar was pulled without a cursor after the 410: {:?}",
+            fake.seen()
+        );
+        let cal = db.list_calendars(Some(&["a1".into()])).unwrap().remove(0);
+        assert_eq!(cal.sync_token.as_deref(), Some("ST1"), "the resync stored a fresh cursor");
+        // the staged edit is dropped, no successful PATCH
+        assert!(fake.patches().is_empty());
+        assert!(db.staged_calendar_default_reminders().unwrap().is_empty());
+    }
+
+    /// Best-effort contract: a failing push (plain 500) never blocks the rest
+    /// of the cycle — the pull still runs, the failure is recorded (durable
+    /// log) and the marker survives for a later cycle.
+    #[tokio::test]
+    async fn push_failure_does_not_block_the_rest_of_the_cycle() {
+        let db = seeded();
+        db.upsert_calendar(&calendar_row("cal-a1-0", "a1", Some("ST1"))).unwrap();
+        db.set_calendar_default_reminders("cal-a1-0", &[], &[]).unwrap();
+        db.stage_calendar_default_reminders("cal-a1-0", &[r(ReminderMethod::Popup, 20)], &[]).unwrap();
+
+        let fake = Fake { fail_patch_status: std::sync::atomic::AtomicUsize::new(500), ..Default::default() };
+        let engine = SyncEngine::new(&db, &fake);
+        let mut t = tokens("a", Some("r"));
+        engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+
+        // the pull completed: events landed and the account cursor advanced
+        assert!(!all_events(&db, "a1").is_empty(), "the pull still ran");
+        assert!(db.setting("last_sync:a1").unwrap().is_some());
+        // the failure was recorded and the marker kept
+        let (_, err) = engine.push_state("cal-a1-0").expect("failure recorded");
+        assert!(err.contains("500"), "{err}");
+        assert_eq!(db.staged_calendar_default_reminders().unwrap().len(), 1);
+    }
+
+    /// A dead refresh grant behind the push's 401 retry is NOT swallowed: the
+    /// account is flagged Reauth and the error surfaces (the pull of this
+    /// account would fail identically); the staged marker survives.
+    #[tokio::test]
+    async fn push_staged_defaults_dead_grant_marks_reauth_and_surfaces() {
+        let db = seeded();
+        db.upsert_calendar(&calendar_row("cal-a1-0", "a1", None)).unwrap();
+        db.set_calendar_default_reminders("cal-a1-0", &[], &[]).unwrap();
+        db.stage_calendar_default_reminders("cal-a1-0", &[r(ReminderMethod::Popup, 20)], &[]).unwrap();
+
+        let fake = Fake {
+            fail_patches_401_left: std::sync::atomic::AtomicUsize::new(1),
+            fail_refresh_reauth: true,
+            ..Default::default()
+        };
+        let engine = SyncEngine::new(&db, &fake);
+        let mut t = tokens("old", Some("r"));
+        let err = engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap_err();
+        assert!(matches!(err, GoogleError::Reauth(_)), "{err:?}");
+        assert_eq!(status_of(&db, "a1"), gcalendar_core::models::AccountStatus::Reauth);
+        assert_eq!(db.staged_calendar_default_reminders().unwrap().len(), 1, "marker survives");
     }
 
 }

@@ -159,6 +159,12 @@ fn start_mock_logged(
             let method = parts.next().unwrap_or("");
             let target = parts.next().unwrap_or("");
             log2.lock().unwrap().push(format!("{method} {target}"));
+            // Track conference_data presence in POST /events bodies for test assertions
+            if method == "POST" && target.contains("/cal/calendars/primary/events") {
+                let has_conference_data = req.contains("conference_data");
+                let tag = if has_conference_data { "present" } else { "absent" };
+                log2.lock().unwrap().push(format!("{method} {target} conference_data_{}", tag));
+            }
             let (status, body, extra) = route(&req, method, target);
             let _ = s.write_all(&respond(status, &body, &extra));
             let _ = s.flush();
@@ -192,11 +198,19 @@ fn route(req: &str, method: &str, target: &str) -> (u16, String, Vec<(&'static s
     let (status, body, extra) = if method == "POST" && target.contains("/token") {
         // refresh grants hand out a *new* access token; the engine must adopt it.
         // `rt-dead` mimics a revoked refresh token: invalid_grant → Reauth.
+        // `rt-400` mimics a transient token-endpoint failure (non-invalid_grant
+        // 400) — the proactive-refresh "grant is down" case.
         if req.contains("grant_type=refresh_token") {
             if req.contains("refresh_token=rt-dead") {
                 (
                     400,
                     r#"{"error":"invalid_grant","error_description":"Bad Request"}"#,
+                    vec![],
+                )
+            } else if req.contains("refresh_token=rt-400") {
+                (
+                    400,
+                    r#"{"error":"temporarily_unavailable","error_description":"Bad Request"}"#,
                     vec![],
                 )
             } else {
@@ -216,9 +230,12 @@ fn route(req: &str, method: &str, target: &str) -> (u16, String, Vec<(&'static s
     } else if method == "POST" && target.contains("/revoke") {
         (200, r#"{}"#, vec![])
     } else if (target.starts_with("/cal/") || target.starts_with("/tasks/"))
-        && bearer.as_deref() == Some("authorization: bearer stale")
+        && matches!(
+            bearer.as_deref(),
+            Some("authorization: bearer stale") | Some("authorization: bearer expired")
+        )
     {
-        // any API call with the expired access token is 401
+        // any API call with an expired access token is 401
         (401, r#"{"error":{"code":401,"message":"Invalid Credentials"}}"#, vec![])
     } else if (target.starts_with("/cal/") || target.starts_with("/tasks/"))
         && bearer.as_deref() == Some("authorization: bearer busy")
@@ -232,9 +249,22 @@ fn route(req: &str, method: &str, target: &str) -> (u16, String, Vec<(&'static s
     } else if target.starts_with("/cal/users/me/calendarList") {
         (
             200,
-            r#"{"items":[{"id":"primary","summary":"Primary","timeZone":"Europe/Kyiv","primary":true,"selected":true}],"nextSyncToken":"CL1"}"#,
+            r#"{"items":[{"id":"primary","summary":"Primary","timeZone":"Europe/Kyiv","primary":true,"selected":true,"defaultReminders":[{"method":"popup","minutes":30}]}],"nextSyncToken":"CL1"}"#,
             vec![],
         )
+    } else if method == "PATCH" && target.starts_with("/cal/calendars/") && !target.contains("/events") {
+        // B8: per-calendar default reminders patch. Conditional write — the
+        // mock 412s a PATCH that omits the `If-Match` header, so the test
+        // proves the engine sent the stored etag.
+        if !req.to_ascii_lowercase().contains("if-match:") {
+            (
+                412,
+                r#"{"error":{"code":412,"message":"Precondition Failed"}}"#,
+                vec![],
+            )
+        } else {
+            (200, r#"{"id":"primary"}"#, vec![])
+        }
     } else if target.starts_with("/cal/calendars/primary/events/") {
         // upsert a single event (outbox insert/update/move)
         (200, r#"{"id":"g-new"}"#, vec![])
@@ -647,4 +677,388 @@ async fn e2e_multi_account_isolation() {
     // the dead grant really was rejected by the server, not short-circuited
     let log = log.lock().unwrap();
     assert!(has_req(&log, "POST /token"), "{log:?}");
+}
+
+// ---------- proactive (pre-sync) refresh ----------
+//
+// The tick in both shells is: load tokens → `maybe_refresh` (proactive) →
+// `flush_outbox` → `pull_account` → save tokens. These tests exercise that
+// order over real HTTP (reqwest against the mock), asserting the wire-level
+// request log and the tokens the engine adopted. The mock 401s any API call
+// carrying the `expired` bearer, so "the API call carries X" is provable: X
+// must not be `expired`.
+
+#[tokio::test]
+async fn e2e_proactive_refresh_before_first_api_call() {
+    let (addr, _keep, log) = start_mock_logged();
+    let base = format!("http://{addr}");
+    let client = HttpGoogle::with_bases(
+        &format!("{base}/cal"),
+        &format!("{base}/tasks"),
+        &format!("{base}/token"),
+        &format!("{base}/revoke"),
+    );
+    let db = seed_db();
+
+    let engine = SyncEngine::new(&db, &client);
+    // near expiry (inside the 30 s early-refresh margin) + valid refresh token
+    let mut t = OAuthTokens {
+        access_token: "expired".into(),
+        refresh_token: Some("r1".into()),
+        expires_at: 0,
+    };
+
+    // tick start: the proactive refresh fires exactly once and adopts the grant
+    let refreshed = engine.maybe_refresh("a1", &mut t, "cid", "sec").await.unwrap();
+    assert!(refreshed, "an expired token must refresh proactively");
+    assert_eq!(t.access_token, "a2", "the granted access token is adopted");
+    assert_eq!(t.refresh_token.as_deref(), Some("r1"), "the grant's refresh token is kept");
+
+    // the cycle then runs with the adopted token (flush: no ops → zero calls)
+    let done = engine.flush_outbox("a1", &mut t, "cid", "sec").await.unwrap();
+    assert_eq!(done, 0);
+    // and the pull goes out on the fresh token, never the expired one
+    let st = engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+    assert!(st.last_sync.is_some());
+
+    let log = log.lock().unwrap();
+    // exactly ONE token grant, and it precedes the FIRST API call of the sync
+    let grants = req_indexes(&log, "POST /token");
+    assert_eq!(grants.len(), 1, "exactly one proactive grant: {log:?}");
+    let cal = req_indexes(&log, "/users/me/calendarList");
+    assert!(!cal.is_empty(), "the pull issued a calendarList: {log:?}");
+    assert!(grants[0] < cal[0], "the grant must land before the first API call: {log:?}");
+    drop(log);
+
+    // Adoption is proven by the single grant + a *successful* pull: had any API
+    // call gone out on the still-expired token, the mock would have answered
+    // 401 and the reactive path would have issued a SECOND `POST /token` (the
+    // `e2e_401_on_pull_refreshes_and_retries` pattern) — the count is one and
+    // the pull completed, so the API calls ran on the adopted `a2` token.
+    // (The `http_e2e` log records `METHOD /path` only, not the bearer.)
+    assert_eq!(t.access_token, "a2");
+    assert_eq!(t.refresh_token.as_deref(), Some("r1"));
+}
+
+#[tokio::test]
+async fn e2e_proactive_refresh_skips_fresh_token() {
+    let (addr, _keep, log) = start_mock_logged();
+    let base = format!("http://{addr}");
+    let client = HttpGoogle::with_bases(
+        &format!("{base}/cal"),
+        &format!("{base}/tasks"),
+        &format!("{base}/token"),
+        &format!("{base}/revoke"),
+    );
+    let db = seed_db();
+
+    let engine = SyncEngine::new(&db, &client);
+    // well outside the 30 s early-refresh margin
+    let mut t = OAuthTokens {
+        access_token: "a1".into(),
+        refresh_token: Some("r1".into()),
+        expires_at: chrono::Utc::now().timestamp() + 3600,
+    };
+
+    let refreshed = engine.maybe_refresh("a1", &mut t, "cid", "sec").await.unwrap();
+    assert!(!refreshed, "a fresh token must not be refreshed");
+    engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+
+    let log = log.lock().unwrap();
+    assert!(!has_req(&log, "POST /token"), "no grant for a fresh token: {log:?}");
+    assert!(has_req(&log, "/users/me/calendarList"), "the pull still ran: {log:?}");
+    drop(log);
+    assert_eq!(t.access_token, "a1", "the token is untouched");
+}
+
+#[tokio::test]
+async fn e2e_proactive_refresh_transient_failure_still_syncs() {
+    let (addr, _keep, log) = start_mock_logged();
+    let base = format!("http://{addr}");
+    let client = HttpGoogle::with_bases(
+        &format!("{base}/cal"),
+        &format!("{base}/tasks"),
+        &format!("{base}/token"),
+        &format!("{base}/revoke"),
+    );
+    let db = seed_db();
+
+    let engine = SyncEngine::new(&db, &client);
+    // Pinned current behavior: the token is expired per its local bookkeeping
+    // (`expires_at` in the past, so `is_expired` fires the proactive refresh),
+    // but the access token the server still accepts. The refresh *grant* itself
+    // fails with a transient 400 (`rt-400`). The engine must not let that
+    // failure block the cycle: it keeps the old (still-valid) token and the
+    // sync completes on it. No reauth is recorded — a transient grant failure
+    // is not a dead-grant condition.
+    let mut t = OAuthTokens {
+        access_token: "a1".into(),
+        refresh_token: Some("rt-400".into()),
+        expires_at: chrono::Utc::now().timestamp() - 10,
+    };
+
+    let refreshed = engine.maybe_refresh("a1", &mut t, "cid", "sec").await.unwrap();
+    assert!(!refreshed, "a transient grant failure must not report a fresh token");
+    assert_eq!(t.access_token, "a1", "the old token is kept");
+    assert_eq!(
+        db.list_accounts().unwrap()[0].status,
+        AccountStatus::Connected,
+        "a transient grant failure is not a reauth condition"
+    );
+
+    // the cycle proceeds on the old token and completes normally
+    let st = engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+    assert!(st.last_sync.is_some());
+    assert_eq!(t.access_token, "a1", "the pull ran on the old token, no adoption");
+
+    let log = log.lock().unwrap();
+    // exactly ONE grant — the failed proactive attempt. Because the old token
+    // still works, the reactive 401 path never fires, so there is no second grant.
+    assert_eq!(req_indexes(&log, "POST /token").len(), 1, "{log:?}");
+    let cal = req_indexes(&log, "/users/me/calendarList");
+    assert_eq!(cal.len(), 1, "one pull, no retry: {log:?}");
+    drop(log);
+}
+
+#[tokio::test]
+async fn insert_guard_drops_create_when_row_deleted_before_flush() {
+    let (addr, _keep, log) = start_mock_logged();
+    let base = format!("http://{addr}");
+    let client = HttpGoogle::with_bases(
+        &format!("{base}/cal"),
+        &format!("{base}/tasks"),
+        &format!("{base}/token"),
+        &format!("{base}/revoke"),
+    );
+    let db = seed_db();
+    seed_calendar(&db, "a1", "cal-a1-0", Some("primary"));
+    seed_event(&db, "ev-tomb", "Tomb");
+
+    // Queue a create op for the event
+    db.enqueue(
+        "a1",
+        "event",
+        "ev-tomb",
+        "insert",
+        "k1",
+        Some(r#"{"calendarId":"primary","summary":"Tomb"}"#),
+        None,
+        0,
+    )
+    .unwrap();
+
+    // Mark the local event as deleted before flush
+    let now = chrono::Utc::now();
+    let now_rfc3339 = now.to_rfc3339();
+    let _ = db
+        .conn()
+        .execute(
+            "UPDATE events SET deleted_at=?1 WHERE id=?2",
+            rusqlite::params![now_rfc3339, "ev-tomb"],
+        )
+        .unwrap();
+
+    let engine = SyncEngine::new(&db, &client);
+    let mut t = OAuthTokens {
+        access_token: "a1".into(),
+        refresh_token: Some("r1".into()),
+        expires_at: 0,
+    };
+
+    // Flush should discard the create op since row is deleted
+    let done = engine.flush_outbox("a1", &mut t, "cid", "sec").await.unwrap();
+    assert_eq!(done, 1, "one op marked done (discarded)");
+
+    // Assert zero POST /events for this event (tombstone guard fired)
+    let log_guard = log.lock().unwrap();
+    let find = find_req(&log_guard, "POST /cal/calendars/primary/events");
+    assert!(find.is_none(), "expected no POST /events, got: {find:?}");
+
+    // Assert the outbox row reached terminal state (discarded)
+    let pending = db.pending_ops("a1").unwrap();
+    assert!(pending.is_empty(), "outbox should be empty after flush guard test, pending: {pending:?}");
+}
+
+#[tokio::test]
+async fn insert_shipped_then_delete_still_ships_delete() {
+    let (addr, _keep, log) = start_mock_logged();
+    let base = format!("http://{addr}");
+    let client = HttpGoogle::with_bases(
+        &format!("{base}/cal"),
+        &format!("{base}/tasks"),
+        &format!("{base}/token"),
+        &format!("{base}/revoke"),
+    );
+    let db = seed_db();
+    seed_calendar(&db, "a1", "cal-a1-0", Some("primary"));
+    seed_event(&db, "ev-ship", "Shipped");
+
+    // Step 1: create op ships (mock returns Google id "g1")
+    db.enqueue(
+        "a1",
+        "event",
+        "ev-ship",
+        "insert",
+        "k1",
+        Some(r#"{"calendarId":"primary","summary":"Shipped"}"#),
+        None,
+        0,
+    )
+    .unwrap();
+    let mut t = OAuthTokens {
+        access_token: "a1".into(),
+        refresh_token: Some("r1".into()),
+        expires_at: 0,
+    };
+    let engine = SyncEngine::new(&db, &client);
+    let done = engine.flush_outbox("a1", &mut t, "cid", "sec").await.unwrap();
+    assert_eq!(done, 1, "create op shipped");
+    // The mock returns {"id":"g1","summary":"Shipped"}, so external_id = "g1"
+
+    // Step 2: queue a delete op for the same event
+    db.enqueue(
+        "a1",
+        "event",
+        "ev-ship",
+        "delete",
+        "k2",
+        Some(r#"{"calendarId":"primary"}"#),
+        None,
+        0,
+    )
+    .unwrap();
+
+    // Second flush: the create op is already terminal (shipped by the first
+    // flush), so only the delete op ships now.
+    let done = engine.flush_outbox("a1", &mut t, "cid", "sec").await.unwrap();
+    assert_eq!(done, 1, "delete op shipped on the second flush");
+
+    // Assert POST create then DELETE observed in order
+    let log_guard = log.lock().unwrap();
+    let create_idx = req_indexes(&log_guard, "POST /cal/calendars/primary/events");
+    let delete_idx = req_indexes(&log_guard, "/cal/calendars/primary/events/");
+    assert!(
+        !create_idx.is_empty() && !delete_idx.is_empty(),
+        "expected POST create and DELETE observed"
+    );
+    // Create must come before delete
+    assert!(
+        create_idx[0] < delete_idx[0],
+        "CREATE must ship before DELETE, got create@{}, delete@{}",
+        create_idx[0], delete_idx[0]
+    );
+}
+
+#[tokio::test]
+async fn plain_create_no_conference_data_in_body() {
+    let (addr, _keep, log) = start_mock_logged();
+    let base = format!("http://{addr}");
+    let client = HttpGoogle::with_bases(
+        &format!("{base}/cal"),
+        &format!("{base}/tasks"),
+        &format!("{base}/token"),
+        &format!("{base}/revoke"),
+    );
+    let db = seed_db();
+    seed_calendar(&db, "a1", "cal-a1-0", Some("primary"));
+    seed_event(&db, "ev-plain", "Plain");
+
+    // Queue a plain create (no meet flag) — payload has no conference_data
+    db.enqueue(
+        "a1",
+        "event",
+        "ev-plain",
+        "insert",
+        "k1",
+        Some(r#"{"calendarId":"primary","summary":"Plain"}"#),
+        None,
+        0,
+    )
+    .unwrap();
+
+    let mut t = OAuthTokens {
+        access_token: "a1".into(),
+        refresh_token: Some("r1".into()),
+        expires_at: 0,
+    };
+    let engine = SyncEngine::new(&db, &client);
+    let _ = engine.flush_outbox("a1", &mut t, "cid", "sec").await.unwrap();
+
+    // Assert the POST body had no conference_data key
+    let log_guard = log.lock().unwrap();
+    let has_present = req_indexes(&log_guard, "conference_data_present").len() > 0;
+    let has_absent = req_indexes(&log_guard, "conference_data_absent").len() > 0;
+    assert!(
+        !has_present,
+        "plain create must not have conference_data_present in POST body, log: {log:?}"
+    );
+    assert!(
+        has_absent,
+        "plain create must have conference_data_absent in POST body, log: {log:?}"
+    );
+}
+
+/// B8: a staged per-calendar default-reminders edit reaches Google as exactly
+/// one `PATCH /calendars/{id}` at sync-cycle start — carrying the stored etag
+/// as `If-Match` (the mock 412s a PATCH without it) — and the staged marker is
+/// cleared. The pull that follows in the same cycle is authoritative: the
+/// calendarList echo lands in the db columns.
+#[tokio::test]
+async fn e2e_calendar_default_reminders_patch_then_pull() {
+    let (addr, _keep, log) = start_mock_logged();
+    let base = format!("http://{addr}");
+    let client = HttpGoogle::with_bases(
+        &format!("{base}/cal"),
+        &format!("{base}/tasks"),
+        &format!("{base}/token"),
+        &format!("{base}/revoke"),
+    );
+    let db = seed_db();
+    seed_calendar(&db, "a1", "cal-a1-0", None);
+    db.conn()
+        .execute(
+            "UPDATE calendars SET etag='\"E1\"' WHERE id='cal-a1-0'",
+            [],
+        )
+        .unwrap();
+    db.set_calendar_default_reminders("cal-a1-0", &[], &[]).unwrap();
+    // the user stages a local edit (the calendar-reminders modal's write path)
+    db.stage_calendar_default_reminders(
+        "cal-a1-0",
+        &[gcalendar_core::models::Reminder {
+            method: gcalendar_core::models::ReminderMethod::Popup,
+            amount: 45,
+            unit: gcalendar_core::models::ReminderUnit::Minute,
+        }],
+        &[],
+    )
+    .unwrap();
+
+    let engine = SyncEngine::new(&db, &client);
+    let mut t = OAuthTokens {
+        access_token: "a1".into(),
+        refresh_token: Some("r1".into()),
+        expires_at: 0,
+    };
+    engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+
+    let log_guard = log.lock().unwrap();
+    // exactly one PATCH /calendars/primary, and it carried If-Match (else 412
+    // would have failed the push and kept the marker)
+    assert_eq!(
+        req_indexes(&log_guard, "PATCH /cal/calendars/primary").len(),
+        1,
+        "exactly one calendar PATCH: {log_guard:?}"
+    );
+    drop(log_guard);
+    assert!(
+        db.staged_calendar_default_reminders().unwrap().is_empty(),
+        "marker cleared after the successful push"
+    );
+
+    // the pull's calendarList echo (popup 30) is the last-pulled authority
+    let (d, ad) = db.calendar_default_reminders("cal-a1-0").unwrap().unwrap();
+    assert_eq!(d.len(), 1);
+    assert_eq!(d[0].amount, 30);
+    assert!(ad.is_empty());
 }
