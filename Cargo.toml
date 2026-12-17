@@ -63,5 +63,5 @@ tokio = { version = "1", features = ["rt", "time", "macros"] }
 keyring = "4"
 sha2 = "0.11"
 base64 = "0.22"
-rand = "0.9"
+rand = "0.10"
 rrule = "0.14"
