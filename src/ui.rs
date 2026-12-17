@@ -216,7 +216,10 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
         egui::Panel::right("detail").exact_size(268.0).show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
-                .show(ui, |ui| detail(ui, app, &t, &ev));
+                .show(ui, |ui| {
+                    let ctx = ui.ctx().clone();
+                    detail(&ctx, ui, app, &t, &ev);
+                });
         });
     }
     egui::CentralPanel::default().show(ui, |ui| match app.view {
@@ -252,6 +255,7 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
         storage_chooser(&ctx, app, &t);
     }
     migration_modal(&ctx, app, &t);
+    reminder_editor_modal(&ctx, app, &t);
     if !app.notifications.is_empty() {
         reminder_toasts(&ctx, app, &t);
     }
@@ -427,6 +431,38 @@ pub struct MigrationModal {
     result: Option<gcalendar_db::MigrationResult>,
     error: Option<String>,
     job: std::sync::Arc<std::sync::Mutex<MigrationJob>>,
+}
+
+/// Transient state for the calendar default reminders editor modal.
+/// Follows the same egui-persisted-data pattern as `MigrationModal`.
+#[derive(Clone, Default)]
+struct ReminderEditorModal {
+    open: bool,
+    calendar_id: Option<String>,
+    calendar_name: String,
+    timed_reminders: Vec<ReminderDraft>,
+    all_day_reminders: Vec<ReminderDraft>,
+    busy: bool,
+    error: Option<String>,
+    saved_flash: bool,
+}
+
+/// One reminder row being edited in the modal.
+#[derive(Clone)]
+struct ReminderDraft {
+    amount: i64,
+    unit: gcalendar_core::models::ReminderUnit,
+    method: gcalendar_core::models::ReminderMethod,
+}
+
+impl Default for ReminderDraft {
+    fn default() -> Self {
+        Self {
+            amount: 15,
+            unit: gcalendar_core::models::ReminderUnit::Minute,
+            method: gcalendar_core::models::ReminderMethod::Popup,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -777,6 +813,433 @@ fn migration_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
     ctx.data_mut(|d| d.insert_persisted(id, modal));
 }
 
+/// Unique ID for the reminder editor modal's persisted state.
+fn reminder_editor_modal_id() -> egui::Id {
+    egui::Id::unique("reminder-editor-modal")
+}
+
+/// Open the reminder editor for a specific calendar.
+fn open_reminder_editor_modal(ctx: &egui::Context, calendar_id: String, calendar_name: String) {
+    let id = reminder_editor_modal_id();
+    let mut modal = ctx
+        .data_mut(|d| d.get_persisted::<ReminderEditorModal>(id))
+        .unwrap_or_default();
+    modal.open = true;
+    modal.calendar_id = Some(calendar_id);
+    modal.calendar_name = calendar_name;
+    modal.timed_reminders.clear();
+    modal.all_day_reminders.clear();
+    modal.busy = false;
+    modal.error = None;
+    modal.saved_flash = false;
+    ctx.data_mut(|d| d.insert_persisted(id, modal));
+}
+
+/// Load the current calendar default reminders into the modal for editing.
+fn load_reminder_editor_modal(app: &GCalendarApp, modal: &mut ReminderEditorModal) {
+    let Some(cal_id) = &modal.calendar_id else { return };
+    let Some(db) = &app.db else { return };
+    if let Ok(Some((timed, all_day))) = db.calendar_default_reminders(cal_id) {
+        modal.timed_reminders = timed
+            .into_iter()
+            .map(|r| ReminderDraft {
+                amount: r.amount,
+                unit: r.unit,
+                method: r.method,
+            })
+            .collect();
+        modal.all_day_reminders = all_day
+            .into_iter()
+            .map(|r| ReminderDraft {
+                amount: r.amount,
+                unit: r.unit,
+                method: r.method,
+            })
+            .collect();
+    }
+}
+
+/// Save the edited reminders to the staged settings.
+fn save_reminder_editor_modal(app: &mut GCalendarApp, modal: &mut ReminderEditorModal) {
+    let Some(cal_id) = &modal.calendar_id else { return };
+    let Some(db) = &app.db else { return };
+    let timed: Vec<gcalendar_core::models::Reminder> = modal
+        .timed_reminders
+        .iter()
+        .map(|d| gcalendar_core::models::Reminder {
+            method: d.method,
+            amount: d.amount,
+            unit: d.unit,
+        })
+        .collect();
+    let all_day: Vec<gcalendar_core::models::Reminder> = modal
+        .all_day_reminders
+        .iter()
+        .map(|d| gcalendar_core::models::Reminder {
+            method: d.method,
+            amount: d.amount,
+            unit: d.unit,
+        })
+        .collect();
+    match db.stage_calendar_default_reminders(cal_id, &timed, &all_day) {
+        Ok(()) => {
+            modal.saved_flash = true;
+            modal.error = None;
+            // Flash the status line as well (like the shortcut hotkey row does).
+            app.status_line = gcalendar_i18n::tr(&app.locale, "reminder_editor.saved").unwrap_or_default();
+        }
+        Err(e) => modal.error = Some(e.to_string()),
+    }
+}
+
+/// Check if a calendar has staged reminders pending sync.
+fn has_staged_reminders(app: &GCalendarApp, calendar_id: &str) -> bool {
+    app.db
+        .as_ref()
+        .and_then(|db| db.staged_calendar_default_reminders().ok())
+        .is_some_and(|staged| staged.iter().any(|(id, _, _)| id == calendar_id))
+}
+
+/// Format a reminder for preview display (e.g., "15 min before", "1 day before").
+fn format_reminder_preview(app: &GCalendarApp, r: &ReminderDraft) -> String {
+    let unit_str = match r.unit {
+        gcalendar_core::models::ReminderUnit::Minute => {
+            gcalendar_i18n::tr(&app.locale, "minutes_short").unwrap_or_default()
+        }
+        gcalendar_core::models::ReminderUnit::Hour => {
+            gcalendar_i18n::tr(&app.locale, "hours_short").unwrap_or_default()
+        }
+        gcalendar_core::models::ReminderUnit::Day => {
+            gcalendar_i18n::tr(&app.locale, "days_short").unwrap_or_default()
+        }
+        gcalendar_core::models::ReminderUnit::Week => {
+            gcalendar_i18n::tr(&app.locale, "weeks_short").unwrap_or_default()
+        }
+    };
+    let method_str = gcalendar_i18n::tr(
+        &app.locale,
+        if r.method == gcalendar_core::models::ReminderMethod::Email {
+            "reminder_editor.method_email"
+        } else {
+            "reminder_editor.method_popup"
+        },
+    )
+    .unwrap_or_default();
+    format!("{} {} ({})", r.amount, unit_str, method_str)
+}
+
+/// Render the reminder editor modal.
+fn reminder_editor_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
+    let id = reminder_editor_modal_id();
+    let mut modal = ctx
+        .data_mut(|d| d.get_persisted::<ReminderEditorModal>(id))
+        .unwrap_or_default();
+
+    // Load data on first open
+    if modal.open && modal.timed_reminders.is_empty() && modal.all_day_reminders.is_empty() {
+        load_reminder_editor_modal(app, &mut modal);
+    }
+
+    if modal.open {
+        let mut close = false;
+        let mut save = false;
+
+        let title = gcalendar_i18n::tr(&app.locale, "reminder_editor.title").unwrap_or_default();
+        egui::Window::new(title)
+            .id(egui::Id::unique("reminder-editor-window"))
+            .default_pos([340.0, 160.0])
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                if modal.busy {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(txt(
+                            gcalendar_i18n::tr(&app.locale, "migration.busy").unwrap_or_default(),
+                            12.0,
+                            t.muted,
+                        ));
+                    });
+                } else {
+                    // Timed reminders section
+                    ui.label(strong(
+                        gcalendar_i18n::tr(&app.locale, "reminder_editor.timed").unwrap_or_default(),
+                        12.0,
+                        t.text,
+                    ));
+                    ui.add_space(2.0);
+                    let mut timed_remove_idx: Option<usize> = None;
+                    for (i, draft) in modal.timed_reminders.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(txt(
+                                gcalendar_i18n::tr(&app.locale, "reminder_editor.minutes").unwrap_or_default(),
+                                11.0,
+                                t.muted,
+                            ));
+                            let mut amount_str = draft.amount.to_string();
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut amount_str)
+                                        .desired_width(48.0)
+                                        .hint_text("15"),
+                                )
+                                .changed()
+                            {
+                                if let Ok(v) = amount_str.parse::<i64>() {
+                                    if (0..=40320).contains(&v) {
+                                        draft.amount = v;
+                                    }
+                                }
+                            }
+                            // Unit selector
+                            egui::ComboBox::from_id_salt(("unit", i))
+                                .selected_text(unit_name(app, draft.unit))
+                                .show_ui(ui, |ui| {
+                                    for u in [
+                                        gcalendar_core::models::ReminderUnit::Minute,
+                                        gcalendar_core::models::ReminderUnit::Hour,
+                                        gcalendar_core::models::ReminderUnit::Day,
+                                        gcalendar_core::models::ReminderUnit::Week,
+                                    ] {
+                                        ui.selectable_value(&mut draft.unit, u, unit_name(app, u));
+                                    }
+                                });
+                            // Method selector
+                            egui::ComboBox::from_id_salt(("method", i))
+                                .selected_text(
+                                    gcalendar_i18n::tr(
+                                        &app.locale,
+                                        if draft.method == gcalendar_core::models::ReminderMethod::Email {
+                                            "reminder_editor.method_email"
+                                        } else {
+                                            "reminder_editor.method_popup"
+                                        },
+                                    )
+                                    .unwrap_or_default(),
+                                )
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut draft.method,
+                                        gcalendar_core::models::ReminderMethod::Popup,
+                                        gcalendar_i18n::tr(&app.locale, "reminder_editor.method_popup").unwrap_or_default(),
+                                    );
+                                    ui.selectable_value(
+                                        &mut draft.method,
+                                        gcalendar_core::models::ReminderMethod::Email,
+                                        gcalendar_i18n::tr(&app.locale, "reminder_editor.method_email").unwrap_or_default(),
+                                    );
+                                });
+                            if ui
+                                .small_button(txt(gcalendar_i18n::tr(&app.locale, "reminder_editor.remove").unwrap_or_default(), 11.0, t.now))
+                                .clicked()
+                            {
+                                timed_remove_idx = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(idx) = timed_remove_idx {
+                        modal.timed_reminders.remove(idx);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(txt(gcalendar_i18n::tr(&app.locale, "reminder_editor.add").unwrap_or_default(), 11.0, t.accent))
+                            .clicked()
+                        {
+                            modal.timed_reminders.push(ReminderDraft {
+                                amount: 15,
+                                unit: gcalendar_core::models::ReminderUnit::Minute,
+                                method: gcalendar_core::models::ReminderMethod::Popup,
+                            });
+                        }
+                    });
+                    ui.add_space(8.0);
+
+                    // All-day reminders section
+                    ui.label(strong(
+                        gcalendar_i18n::tr(&app.locale, "reminder_editor.all_day").unwrap_or_default(),
+                        12.0,
+                        t.text,
+                    ));
+                    ui.add_space(2.0);
+                    let mut allday_remove_idx: Option<usize> = None;
+                    for (i, draft) in modal.all_day_reminders.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(txt(
+                                gcalendar_i18n::tr(&app.locale, "reminder_editor.minutes").unwrap_or_default(),
+                                11.0,
+                                t.muted,
+                            ));
+                            let mut amount_str = draft.amount.to_string();
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut amount_str)
+                                        .desired_width(48.0)
+                                        .hint_text("1440"),
+                                )
+                                .changed()
+                            {
+                                if let Ok(v) = amount_str.parse::<i64>() {
+                                    if (0..=40320).contains(&v) {
+                                        draft.amount = v;
+                                    }
+                                }
+                            }
+                            egui::ComboBox::from_id_salt(("unit_allday", i))
+                                .selected_text(unit_name(app, draft.unit))
+                                .show_ui(ui, |ui| {
+                                    for u in [
+                                        gcalendar_core::models::ReminderUnit::Minute,
+                                        gcalendar_core::models::ReminderUnit::Hour,
+                                        gcalendar_core::models::ReminderUnit::Day,
+                                        gcalendar_core::models::ReminderUnit::Week,
+                                    ] {
+                                        ui.selectable_value(&mut draft.unit, u, unit_name(app, u));
+                                    }
+                                });
+                            egui::ComboBox::from_id_salt(("method_allday", i))
+                                .selected_text(
+                                    gcalendar_i18n::tr(
+                                        &app.locale,
+                                        if draft.method == gcalendar_core::models::ReminderMethod::Email {
+                                            "reminder_editor.method_email"
+                                        } else {
+                                            "reminder_editor.method_popup"
+                                        },
+                                    )
+                                    .unwrap_or_default(),
+                                )
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut draft.method,
+                                        gcalendar_core::models::ReminderMethod::Popup,
+                                        gcalendar_i18n::tr(&app.locale, "reminder_editor.method_popup").unwrap_or_default(),
+                                    );
+                                    ui.selectable_value(
+                                        &mut draft.method,
+                                        gcalendar_core::models::ReminderMethod::Email,
+                                        gcalendar_i18n::tr(&app.locale, "reminder_editor.method_email").unwrap_or_default(),
+                                    );
+                                });
+                            if ui
+                                .small_button(txt(gcalendar_i18n::tr(&app.locale, "reminder_editor.remove").unwrap_or_default(), 11.0, t.now))
+                                .clicked()
+                            {
+                                allday_remove_idx = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(idx) = allday_remove_idx {
+                        modal.all_day_reminders.remove(idx);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(txt(gcalendar_i18n::tr(&app.locale, "reminder_editor.add").unwrap_or_default(), 11.0, t.accent))
+                            .clicked()
+                        {
+                            modal.all_day_reminders.push(ReminderDraft {
+                                amount: 1440,
+                                unit: gcalendar_core::models::ReminderUnit::Day,
+                                method: gcalendar_core::models::ReminderMethod::Popup,
+                            });
+                        }
+                    });
+                    ui.add_space(8.0);
+
+                    // Live preview
+                    ui.separator();
+                    ui.label(strong(
+                        gcalendar_i18n::tr(&app.locale, "reminder_editor.preview").unwrap_or_default(),
+                        11.0,
+                        t.text2,
+                    ));
+                    let preview_parts: Vec<String> = modal
+                        .timed_reminders
+                        .iter()
+                        .chain(modal.all_day_reminders.iter())
+                        .map(|d| format_reminder_preview(app, d))
+                        .collect();
+                    let preview_text = if preview_parts.is_empty() {
+                        gcalendar_i18n::tr(&app.locale, "no_events").unwrap_or_default()
+                    } else {
+                        preview_parts.join(", ")
+                    };
+                    ui.add(egui::Label::new(txt(preview_text, 11.0, t.muted)).wrap());
+
+                    // Staged indicator
+                    if let Some(cal_id) = &modal.calendar_id {
+                        if has_staged_reminders(app, cal_id) {
+                            ui.horizontal(|ui| {
+                                ui.painter().circle_filled(
+                                    ui.cursor().min + egui::vec2(5.0, 5.0),
+                                    4.0,
+                                    egui::Color32::from_rgb(0xE8, 0xA8, 0x38), // amber
+                                );
+                                ui.add_space(12.0);
+                                ui.label(txt(
+                                    gcalendar_i18n::tr(&app.locale, "reminder_editor.staged").unwrap_or_default(),
+                                    11.0,
+                                    egui::Color32::from_rgb(0xE8, 0xA8, 0x38),
+                                ));
+                            });
+                        }
+                    }
+
+                    // Error display
+                    if let Some(error) = &modal.error {
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(txt(error.clone(), 11.0, t.now)).wrap(),
+                        );
+                    }
+
+                    // Saved flash
+                    if modal.saved_flash {
+                        ui.add_space(4.0);
+                        ui.label(txt(
+                            gcalendar_i18n::tr(&app.locale, "reminder_editor.saved").unwrap_or_default(),
+                            11.0,
+                            t.accent,
+                        ));
+                        modal.saved_flash = false;
+                    }
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .button(txt(gcalendar_i18n::tr(&app.locale, "reminder_editor.save").unwrap_or_default(), 12.0, t.accent))
+                                .clicked()
+                            {
+                                save = true;
+                            }
+                            if ui
+                                .button(txt(gcalendar_i18n::tr(&app.locale, "reminder_editor.cancel").unwrap_or_default(), 12.0, t.text2))
+                                .clicked()
+                            {
+                                close = true;
+                            }
+                        });
+                    });
+                }
+            });
+
+        if save {
+            save_reminder_editor_modal(app, &mut modal);
+        }
+        if close {
+            modal.open = false;
+            modal.calendar_id = None;
+            modal.calendar_name.clear();
+            modal.timed_reminders.clear();
+            modal.all_day_reminders.clear();
+            modal.error = None;
+        }
+    }
+
+    ctx.data_mut(|d| d.insert_persisted(id, modal));
+}
+
 // ------------------------------------------------------------------ header
 
 fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
@@ -1000,14 +1463,32 @@ fn sidebar(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                 continue;
             }
             let dot = palette_color(Some((i % 11 + 1) as u8), t);
+            let cal_id = app.calendars[i].id.clone();
+            let cal_name = app.calendars[i].summary.clone();
+            let staged = has_staged_reminders(app, &cal_id);
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
                 ui.painter().circle_filled(rect.center(), 3.5, dot);
                 let mut sel = app.calendars[i].is_selected;
-                if ui.checkbox(&mut sel, txt(app.calendars[i].summary.clone(), 12.0, t.text)).clicked() {
+                if ui.checkbox(&mut sel, txt(cal_name.clone(), 12.0, t.text)).clicked() {
                     app.calendars[i].is_selected = sel;
                     // visibility is a stored preference, not a session flag
                     app.persist_calendar_selection();
+                }
+                // Staged indicator (amber dot) if this calendar has pending reminder changes
+                if staged {
+                    ui.painter().circle_filled(
+                        ui.cursor().min + egui::vec2(5.0, 5.0),
+                        4.0,
+                        egui::Color32::from_rgb(0xE8, 0xA8, 0x38), // amber
+                    );
+                }
+                // Reminders button
+                if ui
+                    .small_button(txt(gcalendar_i18n::tr(&app.locale, "reminder_editor.open").unwrap_or_default(), 11.0, t.accent))
+                    .clicked()
+                {
+                    open_reminder_editor_modal(ui.ctx(), cal_id, cal_name);
                 }
             });
         }
@@ -2361,7 +2842,7 @@ fn snooze_task(app: &mut GCalendarApp, task_id: &str) {
 
 // ------------------------------------------------------------------ detail
 
-fn detail(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: &Event) {
+fn detail(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: &Event) {
     ui.add_space(3.0);
     ui.label(strong(ev.summary.clone(), 14.0, t.text));
     if ev.all_day {
@@ -2376,7 +2857,47 @@ fn detail(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: &Event) {
     // the same `Event.rrule` field and commit path as before; the human
     // description replaces the old monospaced raw-string line.
     recurrence_editor(ui, app, t, ev);
-    for (ri, r) in ev.reminders.iter().enumerate() {
+
+    // useDefault checkbox: when ON, display calendar default reminders instead
+    // of the event's own reminders (display inheritance only; event row keeps
+    // its own list untouched). State stored in egui's persisted data keyed by event id.
+    let use_default_id = egui::Id::unique(("use_default_reminders", ev.id.as_str()));
+    let mut use_default = ctx
+        .data_mut(|d| d.get_persisted::<bool>(use_default_id))
+        .unwrap_or(true); // DEFAULT ON
+    if ui
+        .checkbox(&mut use_default, txt(gcalendar_i18n::tr(&app.locale, "reminder_editor.use_default").unwrap_or_default(), 11.0, t.text2))
+        .changed()
+    {
+        ctx.data_mut(|d| d.insert_persisted(use_default_id, use_default));
+    }
+    ui.add_space(4.0);
+
+    // Determine which reminders to display: calendar defaults if use_default is ON,
+    // otherwise the event's own reminders.
+    let display_reminders = if use_default {
+        if let Some(cal) = app.calendars.iter().find(|c| c.id == ev.calendar_id) {
+            if let Some(db) = &app.db {
+                if let Ok(Some((timed, all_day))) = db.calendar_default_reminders(&cal.id) {
+                    if ev.all_day {
+                        all_day
+                    } else {
+                        timed
+                    }
+                } else {
+                    ev.reminders.clone()
+                }
+            } else {
+                ev.reminders.clone()
+            }
+        } else {
+            ev.reminders.clone()
+        }
+    } else {
+        ev.reminders.clone()
+    };
+
+    for (ri, r) in display_reminders.iter().enumerate() {
         ui.horizontal(|ui| {
             ui.label(txt(
                 format!(
