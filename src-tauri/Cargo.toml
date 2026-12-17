@@ -23,7 +23,7 @@ tokio = { version = "1", features = ["rt", "time", "macros"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 keyring = "4"
 rand = "0.10"
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 tauri = { version = "2", features = ["tray-icon", "test"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-autostart = "2"
