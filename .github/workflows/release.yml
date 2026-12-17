@@ -182,41 +182,6 @@ jobs:
       - name: Build release
         run: cargo build --release --locked
 
-      - name: Stage release package
-        # Plain binary + LICENSE + README.md (mirrors the payload of
-        # scripts/package.ps1 minus the Windows exe) so the archive stays
-        # self-contained for manual installs.
-        shell: bash
-        run: |
-          set -euo pipefail
-          os="$RUNNER_OS"
-          case "$os" in
-            Linux)  os=linux ;;
-            macOS)  os=macos ;;
-            *) echo "::error::Unsupported RUNNER_OS '$os' for release packaging"; exit 1 ;;
-          esac
-          zip_name="gcalendar-0.1.0-${os}-${{ matrix.arch }}.zip"
-          if [ ! -f target/release/gcalendar ]; then
-            echo "::error::target/release/gcalendar not found after cargo build --release"
-            exit 1
-          fi
-          if [ ! -f README.md ] || [ ! -f LICENSE ]; then
-            echo "::error::Missing README.md or LICENSE at the repository root"
-            exit 1
-          fi
-          mkdir -p "release/${zip_name}"
-          cp target/release/gcalendar "release/${zip_name}/gcalendar"
-          cp README.md "release/${zip_name}/README.md"
-          cp LICENSE "release/${zip_name}/LICENSE"
-          ( cd "release/${zip_name}" && zip -qry "../${zip_name}" . )
-          rm -rf "release/${zip_name}"
-          if [ ! -s "release/${zip_name}" ]; then
-            echo "::error::Zip was not created: release/${zip_name}"
-            exit 1
-          fi
-          # sha256sum-compatible line, mirroring scripts/package.ps1.
-          sha256sum "release/${zip_name}" > "release/SHA256SUMS-${{ matrix.os }}-${{ matrix.arch }}.txt"
-
       - name: Resolve release tag
         id: meta
         shell: bash
@@ -245,13 +210,72 @@ jobs:
             echo "No tag given - dry-run: packaging only, no GitHub Release will be touched."
           fi
 
+      - name: Stage release package
+        id: stage
+        # Plain binary + LICENSE + README.md (mirrors the payload of
+        # scripts/package.ps1 minus the Windows exe) so the archive stays
+        # self-contained for manual installs.
+        # The staging directory is the zip name minus its .zip suffix: the
+        # old layout mkdir'd a directory *with* the zip's own name and then
+        # told `zip` to write the archive to that same path (a directory),
+        # which failed with "Zip file structure invalid".
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          os="$RUNNER_OS"
+          case "$os" in
+            Linux)  os=linux ;;
+            macOS)  os=macos ;;
+            *) echo "::error::Unsupported RUNNER_OS '$os' for release packaging"; exit 1 ;;
+          esac
+          # Derive the version: prefer the release tag (strip a leading v),
+          # falling back to the first version in the root Cargo.toml so
+          # dry-run dispatches and mistyped tags still get a sane name.
+          version=""
+          if printf '%s' "$TAG" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+'; then
+            version="$(printf '%s' "$TAG" | sed 's/^v//')"
+          else
+            version="$({ grep -m1 -E '^version[[:space:]]*=[[:space:]]*"[0-9][0-9.]*"' Cargo.toml || true; } | sed -E 's/^version[[:space:]]*=[[:space:]]*"([0-9][0-9.]*).*$/\1/')"
+          fi
+          if [ -z "$version" ]; then
+            echo "::error::Could not derive a release version (tag='$TAG'; no version in root Cargo.toml)"
+            exit 1
+          fi
+          zip_name="gcalendar-${version}-${os}-${{ matrix.arch }}.zip"
+          stage_dir="release/${zip_name%.zip}"
+          if [ ! -f target/release/gcalendar ]; then
+            echo "::error::target/release/gcalendar not found after cargo build --release"
+            exit 1
+          fi
+          if [ ! -f README.md ] || [ ! -f LICENSE ]; then
+            echo "::error::Missing README.md or LICENSE at the repository root"
+            exit 1
+          fi
+          mkdir -p "$stage_dir"
+          cp target/release/gcalendar "$stage_dir/gcalendar"
+          cp README.md "$stage_dir/README.md"
+          cp LICENSE "$stage_dir/LICENSE"
+          ( cd "$stage_dir" && zip -qry "../${zip_name}" . )
+          rm -rf "$stage_dir"
+          if [ ! -s "release/${zip_name}" ]; then
+            echo "::error::Zip was not created: release/${zip_name}"
+            exit 1
+          fi
+          # sha256sum-compatible line, mirroring scripts/package.ps1.
+          sums_name="SHA256SUMS-${{ matrix.os }}-${{ matrix.arch }}.txt"
+          sha256sum "release/${zip_name}" > "release/${sums_name}"
+          echo "zip=release/${zip_name}" >> "$GITHUB_OUTPUT"
+          echo "sums=release/${sums_name}" >> "$GITHUB_OUTPUT"
+
       - name: Upload package artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: gcalendar-${{ matrix.os }}-${{ matrix.arch }}
           path: |
-            release/gcalendar-0.1.0-${{ matrix.os }}-${{ matrix.arch }}.zip
-            release/SHA256SUMS-${{ matrix.os }}-${{ matrix.arch }}.txt
+            ${{ steps.stage.outputs.zip }}
+            ${{ steps.stage.outputs.sums }}
           if-no-files-found: error
 
       - name: Create or update GitHub Release
@@ -262,11 +286,10 @@ jobs:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
-          assets=(
-            "release/gcalendar-0.1.0-${{ matrix.os }}-${{ matrix.arch }}.zip"
-          )
-          if [ -f "release/SHA256SUMS-${{ matrix.os }}-${{ matrix.arch }}.txt" ]; then
-            assets+=("release/SHA256SUMS-${{ matrix.os }}-${{ matrix.arch }}.txt")
+          assets=("${{ steps.stage.outputs.zip }}")
+          sums="${{ steps.stage.outputs.sums }}"
+          if [ -n "$sums" ] && [ -f "$sums" ]; then
+            assets+=("$sums")
           fi
           # Refuse to publish against a tag that does not exist on the remote;
           # this protects workflow_dispatch typos from creating phantom
