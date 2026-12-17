@@ -193,6 +193,11 @@ export const EN: Cat = {
   "rec.hide_raw": "hide raw",
   "rec.raw_hint": "raw RRULE string",
   "rec.clear": "Clear",
+  // event detail conference actions (B5)
+  "join.button": "Join",
+  "join.copy": "Copy",
+  "join.copied": "Link copied",
+  "join.more": "…",
 };
 
 export const RU: Cat = {
@@ -381,6 +386,11 @@ export const RU: Cat = {
   "rec.hide_raw": "скрыть RRULE",
   "rec.raw_hint": "исходная строка RRULE",
   "rec.clear": "Очистить",
+  // event detail conference actions (B5)
+  "join.button": "Подключиться",
+  "join.copy": "Копировать",
+  "join.copied": "Ссылка скопирована",
+  "join.more": "…",
 };
 
 export const UK: Cat = {
@@ -569,6 +579,11 @@ export const UK: Cat = {
   "rec.hide_raw": "сховати RRULE",
   "rec.raw_hint": "вихідний рядок RRULE",
   "rec.clear": "Очистити",
+  // event detail conference actions (B5)
+  "join.button": "Приєднатися",
+  "join.copy": "Копіювати",
+  "join.copied": "Посилання скопійовано",
+  "join.more": "…",
 };
 
 // `de` covers the full en key set (100%), mirroring the Rust `de` catalog;
@@ -758,6 +773,11 @@ export const DE: Cat = {
   "migration.noop": "Keine Demo-Datensätze zu migrieren.",
   "migration.failed": "Demo-Migration fehlgeschlagen: {}",
   "migration.close": "Schließen",
+  // event detail conference actions (B5)
+  "join.button": "Beitreten",
+  "join.copy": "Kopieren",
+  "join.copied": "Link kopiert",
+  "join.more": "…",
 };
 
 const TABLES: Record<string, Cat> = { en: EN, ru: RU, uk: UK, de: DE };

@@ -342,6 +342,11 @@ fn en() -> HashMap<&'static str, &'static str> {
         "rec.hide_raw" => "hide raw",
         "rec.raw_hint" => "raw RRULE string",
         "rec.clear" => "Clear",
+        // event detail conference actions (B5)
+        "join.button" => "Join",
+        "join.copy" => "Copy",
+        "join.copied" => "Link copied",
+        "join.more" => "…",
     }
 }
 
@@ -591,6 +596,11 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "rec.hide_raw" => "скрыть RRULE",
         "rec.raw_hint" => "исходная строка RRULE",
         "rec.clear" => "Очистить",
+        // event detail conference actions (B5)
+        "join.button" => "Подключиться",
+        "join.copy" => "Копировать",
+        "join.copied" => "Ссылка скопирована",
+        "join.more" => "…",
     }
 }
 
@@ -840,6 +850,11 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "rec.hide_raw" => "сховати RRULE",
         "rec.raw_hint" => "вихідний рядок RRULE",
         "rec.clear" => "Очистити",
+        // event detail conference actions (B5)
+        "join.button" => "Приєднатися",
+        "join.copy" => "Копіювати",
+        "join.copied" => "Посилання скопійовано",
+        "join.more" => "…",
     }
 }
 
@@ -1172,6 +1187,11 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "rec.hide_raw" => "RRULE verbergen",
         "rec.raw_hint" => "Rohe RRULE-Zeichenkette",
         "rec.clear" => "Entfernen",
+        // event detail conference actions (B5)
+        "join.button" => "Beitreten",
+        "join.copy" => "Kopieren",
+        "join.copied" => "Link kopiert",
+        "join.more" => "…",
     }
 }
 
