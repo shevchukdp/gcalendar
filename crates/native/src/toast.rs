@@ -5,8 +5,10 @@
 //! this crate is the single source of truth for the toast spec.
 //!
 //! # Design pillars
-//! - Zero runtime dependencies: all XML escaping, protocol building/parsing,
-//!   and action-selection are pure Rust functioning on core types.
+//! - Pure: XML escaping, protocol building/parsing, action selection and
+//!   action-label mapping (task B4) are pure Rust on core + i18n types — no
+//!   Win32/WinRT or IO; the label values come from gcalendar-i18n's
+//!   `join.toast.*` catalogs (single ID source shared with the tray/UI).
 //! - Round-trip safe: `build_protocol_url` → `parse_protocol_url` returns the
 //!   original command (up to platform string canonicalisation).
 //! - Action-precedence is deterministic and pinned: conference > location > default.
@@ -15,6 +17,8 @@
 
 use chrono::{DateTime, Utc};
 use gcalendar_core::models::{Event, EventStatus};
+use gcalendar_core::providers::{provider_for_action_hint, MeetingProvider};
+use gcalendar_i18n::tr as i18n_tr;
 
 // ── Enums ────────────────────────────────────────────────────────────────────
 
@@ -298,6 +302,68 @@ pub fn select_primary_action(
     ToastAction::GoToEvent
 }
 
+// ── Action label mapping (task B4) ─────────────────────────────────────────
+
+/// Catalog key for the human label of a toast action button (task B4).
+///
+/// Join labels are keyed by the stable machine token of
+/// [`provider_for_action_hint`] (`meet`, `teams`, …, `video` for
+/// [`MeetingProvider::Other`]) — the same tokens the `gcal://` protocol URLs
+/// use — so the label set and the platform set cannot drift apart.
+fn action_label_key(action: &ToastAction, provider: &MeetingProvider) -> String {
+    match action {
+        ToastAction::Join(_) => {
+            format!("join.toast.{}", provider_for_action_hint(*provider))
+        }
+        ToastAction::Snooze(_) => "join.toast.snooze".to_string(),
+        // No-action toasts (cancelled/declined events) still offer an
+        // "open the event" button.
+        ToastAction::GoToEvent | ToastAction::None => "join.toast.open".to_string(),
+        ToastAction::GoToLocation => "join.toast.goto".to_string(),
+    }
+}
+
+/// Human label for a toast action button, given the event's meeting provider
+/// (task B4: provider-aware toast labels).
+///
+/// Localized through the `join.toast.*` catalog keys of `gcalendar-i18n`
+/// (single ID source shared with the tray/UI, mirrored in `src/lib/i18n.ts`);
+/// `tag` is the locale tag and follows the usual fallback chain
+/// (requested → en → key):
+///
+/// * `Join` → per-provider join label: "Join Meet", "Join Teams", …, "Join"
+///   ([`MeetingProvider::Other`]). The label is driven by `provider`
+///   (typically [`gcalendar_core::classify_meeting`] over the event's
+///   conference entry point); the action's [`ToastPlatform`] only drives the
+///   protocol URL ([`build_protocol_url`]).
+/// * `Snooze` → "Snooze"
+/// * `GoToEvent` / `None` → "Open event"
+/// * `GoToLocation` → "Go to calendar"
+///
+/// The en values fit the toast button truncation budget (~15 chars, pinned
+/// ≤ 14 by `action_label_en_values_fit_toast_truncation_budget`); the ru
+/// `join.toast.open` value is one known 15-char exception (reported, task B4).
+/// Missing catalog entries (drift only) fall back to the en catalog, then to
+/// provider-neutral English constants.
+pub fn action_label(action: &ToastAction, provider: &MeetingProvider, tag: &str) -> String {
+    let key = action_label_key(action, provider);
+    i18n_tr(tag, &key).unwrap_or_else(|| {
+        // Drift-only last resort: the en catalog value, then a neutral label.
+        i18n_tr("en", &key).unwrap_or_else(|| last_resort_label(action).to_string())
+    })
+}
+
+/// Last-resort English labels, reachable only if the `join.toast.*` keys
+/// are missing from both the requested and the en catalog (drift).
+fn last_resort_label(action: &ToastAction) -> &'static str {
+    match action {
+        ToastAction::Join(_) => "Join",
+        ToastAction::Snooze(_) => "Snooze",
+        ToastAction::GoToEvent | ToastAction::None => "Open event",
+        ToastAction::GoToLocation => "Go to calendar",
+    }
+}
+
 // ── Toast XML generation ────────────────────────────────────────────────────
 
 /// Build a Windows toast XML string from a [`ToastSpec`].
@@ -307,10 +373,15 @@ pub fn select_primary_action(
 /// 1 or 2 `<action>` buttons.
 ///
 /// * XML-escapes all text via [`xml_escape`] (tested with `<>&"'` in titles).
-/// * Primary action button uses `action_label` as its content and
-///   `build_protocol_url(&spec.action, &spec.event_id)` as its `arguments`.
+/// * The primary action button label comes from [`action_label`]
+///   (`spec.action`, `provider`, `tag` — task B4: provider-aware,
+///   localized label, no raw "Join"/"Open" placeholders) and
+///   `build_protocol_url(&spec.action, &spec.event_id)` is used as its
+///   `arguments`.
 /// * A secondary **Snooze** action is included **only** when the primary action
-///   is `Join` or `GoToEvent` **and** `snooze_label` is `Some`.
+///   is `Join` or `GoToEvent` **and** `snooze_label` is `Some`. The label is
+///   the `snooze_label` override when provided; the default (no override) is
+///   the localized [`action_label`] for the `Snooze` action.
 /// * The snooze button's `arguments` is the `gcal://snooze?event=<id>&mins=<n>`
 ///   URL built from the spec's `event_id` and the first snooze-ladder step (1 min);
 ///   callers may override by computing their own mins and passing a custom
@@ -327,7 +398,7 @@ pub fn select_primary_action(
 ///         </binding>
 ///     </visual>
 ///     <actions>
-///         <action content="Join" activation="protocol"
+///         <action content="Join Zoom" activation="protocol"
 ///                 arguments="gcal://join?platform=zoom&event=e1" />
 ///         <!-- optional: <action content="Snooze" ... /> -->
 ///     </actions>
@@ -337,12 +408,16 @@ pub fn build_toast_xml(
     spec: &ToastSpec,
     title: &str,
     body: &str,
-    action_label: &str,
+    provider: &MeetingProvider,
+    tag: &str,
     snooze_label: Option<&str>,
 ) -> String {
     let escaped_title = xml_escape(title);
     let escaped_body = xml_escape(body);
-    let escaped_action_label = xml_escape(action_label);
+    // Task B4: the primary button label is the provider-aware, localized
+    // label (no raw "Join"/"Open" placeholder).
+    let primary_label = action_label(&spec.action, provider, tag);
+    let escaped_action_label = xml_escape(&primary_label);
 
     let primary_args = build_protocol_url(&spec.action, &spec.event_id);
 
@@ -366,9 +441,15 @@ pub fn build_toast_xml(
             &ToastAction::Snooze(snooze_mins),
             &spec.event_id,
         );
+        // Label: the caller's override, else the localized "Snooze" label
+        // (replaces the former raw "Snooze" placeholder; defensive default
+        // for catalog drift — the button only renders when an override is
+        // provided, so `unwrap` would also be safe).
+        let default_snooze_label = action_label(&ToastAction::Snooze(1), provider, tag);
+        let snooze_label = snooze_label.unwrap_or(&default_snooze_label);
         actions.push(format!(
             r#"<action content="{}" activation="protocol" arguments="{}"/>"#,
-            xml_escape(snooze_label.unwrap_or("Snooze")),
+            xml_escape(snooze_label),
             snooze_args
         ));
     }
@@ -792,7 +873,8 @@ mod tests {
             &spec,
             "Team sync",
             "10:00 - 11:00",
-            "Go to Event",
+            &MeetingProvider::Other,
+            "en",
             None,
         );
         assert!(xml.contains("<toast>"));
@@ -820,7 +902,8 @@ mod tests {
             &spec,
             "Team sync",
             "10:00 - 11:00",
-            "Go to Event",
+            &MeetingProvider::Other,
+            "en",
             Some("Snooze"),
         );
         assert!(xml.contains(r#"content="Snooze""#));
@@ -845,10 +928,14 @@ mod tests {
             &spec,
             "Team sync",
             "10:00 - 11:00",
-            "Join",
+            &MeetingProvider::Zoom,
+            "en",
             Some("Snooze"),
         );
-        assert!(xml.contains(r#"content="Join""#));
+        // Task B4: the primary label now comes from action_label
+        // (provider-aware) instead of a raw "Join" placeholder:
+        // Join + Zoom provider + en => "Join Zoom".
+        assert!(xml.contains(r#"content="Join Zoom""#));
         assert!(xml.contains(r#"arguments="gcal://join?platform=zoom&event=e1""#));
         assert!(xml.contains(r#"arguments="gcal://snooze?event=e1&mins=1""#));
         let action_count = xml.matches("<action ").count();
@@ -869,9 +956,12 @@ mod tests {
             &spec,
             "Meeting",
             "10:00 - 11:00",
-            "Go Location",
+            &MeetingProvider::Other,
+            "en",
             Some("Snooze"),
         );
+        // Task B4: GoToLocation label is "Go to calendar" (en).
+        assert!(xml.contains(r#"content="Go to calendar""#));
         // No secondary snooze action when primary is GoToLocation.
         let action_count = xml.matches("<action ").count();
         assert_eq!(action_count, 1, "expected 1 action, got {}", action_count);
@@ -891,7 +981,8 @@ mod tests {
             &spec,
             "<>&\"'Title",
             "10:00 - 11:00",
-            "Go to Event",
+            &MeetingProvider::Other,
+            "en",
             None,
         );
         // Escaped text should NOT contain raw special characters
@@ -901,6 +992,278 @@ mod tests {
         assert!(xml.contains("&gt;"), "gt should be escaped");
         assert!(xml.contains("&quot;"), "quot should be escaped");
         assert!(xml.contains("&apos;"), "apos should be escaped");
+    }
+
+    // ── action_label (task B4: provider-aware toast labels) ────────────────
+
+    fn en_join_label(p: MeetingProvider) -> &'static str {
+        // Pinned en join labels (task B4 spec; all ≤ 14 chars).
+        match p {
+            MeetingProvider::GoogleMeet => "Join Meet",
+            MeetingProvider::MicrosoftTeams => "Join Teams",
+            MeetingProvider::Zoom => "Join Zoom",
+            MeetingProvider::Webex => "Join Webex",
+            MeetingProvider::Slack => "Join Slack",
+            MeetingProvider::Jitsi => "Join Jitsi",
+            MeetingProvider::Whereby => "Join Whereby",
+            MeetingProvider::GoToMeeting => "Join GoTo",
+            MeetingProvider::BlueJeans => "Join BlueJeans",
+            MeetingProvider::Discord => "Join Discord",
+            MeetingProvider::Hangouts => "Join Hangouts",
+            MeetingProvider::MicrosoftLoop => "Join Loop",
+            MeetingProvider::Other => "Join",
+        }
+    }
+
+    #[test]
+    fn action_label_key_pinned_mapping() {
+        // The join keys reuse provider_for_action_hint tokens so the label
+        // set and the protocol-URL platform set cannot drift apart.
+        assert_eq!(
+            action_label_key(&ToastAction::Join(ToastPlatform::Zoom), &MeetingProvider::GoogleMeet),
+            "join.toast.meet"
+        );
+        assert_eq!(
+            action_label_key(&ToastAction::Join(ToastPlatform::Meet), &MeetingProvider::MicrosoftTeams),
+            "join.toast.teams"
+        );
+        assert_eq!(
+            action_label_key(&ToastAction::Join(ToastPlatform::Slack), &MeetingProvider::GoToMeeting),
+            "join.toast.gotomeeting"
+        );
+        assert_eq!(
+            action_label_key(&ToastAction::Join(ToastPlatform::Meet), &MeetingProvider::Other),
+            "join.toast.video"
+        );
+        assert_eq!(
+            action_label_key(&ToastAction::Snooze(5), &MeetingProvider::Zoom),
+            "join.toast.snooze"
+        );
+        assert_eq!(
+            action_label_key(&ToastAction::GoToEvent, &MeetingProvider::Zoom),
+            "join.toast.open"
+        );
+        assert_eq!(
+            action_label_key(&ToastAction::GoToLocation, &MeetingProvider::Zoom),
+            "join.toast.goto"
+        );
+        // None (cancelled/declined events) offers the open-event button.
+        assert_eq!(
+            action_label_key(&ToastAction::None, &MeetingProvider::Zoom),
+            "join.toast.open"
+        );
+    }
+
+    #[test]
+    fn action_label_en_matrix_13_providers_x_5_actions() {
+        // Full matrix: 13 providers × 5 action variants, pinned en labels.
+        let providers = [
+            MeetingProvider::GoogleMeet,
+            MeetingProvider::MicrosoftTeams,
+            MeetingProvider::Zoom,
+            MeetingProvider::Webex,
+            MeetingProvider::Slack,
+            MeetingProvider::Jitsi,
+            MeetingProvider::Whereby,
+            MeetingProvider::GoToMeeting,
+            MeetingProvider::BlueJeans,
+            MeetingProvider::Discord,
+            MeetingProvider::Hangouts,
+            MeetingProvider::MicrosoftLoop,
+            MeetingProvider::Other,
+        ];
+        for p in providers {
+            // The join label is driven by the *provider* argument, not by the
+            // action's ToastPlatform (that only drives the protocol URL), so
+            // several platform samples per provider pin the provider-drivenness.
+            for plat in [
+                ToastPlatform::Meet,
+                ToastPlatform::Zoom,
+                ToastPlatform::Other("video".into()),
+            ] {
+                assert_eq!(
+                    action_label(&ToastAction::Join(plat), &p, "en"),
+                    en_join_label(p),
+                    "en join label for {p:?}"
+                );
+            }
+            assert_eq!(
+                action_label(&ToastAction::GoToLocation, &p, "en"),
+                "Go to calendar",
+                "en GoToLocation label for {p:?}"
+            );
+            assert_eq!(
+                action_label(&ToastAction::GoToEvent, &p, "en"),
+                "Open event",
+                "en GoToEvent label for {p:?}"
+            );
+            assert_eq!(
+                action_label(&ToastAction::Snooze(5), &p, "en"),
+                "Snooze",
+                "en Snooze label for {p:?}"
+            );
+            assert_eq!(
+                action_label(&ToastAction::None, &p, "en"),
+                "Open event",
+                "en None label for {p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn action_label_en_values_fit_toast_truncation_budget() {
+        // Toast buttons truncate at ~15 chars: the en label set is pinned to
+        // ≤ 14 chars (the known exception is the ru `join.toast.open` value,
+        // reported in task B4).
+        let providers = [
+            MeetingProvider::GoogleMeet,
+            MeetingProvider::MicrosoftTeams,
+            MeetingProvider::Zoom,
+            MeetingProvider::Webex,
+            MeetingProvider::Slack,
+            MeetingProvider::Jitsi,
+            MeetingProvider::Whereby,
+            MeetingProvider::GoToMeeting,
+            MeetingProvider::BlueJeans,
+            MeetingProvider::Discord,
+            MeetingProvider::Hangouts,
+            MeetingProvider::MicrosoftLoop,
+            MeetingProvider::Other,
+        ];
+        for p in providers {
+            let join = action_label(&ToastAction::Join(ToastPlatform::Meet), &p, "en");
+            assert!(
+                join.chars().count() <= 14,
+                "en join label {join} over the 14-char toast budget"
+            );
+        }
+        for label in [
+            action_label(&ToastAction::Snooze(1), &MeetingProvider::Other, "en"),
+            action_label(&ToastAction::GoToEvent, &MeetingProvider::Other, "en"),
+            action_label(&ToastAction::GoToLocation, &MeetingProvider::Other, "en"),
+        ] {
+            assert!(
+                label.chars().count() <= 14,
+                "en label {label} over the 14-char toast budget"
+            );
+        }
+    }
+
+    #[test]
+    fn action_label_localized_de() {
+        // de: one shared join verb (provider is already in the toast title);
+        // open/snooze/goto use the de catalog values.
+        assert_eq!(
+            action_label(&ToastAction::Join(ToastPlatform::Zoom), &MeetingProvider::Zoom, "de"),
+            "Beitreten"
+        );
+        assert_eq!(
+            action_label(
+                &ToastAction::Join(ToastPlatform::Meet),
+                &MeetingProvider::MicrosoftLoop,
+                "de"
+            ),
+            "Beitreten"
+        );
+        assert_eq!(
+            action_label(&ToastAction::Snooze(5), &MeetingProvider::Other, "de"),
+            "Schieben"
+        );
+        assert_eq!(
+            action_label(&ToastAction::GoToEvent, &MeetingProvider::Other, "de"),
+            "Termin öffnen"
+        );
+        assert_eq!(
+            action_label(&ToastAction::GoToLocation, &MeetingProvider::Other, "de"),
+            "Zum Kalender"
+        );
+    }
+
+    #[test]
+    fn action_label_localized_ru_uk() {
+        assert_eq!(
+            action_label(&ToastAction::Join(ToastPlatform::Zoom), &MeetingProvider::Zoom, "ru"),
+            "В Zoom"
+        );
+        assert_eq!(
+            action_label(
+                &ToastAction::Join(ToastPlatform::Meet),
+                &MeetingProvider::Other,
+                "ru"
+            ),
+            "Подключиться"
+        );
+        assert_eq!(
+            action_label(&ToastAction::Snooze(5), &MeetingProvider::Other, "ru"),
+            "Отложить"
+        );
+        assert_eq!(
+            action_label(&ToastAction::GoToEvent, &MeetingProvider::Other, "uk"),
+            "Відкрити подію"
+        );
+        assert_eq!(
+            action_label(&ToastAction::GoToLocation, &MeetingProvider::Other, "uk"),
+            "До календаря"
+        );
+    }
+
+    #[test]
+    fn action_label_unknown_locale_falls_back_to_en() {
+        // Unknown tags fall through table() → en(), so labels stay English.
+        assert_eq!(
+            action_label(
+                &ToastAction::Join(ToastPlatform::Zoom),
+                &MeetingProvider::Zoom,
+                "xx"
+            ),
+            "Join Zoom"
+        );
+        assert_eq!(
+            action_label(&ToastAction::GoToLocation, &MeetingProvider::Other, "pt-BR"),
+            "Go to calendar"
+        );
+    }
+
+    #[test]
+    fn build_toast_xml_label_comes_from_action_label() {
+        // Task B4 wiring: the XML button label is the provider-aware,
+        // localized `action_label` output — no raw "Join"/"Open" placeholders.
+        let spec = toast_spec(
+            "Team sync",
+            dt(10, 0),
+            dt(11, 0),
+            ReminderState::Lead,
+            ToastAction::Join(ToastPlatform::Zoom),
+            "e1",
+        );
+        let xml = build_toast_xml(
+            &spec,
+            "Team sync",
+            "10:00 - 11:00",
+            &MeetingProvider::Zoom,
+            "en",
+            Some("Snooze"),
+        );
+        assert!(xml.contains(r#"content="Join Zoom""#));
+        assert!(xml.contains(r#"arguments="gcal://join?platform=zoom&event=e1""#));
+        // The same spec in de renders the German label; the provider
+        // argument (not the action's platform) drives it.
+        let xml_de = build_toast_xml(&spec, "Team sync", "10:00 - 11:00", &MeetingProvider::Zoom, "de", None);
+        assert!(xml_de.contains(r#"content="Beitreten""#));
+        assert!(!xml_de.contains(r#"content="Join Zoom""#));
+        // GoToEvent in en: "Open event" (replaces the raw "Go to Event").
+        let spec_event = toast_spec(
+            "Lunch",
+            dt(12, 0),
+            dt(13, 0),
+            ReminderState::Lead,
+            ToastAction::GoToEvent,
+            "e2",
+        );
+        let xml_event =
+            build_toast_xml(&spec_event, "Lunch", "12:00 - 13:00", &MeetingProvider::Other, "en", None);
+        assert!(xml_event.contains(r#"content="Open event""#));
+        assert!(!xml_event.contains(r#"content="Snooze""#)); // GoToEvent + None => no snooze button
     }
 
     // ── Round-trip: build_protocol_url → parse_protocol_url ────────────────

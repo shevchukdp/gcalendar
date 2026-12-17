@@ -363,6 +363,27 @@ fn en() -> HashMap<&'static str, &'static str> {
         "join.copy" => "Copy",
         "join.copied" => "Link copied",
         "join.more" => "…",
+        // Toast action labels (task B4: gcalendar_native::toast::action_label).
+        // The join keys are keyed by the stable machine tokens of
+        // gcalendar_core::provider_for_action_hint ("meet", "teams", …,
+        // "video" for Other) — the same tokens the toast protocol URLs use,
+        // so the label set and the platform set cannot drift apart.
+        "join.toast.meet" => "Join Meet",
+        "join.toast.teams" => "Join Teams",
+        "join.toast.zoom" => "Join Zoom",
+        "join.toast.webex" => "Join Webex",
+        "join.toast.slack" => "Join Slack",
+        "join.toast.jitsi" => "Join Jitsi",
+        "join.toast.whereby" => "Join Whereby",
+        "join.toast.gotomeeting" => "Join GoTo",
+        "join.toast.bluejeans" => "Join BlueJeans",
+        "join.toast.discord" => "Join Discord",
+        "join.toast.hangouts" => "Join Hangouts",
+        "join.toast.loop" => "Join Loop",
+        "join.toast.video" => "Join",
+        "join.toast.snooze" => "Snooze",
+        "join.toast.open" => "Open event",
+        "join.toast.goto" => "Go to calendar",
     }
 }
 
@@ -633,6 +654,23 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "join.copy" => "Копировать",
         "join.copied" => "Ссылка скопирована",
         "join.more" => "…",
+        // Toast action labels (task B4: gcalendar_native::toast::action_label)
+        "join.toast.meet" => "В Meet",
+        "join.toast.teams" => "В Teams",
+        "join.toast.zoom" => "В Zoom",
+        "join.toast.webex" => "В Webex",
+        "join.toast.slack" => "В Slack",
+        "join.toast.jitsi" => "В Jitsi",
+        "join.toast.whereby" => "В Whereby",
+        "join.toast.gotomeeting" => "В GoTo",
+        "join.toast.bluejeans" => "В BlueJeans",
+        "join.toast.discord" => "В Discord",
+        "join.toast.hangouts" => "В Hangouts",
+        "join.toast.loop" => "В Loop",
+        "join.toast.video" => "Подключиться",
+        "join.toast.snooze" => "Отложить",
+        "join.toast.open" => "Открыть событие",
+        "join.toast.goto" => "В календарь",
     }
 }
 
@@ -903,6 +941,23 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "join.copy" => "Копіювати",
         "join.copied" => "Посилання скопійовано",
         "join.more" => "…",
+        // Toast action labels (task B4: gcalendar_native::toast::action_label)
+        "join.toast.meet" => "У Meet",
+        "join.toast.teams" => "У Teams",
+        "join.toast.zoom" => "У Zoom",
+        "join.toast.webex" => "У Webex",
+        "join.toast.slack" => "У Slack",
+        "join.toast.jitsi" => "У Jitsi",
+        "join.toast.whereby" => "У Whereby",
+        "join.toast.gotomeeting" => "У GoTo",
+        "join.toast.bluejeans" => "У BlueJeans",
+        "join.toast.discord" => "У Discord",
+        "join.toast.hangouts" => "У Hangouts",
+        "join.toast.loop" => "У Loop",
+        "join.toast.video" => "Приєднатися",
+        "join.toast.snooze" => "Відкласти",
+        "join.toast.open" => "Відкрити подію",
+        "join.toast.goto" => "До календаря",
     }
 }
 
@@ -1256,6 +1311,26 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "join.copy" => "Kopieren",
         "join.copied" => "Link kopiert",
         "join.more" => "…",
+        // Toast action labels (task B4: gcalendar_native::toast::action_label).
+        // The per-provider join values intentionally share one verb: the
+        // provider is already visible in the toast title, and "X beitreten"
+        // would exceed the ~14-char toast button budget for most providers.
+        "join.toast.meet" => "Beitreten",
+        "join.toast.teams" => "Beitreten",
+        "join.toast.zoom" => "Beitreten",
+        "join.toast.webex" => "Beitreten",
+        "join.toast.slack" => "Beitreten",
+        "join.toast.jitsi" => "Beitreten",
+        "join.toast.whereby" => "Beitreten",
+        "join.toast.gotomeeting" => "Beitreten",
+        "join.toast.bluejeans" => "Beitreten",
+        "join.toast.discord" => "Beitreten",
+        "join.toast.hangouts" => "Beitreten",
+        "join.toast.loop" => "Beitreten",
+        "join.toast.video" => "Beitreten",
+        "join.toast.snooze" => "Schieben",
+        "join.toast.open" => "Termin öffnen",
+        "join.toast.goto" => "Zum Kalender",
     }
 }
 
@@ -2141,6 +2216,64 @@ mod tests {
             " until 12 Dec 2026"
         );
         assert_eq!(fmt_msg(&tr("de", "rec.exceptions").unwrap(), &["3"]), "3 Ausnahmen");
+    }
+
+    #[test]
+    fn join_toast_keys_exist_in_all_catalogs() {
+        // task B4: toast action labels (gcalendar_native::toast::action_label)
+        let keys = [
+            "join.toast.meet",
+            "join.toast.teams",
+            "join.toast.zoom",
+            "join.toast.webex",
+            "join.toast.slack",
+            "join.toast.jitsi",
+            "join.toast.whereby",
+            "join.toast.gotomeeting",
+            "join.toast.bluejeans",
+            "join.toast.discord",
+            "join.toast.hangouts",
+            "join.toast.loop",
+            "join.toast.video",
+            "join.toast.snooze",
+            "join.toast.open",
+            "join.toast.goto",
+        ];
+        // identical key sets across en/ru/uk (the global parity tests also
+        // cover de; repeated here so a future drift names the join.toast keys)
+        let e = en();
+        for tag in LAUNCH_LOCALES {
+            let t = table(tag);
+            assert_eq!(
+                e.keys().collect::<std::collections::BTreeSet<_>>(),
+                t.keys().collect::<std::collections::BTreeSet<_>>(),
+                "{tag} key set differs from en"
+            );
+        }
+        // every key present and non-empty in all four locales (de overlay too)
+        for tag in SUPPORTED_LOCALES {
+            let t = table(tag);
+            for k in keys {
+                let v = t.get(k).copied();
+                assert!(v.is_some_and(|s| !s.is_empty()), "{tag} missing {k}");
+            }
+        }
+        // pinned en values (task B4: toast buttons truncate ~15 chars, so the
+        // en label set is pinned to <= 14 chars)
+        for k in keys {
+            assert!(tr("en", k).unwrap().chars().count() <= 14, "en {k} over the 14-char toast budget");
+        }
+        assert_eq!(tr("en", "join.toast.zoom").unwrap(), "Join Zoom");
+        assert_eq!(tr("en", "join.toast.video").unwrap(), "Join");
+        assert_eq!(tr("en", "join.toast.snooze").unwrap(), "Snooze");
+        assert_eq!(tr("en", "join.toast.open").unwrap(), "Open event");
+        assert_eq!(tr("en", "join.toast.goto").unwrap(), "Go to calendar");
+        // ru/uk/de carry their own values (never the en value)
+        for k in keys {
+            for tag in ["ru", "uk", "de"] {
+                assert_ne!(tr(tag, k), tr("en", k), "{tag} did not translate {k}");
+            }
+        }
     }
 
     #[test]

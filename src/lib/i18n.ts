@@ -214,6 +214,24 @@ export const EN: Cat = {
   "join.copy": "Copy",
   "join.copied": "Link copied",
   "join.more": "…",
+  // Toast action labels (task B4: gcalendar_native::toast::action_label) —
+  // join keys keyed by provider_for_action_hint tokens, same as Rust.
+  "join.toast.meet": "Join Meet",
+  "join.toast.teams": "Join Teams",
+  "join.toast.zoom": "Join Zoom",
+  "join.toast.webex": "Join Webex",
+  "join.toast.slack": "Join Slack",
+  "join.toast.jitsi": "Join Jitsi",
+  "join.toast.whereby": "Join Whereby",
+  "join.toast.gotomeeting": "Join GoTo",
+  "join.toast.bluejeans": "Join BlueJeans",
+  "join.toast.discord": "Join Discord",
+  "join.toast.hangouts": "Join Hangouts",
+  "join.toast.loop": "Join Loop",
+  "join.toast.video": "Join",
+  "join.toast.snooze": "Snooze",
+  "join.toast.open": "Open event",
+  "join.toast.goto": "Go to calendar",
 };
 
 export const RU: Cat = {
@@ -423,6 +441,23 @@ export const RU: Cat = {
   "join.copy": "Копировать",
   "join.copied": "Ссылка скопирована",
   "join.more": "…",
+  // Toast action labels (task B4: gcalendar_native::toast::action_label)
+  "join.toast.meet": "В Meet",
+  "join.toast.teams": "В Teams",
+  "join.toast.zoom": "В Zoom",
+  "join.toast.webex": "В Webex",
+  "join.toast.slack": "В Slack",
+  "join.toast.jitsi": "В Jitsi",
+  "join.toast.whereby": "В Whereby",
+  "join.toast.gotomeeting": "В GoTo",
+  "join.toast.bluejeans": "В BlueJeans",
+  "join.toast.discord": "В Discord",
+  "join.toast.hangouts": "В Hangouts",
+  "join.toast.loop": "В Loop",
+  "join.toast.video": "Подключиться",
+  "join.toast.snooze": "Отложить",
+  "join.toast.open": "Открыть событие",
+  "join.toast.goto": "В календарь",
 };
 
 export const UK: Cat = {
@@ -632,6 +667,23 @@ export const UK: Cat = {
   "join.copy": "Копіювати",
   "join.copied": "Посилання скопійовано",
   "join.more": "…",
+  // Toast action labels (task B4: gcalendar_native::toast::action_label)
+  "join.toast.meet": "У Meet",
+  "join.toast.teams": "У Teams",
+  "join.toast.zoom": "У Zoom",
+  "join.toast.webex": "У Webex",
+  "join.toast.slack": "У Slack",
+  "join.toast.jitsi": "У Jitsi",
+  "join.toast.whereby": "У Whereby",
+  "join.toast.gotomeeting": "У GoTo",
+  "join.toast.bluejeans": "У BlueJeans",
+  "join.toast.discord": "У Discord",
+  "join.toast.hangouts": "У Hangouts",
+  "join.toast.loop": "У Loop",
+  "join.toast.video": "Приєднатися",
+  "join.toast.snooze": "Відкласти",
+  "join.toast.open": "Відкрити подію",
+  "join.toast.goto": "До календаря",
 };
 
 // `de` covers the full en key set (100%), mirroring the Rust `de` catalog;
@@ -842,6 +894,27 @@ export const DE: Cat = {
   "join.copy": "Kopieren",
   "join.copied": "Link kopiert",
   "join.more": "…",
+  // Toast action labels (task B4: gcalendar_native::toast::action_label) —
+  // German values override the ...EN spread (de stays at 100% coverage).
+  // The per-provider join values intentionally share one verb: the provider
+  // is already visible in the toast title, and "X beitreten" would exceed
+  // the ~14-char toast button budget for most providers.
+  "join.toast.meet": "Beitreten",
+  "join.toast.teams": "Beitreten",
+  "join.toast.zoom": "Beitreten",
+  "join.toast.webex": "Beitreten",
+  "join.toast.slack": "Beitreten",
+  "join.toast.jitsi": "Beitreten",
+  "join.toast.whereby": "Beitreten",
+  "join.toast.gotomeeting": "Beitreten",
+  "join.toast.bluejeans": "Beitreten",
+  "join.toast.discord": "Beitreten",
+  "join.toast.hangouts": "Beitreten",
+  "join.toast.loop": "Beitreten",
+  "join.toast.video": "Beitreten",
+  "join.toast.snooze": "Schieben",
+  "join.toast.open": "Termin öffnen",
+  "join.toast.goto": "Zum Kalender",
 };
 
 const TABLES: Record<string, Cat> = { en: EN, ru: RU, uk: UK, de: DE };
