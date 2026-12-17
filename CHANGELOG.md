@@ -5,9 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.2] - 2026-12-17
 
-### Added (0.1.2 wave — integration)
+### Added
 
 - eframe 0.38 shell port (egui 0.38.1: panel builders, `App::logic`/`ui` split,
   `ImageData`/`ColorImage`, theme-aware styling) and the x11/wayland eframe
@@ -43,18 +43,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Main-branch protection: `main` is now ruleset-protected (no force-push /
   delete, PR required, merge gated on the `rust` / `shell` / `frontend`
   CI jobs); tags and releases are unaffected.
+- Calendar-reminders modal (C4): per-calendar default-reminder editor in
+  the eframe shell (timed + all-day minute lists, live preview, "staged"
+  indicator for the pending sync push, Save = stage via the B8 backend),
+  and the per-event "use calendar default reminders" row (display
+  inheritance, default ON) in the event editor; 15 `reminder_editor.*`
+  strings in all four locales.
+- Windows OS toasts (B1): the Tauri shell now displays WinRT
+  `Windows.UI.Notifications` toasts for popup reminders (`toast_winrt.rs`,
+  no-op on other platforms) and routes `gcal://` deep links (HKCR
+  registration with per-user HKCU fallback, single-instance + launch-arg
+  handling, Join/GoTo focus-and-emit, Snooze persisted for the 0.2
+  scheduler consumer); `native_show_toast` drives the display best-effort.
+- Localized toast action labels (B4): `action_label(action, provider,
+  tag)` - a 13-provider x 5-action matrix behind the toast button labels
+  (`join.toast.*` strings in all four locales), with a toast-truncation
+  budget (<=14 chars) enforced by tests.
+- Meeting Join buttons (B5): the event detail drawer offers
+  provider-labelled Join buttons (visible only when the event has
+  conferences, first three + overflow) plus copy-link; labels come from
+  the 13-provider classifier (`join.*` strings in all four locales).
+- Screenshots: all 7 docs frames recaptured on the eframe 0.38 build
+  (C5).
 
-### Planned (0.1.2 - wave B remainder)
+### Planned (0.2.0 - wave B remainder)
 
 - Windows taskbar widget (deskband11lib + floating-pill fallback) and the
   keep-alive tray popover (Up-Next hero, agenda, type-to-quick-add).
-- OS-level WinRT toast dispatch for the `gcal://` protocol + catch-up
-  scheduler tick host (pure models already shipped in 0.1.1).
-- `sendUpdates` guest-safe editing (all/externalOnly/none).
-- Demo→Google 1-click migration (promote local data, discard or promote
-  sub-calendars).
-- Calendar-reminders modal (the per-calendar `defaultReminders` backend
-  shipped in 0.1.1) and the per-event `useDefault` display inheritance.
+- Boot/wake catch-up scheduler tick host (the pure scheduler model
+  shipped in 0.1.1; the snooze rows persisted by the 0.1.2 deep-link
+  router are its consumer input).
 
 ## [0.1.1] - 2026-12-17
 

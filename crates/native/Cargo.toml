@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 gcalendar-core.workspace = true
+gcalendar-i18n.workspace = true
 serde.workspace = true
 chrono.workspace = true
 

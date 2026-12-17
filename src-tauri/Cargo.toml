@@ -1,6 +1,6 @@
 [package]
 name = "gcalendar-shell"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 
@@ -28,6 +28,16 @@ tauri = { version = "2", features = ["tray-icon", "test"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"
+
+# Theme A1 (0.2): WinRT toast display + `gcal://` HKCR registration.
+# Target-specific: non-Windows builds get no-op stubs instead of paying for
+# the WinRT/Win32 codegen (see `src/toast_winrt.rs`, `src/deep_link.rs`).
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Data_Xml_Dom",
+    "UI_Notifications",
+    "Win32_System_Registry",
+] }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

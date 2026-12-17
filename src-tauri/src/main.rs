@@ -2,6 +2,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod deep_link;
+mod toast_winrt;
 
 use std::sync::Mutex;
 
@@ -14,10 +16,18 @@ fn main() {
     let db = Db::open_in_memory_or_file();
 
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _pre| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, _pre| {
             // second launch focuses the existing instance (spec §5.3)
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.set_focus();
+            }
+            // Theme A1: a second-instance launch may carry a `gcal://` URL
+            // (a toast button click while the app is running) — the same
+            // funnel as the first-instance launch args.
+            for arg in args {
+                if let Some(url) = crate::deep_link::gcal_url_arg(&arg) {
+                    crate::deep_link::route(app, &url);
+                }
             }
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -100,6 +110,15 @@ fn main() {
             // `shortcut:global` binding (written by `shortcuts_set`, which
             // live-reapplies it), default Ctrl+Alt+Space.
             crate::reapply_global_shortcut(app.handle());
+            // Theme A1: register the `gcal://` protocol handler (Windows
+            // registry; no-op elsewhere) and route any first-instance
+            // `gcal://` launch arg (a toast click with the app not running).
+            register_gcal_protocol();
+            for arg in std::env::args().skip(1) {
+                if let Some(url) = crate::deep_link::gcal_url_arg(&arg) {
+                    crate::deep_link::route(app.handle(), &url);
+                }
+            }
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -220,6 +239,32 @@ impl DbExt for Db {
         }
         Db::open_in_memory().expect("sqlite in-memory")
     }
+}
+
+/// `gcal://` protocol registration (Theme A1).
+///
+/// Tauri v2's `app.fileAssociations` covers file extensions / MIME types —
+/// the `FileAssociation` struct in `tauri-utils 2.11` has
+/// `ext`/`content_types`/`mime_type`/`role`/`rank`/`exported_type` but no
+/// `protocol` field — so the scheme is registered in the Windows registry
+/// instead: `HKEY_CLASSES_ROOT\gcal` → `shell\open\command` →
+/// `"<exe>" "%1"` (non-admin users: the write lands in
+/// `HKCU\Software\Classes` via registry redirection). A missing/failed
+/// registry is a no-op: it is logged, startup continues — the toast
+/// buttons simply won't activate until the handler exists.
+#[cfg(target_os = "windows")]
+fn register_gcal_protocol() {
+    let exe = std::env::current_exe()
+        .unwrap_or_else(|_| std::path::PathBuf::from("gcalendar.exe"));
+    if let Err(e) = crate::deep_link::register_protocol(&exe) {
+        eprintln!("gcalendar: gcal:// registration no-op ({e})");
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn register_gcal_protocol() {
+    // No registry on Linux/macOS: the bundle-time association is the 0.2
+    // story; the deep-link routing itself already works cross-platform.
 }
 
 /// Model types shared with the command layer (single source in `gcalendar-core`).

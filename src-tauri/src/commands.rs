@@ -1179,31 +1179,72 @@ fn ics_file_name(from: chrono::DateTime<chrono::Utc>) -> String {
     format!("gcalendar-{}.ics", from.format("%Y-%m-%d"))
 }
 
-/// `native.showToast`: reminder plan for one event, localized by the caller.
+/// `native.showToast`: reminder plan for one event, localized by the
+/// caller.
+///
+/// Theme A1: when a reminder fires with `method_popup`, the plan also
+/// drives a native toast (`toast_winrt::show_toast` — WinRT on Windows, a
+/// no-op elsewhere). Best-effort: a display failure is only logged, the
+/// plan (the command's contract, return shape unchanged) is always
+/// returned. The WinRT hop runs *after* the state lock is dropped — the
+/// deep-link click path takes the same lock, so we never hold it across a
+/// blocking Windows call.
 #[tauri::command]
 pub fn native_show_toast(
     state: State<'_, Mutex<AppState>>,
     event_id: String,
 ) -> Result<Vec<Value>, String> {
-    let st = state.lock().map_err(err)?;
-    let locale = st.locale();
-    let ev = find_event_for(&st.db, &event_id, &locale)?;
-    let starts = gcalendar_core::expand_occurrences(
-        &ev,
-        chrono::DateTime::<chrono::Utc>::MIN_UTC,
-        chrono::DateTime::<chrono::Utc>::MAX_UTC,
-    );
-    Ok(gcalendar_native::schedule_for(&ev, &starts)
-        .iter()
-        .map(|r| {
-            json!({
-                "dedupeKey": r.dedupe_key,
-                "fireAt": r.fire_at.to_rfc3339(),
-                "popup": r.method_popup,
-                "actions": r.actions,
+    let (plan, ev, locale) = {
+        let st = state.lock().map_err(err)?;
+        let locale = st.locale();
+        let ev = find_event_for(&st.db, &event_id, &locale)?;
+        let starts = gcalendar_core::expand_occurrences(
+            &ev,
+            chrono::DateTime::<chrono::Utc>::MIN_UTC,
+            chrono::DateTime::<chrono::Utc>::MAX_UTC,
+        );
+        let plan: Vec<Value> = gcalendar_native::schedule_for(&ev, &starts)
+            .iter()
+            .map(|r| {
+                json!({
+                    "dedupeKey": r.dedupe_key,
+                    "fireAt": r.fire_at.to_rfc3339(),
+                    "popup": r.method_popup,
+                    "actions": r.actions,
+                })
             })
-        })
-        .collect())
+            .collect();
+        (plan, ev, locale)
+    };
+    if plan.iter().any(|r| r.get("popup").and_then(Value::as_bool) == Some(true)) {
+        if let Err(e) = crate::toast_winrt::show_toast(&toast_spec_for_event(&ev), &locale) {
+            eprintln!("gcalendar: native toast failed (plan still returned): {e}");
+        }
+    }
+    Ok(plan)
+}
+
+/// Toast spec for an event (the display layer takes a `ToastSpec`, not an
+/// `Event`). Platform classifier is a 0.2 feature, so `select_primary_action`
+/// gets `None` — a conference without a classified platform falls back to
+/// `Join(Other("video"))` per the pinned precedence rules.
+fn toast_spec_for_event(ev: &Event) -> gcalendar_native::toast::ToastSpec {
+    use gcalendar_native::toast::{select_primary_action, ReminderState, ToastSpec};
+    // The reminder is firing now: in-progress once the event has started,
+    // lead time before it (missed/tomorrow lanes are 0.2).
+    let state = if ev.start <= chrono::Utc::now() {
+        ReminderState::InProgress
+    } else {
+        ReminderState::Lead
+    };
+    ToastSpec {
+        event_summary: ev.summary.clone(),
+        event_start: ev.start,
+        event_end: ev.end,
+        state,
+        action: select_primary_action(ev, None),
+        event_id: ev.id.clone(),
+    }
 }
 
 /// `native.taskbar.setEnabled` — behind a flag with a tray fallback (§5.8).
@@ -2741,6 +2782,47 @@ mod tests {
             native_show_toast(app.state::<Mutex<AppState>>(), "nope".into()).unwrap_err(),
             "event not found"
         );
+    }
+
+    /// Theme A1: the display layer is best-effort (no-op off-Windows,
+    /// logged on failure) — the plan shape must not depend on it.
+    #[test]
+    fn native_show_toast_still_returns_the_plan_when_toast_display_is_a_noop() {
+        let db = db_with_account();
+        db.upsert_calendar(&calendar_row()).unwrap();
+        let mut e = event_row("e2", dt(9, 0), dt(9, 30));
+        e.rrule = None; // one occurrence keeps the plan deterministic
+        e.conferences = vec![]; // no conference → no join action in the plan
+        e.reminders = vec![gcalendar_core::models::Reminder {
+            method: gcalendar_core::models::ReminderMethod::Popup,
+            amount: 15,
+            unit: gcalendar_core::models::ReminderUnit::Minute,
+        }];
+        db.upsert_event(&e).unwrap();
+        let app = mock_app(db);
+
+        // popup method → the display path is taken (and must not change
+        // the contract)
+        let plan = native_show_toast(app.state::<Mutex<AppState>>().clone(), "e2".into()).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(keys(&plan[0]), ["actions", "dedupeKey", "fireAt", "popup"]);
+        assert!(plan[0]["popup"].as_bool().unwrap());
+        // no conference on this event → no join action in the plan
+        assert_eq!(plan[0]["actions"], json!(["open"]));
+        assert_eq!(
+            chrono::DateTime::parse_from_rfc3339(plan[0]["fireAt"].as_str().unwrap()).unwrap(),
+            dt(8, 45)
+        );
+
+        // the spec handed to the display layer is deterministic (0.2
+        // platform classifier = None; the test event has a location, so
+        // the pinned precedence gives GoToLocation)
+        let spec = toast_spec_for_event(&e);
+        assert_eq!(spec.event_id, "e2");
+        assert!(matches!(
+            spec.action,
+            gcalendar_native::toast::ToastAction::GoToLocation
+        ));
     }
 
     #[test]
