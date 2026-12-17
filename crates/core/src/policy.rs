@@ -135,6 +135,73 @@ pub fn same_identity(a: &Event, b: &Event) -> bool {
         && a.external_id == b.external_id
 }
 
+// ---------------------------------------------------------------- task dues
+
+/// Due-state of an open task, relative to "now" (agenda due badges).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DueState {
+    /// No due timestamp, or the due day is still ahead — no badge.
+    Open,
+    /// The due day is today in the display zone.
+    DueToday,
+    /// The due day is `days` whole local days behind today.
+    Overdue(i64),
+}
+
+/// Due-state of a task whose due instant is `due`, judged at `now` in zone
+/// `tz`. The task model carries no zone of its own, so the app's display zone
+/// (`display_tz` — the same zone source that bounds the agenda window and
+/// resolves the "today" anchor via [`local_date`]) decides what "today"
+/// means; an unknown/absent zone falls back to UTC like the other helpers.
+///
+/// A task is due at local midnight of its due day: its due *day* is the
+/// calendar date of the due instant in `tz`, so the day flips exactly when
+/// `now` passes local midnight — never at UTC midnight. Comparison is done
+/// on local dates, not on the raw instants.
+pub fn task_due_state(
+    due: Option<DateTime<Utc>>,
+    now: &DateTime<Utc>,
+    tz: Option<&str>,
+) -> DueState {
+    let Some(due) = due else { return DueState::Open };
+    let today = local_date(tz, now);
+    let due_day = local_date(tz, &due);
+    match due_day.cmp(&today) {
+        std::cmp::Ordering::Equal => DueState::DueToday,
+        std::cmp::Ordering::Less => DueState::Overdue(overdue_days(&due, now, tz)),
+        std::cmp::Ordering::Greater => DueState::Open,
+    }
+}
+
+/// Whole local days the due day trails today (0 when it does not trail).
+/// Day-granular on purpose: a task due at 23:59 yesterday reads as 1 day
+/// overdue at 00:01 today, matching the day badges in the agenda.
+pub fn overdue_days(due: &DateTime<Utc>, now: &DateTime<Utc>, tz: Option<&str>) -> i64 {
+    let today = local_date(tz, now);
+    let due_day = local_date(tz, due);
+    (today - due_day).num_days().max(0)
+}
+
+/// Snoozed due for a task: the current due instant advanced one rung up the
+/// reminder ladder. LADDER SEMANTICS (pinned to the real model): `Task.due`
+/// is `Option<DateTime<Utc>>` — a full RFC-3339 timestamp with a
+/// time-of-day, exactly what Google Tasks' `due` carries — so the
+/// [`crate::models::Task`] supports time-granular snoozes and the ladder
+/// 1/5/10/30 minutes from `gcalendar_native::SNOOZE_STEPS` maps to
+/// **+1h / +4h / +12h / +1d** (steps 0..=3). If the model ever switches to
+/// day-only dues, this must become due +1 day per step; until then the
+/// time-of-day of the due instant is preserved. Steps beyond the last rung
+/// clamp to +1 day, mirroring `gcalendar_native::next_snooze`.
+pub fn snooze_new_due(current_due: DateTime<Utc>, ladder_step: usize) -> DateTime<Utc> {
+    let delta = match ladder_step {
+        0 => chrono::Duration::hours(1),
+        1 => chrono::Duration::hours(4),
+        2 => chrono::Duration::hours(12),
+        _ => chrono::Duration::days(1),
+    };
+    current_due + delta
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,5 +333,93 @@ mod tests {
         };
         assert!(same_identity(&base("a", "e"), &base("a", "e")));
         assert!(!same_identity(&base("a", "e"), &base("b", "e"))); // same external id, other account
+    }
+
+    // ---- task due state (agenda badges) ----
+
+    #[test]
+    fn task_due_state_open_today_and_overdue() {
+        // no due timestamp → Open, never overdue
+        assert_eq!(task_due_state(None, &dt(2026, 12, 15, 10, 0), None), DueState::Open);
+        // same local day → DueToday regardless of the time-of-day
+        assert_eq!(
+            task_due_state(Some(dt(2026, 12, 15, 14, 0)), &dt(2026, 12, 15, 10, 0), None),
+            DueState::DueToday
+        );
+        assert_eq!(
+            // due 23:59 today, judged at 00:01 today → still DueToday
+            task_due_state(Some(dt(2026, 12, 15, 23, 59)), &dt(2026, 12, 15, 0, 1), None),
+            DueState::DueToday
+        );
+        // a future due day → Open
+        assert_eq!(
+            task_due_state(Some(dt(2026, 12, 16, 0, 30)), &dt(2026, 12, 15, 10, 0), None),
+            DueState::Open
+        );
+        // yesterday → one whole local day overdue
+        assert_eq!(
+            task_due_state(Some(dt(2026, 12, 14, 9, 0)), &dt(2026, 12, 15, 10, 0), None),
+            DueState::Overdue(1)
+        );
+    }
+
+    #[test]
+    fn task_due_state_zone_edge_local_date_differs_from_utc() {
+        // Kyiv is UTC+2 in winter. Due 00:30Z is already 02:30 local on Dec 15,
+        // and 23:30Z on Dec 14 is already 01:30 local on Dec 15 — both are the
+        // SAME local day, so the task is DueToday even though the UTC dates
+        // differ (Dec 15 vs Dec 14). A naive UTC-date comparison would say
+        // "due tomorrow"; the local-date comparison is the pinned behaviour.
+        let due = dt(2026, 12, 15, 0, 30);
+        let now = dt(2026, 12, 14, 23, 30);
+        assert_eq!(task_due_state(Some(due), &now, Some("Europe/Kyiv")), DueState::DueToday);
+        // without the zone the same pair is an ordinary future due → Open
+        assert_eq!(task_due_state(Some(due), &now, None), DueState::Open);
+        // overdue counting is day-granular in the zone too: due 21:00Z on
+        // Dec 14 is 23:00 local Dec 14; at 22:00Z on Dec 15 it is already
+        // local Dec 16 → two whole local days behind, not one.
+        assert_eq!(
+            task_due_state(Some(dt(2026, 12, 14, 21, 0)), &dt(2026, 12, 15, 22, 0), Some("Europe/Kyiv")),
+            DueState::Overdue(2)
+        );
+    }
+
+    #[test]
+    fn overdue_days_counts_whole_local_days() {
+        // 23:59 yesterday → 00:01 today flips to a full day
+        assert_eq!(
+            overdue_days(&dt(2026, 12, 14, 23, 59), &dt(2026, 12, 15, 0, 1), None),
+            1
+        );
+        // same day / future / absent zone fallback never goes negative
+        assert_eq!(overdue_days(&dt(2026, 12, 15, 8, 0), &dt(2026, 12, 15, 9, 0), None), 0);
+        assert_eq!(overdue_days(&dt(2026, 12, 16, 8, 0), &dt(2026, 12, 15, 9, 0), None), 0);
+        assert_eq!(overdue_days(&dt(2026, 12, 10, 8, 0), &dt(2026, 12, 15, 9, 0), None), 5);
+    }
+
+    #[test]
+    fn task_snooze_ladder_maps_to_time_granular_dues() {
+        // Task.due carries a time-of-day (Option<DateTime<Utc>>), so the
+        // reminder ladder 1/5/10/30 min maps to +1h/+4h/+12h/+1d.
+        let due = dt(2026, 12, 15, 9, 17);
+        assert_eq!(snooze_new_due(due, 0), dt(2026, 12, 15, 10, 17));
+        assert_eq!(snooze_new_due(due, 1), dt(2026, 12, 15, 13, 17));
+        assert_eq!(snooze_new_due(due, 2), dt(2026, 12, 15, 21, 17));
+        assert_eq!(snooze_new_due(due, 3), dt(2026, 12, 16, 9, 17)); // keeps time-of-day
+        // steps beyond the last rung clamp to +1 day (next_snooze parity)
+        assert_eq!(snooze_new_due(due, 4), dt(2026, 12, 16, 9, 17));
+        assert_eq!(snooze_new_due(due, 99), dt(2026, 12, 16, 9, 17));
+    }
+
+    #[test]
+    fn task_due_state_is_window_independent() {
+        // DOC PIN (spec: overdue tasks beyond the agenda window still show):
+        // the 21-day agenda window bounds FUTURE dues only. `task_due_state`
+        // deliberately takes no window — the ui.rs agenda filter adds
+        // `overdue_days(..) > 0` to its window predicate so a task due before
+        // the window start keeps its Overdue badge instead of vanishing.
+        let now = dt(2026, 12, 15, 10, 0);
+        let ancient = dt(2026, 11, 1, 8, 0);
+        assert_eq!(task_due_state(Some(ancient), &now, None), DueState::Overdue(44));
     }
 }

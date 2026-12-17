@@ -283,3 +283,672 @@ mod tests {
         assert_eq!(m.reminders[0].minutes_before(), 5);
     }
 }
+
+// ---------------------------------------------------------------------------
+// RRULE builder + human-description fragments (task B6)
+// ---------------------------------------------------------------------------
+//
+// # Why fragments, not a `describe_rrule(rrule, locale) -> String` here
+//
+// The crate graph and the crate's own docs decide this: `gcalendar-core` is
+// “pure data + logic … locale-neutral formatting policies” (see `lib.rs`),
+// it does not depend on `gcalendar-i18n`, and the NL quick-add feature sets
+// the precedent — `nlp` warnings are stable `nlp.warn.*` ids that the shell
+// resolves through `gcalendar_i18n`. So the pure half (tokenise, extract,
+// keep unknown tokens verbatim) lives here and the shell (`src/ui.rs`,
+// `describe_recurrence`) composes the sentence with the `rec.*` catalog
+// fragments. The pure part below is fully tested, including a round-trip of
+// [`rrule_from_builder`] output through the expander's own parser.
+
+/// The frequencies the builder supports. Mirrors [`crate::nlp::RecurrenceHint`]
+/// (`Daily`/`Weekly`) and adds `Monthly`; kept a separate enum because
+/// `nlp.rs` is the quick-add feature's file and its enum must not grow under
+/// it. Compatibility with the hint prefill is pinned by a test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecurrenceFreq {
+    Daily,
+    Weekly,
+    Monthly,
+}
+
+/// Structured, locale-free view of an RRULE string — the pure half of the
+/// human description.
+///
+/// Every token the builder grammar does not cover lands in [`Self::extras`]
+/// verbatim, in source order (pinned by tests): a description built from
+/// these fragments never silently drops anything, even when the rule uses
+/// frequencies, weekday ordinals or parameters this crate's editor does not
+/// produce. Keys and values are matched case-insensitively; `extras` keeps
+/// the original text.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RecurrenceParts {
+    /// `FREQ` when it is `DAILY`/`WEEKLY`/`MONTHLY`; `None` when absent or
+    /// unsupported — the raw `FREQ=…` token then lives in `extras`.
+    pub freq: Option<RecurrenceFreq>,
+    /// `INTERVAL=n` (n ≥ 1); `None` = absent or 1.
+    pub interval: Option<u32>,
+    /// `BYDAY` bare weekdays as ISO numbers (1 = Mon … 7 = Sun), sorted and
+    /// deduped. An ordinal value (`1MO`) sends the whole token to `extras`.
+    pub byday: Vec<u32>,
+    /// `BYMONTHDAY` when it is a single day in `-31..=31` (negative counts
+    /// from the end); lists, zero and out-of-range values go to `extras`.
+    pub bymonthday: Option<i64>,
+    /// `COUNT=n`.
+    pub count: Option<u32>,
+    /// `UNTIL` as a calendar date — the time part (when present) is ignored
+    /// for description purposes; an unparseable value goes to `extras`.
+    pub until: Option<chrono::NaiveDate>,
+    /// Every token outside the builder grammar, verbatim, in source order.
+    pub extras: Vec<String>,
+}
+
+impl RecurrenceParts {
+    /// True when the rule carries nothing the builder understands and no
+    /// extras either (empty / whitespace-only input). The editor shows
+    /// nothing for this.
+    pub fn is_empty(&self) -> bool {
+        self.freq.is_none()
+            && self.interval.is_none()
+            && self.byday.is_empty()
+            && self.bymonthday.is_none()
+            && self.count.is_none()
+            && self.until.is_none()
+            && self.extras.is_empty()
+    }
+
+    /// True when the rule carries tokens the builder cannot round-trip. The
+    /// editor UI locks its controls on this — a lossy rebuild that drops
+    /// them would be a silent overwrite, which is pinned against.
+    pub fn has_unsupported(&self) -> bool {
+        !self.extras.is_empty()
+    }
+}
+
+/// Parse an RRULE string into [`RecurrenceParts`]. Tolerant by design: the
+/// expander ([`occurrence_starts`]) falls back to a single occurrence when
+/// the `rrule` crate rejects a rule, but a description must still show what
+/// the rule says — known fragments plus every unknown token verbatim.
+pub fn parse_rrule(rrule: &str) -> RecurrenceParts {
+    let mut parts = RecurrenceParts::default();
+    for token in rrule.split(';') {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let Some((raw_key, raw_value)) = token.split_once('=') else {
+            parts.extras.push(token.to_string());
+            continue;
+        };
+        let key = raw_key.trim();
+        let value = raw_value.trim();
+        match key.to_ascii_uppercase().as_str() {
+            "FREQ" => match value.to_ascii_uppercase().as_str() {
+                "DAILY" => parts.freq = Some(RecurrenceFreq::Daily),
+                "WEEKLY" => parts.freq = Some(RecurrenceFreq::Weekly),
+                "MONTHLY" => parts.freq = Some(RecurrenceFreq::Monthly),
+                _ => parts.extras.push(token.to_string()),
+            },
+            "INTERVAL" => match value.parse::<u32>() {
+                Ok(n) if n >= 1 => parts.interval = Some(n),
+                _ => parts.extras.push(token.to_string()),
+            },
+            "BYDAY" => {
+                // Bare weekdays only; any ordinal (`1MO`, `-1SU`) or junk
+                // sends the whole token to extras verbatim — never half-drop.
+                let mut days: Vec<u32> = Vec::new();
+                let mut ok = true;
+                for d in value.split(',') {
+                    match iso_from_byday(d.trim()) {
+                        Some(n) if !days.contains(&n) => days.push(n),
+                        Some(_) => {}
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && !days.is_empty() {
+                    days.sort_unstable();
+                    parts.byday = days;
+                } else {
+                    parts.extras.push(token.to_string());
+                }
+            }
+            "BYMONTHDAY" => {
+                let n = value
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|n| *n != 0 && (-31..=31).contains(n));
+                match (n, value.contains(',')) {
+                    (Some(n), false) => parts.bymonthday = Some(n),
+                    _ => parts.extras.push(token.to_string()),
+                }
+            }
+            "COUNT" => match value.parse::<u32>() {
+                Ok(n) => parts.count = Some(n),
+                _ => parts.extras.push(token.to_string()),
+            },
+            "UNTIL" => match parse_until_date(value) {
+                Some(d) => parts.until = Some(d),
+                None => parts.extras.push(token.to_string()),
+            },
+            // WKST, BYSETPOS, BYMONTH, unknown keys, duplicate FREQ values —
+            // all verbatim.
+            _ => parts.extras.push(token.to_string()),
+        }
+    }
+    parts
+}
+
+fn iso_from_byday(s: &str) -> Option<u32> {
+    match s.to_ascii_uppercase().as_str() {
+        "MO" => Some(1),
+        "TU" => Some(2),
+        "WE" => Some(3),
+        "TH" => Some(4),
+        "FR" => Some(5),
+        "SA" => Some(6),
+        "SU" => Some(7),
+        _ => None,
+    }
+}
+
+fn byday_token(iso: u32) -> &'static str {
+    const DAYS: [&str; 7] = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"];
+    DAYS.get(iso.saturating_sub(1) as usize).copied().unwrap_or("MO")
+}
+
+/// `UNTIL` value → calendar date. Accepts the forms the app produces or
+/// consumes: `YYYYMMDD` and `YYYYMMDDTHHMMSS` with an optional trailing `Z`
+/// (the time part is irrelevant for a one-line description).
+fn parse_until_date(value: &str) -> Option<chrono::NaiveDate> {
+    let v = value.trim().trim_end_matches(['Z', 'z']);
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(v, "%Y%m%d") {
+        return Some(d);
+    }
+    // char-boundary safe split (the value may be arbitrary text)
+    let head = match v.char_indices().nth(8) {
+        Some((i, _)) => &v[..i],
+        None => v,
+    };
+    let rest = &v[head.len()..];
+    if (rest.is_empty() || rest.starts_with(['T', 't']))
+        && let Ok(d) = chrono::NaiveDate::parse_from_str(head, "%Y%m%d")
+    {
+        return Some(d);
+    }
+    None
+}
+
+/// The editor builder's configuration — [`rrule_from_builder`] renders it as
+/// the canonical RRULE string the expander's parser accepts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecurrenceConfig {
+    pub freq: RecurrenceFreq,
+    /// ×1..×4 in the UI; `1` = every day/week/month (omitted from the
+    /// string, mirroring [`crate::nlp::RecurrenceHint::to_rrule`]).
+    pub interval: u32,
+    /// ISO weekdays 1–7; weekly only, empty = the event's own weekday.
+    /// Emitted sorted and deduped; ignored for non-weekly frequencies.
+    pub byday: Vec<u32>,
+    /// Monthly: day of month `1..=31` (or `-31..=-1`); `None` = the event's
+    /// own day (RFC 5545 default). Out-of-range values are dropped.
+    pub bymonthday: Option<i64>,
+    /// `COUNT=n`; `None` or `0` = open-ended (omitted).
+    pub count: Option<u32>,
+    /// Inclusive end date → `UNTIL=<date>T235959Z` (UTC end of the chosen
+    /// day, so the date is covered regardless of the event's zone).
+    pub until: Option<chrono::NaiveDate>,
+}
+
+/// Render a [`RecurrenceConfig`] as a canonical RRULE string.
+///
+/// Output order: `FREQ` → `INTERVAL` (only when > 1) → `BYDAY` (weekly) →
+/// `BYMONTHDAY` (monthly) → `COUNT` → `UNTIL`. For the shapes
+/// [`crate::nlp::RecurrenceHint::to_rrule`] covers (daily, weekly, weekly
+/// with one byday, optional count) the output is byte-identical — pinned by
+/// `builder_output_matches_nlp_hint_shape`. Every output round-trips through
+/// the expander's parser — pinned by `builder_output_round_trips_through_parser`.
+pub fn rrule_from_builder(cfg: RecurrenceConfig) -> String {
+    let mut s = match cfg.freq {
+        RecurrenceFreq::Daily => "FREQ=DAILY".to_string(),
+        RecurrenceFreq::Weekly => "FREQ=WEEKLY".to_string(),
+        RecurrenceFreq::Monthly => "FREQ=MONTHLY".to_string(),
+    };
+    if cfg.interval > 1 {
+        s.push_str(";INTERVAL=");
+        s.push_str(&cfg.interval.to_string());
+    }
+    if cfg.freq == RecurrenceFreq::Weekly {
+        let mut days: Vec<u32> = cfg.byday.iter().copied().filter(|d| (1..=7).contains(d)).collect();
+        days.sort_unstable();
+        days.dedup();
+        if !days.is_empty() {
+            s.push_str(";BYDAY=");
+            s.push_str(
+                &days
+                    .iter()
+                    .map(|d| byday_token(*d))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+    }
+    if cfg.freq == RecurrenceFreq::Monthly {
+        if let Some(n) = cfg.bymonthday.filter(|n| *n != 0 && (-31..=31).contains(n)) {
+            s.push_str(";BYMONTHDAY=");
+            s.push_str(&n.to_string());
+        }
+    }
+    if let Some(n) = cfg.count.filter(|n| *n > 0) {
+        s.push_str(";COUNT=");
+        s.push_str(&n.to_string());
+    }
+    if let Some(d) = cfg.until {
+        s.push_str(";UNTIL=");
+        s.push_str(&d.format("%Y%m%d").to_string());
+        s.push_str("T235959Z");
+    }
+    s
+}
+
+/// Preset: “every day” — `FREQ=DAILY`.
+pub const PRESET_DAILY: RecurrenceConfig = RecurrenceConfig {
+    freq: RecurrenceFreq::Daily,
+    interval: 1,
+    byday: Vec::new(),
+    bymonthday: None,
+    count: None,
+    until: None,
+};
+
+/// Preset: “every week” — `FREQ=WEEKLY` (the event's own weekday).
+pub const PRESET_WEEKLY: RecurrenceConfig = RecurrenceConfig {
+    freq: RecurrenceFreq::Weekly,
+    interval: 1,
+    byday: Vec::new(),
+    bymonthday: None,
+    count: None,
+    until: None,
+};
+
+/// Preset: “every month” — `FREQ=MONTHLY` (the event's own day of month).
+pub const PRESET_MONTHLY: RecurrenceConfig = RecurrenceConfig {
+    freq: RecurrenceFreq::Monthly,
+    interval: 1,
+    byday: Vec::new(),
+    bymonthday: None,
+    count: None,
+    until: None,
+};
+
+/// Preset: “weekdays” — weekly Mon–Fri (`BYDAY=MO,TU,WE,TH,FR`).
+pub fn preset_weekdays() -> RecurrenceConfig {
+    RecurrenceConfig {
+        freq: RecurrenceFreq::Weekly,
+        interval: 1,
+        byday: vec![1, 2, 3, 4, 5],
+        bymonthday: None,
+        count: None,
+        until: None,
+    }
+}
+
+/// Preset: “monthly on day N” — `FREQ=MONTHLY;BYMONTHDAY=N`. The editor
+/// passes the event's own day of month as `N`.
+pub fn preset_monthly_day(day: i64) -> RecurrenceConfig {
+    RecurrenceConfig {
+        freq: RecurrenceFreq::Monthly,
+        interval: 1,
+        byday: Vec::new(),
+        bymonthday: Some(day),
+        count: None,
+        until: None,
+    }
+}
+
+#[cfg(test)]
+mod builder_tests {
+    use super::*;
+    use crate::nlp::{RecurrenceHint, RecurFreq};
+    use rrule::{Frequency, NWeekday, RRule, Unvalidated};
+
+    fn date(y: i32, mo: u32, d: u32) -> chrono::NaiveDate {
+        chrono::NaiveDate::from_ymd_opt(y, mo, d).unwrap()
+    }
+
+    // ------------------------------------------------------- parse_rrule
+
+    #[test]
+    fn empty_rule_is_empty_parts() {
+        for s in ["", "   ", ";;", " ; "] {
+            let p = parse_rrule(s);
+            assert!(p.is_empty(), "{s:?}");
+            assert!(!p.has_unsupported());
+        }
+    }
+
+    #[test]
+    fn parse_freq_interval_count_until() {
+        let p = parse_rrule("FREQ=WEEKLY;INTERVAL=2;COUNT=5;UNTIL=20261212T235959Z");
+        assert_eq!(p.freq, Some(RecurrenceFreq::Weekly));
+        assert_eq!(p.interval, Some(2));
+        assert_eq!(p.count, Some(5));
+        assert_eq!(p.until, Some(date(2026, 12, 12)));
+        assert!(p.extras.is_empty());
+        // date-only UNTIL and a plain date both parse
+        assert_eq!(parse_rrule("FREQ=DAILY;UNTIL=20261231").until, Some(date(2026, 12, 31)));
+        assert_eq!(parse_rrule("FREQ=DAILY;UNTIL=20261231T000000").until, Some(date(2026, 12, 31)));
+    }
+
+    #[test]
+    fn parse_byday_is_sorted_and_deduped() {
+        let p = parse_rrule("FREQ=WEEKLY;BYDAY=WE,MO,MO,FR");
+        assert_eq!(p.byday, vec![1, 3, 5]);
+        assert!(p.extras.is_empty());
+    }
+
+    #[test]
+    fn parse_bymonthday_single_negative_and_rejects() {
+        assert_eq!(parse_rrule("FREQ=MONTHLY;BYMONTHDAY=15").bymonthday, Some(15));
+        assert_eq!(parse_rrule("FREQ=MONTHLY;BYMONTHDAY=-1").bymonthday, Some(-1));
+        // lists, zero, out of range → verbatim extras, never half-parsed
+        for bad in ["FREQ=MONTHLY;BYMONTHDAY=1,15", "FREQ=MONTHLY;BYMONTHDAY=0", "FREQ=MONTHLY;BYMONTHDAY=32"] {
+            let p = parse_rrule(bad);
+            assert_eq!(p.bymonthday, None, "{bad}");
+            assert_eq!(p.extras, vec![bad.split(';').nth(1).unwrap().to_string()], "{bad}");
+        }
+    }
+
+    #[test]
+    fn unknown_tokens_stay_verbatim() {
+        // pinned: never silently drop — WKST/BYSETPOS/ordinal byday/unknown
+        // freq/value-less tokens all come back exactly as written
+        let p = parse_rrule("FREQ=WEEKLY;WKST=SU;BYSETPOS=1;BYDAY=1MO;JUNK");
+        assert_eq!(p.freq, Some(RecurrenceFreq::Weekly));
+        assert!(p.byday.is_empty());
+        assert_eq!(
+            p.extras,
+            vec!["WKST=SU".to_string(), "BYSETPOS=1".to_string(), "BYDAY=1MO".to_string(), "JUNK".to_string()]
+        );
+        assert!(p.has_unsupported());
+        // unsupported FREQ value → the whole token is verbatim
+        let p = parse_rrule("FREQ=YEARLY");
+        assert_eq!(p.freq, None);
+        assert_eq!(p.extras, vec!["FREQ=YEARLY".to_string()]);
+        // unparseable values → verbatim
+        let p = parse_rrule("FREQ=WEEKLY;INTERVAL=x;COUNT=;UNTIL=not-a-date");
+        assert_eq!(p.freq, Some(RecurrenceFreq::Weekly));
+        assert_eq!(
+            p.extras,
+            vec![
+                "INTERVAL=x".to_string(),
+                "COUNT=".to_string(),
+                "UNTIL=not-a-date".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_is_case_insensitive_on_keys_and_values() {
+        let p = parse_rrule("freq=weekly;byday=fr;count=3");
+        assert_eq!(p.freq, Some(RecurrenceFreq::Weekly));
+        assert_eq!(p.byday, vec![5]);
+        assert_eq!(p.count, Some(3));
+        assert!(p.extras.is_empty());
+    }
+
+    #[test]
+    fn parse_accepts_empty_segments_like_the_crate_parser() {
+        // "FREQ=DAILY;" must not become a phantom extra (the crate's
+        // parse_parameters skips empty segments the same way)
+        let p = parse_rrule("FREQ=DAILY;");
+        assert_eq!(p.freq, Some(RecurrenceFreq::Daily));
+        assert!(p.extras.is_empty());
+    }
+
+    // ------------------------------------------------ rrule_from_builder
+
+    #[test]
+    fn builder_output_matches_nlp_hint_shape() {
+        // pinned: the builder's output for the shapes the quick-add hint
+        // covers is byte-identical to RecurrenceHint::to_rrule
+        let hint = |freq: RecurFreq, byday: Option<u32>, count: Option<u32>| {
+            RecurrenceHint { freq, byday, count }.to_rrule()
+        };
+        let cfg = |freq: RecurrenceFreq, byday: Vec<u32>, count: Option<u32>| RecurrenceConfig {
+            freq,
+            interval: 1,
+            byday,
+            bymonthday: None,
+            count,
+            until: None,
+        };
+        assert_eq!(rrule_from_builder(PRESET_DAILY), hint(RecurFreq::Daily, None, None));
+        assert_eq!(rrule_from_builder(PRESET_DAILY), "FREQ=DAILY");
+        assert_eq!(rrule_from_builder(PRESET_WEEKLY), hint(RecurFreq::Weekly, None, None));
+        assert_eq!(rrule_from_builder(PRESET_WEEKLY), "FREQ=WEEKLY");
+        assert_eq!(
+            rrule_from_builder(cfg(RecurrenceFreq::Weekly, vec![5], None)),
+            hint(RecurFreq::Weekly, Some(5), None)
+        );
+        assert_eq!(
+            rrule_from_builder(cfg(RecurrenceFreq::Weekly, vec![5], None)),
+            "FREQ=WEEKLY;BYDAY=FR"
+        );
+        assert_eq!(
+            rrule_from_builder(cfg(RecurrenceFreq::Weekly, vec![1], Some(3))),
+            hint(RecurFreq::Weekly, Some(1), Some(3))
+        );
+        assert_eq!(
+            rrule_from_builder(cfg(RecurrenceFreq::Weekly, vec![1], Some(3))),
+            "FREQ=WEEKLY;BYDAY=MO;COUNT=3"
+        );
+        assert_eq!(
+            rrule_from_builder(cfg(RecurrenceFreq::Daily, vec![], Some(10))),
+            hint(RecurFreq::Daily, None, Some(10))
+        );
+        assert_eq!(rrule_from_builder(cfg(RecurrenceFreq::Daily, vec![], Some(10))), "FREQ=DAILY;COUNT=10");
+    }
+
+    #[test]
+    fn builder_presets_and_full_config_strings() {
+        assert_eq!(rrule_from_builder(PRESET_MONTHLY), "FREQ=MONTHLY");
+        assert_eq!(rrule_from_builder(preset_weekdays()), "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR");
+        assert_eq!(rrule_from_builder(preset_monthly_day(15)), "FREQ=MONTHLY;BYMONTHDAY=15");
+        // interval omitted at 1, emitted above it; byday sorted + deduped
+        let cfg = RecurrenceConfig {
+            freq: RecurrenceFreq::Weekly,
+            interval: 2,
+            byday: vec![3, 1, 3],
+            bymonthday: None,
+            count: None,
+            until: Some(date(2026, 12, 12)),
+        };
+        assert_eq!(rrule_from_builder(cfg), "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;UNTIL=20261212T235959Z");
+        // count 0 and out-of-range bymonthday are dropped, never emitted
+        let cfg = RecurrenceConfig {
+            freq: RecurrenceFreq::Monthly,
+            interval: 1,
+            byday: vec![],
+            bymonthday: Some(99),
+            count: Some(0),
+            until: None,
+        };
+        assert_eq!(rrule_from_builder(cfg), "FREQ=MONTHLY");
+        // byday is weekly-only: a monthly config with byday ignores it
+        let cfg = RecurrenceConfig {
+            freq: RecurrenceFreq::Monthly,
+            interval: 1,
+            byday: vec![1, 5],
+            bymonthday: None,
+            count: None,
+            until: None,
+        };
+        assert_eq!(rrule_from_builder(cfg), "FREQ=MONTHLY");
+    }
+
+    #[test]
+    fn builder_output_round_trips_through_parser() {
+        // pinned: every builder output parses with the SAME parser the
+        // expander uses (occurrence_starts), and the parsed fields match
+        let cases: Vec<(String, Frequency, u16, Option<u32>, Vec<NWeekday>, Vec<i8>, Option<chrono::NaiveDateTime>)> = vec![
+            (rrule_from_builder(PRESET_DAILY), Frequency::Daily, 1, None, vec![], vec![], None),
+            (rrule_from_builder(PRESET_WEEKLY), Frequency::Weekly, 1, None, vec![], vec![], None),
+            (rrule_from_builder(PRESET_MONTHLY), Frequency::Monthly, 1, None, vec![], vec![], None),
+            (rrule_from_builder(preset_weekdays()), Frequency::Weekly, 1, None,
+                vec![
+                    NWeekday::Every(chrono::Weekday::Mon),
+                    NWeekday::Every(chrono::Weekday::Tue),
+                    NWeekday::Every(chrono::Weekday::Wed),
+                    NWeekday::Every(chrono::Weekday::Thu),
+                    NWeekday::Every(chrono::Weekday::Fri),
+                ],
+                vec![], None),
+            (rrule_from_builder(preset_monthly_day(15)), Frequency::Monthly, 1, None, vec![], vec![15], None),
+            (
+                rrule_from_builder(RecurrenceConfig {
+                    freq: RecurrenceFreq::Weekly,
+                    interval: 2,
+                    byday: vec![1, 3],
+                    bymonthday: None,
+                    count: Some(5),
+                    until: Some(date(2026, 12, 12)),
+                }),
+                Frequency::Weekly,
+                2,
+                Some(5),
+                vec![NWeekday::Every(chrono::Weekday::Mon), NWeekday::Every(chrono::Weekday::Wed)],
+                vec![],
+                Some(date(2026, 12, 12).and_hms_opt(23, 59, 59).unwrap()),
+            ),
+            (
+                rrule_from_builder(RecurrenceConfig {
+                    freq: RecurrenceFreq::Daily,
+                    interval: 1,
+                    byday: vec![],
+                    bymonthday: None,
+                    count: Some(10),
+                    until: None,
+                }),
+                Frequency::Daily,
+                1,
+                Some(10),
+                vec![],
+                vec![],
+                None,
+            ),
+        ];
+        for (s, freq, interval, count, byday, bymonthday, until) in cases {
+            let rr: RRule<Unvalidated> = s.parse().unwrap_or_else(|e| panic!("{s:?}: {e}"));
+            assert_eq!(rr.get_freq(), freq, "{s}");
+            assert_eq!(rr.get_interval(), interval, "{s}");
+            assert_eq!(rr.get_count(), count, "{s}");
+            assert_eq!(rr.get_by_weekday(), byday.as_slice(), "{s}");
+            assert_eq!(rr.get_by_month_day(), bymonthday.as_slice(), "{s}");
+            assert_eq!(
+                rr.get_until().map(|u| u.naive_utc()),
+                until,
+                "{s}"
+            );
+        }
+    }
+
+    #[test]
+    fn builder_output_reparses_to_the_same_parts() {
+        // the builder grammar is self-consistent: parse(build(cfg)) recovers
+        // every known field and leaves extras empty
+        let cfgs = vec![
+            PRESET_DAILY,
+            PRESET_WEEKLY,
+            PRESET_MONTHLY,
+            preset_weekdays(),
+            preset_monthly_day(29),
+            RecurrenceConfig {
+                freq: RecurrenceFreq::Weekly,
+                interval: 4,
+                byday: vec![6, 7],
+                bymonthday: None,
+                count: Some(12),
+                until: Some(date(2027, 1, 3)),
+            },
+            RecurrenceConfig {
+                freq: RecurrenceFreq::Monthly,
+                interval: 3,
+                byday: vec![],
+                bymonthday: Some(-1),
+                count: None,
+                until: None,
+            },
+        ];
+        for cfg in cfgs {
+            let s = rrule_from_builder(cfg.clone());
+            let p = parse_rrule(&s);
+            assert!(!p.has_unsupported(), "{s}");
+            assert_eq!(p.freq, Some(cfg.freq), "{s}");
+            assert_eq!(p.interval, if cfg.interval > 1 { Some(cfg.interval) } else { None }, "{s}");
+            assert_eq!(
+                p.byday,
+                if cfg.freq == RecurrenceFreq::Weekly {
+                    let mut d = cfg.byday.clone();
+                    d.sort_unstable();
+                    d.dedup();
+                    d
+                } else {
+                    vec![]
+                },
+                "{s}"
+            );
+            assert_eq!(
+                p.bymonthday,
+                if cfg.freq == RecurrenceFreq::Monthly { cfg.bymonthday } else { None },
+                "{s}"
+            );
+            assert_eq!(p.count, cfg.count.filter(|n| *n > 0), "{s}");
+            assert_eq!(p.until, cfg.until, "{s}");
+        }
+    }
+
+    #[test]
+    fn parse_of_builder_output_feeds_the_expander() {
+        // end-to-end smoke: a built weekly rule expands like a hand-written one
+        let s = rrule_from_builder(preset_weekdays());
+        assert_eq!(s, "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR");
+        let from = chrono::Utc.with_ymd_and_hms(2026, 12, 14, 0, 0, 0).unwrap(); // Monday
+        let to = chrono::Utc.with_ymd_and_hms(2026, 12, 20, 23, 59, 59).unwrap();
+        let starts = occurrence_starts(
+            &s,
+            from.naive_utc(),
+            from.naive_utc(),
+            to.naive_utc(),
+        );
+        assert_eq!(starts.len(), 5); // Mon–Fri of that week
+        assert_eq!(starts[0].date(), date(2026, 12, 14));
+        assert_eq!(starts[4].date(), date(2026, 12, 18));
+    }
+
+    #[test]
+    fn builder_until_form_validates_and_cuts_the_series() {
+        // the builder emits a full RFC 5545 date-time UNTIL (`T235959Z`, the
+        // same shape `split_this_and_following` writes): the expander's
+        // `validate()` accepts it and the chosen end date is inclusive —
+        // a date-only UNTIL would be rejected by the validator
+        let s = rrule_from_builder(RecurrenceConfig {
+            freq: RecurrenceFreq::Daily,
+            interval: 1,
+            byday: vec![],
+            bymonthday: None,
+            count: None,
+            until: Some(date(2026, 12, 16)),
+        });
+        assert_eq!(s, "FREQ=DAILY;UNTIL=20261216T235959Z");
+        let rr: RRule<Unvalidated> = s.parse().unwrap();
+        let anchor = chrono::Utc.with_ymd_and_hms(2026, 12, 14, 0, 0, 0).unwrap();
+        assert!(rr.validate(Tz::UTC.from_utc_datetime(&anchor.naive_utc())).is_ok());
+        let from = anchor;
+        let to = chrono::Utc.with_ymd_and_hms(2027, 1, 31, 0, 0, 0).unwrap();
+        let starts = occurrence_starts(&s, from.naive_utc(), from.naive_utc(), to.naive_utc());
+        assert_eq!(starts.len(), 3); // 14, 15, 16 Dec — the window runs to Jan
+        assert_eq!(starts[2].date(), date(2026, 12, 16));
+    }
+}

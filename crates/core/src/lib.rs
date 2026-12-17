@@ -4,11 +4,16 @@
 //! recurrence expansion, conflict policy, locale-neutral formatting policies.
 
 pub mod clock;
+pub mod grid;
+pub mod ics;
 pub mod models;
+pub mod nlp;
 pub mod policy;
 pub mod recurrence;
 
 pub use clock::{Clock, SystemClock};
+pub use grid::{snap_drag, snap_drag_minutes};
+pub use ics::{export_ics, export_ics_expanded, parse_ics, IcsEventDraft, IcsImport};
 pub use models::*;
 pub use policy::{
     CONFLICT_TTL_DAYS, ConflictRecord, LwwDecision, day_bounds, detect_overlap, local_date,
