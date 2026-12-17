@@ -4,11 +4,17 @@
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc};
 use eframe::egui::{self, Color32, FontId, Frame, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
-use gcalendar_core::models::{AccountStatus, Event, ReminderUnit, TaskStatus};
-use gcalendar_core::policy::detect_overlap;
+use gcalendar_core::grid::{DragKind, Window};
+use gcalendar_core::models::{AccountStatus, Event, ReminderUnit, Task, TaskStatus};
+use gcalendar_core::policy::{detect_overlap, snooze_new_due, task_due_state, DueState};
+use gcalendar_core::Clock;
+use gcalendar_core::recurrence::{
+    parse_rrule, preset_monthly_day, preset_weekdays, rrule_from_builder, RecurrenceConfig,
+    RecurrenceFreq, RecurrenceParts, PRESET_DAILY, PRESET_MONTHLY, PRESET_WEEKLY,
+};
 
 use crate::data;
-use crate::{QuickAddMode, GCalendarApp, ViewMode};
+use crate::{GridCardDragState, GridDragState, QuickAddMode, GCalendarApp, ViewMode};
 
 // ----- GM3 tokens, light -----
 const L_CANVAS: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
@@ -216,6 +222,9 @@ pub fn draw(ctx: &egui::Context, app: &mut GCalendarApp) {
     }
     if app.quickadd_open {
         quick_add(ctx, app, &t);
+    }
+    if app.ics_import_open {
+        ics_import_window(ctx, app, &t);
     }
     if app.storage_prompt {
         storage_chooser(ctx, app, &t);
@@ -437,6 +446,19 @@ fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
             if ui.small_button(txt(gcalendar_i18n::tr(&app.locale, "sync_now").unwrap_or_default(), 11.0, t.accent)).clicked() {
                 app.start_sync();
             }
+            // .ics import/export share one "more" menu: there is no native
+            // file dialog in this stack, so import is a path-typing window
+            // (same pattern as the first-run storage chooser). egui 0.31
+            // exposes the dropdown as a free function, not a builder widget.
+            egui::menu::menu_button(ui, txt("⋯", 11.0, t.text), |ui| {
+                if ui.button(gcalendar_i18n::tr(&app.locale, "ics.export_range").unwrap_or_default()).clicked() {
+                    app.export_ics_range();
+                }
+                if ui.button(gcalendar_i18n::tr(&app.locale, "ics.import").unwrap_or_default()).clicked() {
+                    app.ics_import_path.clear();
+                    app.ics_import_open = true;
+                }
+            });
             if ui
                 .small_button(if app.dark { "◐" } else { "◑" })
                 .on_hover_text(gcalendar_i18n::tr(&app.locale, "panel.theme").unwrap_or_default())
@@ -618,15 +640,23 @@ fn sidebar(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                 for task in items {
                     let mut done = task.status == TaskStatus::Completed;
                     let color = if done { t.muted } else { t.text2 };
-                    if ui.checkbox(&mut done, txt(task.title, 11.0, color)).clicked() {
-                        if let Some(i) = app.tasks.iter().position(|x| x.id == task.id) {
-                            app.tasks[i].status =
-                                if done { TaskStatus::Completed } else { TaskStatus::NeedsAction };
-                            // durable: store + outbox, never memory only (FR-6)
-                            let updated = app.tasks[i].clone();
-                            app.persist_task_update(&updated);
+                    // clone the title: the row keeps using `task` for the badge
+                    let title = task.title.clone();
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut done, txt(title, 11.0, color)).clicked() {
+                            if let Some(i) = app.tasks.iter().position(|x| x.id == task.id) {
+                                app.tasks[i].status =
+                                    if done { TaskStatus::Completed } else { TaskStatus::NeedsAction };
+                                // durable: store + outbox, never memory only (FR-6)
+                                let updated = app.tasks[i].clone();
+                                app.persist_task_update(&updated);
+                            }
                         }
-                    }
+                        // due badge + snooze for open tasks (same path as agenda)
+                        if !done {
+                            task_due_badge(ui, app, t, &task);
+                        }
+                    });
                 }
             }
         }
@@ -740,6 +770,105 @@ fn clip_text(s: &str, max_chars: usize) -> String {
     out
 }
 
+/// One painted event card in the grid: geometry + the occurrence it shows.
+/// Computed before painting so the drag-to-create press can tell an empty
+/// slot from a card (a press on a card belongs to the card, not the grid).
+struct CardGeom {
+    /// Day column index (keeps the card interaction id stable).
+    day_idx: usize,
+    /// Index within the column's overlap lanes (id stability).
+    idx: usize,
+    rect: Rect,
+    ev: Event,
+    start: DateTime<Utc>,
+    /// Painted display-zone minutes from local midnight (window-clamped, like
+    /// the rect): the coordinate system the drag-to-reschedule math works in
+    /// (task B11).
+    start_min: f32,
+    end_min: f32,
+}
+
+/// Screen y → minutes from local midnight inside the visible grid window
+/// (clamped to `[start_min, 23:00]`); the inverse of the card y-mapping.
+fn grid_min_at(top: f32, start_min: f32, y: f32) -> f32 {
+    let m = start_min + (y - top) / HOUR_PX * 60.0;
+    m.clamp(start_min, (LAST_HOUR + 1) as f32 * 60.0)
+}
+
+/// Screen x → day column index, clamped to the visible columns.
+fn grid_day_at(rect_left: f32, gutter: f32, col_w: f32, n: usize, x: f32) -> usize {
+    let i = (x - rect_left - gutter) / col_w;
+    i.floor().clamp(0.0, (n.saturating_sub(1)) as f32) as usize
+}
+
+/// Week/day time grid: the 06:00–23:00 window with hour rows, lane layout
+/// for overlapping events, the all-day strip and the "now" line.
+///
+/// # Drag-to-create — interaction contract (pinned)
+///
+/// Like web Google Calendar: press an empty slot, drag to stretch a block,
+/// release to open Quick Add prefilled with the drawn range.
+///
+/// - **Press** on an empty slot of an hour row (right of the hour gutter,
+///   below the day header, above the grid's bottom padding, not on an event
+///   card) records the press; the start snaps to the 15-minute grid
+///   (`gcalendar_core::grid::snap_drag`, nearest mark) inside the visible
+///   06:00–23:00 window. A press in the all-day strip switches the drag to
+///   all-day mode for that column's day. Presses on event cards, in the
+///   gutter or in the header never create.
+/// - **Drag**: a translucent accent ghost block stretches to the pointer; the
+///   end snaps to 15 minutes, upward drags flip (the earlier point becomes
+///   the start), the block is at least one 15-minute slot and both ends clamp
+///   to the window (see `gcalendar_core::grid::snap_drag`).
+/// - **Release** after a drag: Quick Add opens in time-range mode prefilled
+///   with exactly the drawn `[start, end)` — all-day mode for a strip press —
+///   title empty. Creation goes through the existing `submit_quick_add`
+///   (local row + outbox for Google accounts); nothing new in the sync layer.
+/// - **Plain click** (press + release without a meaningful drag): the same
+///   prefill with a default 1-hour duration at the pressed slot (web GCal
+///   "click empty slot"); in the window's last quarter the block shrinks to
+///   one slot to fit.
+/// - The drag state is stamped with the view + anchor it started in and
+///   dropped when they change (a view switch mid-drag cancels it); Escape
+///   cancels it too. It never survives a frame without the pointer.
+///
+/// The snapping math is pure and unit-tested in `gcalendar_core::grid`.
+///
+/// # Drag-to-reschedule + edge-resize (task B11) — interaction contract
+///
+/// Like web Google Calendar: press an existing card to move it, or grab its
+/// bottom edge band to resize it.
+///
+/// - **Press** on a card records the press (`GridCardDragState`): the card
+///   body is a move, the bottom `grid::RESIZE_EDGE_PX`-pixel band a resize
+///   (`grid::drag_kind_at`). A press on an all-day strip chip moves that
+///   all-day event (a date-column shift; the strip has no resize). Presses in
+///   the gutter/header never act; a press on an empty slot still drag-creates
+///   (the contract above is unchanged).
+/// - **Drag**: a translucent accent ghost (alpha-70, the drag-create ghost
+///   style) paints the snapped new range — a shifted copy of the card, or a
+///   resized block — plus a live label with the new time range (the grid's own
+///   12/24 h formatting via `app.hm`). No other card re-layouts while
+///   dragging: the shift is visual only until release.
+/// - **Release**: the snapped range goes through the pure math
+///   (`grid::snap_move` / `grid::resize_end_min` — 15-minute round-to-nearest
+///   snap, duration preserved, window-clamped) and is persisted through the
+///   existing event-update path — the same local-row write + outbox `update`
+///   op the detail editor uses (`GCalendarApp::persist_event_update`). When
+///   the snapped range equals the press-time range nothing is persisted (the
+///   gesture was a plain click, which opens the editor as before).
+/// - **Zone-awareness**: a timed move keeps the event's stored timezone
+///   fields and moves its wall-clock range — the UTC instants are recomputed
+///   in the stored zone (`grid::naive_to_utc`). An all-day move only shifts
+///   the date (`grid::snap_move_day` + `policy::day_bounds`).
+/// - **Recurring events are refused**: the editor edits the master row (no
+///   instance-level edit exists yet — the outbox payload carries no
+///   EXDATE/RDATE), so a card move could only rewrite the whole series; the
+///   drag is cancelled at latch time with the `grid.cannot_move_recurring`
+///   toast instead. A plain click still opens the editor.
+/// - Escape cancels; a view/anchor switch mid-drag drops the state; the state
+///   never survives a frame without the pointer. The reschedule math is pure
+///   and unit-tested in `gcalendar_core::grid` (`reschedule_tests`).
 fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[NaiveDate]) {
     let tz = app.display_tz.clone();
     let tz_ref = tz.as_deref();
@@ -754,8 +883,12 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
 
     // All-day strip (only when needed): first chip per day + "+N" overflow.
     let mut all_day_lines: Vec<Option<String>> = vec![None; n];
+    // The first all-day event per day — the chip the strip paints. A press on
+    // a chip reschedules that event instead of drag-creating (task B11).
+    let mut all_day_first: Vec<Option<Event>> = vec![None; n];
     for (i, d) in days.iter().enumerate() {
         let mut labels: Vec<String> = Vec::new();
+        let mut first_ev: Option<Event> = None;
         for (ev, st) in &occ {
             if !ev.all_day {
                 continue;
@@ -764,6 +897,9 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
             let end_raw = ev.end - chrono::Duration::seconds(1);
             let ed = gcalendar_core::policy::local_date(tz_ref, &end_raw.max(*st));
             if *d >= sd && *d <= ed {
+                if first_ev.is_none() {
+                    first_ev = Some(ev.clone());
+                }
                 labels.push(ev.summary.clone());
             }
         }
@@ -774,6 +910,7 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
                 String::new()
             };
             all_day_lines[i] = Some(format!("{first}{extra}"));
+            all_day_first[i] = first_ev;
         }
     }
     let has_all_day = all_day_lines.iter().any(Option::is_some);
@@ -781,7 +918,10 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
 
     let width = ui.available_width().max(320.0);
     let total = Vec2::new(width, header_h + all_day_h + grid_h + 6.0);
-    let (rect, _) = ui.allocate_exact_size(total, Sense::click());
+    // `click_and_drag`: the grid itself is the drag surface for the
+    // drag-to-create contract above; event cards keep their own click sense
+    // on top (egui resolves the overlap — see the contract doc).
+    let (rect, resp) = ui.allocate_exact_size(total, Sense::click_and_drag());
     let p = ui.painter().clone();
     let col_w = ((rect.width() - gutter) / n as f32).max(38.0);
     let now = Utc::now();
@@ -855,6 +995,10 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
         p.line(vec![Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], Stroke::new(1.5_f32, t.now));
     }
 
+    // Card geometry for every column, computed up front: the drag-to-create
+    // press needs to tell "empty slot" from "on a card" before the cards are
+    // painted (they are painted below from the same data).
+    let mut cards: Vec<CardGeom> = Vec::new();
     for (i, d) in days.iter().enumerate() {
         let x0 = rect.left() + gutter + i as f32 * col_w + 2.0;
         // Only occurrences that intersect the visible 06:00–23:00 grid; the
@@ -882,7 +1026,7 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
             visible.iter().map(|(ev, st, _, _)| (ev.clone(), *st)).collect();
         let lanes = assign_lanes(&lane_input);
         let lane_count = lanes.iter().copied().max().map(|m| m + 1).unwrap_or(1).max(1);
-        for (idx, (ev, st, sm, en)) in visible.iter().enumerate() {
+        for (idx, (ev, st, sm, en)) in visible.into_iter().enumerate() {
             let y0 = top + (sm - start_min as f32) / 60.0 * HOUR_PX;
             let y1 = top + (en - start_min as f32) / 60.0 * HOUR_PX;
             let lane_w = (col_w - 4.0) / lane_count as f32;
@@ -893,10 +1037,577 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
                     (y1 - y0).clamp(14.0, (grid.bottom() - y0).max(14.0)),
                 ),
             );
-            let id = ui.id().with(("card", i, idx, ev.id.as_str()));
-            draw_card(ui, app, t, card, ev, st, id);
+            cards.push(CardGeom {
+                day_idx: i,
+                idx,
+                rect: card,
+                ev,
+                start: st,
+                start_min: sm,
+                end_min: en,
+            });
         }
     }
+
+    // ------------------------------------------------ drag-to-create input
+    // (contract: the `time_grid` doc comment; the math is pure in
+    // `gcalendar_core::grid::snap_drag`).
+    let ctx = ui.ctx().clone();
+    let pointer_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
+
+    // The visible window the reschedule math clamps into (task B11): built
+    // from the painted grid so the pure math can never drift from the
+    // geometry. The painted-frame geometry below is shared by the ghost paint,
+    // the live label and the release commit.
+    let window = Window {
+        first_min: start_min as i64,
+        last_min: end_min as i64,
+    };
+    let frame = CardDragFrame {
+        top,
+        start_min: start_min as f32,
+        window,
+        days,
+        rect_left: rect.left(),
+        gutter,
+        col_w,
+    };
+    // The strip's chip rects (same geometry the strip paints): a press on a
+    // chip reschedules that all-day event instead of drag-creating (B11).
+    let chip_rect_at = |i: usize| -> Rect {
+        Rect::from_min_size(
+            Pos2::new(rect.left() + gutter + i as f32 * col_w + 3.0, strip_top + 3.0),
+            Vec2::new((col_w - 6.0).max(20.0), 14.0),
+        )
+    };
+
+    // Drop a drag stamped by an earlier view/anchor (view switch mid-drag).
+    if let Some(d) = &app.grid_drag
+        && (d.view != app.view || d.anchor != app.anchor)
+    {
+        app.grid_drag = None;
+    }
+    if let Some(d) = &app.grid_card_drag
+        && (d.view != app.view || d.anchor != app.anchor)
+    {
+        app.grid_card_drag = None;
+    }
+
+    // A fresh press inside the grid area anchors a gesture: a card/all-day-chip
+    // press reschedules that event (task B11), an empty slot drag-creates
+    // (the contract above). The gutter and the header never act.
+    if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary))
+        && let Some(pos) = ctx.input(|i| i.pointer.latest_pos())
+        && rect.contains(pos)
+    {
+        let in_gutter = pos.x < rect.left() + gutter;
+        if in_gutter || pos.y < rect.top() + header_h {
+            // the hour gutter and the day header are not interactive surfaces
+        } else if pos.y < top {
+            // All-day strip: a press on an existing chip reschedules that
+            // event; an empty cell drag-creates for the pressed column.
+            let col = grid_day_at(rect.left(), gutter, col_w, n, pos.x);
+            match all_day_first.get(col).cloned().flatten() {
+                Some(ev) if chip_rect_at(col).contains(pos) => {
+                    app.grid_card_drag = Some(GridCardDragState {
+                        view: app.view,
+                        anchor: app.anchor,
+                        event_id: ev.id.clone(),
+                        kind: DragKind::Body, // the strip has no resize band
+                        press_pos: pos,
+                        orig_start_min: 0,
+                        orig_end_min: 0,
+                        day: days[col],
+                        all_day: true,
+                        recurring: ev.is_recurring(),
+                        dragging: false,
+                        cur_pos: pos,
+                    });
+                }
+                _ => {
+                    app.grid_drag = Some(GridDragState {
+                        view: app.view,
+                        anchor: app.anchor,
+                        press_pos: pos,
+                        day: days[col],
+                        all_day: true,
+                        dragging: false,
+                        cur_pos: pos,
+                    });
+                }
+            }
+        } else if pos.y > grid.bottom() {
+            // the allocation's bottom padding is not grid
+        } else if let Some(card) = cards.iter().find(|c| c.rect.contains(pos)) {
+            // A press on an event card reschedules/resizes it (task B11);
+            // recurring cards are refused at drag-latch time (the struct's
+            // doc comment pins why), a plain click still opens the editor.
+            app.grid_card_drag = Some(GridCardDragState {
+                view: app.view,
+                anchor: app.anchor,
+                event_id: card.ev.id.clone(),
+                kind: card_drag_kind(card, pos),
+                press_pos: pos,
+                orig_start_min: card.start_min.round() as i64,
+                orig_end_min: card.end_min.round() as i64,
+                day: days[card.day_idx],
+                all_day: false,
+                recurring: card.ev.is_recurring(),
+                dragging: false,
+                cur_pos: pos,
+            });
+        } else {
+            // Empty slot: the drag-to-create contract above, unchanged.
+            let col = grid_day_at(rect.left(), gutter, col_w, n, pos.x);
+            app.grid_drag = Some(GridDragState {
+                view: app.view,
+                anchor: app.anchor,
+                press_pos: pos,
+                day: days[col],
+                all_day: false,
+                dragging: false,
+                cur_pos: pos,
+            });
+        }
+    }
+
+    // egui latched the press into a drag (moved past the click distance).
+    if resp.drag_started()
+        && let Some(d) = &mut app.grid_drag
+    {
+        d.dragging = true;
+    }
+
+    // egui latched a drag on a card: reschedule/resize it (task B11). A
+    // recurring card refuses — the editor edits the master row and the outbox
+    // carries no EXDATE/RDATE, so a card move could only rewrite the whole
+    // series (see `GridCardDragState`'s doc); a plain click still opens it.
+    if resp.drag_started() {
+        if app.grid_card_drag.as_ref().is_some_and(|d| d.recurring) {
+            app.grid_card_drag = None;
+            app.status_line = gcalendar_i18n::tr(&app.locale, "grid.cannot_move_recurring")
+                .unwrap_or_default();
+        } else if let Some(d) = &mut app.grid_card_drag {
+            d.dragging = true;
+        }
+    }
+
+    // While the drag lives, the ghost follows the pointer.
+    if let Some(d) = &mut app.grid_drag
+        && d.dragging
+        && pointer_down
+        && let Some(pos) = ctx.input(|i| i.pointer.latest_pos())
+    {
+        d.cur_pos = pos;
+    }
+    if let Some(d) = &mut app.grid_card_drag
+        && d.dragging
+        && pointer_down
+        && let Some(pos) = ctx.input(|i| i.pointer.latest_pos())
+    {
+        d.cur_pos = pos;
+    }
+
+    // Release: a latched drag commits the drawn range; a plain click (no
+    // meaningful drag) commits the 1-hour default — both pinned. Escape
+    // cancels instead (handle_shortcuts already cleared the state; the guard
+    // below covers the same-frame case).
+    if resp.drag_stopped() {
+        let escaped = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if let Some(d) = app.grid_drag.take()
+            && d.dragging
+            && !escaped
+        {
+            let press_min = grid_min_at(top, start_min as f32, d.press_pos.y);
+            let cur_min = grid_min_at(top, start_min as f32, d.cur_pos.y);
+            open_quickadd_from_grid(app, d.day, press_min, cur_min, true, d.all_day);
+        }
+    } else if resp.clicked() {
+        if let Some(d) = app.grid_drag.take()
+            && !d.dragging
+        {
+            let press_min = grid_min_at(top, start_min as f32, d.press_pos.y);
+            open_quickadd_from_grid(app, d.day, press_min, press_min, false, d.all_day);
+        }
+    }
+
+    // Release of a card drag (task B11): commit the snapped new range through
+    // the existing event-update path; a no-op range (snapped == press-time
+    // range) persists nothing — the gesture was a plain click, which opens the
+    // editor as before. Escape cancels (handle_shortcuts already cleared the
+    // state; the guard below covers the same-frame case).
+    if resp.drag_stopped() {
+        let escaped = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if let Some(d) = app.grid_card_drag.take()
+            && d.dragging
+            && !escaped
+        {
+            commit_card_drag(app, &d, &frame);
+        }
+    }
+
+    // Drop a press that neither became a drag nor a click (e.g. a long hold
+    // past egui's click duration) — the pointer is already up.
+    if let Some(d) = &app.grid_drag
+        && !d.dragging
+        && !pointer_down
+    {
+        app.grid_drag = None;
+    }
+    if let Some(d) = &app.grid_card_drag
+        && !d.dragging
+        && !pointer_down
+    {
+        app.grid_card_drag = None;
+    }
+
+    // First-run-style hint: hovering an *empty* part of the grid (no card
+    // under the pointer) reveals how to create by dragging.
+    let over_card = ctx
+        .input(|i| i.pointer.hover_pos())
+        .is_some_and(|pos| cards.iter().any(|c| c.rect.contains(pos)));
+    if !over_card
+        && let Some(hint) = gcalendar_i18n::tr(&app.locale, "create.drag_hint")
+    {
+        resp.on_hover_text(hint);
+    }
+
+    for c in &cards {
+        let id = ui.id().with(("card", c.day_idx, c.idx, c.ev.id.as_str()));
+        draw_card(ui, app, t, c.rect, &c.ev, &c.start, id);
+    }
+
+    // Drag-to-create ghost: a translucent accent block over the grid (no
+    // event card), reusing the grid's rect/rounding style. All-day presses
+    // highlight the pressed column's strip cell instead.
+    if let Some(d) = &app.grid_drag
+        && d.dragging
+        && let Some(col) = days.iter().position(|x| *x == d.day)
+    {
+        let fill = Color32::from_rgba_unmultiplied(t.accent.r(), t.accent.g(), t.accent.b(), 70);
+        if d.all_day {
+            let x0 = rect.left() + gutter + col as f32 * col_w;
+            let cell = Rect::from_min_size(
+                Pos2::new(x0, rect.top() + header_h),
+                Vec2::new(col_w, all_day_h),
+            );
+            p.rect_filled(cell, 0.0, fill);
+        } else {
+            let press_min = grid_min_at(top, start_min as f32, d.press_pos.y);
+            let cur_min = grid_min_at(top, start_min as f32, d.cur_pos.y);
+            let (s, e) = gcalendar_core::grid::snap_drag_minutes(press_min, cur_min, true);
+            let y0 = top + (s as f32 - start_min as f32) / 60.0 * HOUR_PX;
+            let y1 = top + (e as f32 - start_min as f32) / 60.0 * HOUR_PX;
+            let x0 = rect.left() + gutter + col as f32 * col_w + 2.0;
+            let block = Rect::from_min_size(
+                Pos2::new(x0, y0),
+                Vec2::new((col_w - 4.0).max(24.0), (y1 - y0).max(14.0)),
+            );
+            p.rect_filled(block, 4.0, fill);
+            p.rect_stroke(
+                block,
+                4.0,
+                Stroke::new(1.5_f32, t.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+
+    // Drag-to-reschedule ghost (task B11): a translucent copy of the dragged
+    // card at the snapped new range + a live label with the new time range.
+    // No other card re-layouts while dragging — the shift is visual only
+    // until release (the release commits through the event-update path).
+    if let Some(d) = &app.grid_card_drag
+        && d.dragging
+    {
+        let fill = Color32::from_rgba_unmultiplied(t.accent.r(), t.accent.g(), t.accent.b(), 70);
+        if d.all_day {
+            if let Some(ev) = app.events.iter().find(|e| e.id == d.event_id) {
+                // Ghost cell at the column under the pointer; a no-op drag
+                // keeps it on the chip's own column.
+                let col = grid_day_at(rect.left(), gutter, col_w, n, d.cur_pos.x);
+                let moved = all_day_drag_range(ev, d, &frame, tz_ref);
+                let x0 = rect.left() + gutter + col as f32 * col_w;
+                let cell = Rect::from_min_size(
+                    Pos2::new(x0, rect.top() + header_h),
+                    Vec2::new(col_w, all_day_h),
+                );
+                p.rect_filled(cell, 0.0, fill);
+                p.rect_stroke(
+                    cell,
+                    0.0,
+                    Stroke::new(1.5_f32, t.accent),
+                    egui::StrokeKind::Inside,
+                );
+                // Live label: the new day range (the current day on a no-op).
+                let (sd, ed) = match &moved {
+                    Some((sd, ed, _, _)) => (*sd, *ed),
+                    None => {
+                        let sd = gcalendar_core::policy::local_date(tz_ref, &ev.start);
+                        (sd, sd)
+                    }
+                };
+                let label = if ed > sd {
+                    format!(
+                        "{} – {}",
+                        fmt_day(&app.locale, sd),
+                        fmt_day(&app.locale, ed)
+                    )
+                } else {
+                    fmt_day(&app.locale, sd)
+                };
+                let max_chars = ((cell.width() - 6.0) / 5.4).max(3.0) as usize;
+                p.text(
+                    Pos2::new(cell.left() + 3.0, cell.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    clip_text(&label, max_chars),
+                    FontId::proportional(10.0),
+                    t.text,
+                );
+            }
+        } else if let Some(ev) = app.events.iter().find(|e| e.id == d.event_id)
+            && let Some(card) = cards.iter().find(|c| c.ev.id == d.event_id)
+        {
+            let drag = timed_drag(ev, d, &frame);
+            let (s, e) = drag.mins;
+            let y0 = top + (s as f32 - start_min as f32) / 60.0 * HOUR_PX;
+            let y1 = top + (e as f32 - start_min as f32) / 60.0 * HOUR_PX;
+            let ghost = Rect::from_min_size(
+                Pos2::new(card.rect.left(), y0),
+                Vec2::new(card.rect.width(), (y1 - y0).max(14.0)),
+            );
+            p.rect_filled(ghost, 4.0, fill);
+            p.rect_stroke(
+                ghost,
+                4.0,
+                Stroke::new(1.5_f32, t.accent),
+                egui::StrokeKind::Inside,
+            );
+            // Live label: the new range in the grid's own time format
+            // (12/24 h per the locale settings — the same `app.hm` the card
+            // labels use); a no-op drag shows the current range.
+            let label = match &drag.range {
+                Some((ns, ne)) => format!("{} – {}", app.hm(ns), app.hm(ne)),
+                None => format!("{} – {}", app.hm(&card.start), app.hm(&card.ev.end)),
+            };
+            p.text(
+                Pos2::new(ghost.left() + 4.0, ghost.top() - 13.0),
+                egui::Align2::LEFT_TOP,
+                label,
+                FontId::monospace(10.0),
+                t.text,
+            );
+        }
+    }
+}
+
+/// Route a finished grid drag (or plain click) into the existing Quick Add
+/// mechanism: the dialog opens prefilled with the drawn `[start, end)` range
+/// in time-range mode (or the pressed day in all-day mode), title empty.
+/// Creation itself stays in `submit_quick_add` (local row + outbox for Google
+/// accounts) — nothing new is added to the sync layer.
+fn open_quickadd_from_grid(
+    app: &mut GCalendarApp,
+    day: NaiveDate,
+    press_min: f32,
+    cur_min: f32,
+    moved: bool,
+    all_day: bool,
+) {
+    let (start, end) = gcalendar_core::grid::snap_drag(
+        day,
+        app.display_tz.as_deref(),
+        press_min,
+        cur_min,
+        moved,
+        all_day,
+    );
+    app.quickadd_mode = if all_day {
+        QuickAddMode::AllDay
+    } else {
+        QuickAddMode::TimeRange
+    };
+    app.quickadd_prefill = Some((start, end, all_day));
+    app.quickadd_text.clear();
+    app.quickadd_open = true;
+}
+
+/// The painted-frame geometry an in-progress card drag is interpreted against
+/// (task B11): built once per frame in `time_grid` while a card drag lives,
+/// shared by the ghost paint, the live label and the release commit.
+struct CardDragFrame<'a> {
+    /// y of the grid top (the 06:00 row) in screen coordinates.
+    top: f32,
+    /// Minutes from local midnight at the grid top.
+    start_min: f32,
+    /// The visible window the pure reschedule math clamps into.
+    window: Window,
+    /// Visible day columns (the all-day day-column shift).
+    days: &'a [NaiveDate],
+    /// Left edge of the grid allocation (screen coordinates).
+    rect_left: f32,
+    /// Width of the hour gutter.
+    gutter: f32,
+    /// Width of one day column.
+    col_w: f32,
+}
+
+/// Which part of the card the press grabbed (task B11): the bottom
+/// `grid::RESIZE_EDGE_PX` band resizes, the rest moves.
+fn card_drag_kind(card: &CardGeom, pos: Pos2) -> DragKind {
+    let r = card.rect;
+    gcalendar_core::grid::drag_kind_at(pos.x, pos.y, (r.left(), r.top(), r.right(), r.bottom()))
+}
+
+/// The resolved result of an in-progress timed card drag (task B11).
+struct TimedDrag {
+    /// The snapped painted minute range (display zone, window-clamped) —
+    /// drives the ghost block.
+    mins: (i64, i64),
+    /// The new `[start, end)` UTC instants to persist; `None` = the snapped
+    /// range equals the press-time range (no-op — the release persists
+    /// nothing and the gesture stays a plain click).
+    range: Option<(DateTime<Utc>, DateTime<Utc>)>,
+}
+
+/// Resolve an in-progress timed card drag — move (body) or resize (bottom
+/// edge) — into the snapped minute range and the new UTC instants (task
+/// B11). The wall-clock range in the event's own stored zone moves by the
+/// snapped, window-clamped minute delta; the UTC instants are recomputed
+/// against the stored tz fields, which the drag keeps. A zero-delta move
+/// compares against the window-fitting anchor (`grid::snap_move`'s zero
+/// delta), so it is always a no-op.
+fn timed_drag(ev: &Event, d: &GridCardDragState, f: &CardDragFrame<'_>) -> TimedDrag {
+    let press_min = grid_min_at(f.top, f.start_min, d.press_pos.y);
+    let cur_min = grid_min_at(f.top, f.start_min, d.cur_pos.y);
+    match d.kind {
+        DragKind::Body => {
+            let delta = (cur_min - press_min).round() as i64;
+            let (s, e) = gcalendar_core::grid::snap_move(
+                d.orig_start_min,
+                d.orig_end_min,
+                delta,
+                &f.window,
+            );
+            if (s, e) == (d.orig_start_min, d.orig_end_min) {
+                return TimedDrag { mins: (s, e), range: None };
+            }
+            // The applied delta is the clamped one: the event never leaves the
+            // visible window. Both ends shift by it in the event's own zone.
+            let applied = s - d.orig_start_min;
+            let shift = chrono::Duration::minutes(applied);
+            let start_tz = ev.start_timezone.as_deref();
+            let end_tz = ev.end_timezone.as_deref();
+            let ns = gcalendar_core::grid::naive_to_utc(
+                gcalendar_core::policy::local_naive(start_tz, &ev.start) + shift,
+                start_tz,
+            );
+            let ne = gcalendar_core::grid::naive_to_utc(
+                gcalendar_core::policy::local_naive(end_tz, &ev.end) + shift,
+                end_tz,
+            );
+            TimedDrag {
+                mins: (s, e),
+                range: Some((ns, ne)),
+            }
+        }
+        DragKind::BottomEdge => {
+            // Resize: the start is pinned; only the end moves.
+            let raw = cur_min.round() as i64;
+            let e = gcalendar_core::grid::resize_end_min(d.orig_start_min, raw);
+            if e == d.orig_end_min {
+                return TimedDrag {
+                    mins: (d.orig_start_min, e),
+                    range: None,
+                };
+            }
+            let applied = e - d.orig_end_min;
+            let end_tz = ev.end_timezone.as_deref();
+            let ne = gcalendar_core::grid::naive_to_utc(
+                gcalendar_core::policy::local_naive(end_tz, &ev.end)
+                    + chrono::Duration::minutes(applied),
+                end_tz,
+            );
+            TimedDrag {
+                mins: (d.orig_start_min, e),
+                range: Some((ev.start, ne)),
+            }
+        }
+    }
+}
+
+/// Resolve an in-progress all-day chip drag (task B11): only the date moves —
+/// the event's whole day range shifts by the column delta (`grid::
+/// snap_move_day`), rebuilt with `policy::day_bounds` in the display zone.
+/// Returns the new start/end days plus the new UTC instants; `None` = the day
+/// did not change (no-op). All-day has no resize (the strip has no bottom-edge
+/// band — the press state always carries `DragKind::Body`).
+fn all_day_drag_range(
+    ev: &Event,
+    d: &GridCardDragState,
+    f: &CardDragFrame<'_>,
+    tz: Option<&str>,
+) -> Option<(NaiveDate, NaiveDate, DateTime<Utc>, DateTime<Utc>)> {
+    let col = grid_day_at(f.rect_left, f.gutter, f.col_w, f.days.len(), d.cur_pos.x);
+    let delta = (f.days[col] - d.day).num_days();
+    if delta == 0 {
+        return None;
+    }
+    let sd = gcalendar_core::policy::local_date(tz, &ev.start);
+    let end_raw = ev.end - chrono::Duration::seconds(1);
+    let ed = gcalendar_core::policy::local_date(tz, &end_raw.max(ev.start));
+    let ns_day = gcalendar_core::grid::snap_move_day(sd, delta);
+    let ne_day = gcalendar_core::grid::snap_move_day(ed, delta);
+    let start = gcalendar_core::policy::day_bounds(tz, ns_day).0;
+    let end = gcalendar_core::policy::day_bounds(tz, ne_day).1;
+    Some((ns_day, ne_day, start, end))
+}
+
+/// Release path of a card drag (task B11): resolve the snapped new range with
+/// the pure grid math and persist it through the existing event-update path —
+/// the same local-row write + outbox `update` op the detail editor's edits use
+/// (`GCalendarApp::persist_event_update`). A no-op range (snapped ==
+/// press-time range) persists nothing; the status line carries the toast.
+///
+/// Timed events keep their stored timezone fields and move their wall-clock
+/// range (the UTC instants are recomputed in the stored zone); all-day events
+/// only move their date. Recurring cards never reach here — the drag is
+/// refused at latch time (see `GridCardDragState`'s doc).
+fn commit_card_drag(app: &mut GCalendarApp, d: &GridCardDragState, f: &CardDragFrame<'_>) {
+    let Some(idx) = app.events.iter().position(|e| e.id == d.event_id) else {
+        return; // the event vanished mid-drag (sync): nothing to commit
+    };
+    if d.all_day {
+        let Some((_, _, start, end)) =
+            all_day_drag_range(&app.events[idx], d, f, app.display_tz.as_deref())
+        else {
+            return; // the day did not change: no-op
+        };
+        app.events[idx].start = start;
+        app.events[idx].end = end;
+        let updated = app.events[idx].clone();
+        app.persist_event_update(&updated);
+        app.status_line =
+            gcalendar_i18n::tr(&app.locale, "grid.moved").unwrap_or_default();
+        return;
+    }
+    let ev = app.events[idx].clone();
+    let Some((start, end)) = timed_drag(&ev, d, f).range else {
+        return; // snapped == original: no-op (a plain click opens the editor)
+    };
+    app.events[idx].start = start;
+    app.events[idx].end = end;
+    let updated = app.events[idx].clone();
+    app.persist_event_update(&updated);
+    app.status_line = gcalendar_i18n::tr(
+        &app.locale,
+        if d.kind == DragKind::Body {
+            "grid.moved"
+        } else {
+            "grid.resized"
+        },
+    )
+    .unwrap_or_default();
 }
 
 fn draw_card(
@@ -937,6 +1648,21 @@ fn draw_card(
         fg,
     );
     let resp = ui.interact(card, id, Sense::click());
+    // Bottom-edge hover hint (task B11): the `grid::RESIZE_EDGE_PX` band
+    // resizes the end. Recurring cards refuse the drag, so they never promise
+    // it; egui's built-in hover cursor — no new cursor infrastructure.
+    let on_resize_band = !ev.is_recurring()
+        && ui
+            .ctx()
+            .input(|i| i.pointer.hover_pos())
+            .is_some_and(|pos| {
+                card.contains(pos) && pos.y >= card.bottom() - gcalendar_core::grid::RESIZE_EDGE_PX
+            });
+    let resp = if on_resize_band {
+        resp.on_hover_cursor(egui::CursorIcon::ResizeVertical)
+    } else {
+        resp
+    };
     if resp.clicked() {
         app.selected = Some(ev.id.clone());
         app.editor_open = true;
@@ -1105,14 +1831,31 @@ fn agenda_view(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
         }
         ui.add_space(6.0);
         ui.label(strong(gcalendar_i18n::tr(&app.locale, "tasks").unwrap_or_default(), 12.0, t.accent));
-        for task in app
+        // The 21-day agenda window (agenda_days) bounds FUTURE dues only:
+        // open tasks that are already overdue keep their row no matter how
+        // far back the due day fell — a past-due task must not vanish when
+        // the window scrolls past it (pinned here and by
+        // policy::task_due_state_is_window_independent).
+        let now = app.clock.now();
+        let tz = app.display_tz.as_deref();
+        let items: Vec<Task> = app
             .tasks
             .iter()
             .filter(|x| x.status == TaskStatus::NeedsAction)
             .filter(|x| app.selected_account.as_ref().map_or(true, |a| &x.account_id == a))
-            .filter(|x| x.due.map_or(false, |du| du >= from && du <= to))
-        {
-            ui.label(txt(format!("☐ {}", task.title), 12.0, t.text2));
+            .filter(|x| {
+                x.due.map_or(false, |du| {
+                    (du >= from && du <= to)
+                        || gcalendar_core::policy::overdue_days(&du, &now, tz) > 0
+                })
+            })
+            .cloned()
+            .collect();
+        for task in items {
+            ui.horizontal(|ui| {
+                ui.label(txt(format!("☐ {}", task.title), 12.0, t.text2));
+                task_due_badge(ui, app, t, &task);
+            });
         }
     });
 }
@@ -1121,6 +1864,62 @@ fn duration_label(app: &GCalendarApp, ev: &Event) -> String {
     let m = ev.end.signed_duration_since(ev.start).num_minutes().max(0);
     let unit = gcalendar_i18n::tr(&app.locale, "minutes_short").unwrap_or_default();
     format!("{m} {unit}")
+}
+
+/// Due badge + click-to-snooze for one open task row (agenda list and Tasks
+/// sidebar). Badge: due today → accent, overdue → warning with the whole
+/// local-day count via `task.overdue` ({days}-arg, same positional `{}`
+/// format as the duration keys). Judged in the display zone — the same zone
+/// source (`display_tz`) that resolves "today" for the agenda window.
+fn task_due_badge(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, task: &Task) {
+    let tz = app.display_tz.as_deref();
+    let now = app.clock.now();
+    let state = task_due_state(task.due, &now, tz);
+    let badge = match state {
+        DueState::DueToday => {
+            Some(gcalendar_i18n::tr(&app.locale, "task.due_today").unwrap_or_default())
+        }
+        DueState::Overdue(days) => {
+            let tpl = gcalendar_i18n::tr(&app.locale, "task.overdue").unwrap_or_default();
+            Some(gcalendar_i18n::fmt_msg(&tpl, &[&days.to_string()]))
+        }
+        DueState::Open => None,
+    };
+    if let Some(text) = badge {
+        let color = if matches!(state, DueState::Overdue(_)) { t.now } else { t.accent };
+        ui.label(txt(text, 11.0, color));
+    }
+    if !matches!(state, DueState::Open) {
+        if ui
+            .small_button(txt(
+                gcalendar_i18n::tr(&app.locale, "task.snooze").unwrap_or_default(),
+                10.0,
+                t.text2,
+            ))
+            .clicked()
+        {
+            snooze_task(app, &task.id);
+        }
+    }
+}
+
+/// One snooze press: the due instant moves one rung up the task ladder
+/// (+1h — see `policy::snooze_new_due`), the change is stored durably via
+/// the same `task/update` outbox op the status toggle uses, and the status
+/// line confirms with `task.snoozed` ("Snoozed to {date}").
+fn snooze_task(app: &mut GCalendarApp, task_id: &str) {
+    if let Some(i) = app.tasks.iter().position(|x| x.id == task_id) {
+        if let Some(du) = app.tasks[i].due {
+            let new_due = snooze_new_due(du, 0);
+            app.tasks[i].due = Some(new_due);
+            // durable: store + outbox, never memory only (FR-6)
+            let updated = app.tasks[i].clone();
+            app.persist_task_update(&updated);
+            let tpl = gcalendar_i18n::tr(&app.locale, "task.snoozed").unwrap_or_default();
+            let day = gcalendar_core::policy::local_date(app.display_tz.as_deref(), &new_due);
+            app.status_line = gcalendar_i18n::fmt_msg(&tpl, &[&fmt_day(&app.locale, day)]);
+        }
+    }
 }
 
 // ------------------------------------------------------------------ detail
@@ -1136,10 +1935,10 @@ fn detail(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: &Event) {
     if let Some(c) = app.calendars.iter().find(|c| c.id == ev.calendar_id) {
         ui.label(txt(format!("{} · {}", c.summary, c.time_zone.clone().unwrap_or_default()), 11.0, t.muted));
     }
-    if let Some(rr) = &ev.rrule {
-        ui.monospace(rr);
-        ui.label(txt(gcalendar_i18n::tr(&app.locale, "rrule.scope").unwrap_or_default(), 11.0, t.muted));
-    }
+    // The recurrence builder (task B6): presets + custom + raw hatch over
+    // the same `Event.rrule` field and commit path as before; the human
+    // description replaces the old monospaced raw-string line.
+    recurrence_editor(ui, app, t, ev);
     for (ri, r) in ev.reminders.iter().enumerate() {
         ui.horizontal(|ui| {
             ui.label(txt(
@@ -1294,6 +2093,488 @@ fn detail(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: &Event) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Recurrence builder (task B6): preset chips + custom section + raw-string
+// hatch, all writing the canonical RRULE string into `Event.rrule` through
+// the existing commit path (`persist_event_update`) — no new model field.
+//
+// The pure parse/build helpers live in `gcalendar_core::recurrence`; the
+// sentence composition lives here because core is locale-neutral (it does
+// not depend on gcalendar-i18n, and its docs pin locale-neutral formatting —
+// the nlp warnings use the same stable-id-resolved-by-the-shell pattern).
+// ---------------------------------------------------------------------------
+
+/// One-line human description of an event's recurrence: "weekly on Fri" /
+/// "еженедельно, по пт" / "wöchentlich, Fr" / "weekly on Mon and Wed until
+/// 12 Dec 2026", with " · 3 exceptions · 2 added dates" suffixes. Empty rule
+/// and no exceptions → "" (the caller shows nothing).
+///
+/// Unknown tokens ride along verbatim (`RecurrenceParts::extras`) — the
+/// description never silently drops anything the rule says. EXDATE/RDATE
+/// counts are event fields, not RRULE tokens — the caller passes them.
+fn describe_recurrence(
+    locale: &str,
+    parts: &RecurrenceParts,
+    exdates: usize,
+    rdates: usize,
+) -> String {
+    let tr = |k: &str| gcalendar_i18n::tr(locale, k).unwrap_or_else(|| k.to_string());
+    let mut segs: Vec<String> = Vec::new();
+    // 1. frequency phrase — BYMONTHDAY replaces the bare word ("monthly on
+    //    day 15"); an interval ≥ 2 uses "every {} days/weeks/months";
+    //    otherwise the bare freq word.
+    let mut phrase = match (parts.freq, parts.bymonthday) {
+        (Some(RecurrenceFreq::Monthly), Some(d)) => {
+            gcalendar_i18n::fmt_msg(&tr("rec.monthly_on_day"), &[&d.to_string()])
+        }
+        (Some(freq), _) => match parts.interval {
+            Some(n) if n > 1 => {
+                let key = match freq {
+                    RecurrenceFreq::Daily => "rec.every_n_days",
+                    RecurrenceFreq::Weekly => "rec.every_n_weeks",
+                    RecurrenceFreq::Monthly => "rec.every_n_months",
+                };
+                gcalendar_i18n::fmt_msg(&tr(key), &[&n.to_string()])
+            }
+            _ => tr(match freq {
+                RecurrenceFreq::Daily => "rec.freq.daily",
+                RecurrenceFreq::Weekly => "rec.freq.weekly",
+                RecurrenceFreq::Monthly => "rec.freq.monthly",
+            }),
+        },
+        // malformed rule (known field, no FREQ): still describe what is there
+        (None, Some(d)) => gcalendar_i18n::fmt_msg(&tr("rec.monthly_on_day"), &[&d.to_string()]),
+        (None, None) => String::new(),
+    };
+    // 2. fragments that append to the phrase — the templates own their
+    //    separator (" on {}", ", по {}", " × {}", " until {}"); an orphan
+    //    fragment (no freq phrase yet) loses its leading separator.
+    let mut append = |frag: String| {
+        if phrase.is_empty() {
+            phrase = frag.trim_start().to_string();
+        } else {
+            phrase.push_str(&frag);
+        }
+    };
+    if !parts.byday.is_empty() {
+        let names: Vec<&str> = parts
+            .byday
+            .iter()
+            .map(|d| gcalendar_i18n::weekday_name(locale, &iso_weekday_date(*d)))
+            .collect();
+        let days = names.join(&format!(" {} ", tr("rec.and")));
+        append(gcalendar_i18n::fmt_msg(&tr("rec.byday.on"), &[&days]));
+    }
+    if let Some(n) = parts.count {
+        append(gcalendar_i18n::fmt_msg(&tr("rec.count_times"), &[&n.to_string()]));
+    }
+    if let Some(d) = parts.until {
+        append(gcalendar_i18n::fmt_msg(
+            &tr("rec.until_date"),
+            &[&gcalendar_i18n::format_date(locale, &d)],
+        ));
+    }
+    if !phrase.is_empty() {
+        segs.push(phrase);
+    }
+    // 3. verbatim unknown tokens — never silently dropped (pinned)
+    if !parts.extras.is_empty() {
+        segs.push(parts.extras.join(", "));
+    }
+    // 4. EXDATE/RDATE counts
+    if exdates > 0 {
+        segs.push(gcalendar_i18n::fmt_msg(&tr("rec.exceptions"), &[&exdates.to_string()]));
+    }
+    if rdates > 0 {
+        segs.push(gcalendar_i18n::fmt_msg(&tr("rec.added_dates"), &[&rdates.to_string()]));
+    }
+    segs.join(" · ")
+}
+
+/// ISO weekday (1 = Mon … 7 = Sun) → a concrete date for `weekday_name`
+/// (anchor: 2026-12-14 is a Monday, same as the i18n tests).
+fn iso_weekday_date(iso: u32) -> NaiveDate {
+    let monday = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+    monday
+        .checked_add_days(chrono::Days::new((iso.clamp(1, 7) - 1) as u64))
+        .unwrap_or(monday)
+}
+
+/// The builder's date field accepts `YYYY-MM-DD` or `YYYYMMDD`.
+fn parse_builder_date(s: &str) -> Option<NaiveDate> {
+    let s = s.trim();
+    NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .or_else(|_| NaiveDate::parse_from_str(s, "%Y%m%d"))
+        .ok()
+}
+
+/// Transient builder state, kept in egui's persisted data keyed by event id
+/// — no new model or app field: `Event.rrule` stays the single source of
+/// truth and the commit path is the existing `persist_event_update`.
+#[derive(Clone)]
+struct RecurrenceDraft {
+    /// The raw `Event.rrule` this draft mirrors; a mismatch (external edit,
+    /// sync, nlp prefill) re-syncs the controls from it.
+    source: String,
+    /// UI state (not data): custom section open, raw editor visible.
+    expanded: bool,
+    show_raw: bool,
+    // builder state — mirrors `source` through `parse_rrule`
+    freq: RecurrenceFreq,
+    interval: u32,
+    byday: [bool; 7],
+    bymonthday: String,
+    count: String,
+    until: String,
+    /// Raw editor buffer (verbatim — the power-user hatch).
+    raw: String,
+}
+
+impl Default for RecurrenceDraft {
+    fn default() -> Self {
+        Self {
+            source: String::new(),
+            expanded: false,
+            show_raw: false,
+            freq: RecurrenceFreq::Daily,
+            interval: 1,
+            byday: [false; 7],
+            bymonthday: String::new(),
+            count: String::new(),
+            until: String::new(),
+            raw: String::new(),
+        }
+    }
+}
+
+impl RecurrenceDraft {
+    /// Rebuild the controls from the current raw string, keeping the UI
+    /// state (`expanded`/`show_raw`). Called when `source` no longer matches
+    /// `Event.rrule`.
+    fn sync_from(&mut self, current: &str, parts: &RecurrenceParts) {
+        self.source = current.to_string();
+        self.freq = parts.freq.unwrap_or(RecurrenceFreq::Daily);
+        self.interval = parts.interval.unwrap_or(1).clamp(1, 4);
+        self.byday = [false; 7];
+        for d in &parts.byday {
+            if (1..=7).contains(d) {
+                self.byday[*d as usize - 1] = true;
+            }
+        }
+        self.bymonthday = parts.bymonthday.map(|n| n.to_string()).unwrap_or_default();
+        self.count = parts
+            .count
+            .filter(|n| *n > 0)
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        self.until = parts
+            .until
+            .map(|d| d.format("%Y-%m-%d").to_string())
+            .unwrap_or_default();
+        self.raw = current.to_string();
+    }
+
+    /// Apply a preset config to the controls (the commit happens through
+    /// [`Self::to_rrule`] like any builder edit).
+    fn apply_config(&mut self, cfg: &RecurrenceConfig) {
+        self.freq = cfg.freq;
+        self.interval = cfg.interval.clamp(1, 4);
+        self.byday = [false; 7];
+        for d in &cfg.byday {
+            if (1..=7).contains(d) {
+                self.byday[*d as usize - 1] = true;
+            }
+        }
+        self.bymonthday = cfg.bymonthday.map(|n| n.to_string()).unwrap_or_default();
+        self.count = String::new();
+        self.until = String::new();
+    }
+
+    /// The RRULE this draft's controls describe. `None` = write nothing: a
+    /// non-empty but unparseable numeric/date field keeps the last valid
+    /// rule (never silently overwrite mid-typing). Empty fields clear their
+    /// part.
+    fn to_rrule(&self) -> Option<String> {
+        let bymonthday = match self.bymonthday.trim() {
+            "" => None,
+            // negative days (-1 = last) round-trip too — a raw/external rule
+            // carrying them must not be lossy when a control is touched
+            t => match t.parse::<i64>() {
+                Ok(n) if n != 0 && (-31..=31).contains(&n) => Some(n),
+                _ => return None,
+            },
+        };
+        let count = match self.count.trim() {
+            "" => None,
+            t => match t.parse::<u32>() {
+                Ok(n) if n > 0 => Some(n),
+                _ => return None,
+            },
+        };
+        let until = match self.until.trim() {
+            "" => None,
+            t => match parse_builder_date(t) {
+                Some(d) => Some(d),
+                None => return None,
+            },
+        };
+        Some(rrule_from_builder(RecurrenceConfig {
+            freq: self.freq,
+            interval: self.interval.clamp(1, 4),
+            byday: (0..7).filter(|i| self.byday[*i]).map(|i| i as u32 + 1).collect(),
+            bymonthday,
+            count,
+            until,
+        }))
+    }
+}
+
+/// Commit a recurrence change through the existing event-update path
+/// (durable row + queued `update` op — FR-4/§5.6), never a new commit path.
+fn commit_rrule(app: &mut GCalendarApp, idx: usize, rule: Option<String>) {
+    app.events[idx].rrule = rule;
+    let updated = app.events[idx].clone();
+    app.persist_event_update(&updated);
+}
+
+/// The recurrence editor: preset chips, an expandable custom section, a live
+/// human description under the builder, and a raw-string hatch. Every edit
+/// writes the canonical RRULE string into `Event.rrule` through
+/// [`commit_rrule`] — the same field and commit path as the old raw-string
+/// editing, no new model field. Rules carrying tokens outside the builder
+/// grammar lock the controls and show those tokens verbatim plus a note —
+/// a lossy rebuild that dropped them would be a silent overwrite.
+fn recurrence_editor(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: &Event) {
+    let Some(idx) = app.events.iter().position(|e| e.id == ev.id) else {
+        return;
+    };
+    // a local locale clone so the `tr` closure never spans a mutable `app`
+    // borrow (the commit calls below need `&mut app`)
+    let locale = app.locale.clone();
+    let tr = |k: &str| gcalendar_i18n::tr(&locale, k).unwrap_or_else(|| k.to_string());
+    let current = app.events[idx].rrule.clone().unwrap_or_default();
+    let parts = parse_rrule(&current);
+    let locked = parts.has_unsupported();
+
+    // draft state (egui persisted data, keyed by event id)
+    let draft_id = egui::Id::new(("recurrence-draft", ev.id.as_str()));
+    let mut draft = ui
+        .ctx()
+        .data_mut(|d| d.get_persisted::<RecurrenceDraft>(draft_id))
+        .unwrap_or_default();
+    if draft.source != current {
+        draft.sync_from(&current, &parts);
+    }
+    let mut dirty = false; // a builder control changed this frame
+
+    ui.label(txt(tr("rec.label"), 11.0, t.muted));
+
+    // --- preset chips ---
+    ui.horizontal_wrapped(|ui| {
+        let chips: [(&str, RecurrenceConfig); 4] = [
+            ("rec.preset.daily", PRESET_DAILY),
+            ("rec.preset.weekly", PRESET_WEEKLY),
+            ("rec.preset.monthly", PRESET_MONTHLY),
+            ("rec.preset.weekdays", preset_weekdays()),
+        ];
+        for (key, cfg) in chips {
+            if ui
+                .add_enabled(!locked, egui::Button::new(txt(tr(key), 11.0, t.text2)))
+                .clicked()
+            {
+                draft.apply_config(&cfg);
+                dirty = true;
+            }
+        }
+        // "monthly on day N" — N is the event's own day of month (UTC day;
+        // all-day events store local-midnight UTC, so it is the local day)
+        let day = ev.start.naive_utc().day() as i64;
+        let label = gcalendar_i18n::fmt_msg(&tr("rec.monthly_on_day"), &[&day.to_string()]);
+        if ui
+            .add_enabled(!locked, egui::Button::new(txt(label, 11.0, t.text2)))
+            .clicked()
+        {
+            draft.apply_config(&preset_monthly_day(day));
+            dirty = true;
+        }
+        // clear the recurrence entirely (back to a single event)
+        if !current.is_empty()
+            && ui
+                .add_enabled(!locked, egui::Button::new(txt(tr("rec.clear"), 11.0, t.text2)))
+                .clicked()
+        {
+            commit_rrule(app, idx, None);
+            draft.sync_from("", &parse_rrule(""));
+        }
+    });
+
+    // --- custom section (expandable) ---
+    if ui
+        .small_button(txt(
+            format!("{} {}", tr("rec.custom"), if draft.expanded { "▾" } else { "▸" }),
+            11.0,
+            t.accent,
+        ))
+        .clicked()
+    {
+        draft.expanded = !draft.expanded;
+    }
+    if draft.expanded {
+        // frequency picker
+        ui.horizontal(|ui| {
+            for (f, key) in [
+                (RecurrenceFreq::Daily, "rec.freq.day"),
+                (RecurrenceFreq::Weekly, "rec.freq.week"),
+                (RecurrenceFreq::Monthly, "rec.freq.month"),
+            ] {
+                if ui
+                    .add_enabled(!locked, egui::SelectableLabel::new(draft.freq == f, tr(key)))
+                    .clicked()
+                {
+                    draft.freq = f;
+                    dirty = true;
+                }
+            }
+        });
+        // interval ×1..×4
+        ui.horizontal(|ui| {
+            ui.label(txt(tr("rec.interval"), 11.0, t.muted));
+            let resp = ui.add_enabled(
+                !locked,
+                egui::DragValue::new(&mut draft.interval).range(1..=4).prefix("×"),
+            );
+            if resp.changed() {
+                dirty = true;
+            }
+        });
+        // weekday multi-toggle (weekly only) — i18n weekday names
+        if draft.freq == RecurrenceFreq::Weekly {
+            ui.horizontal_wrapped(|ui| {
+                let monday = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+                for i in 0..7usize {
+                    let d = monday
+                        .checked_add_days(chrono::Days::new(i as u64))
+                        .unwrap_or(monday);
+                    let name = gcalendar_i18n::weekday_name(&locale, &d);
+                    if ui
+                        .add_enabled(!locked, egui::SelectableLabel::new(draft.byday[i], name))
+                        .clicked()
+                    {
+                        draft.byday[i] = !draft.byday[i];
+                        dirty = true;
+                    }
+                }
+            });
+        }
+        // day of month (monthly only)
+        if draft.freq == RecurrenceFreq::Monthly {
+            ui.horizontal(|ui| {
+                ui.label(txt(tr("rec.day_of_month"), 11.0, t.muted));
+                let resp = ui.add_enabled(
+                    !locked,
+                    egui::TextEdit::singleline(&mut draft.bymonthday).desired_width(40.0),
+                );
+                if resp.changed() {
+                    dirty = true;
+                }
+            });
+        }
+        // end conditions: after N times / by date
+        ui.horizontal(|ui| {
+            ui.label(txt(tr("rec.end_after"), 11.0, t.muted));
+            let resp = ui.add_enabled(
+                !locked,
+                egui::TextEdit::singleline(&mut draft.count).desired_width(36.0),
+            );
+            if resp.changed() {
+                dirty = true;
+            }
+            ui.label(txt(tr("rec.times"), 11.0, t.muted));
+        });
+        ui.horizontal(|ui| {
+            ui.label(txt(tr("rec.end_by"), 11.0, t.muted));
+            let resp = ui.add_enabled(
+                !locked,
+                egui::TextEdit::singleline(&mut draft.until)
+                    .desired_width(90.0)
+                    .hint_text(tr("rec.date_hint")),
+            );
+            if resp.changed() {
+                dirty = true;
+            }
+        });
+    }
+
+    // --- commit builder edits (one place; invalid mid-typing values write
+    //     nothing — the last valid rule stays, the typed text survives) ---
+    if dirty && !locked {
+        if let Some(rule) = draft.to_rrule() {
+            if rule != draft.source {
+                commit_rrule(app, idx, Some(rule.clone()));
+                draft.source = rule;
+                draft.raw = draft.source.clone();
+            }
+        }
+    }
+
+    // --- live human description + unsupported-tokens note (under the
+    //     builder, per the task; reflects the just-committed value) ---
+    let final_rule = app.events[idx].rrule.clone().unwrap_or_default();
+    let final_parts = parse_rrule(&final_rule);
+    let desc = describe_recurrence(
+        &locale,
+        &final_parts,
+        app.events[idx].exdates.len(),
+        app.events[idx].rdates.len(),
+    );
+    if !desc.is_empty() {
+        ui.label(txt(desc, 11.5, t.text2));
+    }
+    if final_parts.has_unsupported() {
+        let note =
+            gcalendar_i18n::fmt_msg(&tr("rec.unsupported"), &[&final_parts.extras.join(", ")]);
+        ui.label(txt(note, 10.0, t.muted));
+    }
+
+    // --- raw-string hatch (power users): verbatim writes; the builder
+    //     controls re-parse the raw string (round-trip through the builder)
+    if ui
+        .small_button(txt(
+            tr(if draft.show_raw { "rec.hide_raw" } else { "rec.show_raw" }),
+            11.0,
+            t.muted,
+        ))
+        .clicked()
+    {
+        draft.show_raw = !draft.show_raw;
+    }
+    if draft.show_raw {
+        let resp = ui.add(
+            egui::TextEdit::multiline(&mut draft.raw)
+                .font(FontId::monospace(11.0))
+                .hint_text(tr("rec.raw_hint")),
+        );
+        if resp.changed() {
+            let rule = if draft.raw.trim().is_empty() {
+                None
+            } else {
+                Some(draft.raw.clone())
+            };
+            commit_rrule(app, idx, rule.clone());
+            let after = rule.unwrap_or_default();
+            draft.sync_from(&after, &parse_rrule(&after));
+        }
+    }
+
+    // the edit-scope label stays with the area: edits apply to the series
+    // through this same field (this / this & following / all)
+    if !current.is_empty() {
+        ui.label(txt(tr("rrule.scope"), 11.0, t.muted));
+    }
+
+    ui.ctx().data_mut(|d| d.insert_persisted(draft_id, draft));
+}
+
 /// Google palette colour name for the swatch hover/accessible label.
 fn color_name(locale: &str, n: u8) -> String {
     gcalendar_i18n::tr(locale, &format!("color.{n}"))
@@ -1347,31 +2628,78 @@ fn unit_name(app: &GCalendarApp, u: ReminderUnit) -> String {
 
 // -------------------------------------------------------- palette/quickadd
 
+/// The search box (FR-15). Routes the query through `Db::search_all` — real
+/// FTS5 over event summary/description/location, task title/notes and calendar
+/// summary — instead of a title-only substring filter, so the box is genuinely
+/// full-text. Results are grouped by entity type (events / tasks / calendars),
+/// capped at 9, and scoped to the selected account.
 fn palette(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
     egui::Window::new(gcalendar_i18n::tr(&app.locale, "search").unwrap_or_default())
         .default_pos([300.0, 60.0])
         .show(ctx, |ui| {
-            let q = app.palette_query.to_lowercase();
-            // FR-15: the palette must not leak another account's data.
-            let hits: Vec<(String, String)> = app
-                .events
+            // Cached per (query, account) so the store isn't re-queried each frame.
+            let hits = app.palette_hits_current();
+            // Split the (already relevance-ordered) hits into events, tasks and
+            // calendars, preserving their order within each group.
+            let (events, rest): (Vec<_>, Vec<_>) = hits
                 .iter()
-                .filter(|e| e.deleted_at.is_none())
-                .filter(|e| {
-                    app.selected_account
-                        .as_ref()
-                        .map_or(true, |sel| &e.account_id == sel)
-                })
-                .filter(|e| q.is_empty() || e.summary.to_lowercase().contains(&q))
-                .map(|e| (e.id.clone(), e.summary.clone()))
-                .collect();
-            for (id, text) in hits.into_iter().take(9) {
+                .take(9)
+                .partition(|h| matches!(h, gcalendar_db::SearchHit::Event(_)));
+            let (tasks, calendars): (Vec<_>, Vec<_>) =
+                rest.into_iter().partition(|h| matches!(h, gcalendar_db::SearchHit::Task(_)));
+
+            // Events (open in the editor, as before).
+            if !events.is_empty() {
+                ui.label(strong(gcalendar_i18n::tr(&app.locale, "events").unwrap_or_default(), 12.0, t.accent));
+            }
+            for h in &events {
+                let (id, text) = match h {
+                    gcalendar_db::SearchHit::Event(e) => (e.id.clone(), e.summary.clone()),
+                    _ => unreachable!(),
+                };
                 if ui.button(txt(text, 12.0, t.text)).clicked() {
                     app.selected = Some(id);
                     app.editor_open = true;
                     app.palette_open = false;
                 }
             }
+
+            // Tasks (open the sidebar so the task is visible).
+            if !tasks.is_empty() {
+                ui.label(strong(gcalendar_i18n::tr(&app.locale, "tasks").unwrap_or_default(), 12.0, t.accent));
+            }
+            for h in &tasks {
+                if let Some(task) = h.as_task() {
+                    let title = task.title.clone();
+                    if ui.button(txt(title, 12.0, t.text)).clicked() {
+                        app.tasks_open = true;
+                        app.sidebar_open = true;
+                        app.palette_open = false;
+                    }
+                }
+            }
+
+            // Calendars (toggle visibility, persisted).
+            if !calendars.is_empty() {
+                ui.label(strong(gcalendar_i18n::tr(&app.locale, "panel.calendars").unwrap_or_default(), 12.0, t.accent));
+            }
+            for h in &calendars {
+                if let Some(cal) = h.as_calendar() {
+                    let (id, text) = (cal.id.clone(), cal.summary.clone());
+                    if ui.button(txt(text, 12.0, t.text)).clicked() {
+                        if let Some(i) = app.calendars.iter().position(|c| c.id == id) {
+                            app.calendars[i].is_selected = !app.calendars[i].is_selected;
+                            app.persist_calendar_selection();
+                        }
+                        app.palette_open = false;
+                    }
+                }
+            }
+
+            if hits.is_empty() && !app.palette_query.trim().is_empty() {
+                ui.label(txt("—", 12.0, t.muted));
+            }
+
             let n = app
                 .tasks
                 .iter()
@@ -1424,10 +2752,44 @@ fn quick_add(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                     }
                 }
             });
+            // A grid drag paints the range (drag-to-create): show exactly
+            // which slot this Quick Add will fill in.
+            if let Some((start, end, all_day)) = app.quickadd_prefill {
+                let label = if all_day {
+                    let day = gcalendar_i18n::format_datetime(
+                        &app.locale,
+                        &start,
+                        gcalendar_i18n::DateFormat::Short,
+                    );
+                    format!(
+                        "{} · {}",
+                        gcalendar_i18n::tr(&app.locale, "quickadd.all_day").unwrap_or_default(),
+                        day
+                    )
+                } else {
+                    format!("{} – {}", app.hm(&start), app.hm(&end))
+                };
+                ui.label(txt(label, 11.0, t.muted));
+            }
             ui.add(
                 egui::TextEdit::singleline(&mut app.quickadd_text)
                     .hint_text(gcalendar_i18n::tr(&app.locale, "native.placeholder").unwrap_or_default()),
             );
+            // NL quick-add parse receipt (`nlp.*` keys): live parse of the
+            // typed text (Time Range / Task modes). Low confidence → a hint
+            // that nothing temporal was found; High/Medium → the parsed
+            // fields. Enter submits with the same parse (see
+            // `submit_quick_add`).
+            if let Some(p) = app.quickadd_nlp() {
+                let line = if p.confidence == gcalendar_core::nlp::Confidence::Low {
+                    gcalendar_i18n::tr(&app.locale, "nlp.low_hint").unwrap_or_default()
+                } else {
+                    app.quickadd_receipt(&p)
+                };
+                if !line.is_empty() {
+                    ui.label(txt(line, 11.0, t.muted));
+                }
+            }
             if ui
                 .button(txt(gcalendar_i18n::tr(&app.locale, "quickadd.enter").unwrap_or_default(), 12.0, t.accent))
                 .clicked()
@@ -1449,6 +2811,8 @@ fn submit_quick_add(app: &mut GCalendarApp) {
     let text = app.quickadd_text.trim().to_string();
     if text.is_empty() {
         app.quickadd_open = false;
+        // a dismissed dialog must not keep a stale grid prefill around
+        app.quickadd_prefill = None;
         return;
     }
     let acc = app
@@ -1458,12 +2822,55 @@ fn submit_quick_add(app: &mut GCalendarApp) {
         .or_else(|| app.default_account_id.clone())
         .unwrap_or_else(|| data::WORK.to_string());
     let now = Utc::now();
-    let calendar = app
+    // A grid drag paints the range (drag-to-create prefill); without one the
+    // dialog keeps its default: now → now + snap(30).
+    let prefill = app.quickadd_prefill.take();
+    let from_grid = prefill.is_some();
+    let (mut start, mut end, mut all_day) =
+        prefill.unwrap_or((now, now + chrono::Duration::minutes(app.snap(30)), false));
+    // NL quick-add (crates/core/src/nlp.rs): High/Medium parses override the
+    // range — typed text beats a dragged grid slot — and fill summary,
+    // location and the raw recurrence hint. Low keeps the current behaviour
+    // exactly (title only, default/grid range). AllDay mode never parses.
+    let nlp = app
+        .quickadd_nlp()
+        .filter(|p| p.confidence != gcalendar_core::nlp::Confidence::Low);
+    let mut summary = text.clone();
+    let mut location: Option<String> = None;
+    let mut rrule: Option<String> = None;
+    if let Some(p) = &nlp {
+        if let Some(s) = p.start {
+            start = s;
+            end = p.end.unwrap_or_else(|| {
+                s + chrono::Duration::minutes(gcalendar_core::nlp::DEFAULT_EVENT_MINUTES)
+            });
+            all_day = p.all_day;
+        }
+        // A parse that strips everything (e.g. "завтра") keeps the raw text
+        // as the title instead of failing validation.
+        if !p.title.trim().is_empty() {
+            summary = p.title.clone();
+        }
+        location = p.location.clone();
+        if let Some(h) = &p.recurrence_hint {
+            rrule = Some(h.to_rrule());
+        }
+    }
+    let mut calendar = app
         .calendars
         .iter()
         .find(|c| c.account_id == acc)
         .map(|c| c.id.clone())
         .unwrap_or_else(|| "cal-local".to_string());
+    // `#calendar-name` hint → matching calendar of the target account
+    // (case-insensitive, unicode-safe); no match keeps the default calendar.
+    if let Some(hint) = nlp.as_ref().and_then(|p| p.calendar_hint.as_ref()) {
+        if let Some(c) = app.calendars.iter().find(|c| {
+            c.account_id == acc && c.summary.to_lowercase() == hint.to_lowercase()
+        }) {
+            calendar = c.id.clone();
+        }
+    }
     let id = format!("local-{}", now.timestamp_millis());
     let mut e = Event {
         id: id.clone(),
@@ -1471,15 +2878,15 @@ fn submit_quick_add(app: &mut GCalendarApp) {
         calendar_id: calendar,
         external_id: None,
         source_key: None,
-        summary: text.clone(),
+        summary: summary.clone(),
         description: None,
-        location: None,
-        start: now,
-        end: now + chrono::Duration::minutes(app.snap(30)),
-        all_day: false,
+        location,
+        start,
+        end,
+        all_day,
         start_timezone: app.display_tz.clone(),
         end_timezone: app.display_tz.clone(),
-        rrule: None,
+        rrule,
         exdates: vec![],
         rdates: vec![],
         recurring_event_id: None,
@@ -1494,6 +2901,7 @@ fn submit_quick_add(app: &mut GCalendarApp) {
         etag: None,
         deleted_at: None,
     };
+    let mut grid_created = false;
     match app.quickadd_mode {
         QuickAddMode::Task => {
             let tl = app
@@ -1509,10 +2917,11 @@ fn submit_quick_add(app: &mut GCalendarApp) {
                 account_id: acc,
                 task_list_id: tl,
                 external_id: None,
-                title: text,
+                title: summary,
                 notes: None,
                 status: TaskStatus::NeedsAction,
-                due: Some(now),
+                // NL quick-add: a parsed start becomes the due date
+                due: Some(nlp.as_ref().and_then(|p| p.start).unwrap_or(now)),
                 parent_task_id: None,
                 position: None,
                 etag: None,
@@ -1522,10 +2931,12 @@ fn submit_quick_add(app: &mut GCalendarApp) {
             app.tasks.push(task);
         }
         mode => {
-            if mode == QuickAddMode::AllDay {
+            // The dialog's All-day mode *without* a grid prefill anchors on
+            // midnight of *today in the display zone*, so an all-day entry
+            // never lands on the wrong day near midnight. A grid prefill
+            // (drag-to-create) already carries the exact day/range.
+            if mode == QuickAddMode::AllDay && !from_grid {
                 e.all_day = true;
-                // Anchor on midnight of *today in the display zone*, so an
-                // all-day entry never lands on the wrong day near midnight.
                 let today = gcalendar_core::policy::local_date(app.display_tz.as_deref(), &now);
                 let (day_start, day_end) =
                     gcalendar_core::policy::day_bounds(app.display_tz.as_deref(), today);
@@ -1541,14 +2952,57 @@ fn submit_quick_add(app: &mut GCalendarApp) {
                 app.status_line = errs.join("; ");
                 return;
             }
+            // The existing create path: local row + outbox insert op for
+            // Google accounts (spec §5.6) — drag-to-create adds nothing here.
             app.persist_event(&e);
             app.events.push(e);
             app.selected = Some(id);
+            grid_created = from_grid;
         }
     }
     app.quickadd_text.clear();
     app.quickadd_open = false;
-    app.status_line = app.build_status_line();
+    app.status_line = if grid_created {
+        // feedback for the grid drag-to-create flow (the dialog closed itself)
+        gcalendar_i18n::tr(&app.locale, "create.created").unwrap_or_default()
+    } else {
+        app.build_status_line()
+    };
+}
+
+/// .ics import window (header menu "Import .ics…"): a path TextEdit instead
+/// of a native file dialog — this stack ships no `rfd`/dialog crate and new
+/// deps are off the table, so it mirrors the first-run `storage_chooser`
+/// pattern (a plain egui window over a text field). Enter or the button
+/// submits; Esc closes.
+fn ics_import_window(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
+    egui::Window::new(gcalendar_i18n::tr(&app.locale, "ics.import").unwrap_or_default())
+        .default_pos([380.0, 140.0])
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut app.ics_import_path)
+                    .hint_text("C:\\path\\to\\events.ics")
+                    .desired_width(300.0),
+            );
+            if ui
+                .button(txt(gcalendar_i18n::tr(&app.locale, "ics.import").unwrap_or_default(), 12.0, t.accent))
+                .clicked()
+            {
+                app.submit_ics_import();
+            }
+            ui.label(txt(
+                gcalendar_i18n::fmt_msg(
+                    &gcalendar_i18n::tr(&app.locale, "sync.pending").unwrap_or_default(),
+                    &[&app.events.iter().filter(|e| e.deleted_at.is_none() && e.external_id.is_none()).count().to_string()],
+                ),
+                11.0,
+                t.muted,
+            ));
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                app.ics_import_open = false;
+            }
+        });
 }
 
 /// Maps `core::models::Event::validate` messages onto the locale catalog.
@@ -1562,4 +3016,178 @@ fn localize_validation(locale: &str, msg: &str) -> String {
         _ => return msg.to_string(),
     };
     gcalendar_i18n::tr(locale, key).unwrap_or_else(|| msg.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The grid's y↔minute mapping and column hit-testing (the drag-to-create
+    // geometry). The snapping math itself is unit-tested in gcalendar-core
+    // (`grid::snap_drag_minutes`); the egui wiring is checked by hand.
+
+    #[test]
+    fn grid_min_at_maps_the_window_edges() {
+        // y == grid top → 06:00; one hour down (HOUR_PX) → 07:00
+        assert_eq!(grid_min_at(100.0, 360.0, 100.0), 360.0);
+        assert_eq!(grid_min_at(100.0, 360.0, 100.0 + HOUR_PX), 420.0);
+        // clamped both ways: above the grid and far below it
+        assert_eq!(grid_min_at(100.0, 360.0, -50.0), 360.0);
+        assert_eq!(grid_min_at(100.0, 360.0, 10_000.0), 1380.0);
+        // a 15-minute slot is a quarter of an hour row
+        assert_eq!(grid_min_at(100.0, 360.0, 100.0 + HOUR_PX / 4.0), 375.0);
+    }
+
+    #[test]
+    fn grid_day_at_clamps_to_the_columns() {
+        // 52 px gutter, 7 columns of 100 px each
+        assert_eq!(grid_day_at(0.0, 52.0, 100.0, 7, 52.0), 0);
+        assert_eq!(grid_day_at(0.0, 52.0, 100.0, 7, 351.0), 2); // (351-52)/100 = 2.99
+        assert_eq!(grid_day_at(0.0, 52.0, 100.0, 7, 152.0), 1);
+        // left of the gutter / right of the last column clamp to the edges
+        assert_eq!(grid_day_at(0.0, 52.0, 100.0, 7, -100.0), 0);
+        assert_eq!(grid_day_at(0.0, 52.0, 100.0, 7, 10_000.0), 6);
+        // a single-column (day view) grid always maps to column 0
+        assert_eq!(grid_day_at(0.0, 52.0, 400.0, 1, 999.0), 0);
+    }
+
+    // ---- recurrence builder (task B6): the composer + the draft ----
+
+    use gcalendar_core::recurrence::parse_rrule as prule;
+
+    #[test]
+    fn describe_recurrence_en_task_examples() {
+        assert_eq!(
+            describe_recurrence("en", &prule("FREQ=WEEKLY;BYDAY=FR"), 0, 0),
+            "weekly on Fri"
+        );
+        assert_eq!(
+            describe_recurrence("en", &prule("FREQ=WEEKLY;BYDAY=MO,WE;UNTIL=20261212T235959Z"), 0, 0),
+            "weekly on Mon and Wed until 12 Dec 2026"
+        );
+        assert_eq!(
+            describe_recurrence("en", &prule("FREQ=DAILY"), 3, 2),
+            "daily · 3 exceptions · 2 added dates"
+        );
+        assert_eq!(
+            describe_recurrence("en", &prule("FREQ=MONTHLY;BYMONTHDAY=15"), 0, 0),
+            "monthly on day 15"
+        );
+        assert_eq!(
+            describe_recurrence("en", &prule("FREQ=DAILY;INTERVAL=2"), 0, 0),
+            "every 2 days"
+        );
+        assert_eq!(
+            describe_recurrence("en", &prule("FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;COUNT=5"), 0, 0),
+            "every 2 weeks on Mon and Wed × 5"
+        );
+    }
+
+    #[test]
+    fn describe_recurrence_ru_uk_de() {
+        let p = prule("FREQ=WEEKLY;BYDAY=FR");
+        assert_eq!(describe_recurrence("ru", &p, 0, 0), "еженедельно, по пт");
+        assert_eq!(describe_recurrence("uk", &p, 0, 0), "щотижня, по пт");
+        assert_eq!(describe_recurrence("de", &p, 0, 0), "wöchentlich, Fr");
+        let m = prule("FREQ=MONTHLY;BYMONTHDAY=15");
+        assert_eq!(describe_recurrence("de", &m, 0, 0), "monatlich am 15.");
+        assert_eq!(describe_recurrence("ru", &m, 0, 0), "ежемесячно 15-го числа");
+        assert_eq!(describe_recurrence("uk", &m, 0, 0), "щомісяця 15-го числа");
+        let w = prule("FREQ=WEEKLY;BYDAY=MO,WE;UNTIL=20261212T235959Z");
+        assert_eq!(
+            describe_recurrence("de", &w, 0, 0),
+            "wöchentlich, Mo und Mi bis 12. Dezember 2026"
+        );
+        assert_eq!(
+            describe_recurrence("ru", &prule("FREQ=DAILY;INTERVAL=3"), 0, 0),
+            "каждые 3 дн."
+        );
+        // the exception/added templates carry no plural machinery (same
+        // convention as ics.import_ok) — count 1 keeps the plural form
+        assert_eq!(
+            describe_recurrence("en", &prule("FREQ=DAILY"), 1, 1),
+            "daily · 1 exceptions · 1 added dates"
+        );
+    }
+
+    #[test]
+    fn describe_recurrence_empty_and_verbatim_extras() {
+        // empty rule → nothing (the caller shows nothing)
+        assert_eq!(describe_recurrence("en", &prule(""), 0, 0), "");
+        assert_eq!(describe_recurrence("en", &prule("   "), 0, 0), "");
+        // unknown tokens ride along verbatim — never silently dropped
+        let p = prule("FREQ=WEEKLY;WKST=SU");
+        assert!(p.has_unsupported());
+        assert_eq!(describe_recurrence("en", &p, 0, 0), "weekly · WKST=SU");
+        assert_eq!(describe_recurrence("en", &prule("FREQ=YEARLY"), 0, 0), "FREQ=YEARLY");
+        assert_eq!(
+            describe_recurrence("en", &prule("FREQ=MONTHLY;BYDAY=1MO"), 0, 0),
+            "monthly · BYDAY=1MO"
+        );
+    }
+
+    #[test]
+    fn draft_to_rrule_builds_and_protects() {
+        // weekly + Fri → the nlp-compatible canonical form
+        let mut d = RecurrenceDraft::default();
+        d.freq = RecurrenceFreq::Weekly;
+        d.byday[4] = true;
+        assert_eq!(d.to_rrule().as_deref(), Some("FREQ=WEEKLY;BYDAY=FR"));
+        // invalid mid-typing values write nothing (the rule survives)
+        d.until = "12/12/26".to_string();
+        assert_eq!(d.to_rrule(), None);
+        d.until = "2026-12-12".to_string();
+        assert_eq!(
+            d.to_rrule().as_deref(),
+            Some("FREQ=WEEKLY;BYDAY=FR;UNTIL=20261212T235959Z")
+        );
+        // empty fields clear their part; count appends
+        d.until = String::new();
+        d.count = "5".to_string();
+        assert_eq!(d.to_rrule().as_deref(), Some("FREQ=WEEKLY;BYDAY=FR;COUNT=5"));
+        // a nonsensical count protects the rule (clear it by deleting the
+        // field, which writes the rule without COUNT)
+        d.count = "0".to_string();
+        assert_eq!(d.to_rrule(), None);
+        d.count = String::new();
+        assert_eq!(d.to_rrule().as_deref(), Some("FREQ=WEEKLY;BYDAY=FR"));
+        // monthly day-of-month
+        d.freq = RecurrenceFreq::Monthly;
+        d.byday = [false; 7];
+        d.bymonthday = "3".to_string();
+        assert_eq!(d.to_rrule().as_deref(), Some("FREQ=MONTHLY;BYMONTHDAY=3"));
+        d.bymonthday = "99".to_string();
+        assert_eq!(d.to_rrule(), None);
+    }
+
+    #[test]
+    fn draft_sync_from_round_trips_canonical_rules() {
+        // sync_from(parse(s)) then to_rrule reproduces the canonical form
+        for s in [
+            "FREQ=DAILY",
+            "FREQ=WEEKLY",
+            "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
+            "FREQ=MONTHLY;BYMONTHDAY=15",
+            "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;COUNT=5;UNTIL=20270101T235959Z",
+            "FREQ=MONTHLY;INTERVAL=3;BYMONTHDAY=-1",
+        ] {
+            let mut d = RecurrenceDraft::default();
+            let p = prule(s);
+            assert!(!p.has_unsupported(), "{s}");
+            d.sync_from(s, &p);
+            assert_eq!(d.source, s);
+            assert_eq!(d.to_rrule().as_deref(), Some(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn parse_builder_date_accepts_both_forms() {
+        let d = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        assert_eq!(parse_builder_date("2026-12-12"), Some(d));
+        assert_eq!(parse_builder_date("20261212"), Some(d));
+        assert_eq!(parse_builder_date(" 2026-12-12 "), Some(d));
+        assert_eq!(parse_builder_date("12.12.2026"), None);
+        assert_eq!(parse_builder_date(""), None);
+        assert_eq!(parse_builder_date("2026-13-01"), None);
+    }
 }

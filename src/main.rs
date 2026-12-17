@@ -8,13 +8,14 @@
 //! Every number used by the behaviour is listed in `app/MECHANICS.md`
 //! (and `app/mechanics.json`).
 
-use chrono::{DateTime, NaiveDate, Timelike, TimeZone, Utc};
-use eframe::egui::{self, Color32, FontId, Rect, Sense, Stroke, TextFormat, Vec2};
+use chrono::{DateTime, Datelike, NaiveDate, Timelike, TimeZone, Utc};
+use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Stroke, TextFormat, Vec2};
 
 use gcalendar_core::models::{
     Account, AccountStatus, Attendee, Calendar, Conference, Event, EventStatus,
     Reminder, ReminderMethod, ReminderUnit, Task, TaskList, TaskStatus, Visibility,
 };
+use gcalendar_core::nlp::{NlpParse, RecurFreq};
 use gcalendar_core::policy::ConflictRecord;
 use gcalendar_core::{Clock, SystemClock};
 
@@ -71,12 +72,104 @@ pub enum MotionMode {
     Off,
 }
 
+/// In-progress drag-to-create gesture on the week/day time grid: a press on
+/// an empty slot, the drag that stretches a ghost block, and the release that
+/// hands the drawn `[start, end)` to Quick Add. Held on the app struct as
+/// per-frame transient state (like the sync/login receivers) and reset when
+/// the view changes so a stale drag can never leak into another view.
+#[derive(Debug, Clone)]
+pub struct GridDragState {
+    /// View + anchor the drag started in; a mismatch means the view changed
+    /// mid-drag and the drag is dropped.
+    pub view: ViewMode,
+    pub anchor: NaiveDate,
+    /// Press position in screen coordinates — the anchor for the snapped start.
+    pub press_pos: Pos2,
+    /// Calendar day column the press landed on (display zone).
+    pub day: NaiveDate,
+    /// Press was in the all-day strip → all-day mode (ignores the clock math).
+    pub all_day: bool,
+    /// True once egui latched the press into a drag (moved past the click
+    /// distance); a plain click stays `false` until release.
+    pub dragging: bool,
+    /// Latest pointer position (screen coordinates); drives the ghost block.
+    pub cur_pos: Pos2,
+}
+
+/// In-progress drag-to-reschedule gesture on an existing week/day grid card
+/// (task B11): a press on a painted card — body → move, bottom edge band →
+/// resize — the drag that paints a translucent ghost at the snapped new range,
+/// and the release that persists the new range through the existing
+/// event-update path ([`GCalendarApp::persist_event_update`]). Held on the app
+/// struct as per-frame transient state (like [`GridDragState`]) and dropped
+/// when the view or anchor changes.
+///
+/// # Recurring events are refused
+///
+/// Moving a card of a recurring event is not supported yet: the editor edits
+/// the master row (there is no instance-level edit — `split_this_and_following`
+/// is core-only and the outbox payload carries no EXDATE/RDATE), so a card
+/// move could only rewrite the whole series. The drag is instead cancelled at
+/// latch time with the `grid.cannot_move_recurring` status toast; a plain
+/// click still opens the editor unchanged.
+#[derive(Debug, Clone)]
+pub struct GridCardDragState {
+    /// View + anchor the drag started in; a mismatch means the view changed
+    /// mid-drag and the drag is dropped.
+    pub view: ViewMode,
+    pub anchor: NaiveDate,
+    /// The master row being moved/resized (looked up by id on release — the
+    /// row may have changed while the pointer was down).
+    pub event_id: String,
+    /// Which part of the card the press grabbed (`gcalendar_core::grid`).
+    pub kind: gcalendar_core::grid::DragKind,
+    /// Press position in screen coordinates — the anchor for the delta.
+    pub press_pos: Pos2,
+    /// Timed: the card's painted minute range at press (display-zone minutes
+    /// from local midnight, window-clamped like the card geometry); the pure
+    /// reschedule math works in this coordinate system. All-day: unused.
+    pub orig_start_min: i64,
+    pub orig_end_min: i64,
+    /// All-day: the chip's calendar day (the column the press landed on);
+    /// timed: the card's day column (display zone).
+    pub day: NaiveDate,
+    pub all_day: bool,
+    /// True when the card belongs to a recurring event: the drag is refused
+    /// (toast) instead of rescheduled; a plain click still opens the editor.
+    pub recurring: bool,
+    /// True once egui latched the press into a drag (moved past the click
+    /// distance); a plain click stays `false` until release.
+    pub dragging: bool,
+    /// Latest pointer position (screen coordinates); drives the ghost.
+    pub cur_pos: Pos2,
+}
+
 /// Posted back by the background sync thread when one cycle finishes.
 struct SyncOutcome {
     /// Text for the status line; empty means "rebuild the default status".
     summary: String,
     /// Whether the store changed so the UI should reload its snapshot.
     pulled: bool,
+}
+
+/// In-app OAuth client-credentials wizard (task B7): opened from the login
+/// path when no client id is configured anywhere (keyring `oauth_client`
+/// empty + env unset). Everything the window needs lives here so the keyring
+/// is read once on open — never per frame.
+struct OAuthWizard {
+    /// Draft field values (client id / client secret).
+    id_draft: String,
+    secret_draft: String,
+    /// Snapshot of the keyring `oauth_client` entry at open time (drives the
+    /// masked preview; `None` = nothing stored).
+    stored: Option<gcalendar_native::OAuthClientCreds>,
+    /// True when the env-var fallback is configured (drives the
+    /// "stored from environment" hint).
+    from_env: bool,
+    /// Dry-run test result channel (see `GCalendarApp::start_oauth_test`).
+    test_rx: Option<std::sync::mpsc::Receiver<String>>,
+    /// Last test outcome message (rendered inside the window).
+    test_msg: Option<String>,
 }
 
 pub struct GCalendarApp {
@@ -101,10 +194,30 @@ pub struct GCalendarApp {
     selected: Option<String>,
     palette_open: bool,
     palette_query: String,
+    /// Cached FTS results for the current `palette_query` + account scope, so
+    /// the window doesn't re-query the store every frame while open.
+    palette_hits: Option<(String, Option<String>, Vec<gcalendar_db::SearchHit>)>,
     quickadd_open: bool,
     quickadd_mode: QuickAddMode,
     quickadd_text: String,
     quickadd_account: Option<String>,
+    /// .ics import dialog: open flag + the path the user typed (this stack
+    /// has no native file dialog — same pattern as the storage chooser).
+    ics_import_open: bool,
+    ics_import_path: String,
+    /// Grid drag-to-create prefill: the exact `[start, end)` range + all-day
+    /// flag the user painted on the week/day time grid. `None` = the dialog
+    /// keeps its default (now → now + snap). Consumed by `submit_quick_add`.
+    quickadd_prefill: Option<(DateTime<Utc>, DateTime<Utc>, bool)>,
+    /// In-progress drag-to-create press → drag → release on the time grid
+    /// (week/day). Stamped with the view + anchor it started in; dropped when
+    /// they change and never persists without the pointer.
+    grid_drag: Option<GridDragState>,
+    /// In-progress drag-to-reschedule / edge-resize on an existing time-grid
+    /// card (task B11). Same transient-state pattern as `grid_drag`: stamped
+    /// with the view + anchor, dropped on mismatch and never surviving a
+    /// frame without the pointer.
+    grid_card_drag: Option<GridCardDragState>,
     editor_open: bool,
     status_line: String,
 
@@ -142,6 +255,9 @@ pub struct GCalendarApp {
     /// background thread and posted here; `None` = idle.
     login_rx: Option<std::sync::mpsc::Receiver<String>>,
     login_in_flight: bool,
+    /// The client-credentials wizard (task B7); `None` = closed. Opened by
+    /// the login path when no client id is configured (keyring + env).
+    oauth_wizard: Option<OAuthWizard>,
 
     /// Sync (§5.6) runs on a background thread and posts its outcome here;
     /// `None` = idle. The window never blocks on the network.
@@ -256,10 +372,16 @@ impl GCalendarApp {
             selected: None,
             palette_open: false,
             palette_query: String::new(),
+            palette_hits: None,
             quickadd_open: false,
             quickadd_mode: QuickAddMode::TimeRange,
             quickadd_text: String::new(),
             quickadd_account: default_account_id.clone(),
+            ics_import_open: false,
+            ics_import_path: String::new(),
+            quickadd_prefill: None,
+            grid_drag: None,
+            grid_card_drag: None,
             editor_open: false,
             status_line: String::new(),
             snap_minutes: 15,
@@ -279,6 +401,7 @@ impl GCalendarApp {
             last_reminder_tick: std::time::Instant::now(),
             login_rx: None,
             login_in_flight: false,
+            oauth_wizard: None,
             sync_rx: None,
             sync_in_flight: false,
             has_tokens: false,
@@ -417,6 +540,94 @@ impl GCalendarApp {
         gcalendar_core::snap_minutes(v, self.snap_minutes)
     }
 
+    // ---------------------------------------------------- NL quick-add (nlp)
+
+    /// Live natural-language parse of the Quick Add text
+    /// (`gcalendar_core::nlp`). Parsed on every render of the dialog **and
+    /// again on submit** (pure string work — no state to keep in sync
+    /// between frames; the receipt line and the submit prefill always agree).
+    /// All-day mode is skipped: the mode itself already means "all day".
+    /// `None` for empty text and for AllDay mode.
+    pub fn quickadd_nlp(&self) -> Option<NlpParse> {
+        if self.quickadd_mode == QuickAddMode::AllDay {
+            return None;
+        }
+        let text = self.quickadd_text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        Some(gcalendar_core::nlp::parse_quick_add(
+            text,
+            &self.locale,
+            self.clock.now(),
+            self.display_tz.as_deref().unwrap_or(""),
+        ))
+    }
+
+    /// Compact parse-receipt line for the dialog (all via the `nlp.*` i18n
+    /// keys): time range or all-day + date, recurrence hint, calendar hint,
+    /// location hint, then any parser warnings (`nlp.warn.*` ids).
+    pub fn quickadd_receipt(&self, p: &NlpParse) -> String {
+        let tr = |k: &str| gcalendar_i18n::tr(&self.locale, k).unwrap_or_else(|| k.to_string());
+        let mut parts: Vec<String> = Vec::new();
+        let today =
+            gcalendar_core::policy::local_date(self.display_tz.as_deref(), &self.clock.now());
+        if p.all_day {
+            let mut seg = tr("nlp.receipt.all_day");
+            if let Some(s) = p.start {
+                let day =
+                    gcalendar_i18n::format_datetime(&self.locale, &s, gcalendar_i18n::DateFormat::Short);
+                seg = format!("{seg} · {day}");
+            }
+            parts.push(seg);
+        } else if let (Some(s), Some(e)) = (p.start, p.end) {
+            let when = gcalendar_i18n::fmt_msg(
+                &tr("nlp.receipt.when"),
+                &[&self.hm(&s), &self.hm(&e)],
+            );
+            // Show the date only when the event is not on today (display zone).
+            let day = gcalendar_core::policy::local_date(self.display_tz.as_deref(), &s);
+            if day != today {
+                let d =
+                    gcalendar_i18n::format_datetime(&self.locale, &s, gcalendar_i18n::DateFormat::Short);
+                parts.push(format!("{d} · {when}"));
+            } else {
+                parts.push(when);
+            }
+        }
+        if let Some(h) = p.recurrence_hint {
+            let phrase = match (h.freq, h.byday) {
+                (RecurFreq::Daily, _) => tr("nlp.recur.daily"),
+                (RecurFreq::Weekly, Some(d)) => {
+                    let name = gcalendar_i18n::weekday_name(
+                        &self.locale,
+                        &iso_weekday_date(self.clock.now(), d),
+                    );
+                    gcalendar_i18n::fmt_msg(&tr("nlp.recur.weekly_on"), &[name])
+                }
+                (RecurFreq::Weekly, None) => tr("nlp.recur.weekly"),
+            };
+            let phrase = match h.count {
+                Some(n) => format!(
+                    "{phrase} {}",
+                    gcalendar_i18n::fmt_msg(&tr("nlp.recur.count"), &[&n.to_string()])
+                ),
+                None => phrase,
+            };
+            parts.push(gcalendar_i18n::fmt_msg(&tr("nlp.receipt.repeats"), &[&phrase]));
+        }
+        if let Some(c) = &p.calendar_hint {
+            parts.push(gcalendar_i18n::fmt_msg(&tr("nlp.receipt.calendar"), &[c]));
+        }
+        if let Some(l) = &p.location {
+            parts.push(gcalendar_i18n::fmt_msg(&tr("nlp.receipt.location"), &[l]));
+        }
+        for w in &p.warnings {
+            parts.push(tr(w)); // parser warnings are `nlp.warn.*` ids
+        }
+        parts.join(" · ")
+    }
+
     fn shift(&mut self, dir: i64) {
         let n = dir.unsigned_abs();
         let fwd = dir >= 0;
@@ -516,9 +727,32 @@ impl GCalendarApp {
                 let mut done = 0usize;
                 let mut oks: Vec<String> = vec![];
                 let mut errs: Vec<String> = vec![];
+                let engine = gcalendar_sync::SyncEngine::new(&db, &client);
+                // Tick-start maintenance (spec §5.6): sweep conflict rows past
+                // their 30-day retention once per cycle, before any account is
+                // flushed or pulled. This is the production caller of
+                // `Db::prune_conflicts` (which previously had no production
+                // caller). Best-effort: a sweep failure must not abort the cycle.
+                if let Err(e) = engine.prune_expired_conflicts(Utc::now()) {
+                    eprintln!("gcalendar: conflict prune skipped this tick: {e}");
+                }
                 for a in &accounts {
                     let Some(mut tokens) = load_tokens(&a.id) else { continue };
-                    let engine = gcalendar_sync::SyncEngine::new(&db, &client);
+                    // Proactive refresh (spec §5.5): if the token is expired
+                    // (or inside the 30 s margin) refresh it *before* any API
+                    // call, reusing the same grant the 401 path uses. Best-effort
+                    // and per-account: a transient grant failure keeps the old
+                    // token and lets the sync run (the reactive 401 path recovers).
+                    // A *dead* grant (invalid_grant) is not swallowed — it marks
+                    // this account Reauth and stops its work this pass, exactly
+                    // like the 401 path.
+                    match rt.block_on(engine.maybe_refresh(&a.id, &mut tokens, &cid, &secret)) {
+                        Ok(_) => {}
+                        Err(e) => {
+                            errs.push(format!("{}: {e}", a.account_email));
+                            continue;
+                        }
+                    }
                     let _ = rt.block_on(engine.flush_outbox(&a.id, &mut tokens, &cid, &secret));
                     match rt.block_on(engine.pull_account(&a.id, &mut tokens, &cid, &secret)) {
                         Ok(st) => {
@@ -645,8 +879,11 @@ impl GCalendarApp {
             gcalendar_i18n::fmt_msg(&tpl, args)
         };
         let (cid, secret) = client_creds();
-        if cid == "GCAL_CLIENT_ID" {
+        if cid == gcalendar_google::auth::CLIENT_ID_PLACEHOLDER {
             self.status_line = tf("login.needs_creds", &[]);
+            // task B7: nothing configured anywhere — open the in-app
+            // credentials wizard right next to the login path.
+            self.open_oauth_wizard();
             return;
         }
         // Ephemeral loopback port (RFC 8252 §7.3): bind 0, hand the number to
@@ -709,8 +946,15 @@ impl GCalendarApp {
                                     &tokens,
                                 ) {
                                     Some(id) => {
-                                        save_tokens(&id, &tokens);
-                                        tf("login.ok", &[&email])
+                                        if save_tokens(&id, &tokens) {
+                                            tf("login.ok", &[&email])
+                                        } else {
+                                            // Row created but the keyring write failed:
+                                            // the tokens are lost, so this must not read
+                                            // as plain success. The dedicated catalog
+                                            // message tells the user to sign in again.
+                                            tf("login.keyring_failed", &[&email])
+                                        }
                                     }
                                     None => tf("login.store_busy", &[&email]),
                                 }
@@ -753,6 +997,130 @@ impl GCalendarApp {
         }
     }
 
+    /// Opens the client-credentials wizard (task B7) with a fresh snapshot:
+    /// the keyring is read once here (never per frame), the draft starts
+    /// empty, and the env flag drives the "stored from environment" hint.
+    fn open_oauth_wizard(&mut self) {
+        if self.oauth_wizard.is_some() {
+            return;
+        }
+        self.oauth_wizard = Some(OAuthWizard {
+            id_draft: String::new(),
+            secret_draft: String::new(),
+            stored: gcalendar_google::auth::load_keyring_client(),
+            from_env: gcalendar_google::auth::env_client().is_some(),
+            test_rx: None,
+            test_msg: None,
+        });
+    }
+
+    /// Dry-runs the client credentials against the token endpoint with a
+    /// dummy code (task B7): Google must answer `invalid_grant` — which
+    /// proves the *client* is accepted (an unknown client answers
+    /// `invalid_client`/`unauthorized_client` instead). Runs off the UI
+    /// thread; the result is posted back and applied by `poll_oauth_test`.
+    /// Tests what sign-in would actually use: the typed draft when an id is
+    /// present, else the resolved keyring → env credentials.
+    fn start_oauth_test(&mut self) {
+        let Some(wiz) = self.oauth_wizard.as_mut() else { return };
+        if wiz.test_rx.is_some() {
+            return; // one dry run at a time
+        }
+        let locale = self.locale.clone();
+        let draft = wiz.id_draft.trim().to_string();
+        let creds = if draft.is_empty() {
+            gcalendar_google::auth::client_credentials()
+        } else {
+            Some(gcalendar_native::OAuthClientCreds {
+                client_id: draft,
+                client_secret: wiz.secret_draft.trim().to_string(),
+            })
+        };
+        let Some(creds) = creds else {
+            let tpl = gcalendar_i18n::tr(&locale, "oauth.missing").unwrap_or_default();
+            wiz.test_msg = Some(tpl);
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        wiz.test_rx = Some(rx);
+        std::thread::spawn(move || {
+            let tr = |key: &str, args: &[&str]| -> String {
+                let tpl = gcalendar_i18n::tr(&locale, key).unwrap_or_default();
+                gcalendar_i18n::fmt_msg(&tpl, args)
+            };
+            let msg = (|| -> String {
+                let Ok(rt) =
+                    tokio::runtime::Builder::new_current_thread().enable_all().build()
+                else {
+                    return tr("oauth.test_failed", &[]);
+                };
+                let http = reqwest::Client::builder()
+                    .use_rustls_tls()
+                    .build()
+                    .unwrap_or_default();
+                let result = rt.block_on(async {
+                    let resp = http
+                        .post(gcalendar_google::client::TOKEN_URL)
+                        .form(&[
+                            ("grant_type", "authorization_code"),
+                            ("code", "gcalendar-dry-run"),
+                            ("client_id", creds.client_id.as_str()),
+                            ("client_secret", creds.client_secret.as_str()),
+                        ])
+                        .send()
+                        .await
+                        .map_err(|e| e.to_string());
+                    match resp {
+                        Ok(resp) => {
+                            let status = resp.status().as_u16();
+                            let body =
+                                resp.json::<serde_json::Value>().await.unwrap_or_default();
+                            Ok::<(u16, serde_json::Value), String>((status, body))
+                        }
+                        Err(e) => Err(e),
+                    }
+                });
+                match result {
+                    Err(e) => tr("oauth.test_failed", &[&e]),
+                    Ok((status, body)) => {
+                        let err = body.get("error").and_then(|v| v.as_str()).unwrap_or("");
+                        if err == "invalid_grant" {
+                            tr("oauth.test_ok", &[])
+                        } else if err.is_empty() {
+                            tr("oauth.test_failed", &[&format!("HTTP {status}")])
+                        } else {
+                            tr("oauth.test_failed", &[err])
+                        }
+                    }
+                }
+            })();
+            let _ = tx.send(msg);
+        });
+    }
+
+    /// Applies the dry-run test result, if the thread has posted one yet.
+    fn poll_oauth_test(&mut self) {
+        let mut done: Option<String> = None;
+        if let Some(wiz) = self.oauth_wizard.as_mut()
+            && let Some(rx) = wiz.test_rx.as_ref()
+        {
+            match rx.try_recv() {
+                Ok(msg) => {
+                    done = Some(msg);
+                    wiz.test_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => wiz.test_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            if let Some(msg) = &done {
+                wiz.test_msg = Some(msg.clone());
+            }
+        }
+        if let Some(msg) = done {
+            self.status_line = msg;
+        }
+    }
+
     /// Re-read the snapshot from the store (after an account action).
     pub fn reload_from_db(&mut self) {
         let (accounts, calendars, events, task_lists, tasks, conflicts) = match self.db.as_ref() {
@@ -782,10 +1150,32 @@ impl GCalendarApp {
         self.task_lists = task_lists;
         self.tasks = tasks;
         self.conflicts = conflicts;
+        // The palette's cached FTS results may now be stale.
+        self.palette_hits = None;
         if accounts_changed && self.screenshot.is_none() {
             self.refresh_has_tokens();
         }
         self.status_line = self.build_status_line();
+    }
+
+    /// The palette's FTS hits for the current query + account scope, cached so
+    /// the window doesn't re-run the query every frame while it is open.
+    /// `None` scope means "all accounts" (matches `selected_account == None`).
+    fn palette_hits_current(&mut self) -> Vec<gcalendar_db::SearchHit> {
+        let scope = self.selected_account.clone();
+        let q = self.palette_query.clone();
+        if let Some((cq, cs, chits)) = self.palette_hits.as_ref() {
+            if cq == &q && cs == &scope {
+                return chits.clone();
+            }
+        }
+        let hits = self
+            .db
+            .as_ref()
+            .map(|db| db.search_all(&q, scope.as_deref(), 20).unwrap_or_default())
+            .unwrap_or_default();
+        self.palette_hits = Some((q, scope, hits.clone()));
+        hits
     }
 
     /// Human-readable current data folder (sidebar / status line).
@@ -808,8 +1198,15 @@ impl GCalendarApp {
         let loc = self.storage_pending;
         let Some(dir) = loc.dir() else {
             let warn = gcalendar_i18n::tr(&self.locale, "storage.warning").unwrap_or_default();
-            self.status_line =
-                gcalendar_i18n::fmt_msg(&warn, &[&format!("{}: {}", loc.key(), loc.key())]);
+            let location_key = match loc {
+                DataLocation::GlobalAppData => "storage.option.global",
+                DataLocation::UserAppData => "storage.option.user",
+                DataLocation::Portable => "storage.option.portable",
+            };
+            let location = gcalendar_i18n::tr(&self.locale, location_key).unwrap_or_default();
+            let current = gcalendar_i18n::tr(&self.locale, "storage.current").unwrap_or_default();
+            let label = gcalendar_i18n::fmt_msg(&current, &[&location]);
+            self.status_line = gcalendar_i18n::fmt_msg(&warn, &[&label]);
             return;
         };
         if let Err(e) = storage::prepare(&dir) {
@@ -945,6 +1342,121 @@ impl GCalendarApp {
             None,
             0,
         );
+    }
+
+    /// "Export current range (.ics)" (header menu): materialises every
+    /// occurrence in the visible window as a single VEVENT each — the range
+    /// form of the export (a master-form export would re-import the whole
+    /// series). Masters are deduplicated by id before expansion so each
+    /// occurrence is written exactly once. The file lands next to the store
+    /// when there is one, else in the system temp dir; the path is shown in
+    /// the status line.
+    pub fn export_ics_range(&mut self) {
+        let (from, to) = ui::range(self);
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let events: Vec<Event> = self
+            .occurrences(from, to)
+            .into_iter()
+            .filter(|(ev, _)| seen.insert(ev.id.clone()))
+            .map(|(ev, _)| ev)
+            .collect();
+        let doc = gcalendar_core::export_ics_expanded(&events, from, to);
+        let dir = self.data_dir.clone().unwrap_or_else(std::env::temp_dir);
+        let file = dir.join(format!("gcalendar-{}.ics", from.format("%Y-%m-%d")));
+        self.status_line = match std::fs::write(&file, doc) {
+            Ok(()) => format!(
+                "{} · {}",
+                gcalendar_i18n::tr(&self.locale, "ics.export_range").unwrap_or_default(),
+                file.to_string_lossy()
+            ),
+            Err(e) => gcalendar_i18n::fmt_msg(
+                &gcalendar_i18n::tr(&self.locale, "ics.import_failed").unwrap_or_default(),
+                &[&e.to_string()],
+            ),
+        };
+    }
+
+    /// "Import .ics…" (header menu): reads and parses the typed path and
+    /// merges every parseable VEVENT as a new local row — provenance Local,
+    /// i.e. no external id, source key or etag (the model has no provenance
+    /// field; `external_id = None` is the local marker, the same semantics
+    /// as `transfer::copy_plan`). Account/calendar resolution mirrors Quick
+    /// Add (`submit_quick_add`): selected account → default → demo work
+    /// account; the account's first calendar, else `cal-local`.
+    pub fn submit_ics_import(&mut self) {
+        let path = self.ics_import_path.trim().to_string();
+        self.ics_import_open = false;
+        if path.is_empty() {
+            return;
+        }
+        let content = match std::fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(e) => {
+                self.status_line = gcalendar_i18n::fmt_msg(
+                    &gcalendar_i18n::tr(&self.locale, "ics.import_failed").unwrap_or_default(),
+                    &[&e.to_string()],
+                );
+                return;
+            }
+        };
+        let imp = gcalendar_core::parse_ics(&content);
+        if imp.events.is_empty() {
+            self.status_line =
+                gcalendar_i18n::tr(&self.locale, "ics.import_failed").unwrap_or_default();
+            return;
+        }
+        let acc = self
+            .selected_account
+            .clone()
+            .or_else(|| self.default_account_id.clone())
+            .unwrap_or_else(|| data::WORK.to_string());
+        let calendar = self
+            .calendars
+            .iter()
+            .find(|c| c.account_id == acc)
+            .map(|c| c.id.clone())
+            .unwrap_or_else(|| "cal-local".to_string());
+        let stamp = Utc::now().timestamp_millis();
+        let mut imported = 0usize;
+        for (i, draft) in imp.events.iter().enumerate() {
+            let mut e = draft.event.clone();
+            // Fresh local identity: a file UID must not collide with
+            // ux_events_account_external on a re-import of the same file.
+            e.id = format!("local-ics-{stamp}-{i}");
+            e.account_id = acc.clone();
+            e.calendar_id = calendar.clone();
+            if !e.validate().is_empty() {
+                continue;
+            }
+            self.persist_event(&e);
+            self.events.push(e);
+            imported += 1;
+        }
+        let msg = if imported > 0 {
+            let ok = gcalendar_i18n::fmt_msg(
+                &gcalendar_i18n::tr(&self.locale, "ics.import_ok").unwrap_or_default(),
+                &[&imported.to_string()],
+            );
+            let skipped = imp.events.len() - imported;
+            if skipped > 0 {
+                format!(
+                    "{} · {}",
+                    ok,
+                    gcalendar_i18n::fmt_msg(
+                        &gcalendar_i18n::tr(&self.locale, "ics.warnings").unwrap_or_default(),
+                        &[&skipped.to_string()],
+                    )
+                )
+            } else {
+                ok
+            }
+        } else {
+            gcalendar_i18n::tr(&self.locale, "ics.import_failed")
+                .unwrap_or_default()
+                .to_string()
+        };
+        self.status_line = msg;
+        self.ics_import_path.clear();
     }
 
     /// Persists an edited event and queues its `update` op, so detail-panel
@@ -1270,6 +1782,14 @@ impl GCalendarApp {
         if k(egui::Key::Escape) {
             self.palette_open = false;
             self.quickadd_open = false;
+            // A dismissed Quick Add must not keep a stale grid prefill, and
+            // Escape also cancels an in-progress drag-to-create (pinned in
+            // the time-grid interaction contract).
+            self.quickadd_prefill = None;
+            self.grid_drag = None;
+            // Escape also cancels an in-progress card drag-to-reschedule
+            // (pinned in the time-grid interaction contract).
+            self.grid_card_drag = None;
             self.editor_open = false;
             self.selected = None;
             return;
@@ -1284,6 +1804,10 @@ impl GCalendarApp {
             i.key_pressed(egui::Key::N) && i.modifiers.ctrl && i.modifiers.alt
         }) {
             self.quickadd_open = !self.quickadd_open;
+            if !self.quickadd_open {
+                // closing the dialog drops a stale grid prefill with it
+                self.quickadd_prefill = None;
+            }
         } else if plain(egui::Key::T) {
             self.anchor = gcalendar_core::policy::local_date(
                 self.display_tz.as_deref(),
@@ -1308,6 +1832,23 @@ impl GCalendarApp {
             self.start_sync();
         }
     }
+}
+
+/// Any date in the current ISO week with the given weekday (1 = Monday …
+/// 7 = Sunday) — used to render a recurrence hint's weekday name through
+/// the shared `weekday_name` catalog (single ID source, no drift).
+fn iso_weekday_date(now: DateTime<Utc>, iso: u32) -> NaiveDate {
+    let target = iso.clamp(1, 7);
+    let mut d = now.date_naive();
+    let mut c = d.weekday().num_days_from_monday() as u32 + 1;
+    for _ in 0..7 {
+        if c == target {
+            return d;
+        }
+        d = d + chrono::Duration::days(1);
+        c = if c == 7 { 1 } else { c + 1 };
+    }
+    d
 }
 
 /// Translates a sign-in status string, falling back to the English template.
@@ -1420,7 +1961,9 @@ fn login_upsert_account(
             a
         }
         None => {
-            let id = format!("acc-{}", now.timestamp_nanos_opt().unwrap_or_default());
+            // unified mint shared with the Tauri shell (was inline here:
+            // `acc-<epoch-nanos>`, the same shape the helper produces)
+            let id = gcalendar_native::new_account_id();
             Account {
                 id,
                 provider: "google".into(),
@@ -1477,12 +2020,17 @@ fn load_tokens(account_id: &str) -> Option<gcalendar_google::auth::OAuthTokens> 
     serde_json::from_str(&e.get_password().ok()?).ok()
 }
 
-fn save_tokens(account_id: &str, t: &gcalendar_google::auth::OAuthTokens) {
+/// Writes the tokens to the OS keyring; `true` only when the write actually
+/// landed. Callers that create the account row must not report plain success
+/// on `false` — the row would exist with the tokens lost (the login flow warns
+/// instead; the sync loop retries the write on the next pass).
+fn save_tokens(account_id: &str, t: &gcalendar_google::auth::OAuthTokens) -> bool {
     if let Some(e) = token_entry(account_id)
         && let Ok(raw) = serde_json::to_string(t)
     {
-        let _ = e.set_password(&raw);
+        return e.set_password(&raw).is_ok();
     }
+    false
 }
 
 /// Drops the stored credentials for an account (account removal, FR-18).
@@ -1490,6 +2038,23 @@ fn delete_tokens(account_id: &str) {
     if let Some(e) = token_entry(account_id) {
         let _ = e.delete_credential();
     }
+}
+
+/// Writes the install's OAuth client credentials to the OS keyring under
+/// `oauth_client` (task B7) — same service + IO pattern as the per-account
+/// tokens, JSON shape pinned by `gcalendar_native::OAuthClientCreds`. This
+/// is the only writer; reads go through
+/// `gcalendar_google::auth::load_keyring_client` (shared with the Tauri
+/// shell's resolution path). `Err` carries the keyring error for the
+/// wizard's status line.
+fn write_oauth_client(c: &gcalendar_native::OAuthClientCreds) -> Result<(), String> {
+    let entry = keyring::Entry::new(
+        KEYRING_SERVICE,
+        gcalendar_native::KEYRING_OAUTH_CLIENT_KEY,
+    )
+    .map_err(|e| e.to_string())?;
+    let raw = serde_json::to_string(c).map_err(|e| e.to_string())?;
+    entry.set_password(&raw).map_err(|e| e.to_string())
 }
 
 /// Opens a URL only when it is an `https:` link (conference join, maps).
@@ -1503,11 +2068,135 @@ fn open_https(url: &str) -> bool {
     }
 }
 
+/// The install's client credentials: keyring `oauth_client` first, then the
+/// GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET environment variables — the
+/// precedence lives in `gcalendar_google::auth::client_credentials` (pinned
+/// by its unit tests). The placeholder tuple keeps the sync path's
+/// "unconfigured" behaviour identical to before the wizard existed: sync
+/// fails per account with the placeholder client instead of skipping.
 fn client_creds() -> (String, String) {
-    (
-        std::env::var("GOOGLE_CLIENT_ID").unwrap_or_else(|_| "GCAL_CLIENT_ID".into()),
-        std::env::var("GOOGLE_CLIENT_SECRET").unwrap_or_else(|_| "GCAL_CLIENT_SECRET".into()),
-    )
+    match gcalendar_google::auth::client_credentials() {
+        Some(c) => (c.client_id, c.client_secret),
+        None => (
+            gcalendar_google::auth::CLIENT_ID_PLACEHOLDER.to_string(),
+            gcalendar_google::auth::CLIENT_SECRET_PLACEHOLDER.to_string(),
+        ),
+    }
+}
+
+/// The in-app OAuth client-credentials wizard (task B7): two fields
+/// (client id, masked secret), Save → OS keyring + status line, a dry-run
+/// Test, and a masked preview of what is stored. Drawn from `update` while
+/// `oauth_wizard` is `Some`; every value shown comes from the snapshot
+/// taken at open time — the keyring is never touched per frame.
+fn draw_oauth_wizard(ctx: &egui::Context, app: &mut GCalendarApp) {
+    let locale = app.locale.clone();
+    let tr = |key: &str| gcalendar_i18n::tr(&locale, key).unwrap_or_default();
+    let mut open = true;
+    let mut save = false;
+    let mut test = false;
+    egui::Window::new(tr("oauth.title"))
+        .default_pos([430.0, 150.0])
+        .resizable(false)
+        .collapsible(false)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.set_width(440.0);
+            let Some(wiz) = app.oauth_wizard.as_mut() else { return };
+            // where credentials currently come from
+            if wiz.stored.is_none() {
+                let hint = if wiz.from_env { tr("oauth.from_env") } else { tr("oauth.missing") };
+                ui.label(hint);
+                ui.add_space(4.0);
+            }
+            ui.label(tr("oauth.client_id"));
+            ui.add(egui::TextEdit::singleline(&mut wiz.id_draft));
+            ui.add_space(4.0);
+            ui.label(tr("oauth.client_secret"));
+            ui.add(egui::TextEdit::singleline(&mut wiz.secret_draft).password(true));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button(tr("oauth.save")).clicked() {
+                    save = true;
+                }
+                if ui.button(tr("oauth.test")).clicked() {
+                    test = true;
+                }
+            });
+            // masked preview of what is stored (client id shown, secret as
+            // dots + first/last 3 chars; empty secret → no second part)
+            if let Some(stored) = wiz.stored.as_ref() {
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(2.0);
+                ui.label(tr("oauth.preview"));
+                let secret_part = if stored.client_secret.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", mask_secret(&stored.client_secret))
+                };
+                ui.monospace(format!("{}{secret_part}", stored.client_id));
+            }
+            if let Some(msg) = wiz.test_msg.as_ref() {
+                ui.add_space(4.0);
+                ui.label(msg.clone());
+            }
+        });
+    if !open {
+        app.oauth_wizard = None;
+    }
+    if save {
+        // Save → OS keyring + status line. The id is required; the secret
+        // may stay empty (public client, SECURITY.md).
+        let id = app
+            .oauth_wizard
+            .as_ref()
+            .map(|w| w.id_draft.trim().to_string())
+            .unwrap_or_default();
+        if id.is_empty() {
+            app.status_line = tr("oauth.missing");
+        } else {
+            let secret = app
+                .oauth_wizard
+                .as_ref()
+                .map(|w| w.secret_draft.trim().to_string())
+                .unwrap_or_default();
+            let creds = gcalendar_native::OAuthClientCreds {
+                client_id: id,
+                client_secret: secret,
+            };
+            match write_oauth_client(&creds) {
+                Ok(()) => {
+                    if let Some(w) = app.oauth_wizard.as_mut() {
+                        w.stored = Some(creds);
+                        w.test_msg = None;
+                    }
+                    app.status_line = tr("oauth.saved");
+                }
+                Err(e) => {
+                    let tpl = tr("oauth.save_failed");
+                    app.status_line = gcalendar_i18n::fmt_msg(&tpl, &[&e]);
+                }
+            }
+        }
+    }
+    if test {
+        app.start_oauth_test();
+    }
+}
+
+/// Masked preview of a secret for the wizard (task B7): first/last 3 chars
+/// around a fixed run of six dots; secrets shorter than 10 chars mask
+/// entirely (a fixed-6-dot mask would expose them). Never reveals the
+/// middle of a long secret.
+fn mask_secret(s: &str) -> String {
+    let n = s.chars().count();
+    if n < 10 {
+        return "••••••".to_string();
+    }
+    let head: String = s.chars().take(3).collect();
+    let tail: String = s.chars().skip(n - 3).collect();
+    format!("{head}••••••{tail}")
 }
 
 fn demo_conflicts(now: &DateTime<Utc>) -> Vec<ConflictRecord> {
@@ -1545,10 +2234,17 @@ impl eframe::App for GCalendarApp {
         self.frame += 1;
         self.poll_login();
         self.poll_sync();
+        self.poll_oauth_test();
         self.tick_reminders();
         self.handle_shortcuts(ctx);
         self.maybe_auto_sync(ctx);
         ui::draw(ctx, self);
+        // task B7: the credentials wizard floats above every view, drawn
+        // from the login plumbing (ui.rs stays untouched for the other
+        // agents working in parallel).
+        if self.oauth_wizard.is_some() {
+            draw_oauth_wizard(ctx, self);
+        }
 
         if let Some(path) = self.screenshot.clone() {
             if self.frame >= SCREENSHOT_FRAMES {
@@ -1691,4 +2387,34 @@ fn _domain_surface() {
         gcalendar_core::occurrence_starts("FREQ=DAILY", Utc::now().naive_utc(), Utc::now().naive_utc(), Utc::now().naive_utc()),
         Utc.from_utc_datetime(&NaiveDate::from_ymd_opt(2026, 12, 15).unwrap().and_hms_opt(9, 0, 0).unwrap()),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mask_secret;
+
+    #[test]
+    fn mask_secret_keeps_only_the_ends_of_long_secrets() {
+        // a typical Google client secret: first/last 3 chars + six dots
+        let masked = mask_secret("s3cr3t-value-abcdef12345");
+        assert!(masked.starts_with("s3c"), "{masked}");
+        assert!(masked.ends_with("345"), "{masked}");
+        assert!(masked.contains("••••••"), "{masked}");
+        // the middle never leaks
+        assert!(!masked.contains("cr3"), "{masked}");
+        assert!(!masked.contains("abcdef"), "{masked}");
+    }
+
+    #[test]
+    fn mask_secret_masks_short_and_empty_entirely() {
+        // short secrets would be exposed by a partial mask → all dots
+        // (the empty case never reaches the wizard preview — it renders the
+        // id alone for public clients — but the function stays uniform)
+        assert_eq!(mask_secret(""), "••••••");
+        assert_eq!(mask_secret("abc"), "••••••");
+        assert_eq!(mask_secret("123456789"), "••••••");
+        // unicode is counted by chars, not bytes: "привет-мир-123456" is
+        // 17 chars → head "при", six dots, tail "456"
+        assert_eq!(mask_secret("привет-мир-123456"), "при••••••456");
+    }
 }
