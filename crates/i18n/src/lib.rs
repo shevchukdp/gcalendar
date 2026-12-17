@@ -358,6 +358,11 @@ fn en() -> HashMap<&'static str, &'static str> {
         "reminder_editor.minutes" => "Minutes before",
         "reminder_editor.method_popup" => "Popup",
         "reminder_editor.method_email" => "Email",
+        // event detail conference actions (B5)
+        "join.button" => "Join",
+        "join.copy" => "Copy",
+        "join.copied" => "Link copied",
+        "join.more" => "…",
     }
 }
 
@@ -623,6 +628,11 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "reminder_editor.minutes" => "Минут до начала",
         "reminder_editor.method_popup" => "Всплывающее",
         "reminder_editor.method_email" => "Эл. почта",
+        // event detail conference actions (B5)
+        "join.button" => "Подключиться",
+        "join.copy" => "Копировать",
+        "join.copied" => "Ссылка скопирована",
+        "join.more" => "…",
     }
 }
 
@@ -888,6 +898,11 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "reminder_editor.minutes" => "Хвилин до початку",
         "reminder_editor.method_popup" => "Спливаюче",
         "reminder_editor.method_email" => "Ел. пошта",
+        // event detail conference actions (B5)
+        "join.button" => "Приєднатися",
+        "join.copy" => "Копіювати",
+        "join.copied" => "Посилання скопійовано",
+        "join.more" => "…",
     }
 }
 
@@ -1236,6 +1251,11 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "reminder_editor.minutes" => "Minuten vor Beginn",
         "reminder_editor.method_popup" => "Pop-up",
         "reminder_editor.method_email" => "E-Mail",
+        // event detail conference actions (B5)
+        "join.button" => "Beitreten",
+        "join.copy" => "Kopieren",
+        "join.copied" => "Link kopiert",
+        "join.more" => "…",
     }
 }
 

@@ -209,6 +209,11 @@ export const EN: Cat = {
   "reminder_editor.minutes": "Minutes before",
   "reminder_editor.method_popup": "Popup",
   "reminder_editor.method_email": "Email",
+  // event detail conference actions (B5)
+  "join.button": "Join",
+  "join.copy": "Copy",
+  "join.copied": "Link copied",
+  "join.more": "…",
 };
 
 export const RU: Cat = {
@@ -413,6 +418,11 @@ export const RU: Cat = {
   "reminder_editor.minutes": "Минут до начала",
   "reminder_editor.method_popup": "Всплывающее",
   "reminder_editor.method_email": "Эл. почта",
+  // event detail conference actions (B5)
+  "join.button": "Подключиться",
+  "join.copy": "Копировать",
+  "join.copied": "Ссылка скопирована",
+  "join.more": "…",
 };
 
 export const UK: Cat = {
@@ -617,6 +627,11 @@ export const UK: Cat = {
   "reminder_editor.minutes": "Хвилин до початку",
   "reminder_editor.method_popup": "Спливаюче",
   "reminder_editor.method_email": "Ел. пошта",
+  // event detail conference actions (B5)
+  "join.button": "Приєднатися",
+  "join.copy": "Копіювати",
+  "join.copied": "Посилання скопійовано",
+  "join.more": "…",
 };
 
 // `de` covers the full en key set (100%), mirroring the Rust `de` catalog;
@@ -822,6 +837,11 @@ export const DE: Cat = {
   "migration.noop": "Keine Demo-Datensätze zu migrieren.",
   "migration.failed": "Demo-Migration fehlgeschlagen: {}",
   "migration.close": "Schließen",
+  // event detail conference actions (B5)
+  "join.button": "Beitreten",
+  "join.copy": "Kopieren",
+  "join.copied": "Link kopiert",
+  "join.more": "…",
 };
 
 const TABLES: Record<string, Cat> = { en: EN, ru: RU, uk: UK, de: DE };
