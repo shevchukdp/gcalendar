@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { invoke } from "./lib/ipc";
-  import { tr, fmtTime, resolveLocale, type Locale } from "./lib/i18n";
+  import { tr, fmtDate, fmtTime, resolveLocale, type Locale } from "./lib/i18n";
   import { monthMatrix, weekDays, dayBounds } from "./lib/time";
   import QuickAddPanel from "./lib/QuickAddPanel.svelte";
 
@@ -108,12 +108,12 @@
 </script>
 
 <header>
-  <strong>{tr(locale, "app.title") === "app.title" ? "gcalendar" : tr(locale, "app.title")}</strong>
+  <strong>{tr(locale, "app.title")}</strong>
   <nav>
     {#each ["month", "week", "day", "agenda"] as v}
       <button class:active={view === v} onclick={() => (view = v as "month")}>{tr(locale, `view.${v}`)}</button>
     {/each}
-    <button onclick={() => (palette = true)}>{tr(locale, "search")} (Ctrl+K)</button>
+    <button onclick={() => (palette = true)}>{tr(locale, "shortcut.search_hint")}</button>
   </nav>
   <select value={selected ?? ""} onchange={(e) => select((e.target as HTMLSelectElement).value || null)}>
     <option value="">{tr(locale, "all_accounts")}</option>
@@ -128,7 +128,7 @@
       <div class="crow">
         <span>{c.field}: {c.local} / {c.remote}</span>
         <button onclick={() => resolve(c.id, "local")}>{tr(locale, "conflict.restore")}</button>
-        <button onclick={() => resolve(c.id, "remote")}>B</button>
+        <button onclick={() => resolve(c.id, "remote")}>{tr(locale, "conflict.keep_remote")}</button>
       </div>
     {/each}
     <button onclick={() => (conflicts = [])}>{tr(locale, "conflict.dismiss")}</button>
@@ -157,11 +157,11 @@
     <div class="cols">
       {#each (view === "day" ? monday.slice(0, 1) : monday) as d}
         <div class="col">
-          <h4>{d.toISOString().slice(0, 10)}</h4>
+          <h4>{fmtDate(d, locale)}</h4>
           {#each onDay(d, filtered) as e}
             <article class="ev">
               <b>{fmtTime(new Date(e.start), locale)}</b> {e.summary}
-              {#if e.allDay}<i>· all-day</i>{/if}
+              {#if e.allDay}<i>· {tr(locale, "quickadd.all_day")}</i>{/if}
               {#if e.mapsUrl}<a href={e.mapsUrl} target="_blank" rel="noreferrer">{tr(locale, "location")}</a>{/if}
               {#each e.conferences as c}<a href={c.uri} target="_blank" rel="noreferrer">{c.name}</a>{/each}
             </article>
@@ -172,7 +172,7 @@
   {:else}
     <ol class="agenda">
       {#each filtered as e}
-        <li>{e.start.slice(0, 16).replace("T", " ")} — {e.summary}</li>
+        <li>{fmtDate(new Date(e.start), locale)} {fmtTime(new Date(e.start), locale)} — {e.summary}</li>
       {:else}
         <li>{tr(locale, "no_events")}</li>
       {/each}
@@ -181,7 +181,7 @@
 </main>
 
 {#if palette}
-  <div class="overlay" role="dialog" aria-label="search">
+  <div class="overlay" role="dialog" aria-label={tr(locale, "search")}>
     <!-- svelte-ignore a11y_autofocus -->
     <input autofocus placeholder={tr(locale, "search")} bind:value={query} />
     <ul>{#each found as e}<li>{e.summary} · {e.account}</li>{/each}</ul>

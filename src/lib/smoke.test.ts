@@ -49,10 +49,10 @@ describe("i18n", () => {
     expect(tr("uk", "rrule.scope")).toBe("це / це та наступні / усі");
   });
 
-  it("de is an additive partial overlay, like the Rust table()", () => {
+  it("de covers the full key set, like the Rust table()", () => {
     expect(tr("de", "view.month")).toBe("Monat");
     expect(tr("de", "today")).toBe("Heute");
-    expect(tr("de", "view.agenda")).toBe("Agenda"); // falls back to en
+    expect(tr("de", "view.agenda")).toBe("Agenda"); // German form of the en key
     expect(SUPPORTED).toEqual(["en", "ru", "uk", "de"]);
     expect(tr("en", "app.title")).toBe("gcalendar");
     // 24 h for ru/uk/de, 12 h for en — same rule as prefers_24h; the 12 h
@@ -82,9 +82,9 @@ describe("i18n", () => {
 
   const NEW_KEYS = [
     // shortcuts (gcalendar_native::default_shortcuts ids)
-    "shortcut.quick_add", "shortcut.search", "shortcut.create", "shortcut.view_day",
-    "shortcut.view_week", "shortcut.view_month", "shortcut.view_agenda", "shortcut.today",
-    "shortcut.toggle_sidebar", "shortcut.sync_now", "shortcut.dismiss",
+    "shortcut.quick_add", "shortcut.search", "shortcut.search_hint", "shortcut.create",
+    "shortcut.view_day", "shortcut.view_week", "shortcut.view_month", "shortcut.view_agenda",
+    "shortcut.today", "shortcut.toggle_sidebar", "shortcut.sync_now", "shortcut.dismiss",
     // period / status strip
     "period.agenda", "status.line", "status.taskbar.on", "status.taskbar.off",
     "status.snoozed", "policy.incremental", "policy.manual",
@@ -97,6 +97,11 @@ describe("i18n", () => {
     // validation
     "validation.summary", "validation.end_before_start", "validation.reminders_max",
     "validation.reminder_amount", "validation.color",
+    // Tauri command errors and the Svelte mirror labels
+    "conflict.keep_remote", "login.keyring_failed",
+    "create.drag_hint", "create.created",
+    "err.no_port", "err.userinfo_failed", "err.id_required", "err.no_conflict",
+    "err.no_account", "err.not_directory", "err.event_not_found", "err.network",
   ];
 
   it("key-set parity across the four TS catalogs (single ID source, spec §5.7)", () => {
@@ -143,6 +148,17 @@ describe("i18n", () => {
     expect(tr("en", "validation.color")).toBe("color_id must be within the 11-color Google palette");
     expect(tr("ru", "validation.summary")).toBe("название обязательно");
     expect(tr("uk", "validation.summary")).toBe("назва обов’язкова");
+    // command errors and mirror labels have explicit translations too
+    expect(tr("en", "conflict.keep_remote")).toBe("Keep remote");
+    expect(tr("ru", "conflict.keep_remote")).toBe("Оставить удалённую версию");
+    expect(tr("uk", "conflict.keep_remote")).toBe("Зберегти віддалену версію");
+    expect(tr("de", "conflict.keep_remote")).toBe("Remote-Version behalten");
+    expect(tr("en", "shortcut.search_hint")).toBe("Search (Ctrl+K)");
+    expect(tr("de", "shortcut.search_hint")).toBe("Suchen (Ctrl+K)");
+    expect(tr("en", "err.not_directory")).toBe("not a directory: {}");
+    expect(tr("ru", "err.network")).toBe("ошибка сети: {}");
+    expect(tr("uk", "err.id_required")).toBe("потрібен ідентифікатор");
+    expect(tr("de", "err.event_not_found")).toBe("Termin nicht gefunden");
   });
 
   it("status.line has exactly 13 positional placeholders in every locale", () => {
@@ -162,6 +178,9 @@ describe("i18n", () => {
       ["sync.db_error", 1],
       ["sync.runtime_error", 1],
       ["detail.snap_motion", 2],
+      ["login.keyring_failed", 1],
+      ["err.not_directory", 1],
+      ["err.network", 1],
     ];
     for (const [k, n] of multi) {
       for (const loc of SUPPORTED) {
@@ -176,7 +195,7 @@ describe("i18n", () => {
     }
   });
 
-  it("de overlay covers the new keys; untouched keys still fall back to en", () => {
+  it("de covers the new keys with its own German values", () => {
     expect(tr("de", "period.agenda")).toBe("{} +{} T.");
     expect(tr("de", "status.taskbar.on")).toBe("ein");
     expect(tr("de", "status.taskbar.off")).toBe("aus");
@@ -185,9 +204,108 @@ describe("i18n", () => {
     expect(tr("de", "sync.syncing")).toBe("Synchronisiere…");
     expect(tr("de", "sync.revoked")).toBe("Zugriff widerrufen");
     expect(tr("de", "motion.off")).toBe("aus");
-    // keys absent from the overlay keep falling back to en
-    expect(tr("de", "conflict.title")).toBe("Conflict detected");
-    expect(tr("de", "login.ok")).toBe("signed in {}");
+    // previously-fallback keys now carry German translations (full de catalog)
+    expect(tr("de", "conflict.title")).toBe("Konflikt erkannt");
+    expect(tr("de", "login.ok")).toBe("angemeldet {}");
+    expect(tr("de", "up_next")).toBe("Als Nächstes");
+    expect(tr("de", "color.11")).toBe("Graphit");
+    expect(tr("de", "err.no_port")).toBe("kein freier Loopback-Port");
+    expect(tr("de", "err.network")).toBe("Netzwerkfehler: {}");
+    expect(tr("de", "shortcut.search_hint")).toBe("Suchen (Ctrl+K)");
+  });
+
+  it("de placeholder counts match en for multi-arg keys", () => {
+    const count = (s: string) => (s.match(/\{\}/g) ?? []).length;
+    for (const k of ["sync.pending", "login.csrf", "login.exchange_failed", "login.userinfo_failed", "login.store_busy", "login.keyring_failed", "login.ok", "status.snoozed", "err.not_directory", "err.network"]) {
+      expect(count(tr("de", k)), `de ${k} arg count`).toBe(count(EN[k]));
+    }
+  });
+
+  // ---- OAuth client-credentials wizard (task B7) ----
+
+  const OAUTH_KEYS = [
+    "oauth.title", "oauth.client_id", "oauth.client_secret", "oauth.save",
+    "oauth.saved", "oauth.from_env", "oauth.preview", "oauth.test",
+    "oauth.test_ok", "oauth.test_failed", "oauth.missing", "oauth.save_failed",
+  ];
+
+  it("oauth.* keys exist, are translated and keep placeholder parity", () => {
+    const count = (s: string) => (s.match(/\{\}/g) ?? []).length;
+    for (const loc of SUPPORTED) {
+      for (const k of OAUTH_KEYS) {
+        const v = tr(loc, k);
+        expect(v, `${loc} missing ${k}`).not.toBe(k);
+        expect(v.length, `${loc} empty ${k}`).toBeGreaterThan(0);
+      }
+    }
+    // ru/uk/de carry their own values (never the en string)
+    for (const loc of ["ru", "uk", "de"] as const) {
+      for (const k of OAUTH_KEYS) {
+        expect(tr(loc, k), `${loc} did not translate ${k}`).not.toBe(tr("en", k));
+      }
+    }
+    // placeholder parity: only test_failed / save_failed take one arg
+    for (const loc of SUPPORTED) {
+      expect(count(tr(loc, "oauth.test_failed")), `${loc} test_failed`).toBe(1);
+      expect(count(tr(loc, "oauth.save_failed")), `${loc} save_failed`).toBe(1);
+      expect(count(tr(loc, "oauth.title")), `${loc} title`).toBe(0);
+    }
+    // authoritative values (transcribed from crates/i18n/src/lib.rs)
+    expect(tr("en", "oauth.title")).toBe("Google API credentials");
+    expect(tr("de", "oauth.title")).toBe("Google-API-Zugangsdaten");
+    expect(tr("de", "oauth.saved")).toBe("Client-Zugangsdaten im Schlüsselbund gespeichert");
+    expect(tr("de", "oauth.client_id")).toBe("Client-ID");
+    expect(tr("ru", "oauth.client_id")).toBe("Идентификатор клиента");
+    expect(tr("uk", "oauth.client_secret")).toBe("Секрет клієнта");
+  });
+
+  // ---- Recurrence builder + human description (task B6) ----
+
+  const REC_KEYS = [
+    "rec.label", "rec.freq.daily", "rec.freq.weekly", "rec.freq.monthly",
+    "rec.every_n_days", "rec.every_n_weeks", "rec.every_n_months", "rec.byday.on",
+    "rec.and", "rec.monthly_on_day", "rec.count_times", "rec.until_date",
+    "rec.exceptions", "rec.added_dates", "rec.unsupported",
+    "rec.preset.daily", "rec.preset.weekly", "rec.preset.monthly", "rec.preset.weekdays",
+    "rec.custom", "rec.freq.day", "rec.freq.week", "rec.freq.month", "rec.interval",
+    "rec.day_of_month", "rec.end_after", "rec.times", "rec.end_by", "rec.date_hint",
+    "rec.show_raw", "rec.hide_raw", "rec.raw_hint", "rec.clear",
+  ];
+
+  it("rec.* keys exist, are translated and keep placeholder parity", () => {
+    const count = (s: string) => (s.match(/\{\}/g) ?? []).length;
+    for (const loc of SUPPORTED) {
+      for (const k of REC_KEYS) {
+        const v = tr(loc, k);
+        expect(v, `${loc} missing ${k}`).not.toBe(k);
+        expect(v.length, `${loc} empty ${k}`).toBeGreaterThan(0);
+      }
+    }
+    // ru/uk/de carry their own values (never the en string) — except
+    // rec.count_times, the universal "× {}" notation (mirrors nlp.recur.count)
+    for (const loc of ["ru", "uk", "de"] as const) {
+      for (const k of REC_KEYS) {
+        if (k === "rec.count_times") continue;
+        expect(tr(loc, k), `${loc} did not translate ${k}`).not.toBe(tr("en", k));
+      }
+    }
+    // placeholder parity: the template keys take one arg, labels none
+    for (const loc of SUPPORTED) {
+      for (const k of ["rec.every_n_days", "rec.every_n_weeks", "rec.every_n_months", "rec.byday.on", "rec.monthly_on_day", "rec.count_times", "rec.until_date", "rec.exceptions", "rec.added_dates", "rec.unsupported"]) {
+        expect(count(tr(loc, k)), `${loc} ${k} arg count`).toBe(1);
+      }
+      for (const k of ["rec.label", "rec.freq.weekly", "rec.preset.weekdays", "rec.and", "rec.date_hint"]) {
+        expect(count(tr(loc, k)), `${loc} ${k} arg count`).toBe(0);
+      }
+    }
+    // authoritative values (transcribed from crates/i18n/src/lib.rs)
+    expect(tr("en", "rec.freq.weekly")).toBe("weekly");
+    expect(tr("ru", "rec.freq.weekly")).toBe("еженедельно");
+    expect(tr("uk", "rec.freq.weekly")).toBe("щотижня");
+    expect(tr("de", "rec.freq.weekly")).toBe("wöchentlich");
+    expect(tr("de", "rec.monthly_on_day")).toBe("monatlich am {}.");
+    expect(tr("ru", "rec.preset.weekdays")).toBe("будни");
+    expect(tr("uk", "rec.preset.weekdays")).toBe("будні");
   });
 });
 

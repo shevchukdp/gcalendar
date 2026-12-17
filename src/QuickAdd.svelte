@@ -34,7 +34,7 @@
   }
 </script>
 
-<div class="qa" role="dialog" aria-label="Quick Add">
+<div class="qa" role="dialog" aria-label={tr(locale, "quickadd")}>
   <div class="modes">
     {#each ["time", "all_day", "task"] as m}
       <button class:active={mode === m} onclick={() => (mode = m as "time")}>{tr(locale, `quickadd.${m}`)}</button>
@@ -50,8 +50,8 @@
   <select bind:value={account}>
     {#each accounts as a}<option value={a.id}>{a.account_email}</option>{/each}
   </select>
-  <input placeholder="calendar" bind:value={calendar} />
-  <button disabled={busy} onclick={submit}>↵</button>
+  <input placeholder={tr(locale, "panel.calendars")} bind:value={calendar} />
+  <button disabled={busy} onclick={submit}>{tr(locale, "quickadd.enter")}</button>
 </div>
 
 <style>
