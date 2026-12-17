@@ -118,6 +118,7 @@ fn en() -> HashMap<&'static str, &'static str> {
         "open_map" => "Open in Google Maps",
         "conflict.title" => "Conflict detected",
         "conflict.restore" => "Restore local",
+        "conflict.keep_remote" => "Keep remote",
         "conflict.dismiss" => "Dismiss",
         "settings" => "Settings",
         "quit" => "Quit",
@@ -145,12 +146,14 @@ fn en() -> HashMap<&'static str, &'static str> {
         "login.exchange_failed" => "token exchange failed: {}",
         "login.userinfo_failed" => "could not resolve the signed-in profile: {}",
         "login.store_busy" => "sign-in ok but the store is busy: {}",
+        "login.keyring_failed" => "Signed in {}, but the tokens could not be saved to the OS keyring — sign in again to fix",
         "login.ok" => "signed in {}",
         "login.no_db" => "no database",
         "login.no_port" => "no free loopback port",
         // shortcuts panel (gcalendar_native::default_shortcuts ids)
         "shortcut.quick_add" => "Quick Add",
         "shortcut.search" => "Search",
+        "shortcut.search_hint" => "Search (Ctrl+K)",
         "shortcut.create" => "Create event",
         "shortcut.view_day" => "Day view",
         "shortcut.view_week" => "Week view",
@@ -187,8 +190,24 @@ fn en() -> HashMap<&'static str, &'static str> {
         "validation.reminders_max" => "at most 5 reminders per event",
         "validation.reminder_amount" => "reminder amount must be 0..=40320 minutes",
         "validation.color" => "color_id must be within the 11-color Google palette",
+        // command errors surfaced by the Tauri shell
+        "err.no_port" => "no free loopback port",
+        "err.userinfo_failed" => "could not resolve the signed-in profile",
+        "err.id_required" => "id required",
+        "err.no_conflict" => "no such conflict",
+        "err.no_account" => "no such account",
+        "err.not_directory" => "not a directory: {}",
+        "err.event_not_found" => "event not found",
+        "err.network" => "network error: {}",
         // palette rows
         "palette.tasks" => "open tasks",
+        // drag-to-create on the week/day time grid
+        "create.drag_hint" => "Drag on the grid to create an event",
+        "create.created" => "Event created",
+        // drag-to-reschedule + edge-resize on the week/day time grid (B11)
+        "grid.moved" => "Event moved",
+        "grid.resized" => "Event duration changed",
+        "grid.cannot_move_recurring" => "Recurring events cannot be moved on the grid",
         // first-run data-location chooser (src/storage.rs)
         "storage.title" => "Where should gcalendar keep your data?",
         "storage.option.global" => "App data (all users)",
@@ -210,6 +229,11 @@ fn en() -> HashMap<&'static str, &'static str> {
         "response.declined" => "declined",
         "response.tentative" => "tentative",
         "response.needs_action" => "no reply yet",
+        // task due badges + snooze (agenda / Tasks sidebar)
+        "task.due_today" => "Due today",
+        "task.overdue" => "Overdue {} d",
+        "task.snooze" => "Snooze",
+        "task.snoozed" => "Snoozed to {}",
         // Google palette colour names (11) — accessible names for the swatches
         "color.1" => "Tomato",
         "color.2" => "Flamingo",
@@ -222,6 +246,75 @@ fn en() -> HashMap<&'static str, &'static str> {
         "color.9" => "Lavender",
         "color.10" => "Grape",
         "color.11" => "Graphite",
+        // OAuth client-credentials wizard (task B7)
+        "oauth.title" => "Google API credentials",
+        "oauth.client_id" => "Client ID",
+        "oauth.client_secret" => "Client secret",
+        "oauth.save" => "Save",
+        "oauth.saved" => "Client credentials stored in the OS keyring",
+        "oauth.from_env" => "Using the GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET environment variables — nothing is stored in the keyring yet.",
+        "oauth.preview" => "Stored credentials",
+        "oauth.test" => "Test",
+        "oauth.test_ok" => "Google accepted this client (the dummy code was rejected, as expected)",
+        "oauth.test_failed" => "Google rejected these credentials: {}",
+        "oauth.missing" => "No client credentials stored yet. Enter the OAuth client ID and secret from the Google Cloud Console (APIs & Services → Credentials); they stay in the OS keyring, never in the database.",
+        "oauth.save_failed" => "Could not store the credentials in the OS keyring: {}",
+        // iCal (.ics) export/import
+        "ics.export" => "Export .ics",
+        "ics.export_range" => "Export current range (.ics)",
+        "ics.import" => "Import .ics…",
+        "ics.import_ok" => "Imported {} events",
+        "ics.import_failed" => "Import failed: {}",
+        "ics.warnings" => "{} lines skipped",
+        // NL quick-add parser receipt (crates/core/src/nlp.rs)
+        "nlp.receipt.when" => "{} – {}",
+        "nlp.receipt.all_day" => "all day",
+        "nlp.receipt.repeats" => "repeats {}",
+        "nlp.receipt.calendar" => "calendar: {}",
+        "nlp.receipt.location" => "location: {}",
+        "nlp.recur.daily" => "daily",
+        "nlp.recur.weekly" => "weekly",
+        "nlp.recur.weekly_on" => "weekly on {}",
+        "nlp.recur.count" => "× {}",
+        "nlp.low_hint" => "no date or time found — the whole text becomes the title",
+        "nlp.warn.range_swapped" => "end before start — swapped",
+        "nlp.warn.multi_tag" => "only the first #tag is used",
+        "nlp.warn.tz_fallback" => "unknown time zone — using UTC",
+        // Recurrence builder + human description (task B6; fragments come
+        // from gcalendar_core::recurrence::parse_rrule, the shell composes)
+        "rec.label" => "Recurrence",
+        "rec.freq.daily" => "daily",
+        "rec.freq.weekly" => "weekly",
+        "rec.freq.monthly" => "monthly",
+        "rec.every_n_days" => "every {} days",
+        "rec.every_n_weeks" => "every {} weeks",
+        "rec.every_n_months" => "every {} months",
+        "rec.byday.on" => " on {}",
+        "rec.and" => "and",
+        "rec.monthly_on_day" => "monthly on day {}",
+        "rec.count_times" => " × {}",
+        "rec.until_date" => " until {}",
+        "rec.exceptions" => "{} exceptions",
+        "rec.added_dates" => "{} added dates",
+        "rec.unsupported" => "unsupported tokens: {}",
+        "rec.preset.daily" => "every day",
+        "rec.preset.weekly" => "every week",
+        "rec.preset.monthly" => "every month",
+        "rec.preset.weekdays" => "weekdays",
+        "rec.custom" => "Custom",
+        "rec.freq.day" => "day",
+        "rec.freq.week" => "week",
+        "rec.freq.month" => "month",
+        "rec.interval" => "interval",
+        "rec.day_of_month" => "day of month",
+        "rec.end_after" => "end after",
+        "rec.times" => "times",
+        "rec.end_by" => "end by",
+        "rec.date_hint" => "YYYY-MM-DD",
+        "rec.show_raw" => "show raw",
+        "rec.hide_raw" => "hide raw",
+        "rec.raw_hint" => "raw RRULE string",
+        "rec.clear" => "Clear",
     }
 }
 
@@ -258,6 +351,7 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "open_map" => "Открыть в Google Maps",
         "conflict.title" => "Обнаружен конфликт",
         "conflict.restore" => "Восстановить локальное",
+        "conflict.keep_remote" => "Оставить удалённую версию",
         "conflict.dismiss" => "Закрыть",
         "settings" => "Настройки",
         "quit" => "Выход",
@@ -285,11 +379,13 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "login.exchange_failed" => "не удалось обменять код на токен: {}",
         "login.userinfo_failed" => "не удалось получить профиль вошедшего пользователя: {}",
         "login.store_busy" => "вход выполнен, но хранилище занято: {}",
+        "login.keyring_failed" => "Вход выполнен ({}), но токены не удалось сохранить в хранилище ключевых секретов ОС — войдите ещё раз",
         "login.ok" => "выполнен вход: {}",
         "login.no_db" => "нет базы данных",
         "login.no_port" => "нет свободного локального порта",
         "shortcut.quick_add" => "Быстрое добавление",
         "shortcut.search" => "Поиск",
+        "shortcut.search_hint" => "Поиск (Ctrl+K)",
         "shortcut.create" => "Создать событие",
         "shortcut.view_day" => "Дневной режим",
         "shortcut.view_week" => "Недельный режим",
@@ -322,7 +418,22 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "validation.reminders_max" => "не более 5 напоминаний на событие",
         "validation.reminder_amount" => "значение напоминания должно быть в диапазоне 0..=40320 минут",
         "validation.color" => "color_id должен входить в палитру Google из 11 цветов",
+        // command errors surfaced by the Tauri shell
+        "err.no_port" => "нет свободного локального порта",
+        "err.userinfo_failed" => "не удалось получить профиль вошедшего пользователя",
+        "err.id_required" => "требуется идентификатор",
+        "err.no_conflict" => "конфликт не найден",
+        "err.no_account" => "аккаунт не найден",
+        "err.not_directory" => "не каталог: {}",
+        "err.event_not_found" => "событие не найдено",
+        "err.network" => "ошибка сети: {}",
         "palette.tasks" => "открытых задач",
+        "create.drag_hint" => "Перетащите по сетке, чтобы создать событие",
+        "create.created" => "Событие создано",
+        // drag-to-reschedule + edge-resize on the week/day time grid (B11)
+        "grid.moved" => "Событие перемещено",
+        "grid.resized" => "Длительность события изменена",
+        "grid.cannot_move_recurring" => "Повторяющиеся события нельзя перемещать в сетке",
         "storage.title" => "Где gcalendar будет хранить данные?",
         "storage.option.global" => "Данные приложения (все пользователи)",
         "storage.option.user" => "Данные пользователя",
@@ -342,6 +453,11 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "response.declined" => "отклонено",
         "response.tentative" => "возможно",
         "response.needs_action" => "нет ответа",
+        // task due badges + snooze (agenda / Tasks sidebar)
+        "task.due_today" => "Срок сегодня",
+        "task.overdue" => "Просрочено на {} дн",
+        "task.snooze" => "Отложить",
+        "task.snoozed" => "Отложено на {}",
         "color.1" => "Помидор",
         "color.2" => "Фламинго",
         "color.3" => "Мандарин",
@@ -353,6 +469,74 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "color.9" => "Лаванда",
         "color.10" => "Виноград",
         "color.11" => "Графит",
+        // OAuth client-credentials wizard (task B7)
+        "oauth.title" => "Учётные данные Google API",
+        "oauth.client_id" => "Идентификатор клиента",
+        "oauth.client_secret" => "Секрет клиента",
+        "oauth.save" => "Сохранить",
+        "oauth.saved" => "Данные клиента сохранены в хранилище ключей ОС",
+        "oauth.from_env" => "Используются переменные окружения GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET — в хранилище ключей пока ничего нет.",
+        "oauth.preview" => "Сохранённые данные",
+        "oauth.test" => "Проверить",
+        "oauth.test_ok" => "Google принял этот клиент (фиктивный код отклонён, как и ожидалось)",
+        "oauth.test_failed" => "Google отклонил эти данные: {}",
+        "oauth.missing" => "Данные клиента ещё не сохранены. Введите идентификатор и секрет OAuth-клиента из консоли Google Cloud (API и сервисы → Учётные данные); они хранятся в хранилище ключей ОС, а не в базе данных.",
+        "oauth.save_failed" => "Не удалось сохранить данные клиента в хранилище ключей: {}",
+        // iCal (.ics) экспорт/импорт
+        "ics.export" => "Экспорт .ics",
+        "ics.export_range" => "Экспорт текущего диапазона (.ics)",
+        "ics.import" => "Импорт .ics…",
+        "ics.import_ok" => "Импортировано {} событий",
+        "ics.import_failed" => "Ошибка импорта: {}",
+        "ics.warnings" => "Пропущено строк: {}",
+        // NL quick-add parser receipt (crates/core/src/nlp.rs)
+        "nlp.receipt.when" => "{} – {}",
+        "nlp.receipt.all_day" => "весь день",
+        "nlp.receipt.repeats" => "повторяется {}",
+        "nlp.receipt.calendar" => "календарь: {}",
+        "nlp.receipt.location" => "место: {}",
+        "nlp.recur.daily" => "ежедневно",
+        "nlp.recur.weekly" => "еженедельно",
+        "nlp.recur.weekly_on" => "еженедельно, {}",
+        "nlp.recur.count" => "× {}",
+        "nlp.low_hint" => "дата и время не найдены — весь текст станет названием",
+        "nlp.warn.range_swapped" => "конец раньше начала — поменяно местами",
+        "nlp.warn.multi_tag" => "используется только первый #тег",
+        "nlp.warn.tz_fallback" => "неизвестный часовой пояс — используется UTC",
+        // Recurrence builder + human description (task B6)
+        "rec.label" => "Повторение",
+        "rec.freq.daily" => "ежедневно",
+        "rec.freq.weekly" => "еженедельно",
+        "rec.freq.monthly" => "ежемесячно",
+        "rec.every_n_days" => "каждые {} дн.",
+        "rec.every_n_weeks" => "каждые {} нед.",
+        "rec.every_n_months" => "каждые {} мес.",
+        "rec.byday.on" => ", по {}",
+        "rec.and" => "и",
+        "rec.monthly_on_day" => "ежемесячно {}-го числа",
+        "rec.count_times" => " × {}",
+        "rec.until_date" => " до {}",
+        "rec.exceptions" => "отмен: {}",
+        "rec.added_dates" => "добавлено: {}",
+        "rec.unsupported" => "неподдерживаемые токены: {}",
+        "rec.preset.daily" => "каждый день",
+        "rec.preset.weekly" => "каждую неделю",
+        "rec.preset.monthly" => "каждый месяц",
+        "rec.preset.weekdays" => "будни",
+        "rec.custom" => "Настроить",
+        "rec.freq.day" => "день",
+        "rec.freq.week" => "неделя",
+        "rec.freq.month" => "месяц",
+        "rec.interval" => "интервал",
+        "rec.day_of_month" => "число месяца",
+        "rec.end_after" => "завершить через",
+        "rec.times" => "раз",
+        "rec.end_by" => "по дату",
+        "rec.date_hint" => "ГГГГ-ММ-ДД",
+        "rec.show_raw" => "показать RRULE",
+        "rec.hide_raw" => "скрыть RRULE",
+        "rec.raw_hint" => "исходная строка RRULE",
+        "rec.clear" => "Очистить",
     }
 }
 
@@ -389,6 +573,7 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "open_map" => "Відкрити в Google Maps",
         "conflict.title" => "Виявлено конфлікт",
         "conflict.restore" => "Відновити локальне",
+        "conflict.keep_remote" => "Зберегти віддалену версію",
         "conflict.dismiss" => "Закрити",
         "settings" => "Налаштування",
         "quit" => "Вихід",
@@ -416,11 +601,13 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "login.exchange_failed" => "не вдалося обміняти код на токен: {}",
         "login.userinfo_failed" => "не вдалося отримати профіль користувача: {}",
         "login.store_busy" => "вхід виконано, але сховище зайняте: {}",
+        "login.keyring_failed" => "Успішно увійшли ({}), але не вдалося зберегти токени у сховищі ключів ОС — увійдіть ще раз",
         "login.ok" => "виконано вхід: {}",
         "login.no_db" => "немає бази даних",
         "login.no_port" => "немає вільного локального порту",
         "shortcut.quick_add" => "Швидке додавання",
         "shortcut.search" => "Пошук",
+        "shortcut.search_hint" => "Пошук (Ctrl+K)",
         "shortcut.create" => "Створити подію",
         "shortcut.view_day" => "Денний режим",
         "shortcut.view_week" => "Тижневий режим",
@@ -453,7 +640,22 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "validation.reminders_max" => "не більше 5 нагадувань на подію",
         "validation.reminder_amount" => "значення нагадування має бути в діапазоні 0..=40320 хвилин",
         "validation.color" => "color_id має належати до палітри Google з 11 кольорів",
+        // command errors surfaced by the Tauri shell
+        "err.no_port" => "немає вільного локального порту",
+        "err.userinfo_failed" => "не вдалося отримати профіль користувача",
+        "err.id_required" => "потрібен ідентифікатор",
+        "err.no_conflict" => "конфлікт не знайдено",
+        "err.no_account" => "акаунт не знайдено",
+        "err.not_directory" => "не каталог: {}",
+        "err.event_not_found" => "подію не знайдено",
+        "err.network" => "помилка мережі: {}",
         "palette.tasks" => "відкритих завдань",
+        "create.drag_hint" => "Перетягніть по сітці, щоб створити подію",
+        "create.created" => "Подію створено",
+        // drag-to-reschedule + edge-resize on the week/day time grid (B11)
+        "grid.moved" => "Подію переміщено",
+        "grid.resized" => "Тривалість події змінено",
+        "grid.cannot_move_recurring" => "Повторювані події не можна переміщувати в сітці",
         "storage.title" => "Де gcalendar зберігатиме дані?",
         "storage.option.global" => "Дані програми (усі користувачі)",
         "storage.option.user" => "Дані користувача",
@@ -473,6 +675,11 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "response.declined" => "відхилено",
         "response.tentative" => "можливо",
         "response.needs_action" => "немає відповіді",
+        // task due badges + snooze (agenda / Tasks sidebar)
+        "task.due_today" => "Термін сьогодні",
+        "task.overdue" => "Прострочено на {} дн",
+        "task.snooze" => "Відкласти",
+        "task.snoozed" => "Відкладено на {}",
         "color.1" => "Помідор",
         "color.2" => "Фламінго",
         "color.3" => "Мандарин",
@@ -484,6 +691,74 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "color.9" => "Лаванда",
         "color.10" => "Виноград",
         "color.11" => "Графіт",
+        // OAuth client-credentials wizard (task B7)
+        "oauth.title" => "Облікові дані Google API",
+        "oauth.client_id" => "Ідентифікатор клієнта",
+        "oauth.client_secret" => "Секрет клієнта",
+        "oauth.save" => "Зберегти",
+        "oauth.saved" => "Дані клієнта збережено у сховищі ключів ОС",
+        "oauth.from_env" => "Використовуються змінні середовища GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET — у сховищі ключів поки нічого немає.",
+        "oauth.preview" => "Збережені дані",
+        "oauth.test" => "Перевірити",
+        "oauth.test_ok" => "Google прийняв цей клієнт (помилковий код відхилено, як і очікувалося)",
+        "oauth.test_failed" => "Google відхилив ці дані: {}",
+        "oauth.missing" => "Дані клієнта ще не збережено. Введіть ідентифікатор і секрет OAuth-клієнта з консолі Google Cloud (API та сервіси → Облікові дані); вони зберігаються у сховищі ключів ОС, а не в базі даних.",
+        "oauth.save_failed" => "Не вдалося зберегти дані клієнта у сховищі ключів: {}",
+        // iCal (.ics) експорт/імпорт
+        "ics.export" => "Експорт .ics",
+        "ics.export_range" => "Експорт поточного діапазону (.ics)",
+        "ics.import" => "Імпорт .ics…",
+        "ics.import_ok" => "Імпортовано {} подій",
+        "ics.import_failed" => "Помилка імпорту: {}",
+        "ics.warnings" => "Проігноровано рядків: {}",
+        // NL quick-add parser receipt (crates/core/src/nlp.rs)
+        "nlp.receipt.when" => "{} – {}",
+        "nlp.receipt.all_day" => "цілий день",
+        "nlp.receipt.repeats" => "повторюється {}",
+        "nlp.receipt.calendar" => "календар: {}",
+        "nlp.receipt.location" => "місце: {}",
+        "nlp.recur.daily" => "щодня",
+        "nlp.recur.weekly" => "щотижня",
+        "nlp.recur.weekly_on" => "щотижня, {}",
+        "nlp.recur.count" => "× {}",
+        "nlp.low_hint" => "дату й час не знайдено — увесь текст стане назвою",
+        "nlp.warn.range_swapped" => "кінець раніше початку — змінено місцями",
+        "nlp.warn.multi_tag" => "використовується лише перший #тег",
+        "nlp.warn.tz_fallback" => "невідома часова зона — використовується UTC",
+        // Recurrence builder + human description (task B6)
+        "rec.label" => "Повторення",
+        "rec.freq.daily" => "щодня",
+        "rec.freq.weekly" => "щотижня",
+        "rec.freq.monthly" => "щомісяця",
+        "rec.every_n_days" => "кожні {} дн.",
+        "rec.every_n_weeks" => "кожні {} тиж.",
+        "rec.every_n_months" => "кожні {} міс.",
+        "rec.byday.on" => ", по {}",
+        "rec.and" => "і",
+        "rec.monthly_on_day" => "щомісяця {}-го числа",
+        "rec.count_times" => " × {}",
+        "rec.until_date" => " до {}",
+        "rec.exceptions" => "скасовано: {}",
+        "rec.added_dates" => "додано: {}",
+        "rec.unsupported" => "непідтримувані токени: {}",
+        "rec.preset.daily" => "щодня",
+        "rec.preset.weekly" => "щотижня",
+        "rec.preset.monthly" => "щомісяця",
+        "rec.preset.weekdays" => "будні",
+        "rec.custom" => "Налаштувати",
+        "rec.freq.day" => "день",
+        "rec.freq.week" => "тиждень",
+        "rec.freq.month" => "місяць",
+        "rec.interval" => "інтервал",
+        "rec.day_of_month" => "число місяця",
+        "rec.end_after" => "завершити після",
+        "rec.times" => "разів",
+        "rec.end_by" => "по дату",
+        "rec.date_hint" => "РРРР-ММ-ДД",
+        "rec.show_raw" => "показати RRULE",
+        "rec.hide_raw" => "сховати RRULE",
+        "rec.raw_hint" => "вихідний рядок RRULE",
+        "rec.clear" => "Очистити",
     }
 }
 
@@ -566,30 +841,76 @@ fn long_form(tag: &str, d: &DateTime<Utc>) -> String {
     }
 }
 
-/// Additive `de` overlay: only translated keys, everything else falls back to en.
+/// `de` catalog: complete (100% of the en key set). The fallback chain in
+/// `tr()` still applies, but every en key has a German translation here.
 fn de_overlay() -> HashMap<&'static str, &'static str> {
     cat! {
+        "app.title" => "gcalendar",
         "view.month" => "Monat",
         "view.week" => "Woche",
         "view.day" => "Tag",
+        "view.agenda" => "Agenda",
         "today" => "Heute",
+        "all_accounts" => "Alle Konten",
+        "accounts" => "Konten",
+        "add_account" => "Konto hinzufügen",
+        "remove_account" => "Konto entfernen",
+        "default_account" => "Standardkonto",
         "panel.calendars" => "Kalender",
-        "events" => "Ereignisse",
+        "events" => "Termine",
         "tasks" => "Aufgaben",
+        "up_next" => "Als Nächstes",
+        "no_events" => "Keine Termine",
+        "join" => "Beitreten",
+        "snooze" => "Schieben",
+        "location" => "Ort",
+        "open_map" => "In Google Maps öffnen",
+        "conflict.title" => "Konflikt erkannt",
+        "conflict.restore" => "Lokales wiederherstellen",
+        "conflict.keep_remote" => "Remote-Version behalten",
+        "conflict.dismiss" => "Verwerfen",
+        "settings" => "Einstellungen",
+        "quit" => "Beenden",
+        "minutes_short" => "Min.",
+        "hours_short" => "Std.",
+        "days_short" => "T.",
+        "weeks_short" => "W.",
         "panel.shortcuts" => "Tastenkürzel",
         "panel.sync" => "Synchronisierung",
         "panel.operate" => "Bedienung",
         "panel.theme" => "Thema",
         "panel.sidebar" => "Seitenleiste",
         "nav.prev" => "Zurück",
+        "sync_now" => "Jetzt synchronisieren",
+        "sync.pending" => "{} ausstehende Änderung(en)",
+        "sync.offline" => "Offline — Änderungen lokal gespeichert",
+        "sync.error" => "Synchronisationsfehler",
+        "sync.reauth" => "Konto muss neu autorisiert werden",
+        "quickadd" => "Schnell hinzufügen",
+        "quickadd.time" => "Zeitraum",
+        "quickadd.all_day" => "Ganztägig",
+        "quickadd.task" => "Aufgabe",
+        "search" => "Suche",
         "nav.next" => "Weiter",
         "rrule.scope" => "dieser / dieser und folgende / alle",
         "reminder.email" => "E-Mail",
         "reminder.popup" => "Pop-up",
         "editor.summary" => "Titel",
         "quickadd.enter" => "Enter",
+        "login.needs_creds" => "für die Anmeldung werden GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET in der Umgebung benötigt",
+        "login.waiting" => "warte auf die Google-Anmeldung…",
+        "login.timeout" => "Anmeldung abgelaufen oder abgebrochen",
+        "login.csrf" => "state-Nichtübereinstimmung (erwartet {}, erhalten {}) — möglicher CSRF, bitte erneut anmelden",
+        "login.exchange_failed" => "Tokenaustausch fehlgeschlagen: {}",
+        "login.userinfo_failed" => "anmeldeprofil konnte nicht aufgelöst werden: {}",
+        "login.store_busy" => "Anmeldung ok, aber Speicher ist beschäftigt: {}",
+        "login.keyring_failed" => "Angemeldet als {}, aber die Tokens konnten nicht im OS-Schlüsselbund gespeichert werden — bitte erneut anmelden",
+        "login.ok" => "angemeldet {}",
+        "login.no_db" => "keine Datenbank",
+        "login.no_port" => "kein freier Loopback-Port",
         "shortcut.quick_add" => "Schnell hinzufügen",
         "shortcut.search" => "Suchen",
+        "shortcut.search_hint" => "Suchen (Ctrl+K)",
         "shortcut.create" => "Termin erstellen",
         "shortcut.view_day" => "Tagesansicht",
         "shortcut.view_week" => "Wochenansicht",
@@ -622,7 +943,23 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "validation.reminders_max" => "höchstens 5 Erinnerungen pro Termin",
         "validation.reminder_amount" => "Erinnerungswert muss zwischen 0..=40320 Minuten liegen",
         "validation.color" => "color_id muss innerhalb der 11-Farben-Google-Palette liegen",
+        // command errors surfaced by the Tauri shell
+        "err.no_port" => "kein freier Loopback-Port",
+        "err.userinfo_failed" => "Das angemeldete Profil konnte nicht aufgelöst werden",
+        "err.id_required" => "ID ist erforderlich",
+        "err.no_conflict" => "Konflikt nicht gefunden",
+        "err.no_account" => "Konto nicht gefunden",
+        "err.not_directory" => "Kein Verzeichnis: {}",
+        "err.event_not_found" => "Termin nicht gefunden",
+        "err.network" => "Netzwerkfehler: {}",
         "palette.tasks" => "offene Aufgaben",
+        "create.drag_hint" => "Ziehen im Raster, um einen Termin zu erstellen",
+        "create.created" => "Termin erstellt",
+        // drag-to-reschedule + edge-resize on the week/day time grid (B11)
+        "grid.moved" => "Termin verschoben",
+        "grid.resized" => "Dauer des Termins geändert",
+        "grid.cannot_move_recurring" =>
+            "Wiederkehrende Termine können im Raster nicht verschoben werden",
         "storage.title" => "Wo soll gcalendar Ihre Daten speichern?",
         "storage.option.global" => "Programm Daten (alle Benutzer)",
         "storage.option.user" => "Benutzer Daten",
@@ -638,6 +975,95 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "storage.move_failed" => "Datenordner konnte nicht verschoben werden: {}",
         "storage.note" => "Kalenderdaten bleiben in diesem Ordner; Anmelde-Tokens bleiben immer im Betriebssystem-Schlüsselbund.",
         "storage.warning" => "Der gewählte Ordner ist nicht beschreibbar: {}",
+        "response.accepted" => "angenommen",
+        "response.declined" => "abgelehnt",
+        "response.tentative" => "vielleicht",
+        "response.needs_action" => "noch keine Antwort",
+        // task due badges + snooze (agenda / Tasks sidebar)
+        "task.due_today" => "Heute fällig",
+        "task.overdue" => "Überfällig seit {} T",
+        "task.snooze" => "Schieben",
+        "task.snoozed" => "Verschoben auf {}",
+        // Google palette colour names (11) — accessible names for the swatches
+        "color.1" => "Tomate",
+        "color.2" => "Flamingo",
+        "color.3" => "Mandarine",
+        "color.4" => "Banane",
+        "color.5" => "Salbei",
+        "color.6" => "Basilikum",
+        "color.7" => "Pfau",
+        "color.8" => "Blaubeere",
+        "color.9" => "Lavendel",
+        "color.10" => "Traube",
+        "color.11" => "Graphit",
+        // OAuth client-credentials wizard (task B7)
+        "oauth.title" => "Google-API-Zugangsdaten",
+        "oauth.client_id" => "Client-ID",
+        "oauth.client_secret" => "Client-Secret",
+        "oauth.save" => "Speichern",
+        "oauth.saved" => "Client-Zugangsdaten im Schlüsselbund gespeichert",
+        "oauth.from_env" => "Es werden die Umgebungsvariablen GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET verwendet — im Schlüsselbund ist noch nichts gespeichert.",
+        "oauth.preview" => "Gespeicherte Zugangsdaten",
+        "oauth.test" => "Testen",
+        "oauth.test_ok" => "Google hat diesen Client akzeptiert (der Platzhalter-Code wurde wie erwartet abgelehnt)",
+        "oauth.test_failed" => "Google hat diese Zugangsdaten abgelehnt: {}",
+        "oauth.missing" => "Noch keine Client-Zugangsdaten gespeichert. Geben Sie die OAuth-Client-ID und das Client-Secret aus der Google Cloud Console ein (APIs & Dienste → Anmeldedaten); sie bleiben im OS-Schlüsselbund, nie in der Datenbank.",
+        "oauth.save_failed" => "Die Zugangsdaten konnten nicht im Schlüsselbund gespeichert werden: {}",
+        // iCal (.ics) Export/Import
+        "ics.export" => ".ics exportieren",
+        "ics.export_range" => "Aktuellen Zeitraum (.ics) exportieren",
+        "ics.import" => ".ics importieren…",
+        "ics.import_ok" => "{} Termine importiert",
+        "ics.import_failed" => "Import fehlgeschlagen: {}",
+        "ics.warnings" => "{} Zeilen übersprungen",
+        // NL quick-add parser receipt (crates/core/src/nlp.rs)
+        "nlp.receipt.when" => "{} – {}",
+        "nlp.receipt.all_day" => "ganztägig",
+        "nlp.receipt.repeats" => "wiederholt {}",
+        "nlp.receipt.calendar" => "Kalender: {}",
+        "nlp.receipt.location" => "Ort: {}",
+        "nlp.recur.daily" => "täglich",
+        "nlp.recur.weekly" => "wöchentlich",
+        "nlp.recur.weekly_on" => "wöchentlich, {}",
+        "nlp.recur.count" => "× {}",
+        "nlp.low_hint" => "kein Datum und keine Zeit gefunden — der ganze Text wird der Titel",
+        "nlp.warn.range_swapped" => "Ende vor Beginn — vertauscht",
+        "nlp.warn.multi_tag" => "nur der erste #Tag wird verwendet",
+        "nlp.warn.tz_fallback" => "unbekannte Zeitzone — UTC wird verwendet",
+        // Recurrence builder + human description (task B6)
+        "rec.label" => "Wiederholung",
+        "rec.freq.daily" => "täglich",
+        "rec.freq.weekly" => "wöchentlich",
+        "rec.freq.monthly" => "monatlich",
+        "rec.every_n_days" => "alle {} Tage",
+        "rec.every_n_weeks" => "alle {} Wochen",
+        "rec.every_n_months" => "alle {} Monate",
+        "rec.byday.on" => ", {}",
+        "rec.and" => "und",
+        "rec.monthly_on_day" => "monatlich am {}.",
+        "rec.count_times" => " × {}",
+        "rec.until_date" => " bis {}",
+        "rec.exceptions" => "{} Ausnahmen",
+        "rec.added_dates" => "{} Zusatztermine",
+        "rec.unsupported" => "Nicht unterstützte Token: {}",
+        "rec.preset.daily" => "jeden Tag",
+        "rec.preset.weekly" => "jede Woche",
+        "rec.preset.monthly" => "jeden Monat",
+        "rec.preset.weekdays" => "Wochentage",
+        "rec.custom" => "Benutzerdefiniert",
+        "rec.freq.day" => "Tag",
+        "rec.freq.week" => "Woche",
+        "rec.freq.month" => "Monat",
+        "rec.interval" => "Intervall",
+        "rec.day_of_month" => "Tag im Monat",
+        "rec.end_after" => "Ende nach",
+        "rec.times" => "Mal",
+        "rec.end_by" => "Ende am",
+        "rec.date_hint" => "JJJJ-MM-TT",
+        "rec.show_raw" => "RRULE anzeigen",
+        "rec.hide_raw" => "RRULE verbergen",
+        "rec.raw_hint" => "Rohe RRULE-Zeichenkette",
+        "rec.clear" => "Entfernen",
     }
 }
 
@@ -740,6 +1166,20 @@ pub fn format_datetime(tag: &str, d: &DateTime<Utc>, fmt: DateFormat) -> String 
     }
 }
 
+/// Date-only form for the recurrence description’s “until” fragment
+/// (task B6): en “12 Dec 2026”, ru “12 декабря 2026” (genitive month, like
+/// the long form), uk “12 грудня 2026”, de “12. Dezember 2026”. No leading
+/// zero on the day, 4-digit year; unknown tags fall back to the en form.
+pub fn format_date(tag: &str, d: &NaiveDate) -> String {
+    let day = d.day();
+    let month = month_name(tag, d.month());
+    let year = d.year();
+    match tag {
+        "de" => format!("{day}. {month} {year}"),
+        _ => format!("{day} {month} {year}"),
+    }
+}
+
 /// Relative “in N min” with locale plural categories.
 pub fn relative_minutes(tag: &str, n: i64) -> String {
     let unit = match (tag, plural(tag, n)) {
@@ -790,13 +1230,21 @@ mod tests {
             assert_eq!(t.get("panel.operate").copied(), Some(want.3), "{tag} panel.operate");
             assert_eq!(t.get("nav.next").copied(), Some(want.4), "{tag} nav.next");
         }
-        // de stays a partial overlay (no size check) but overrides the new keys too
+        // de is complete (100% of the en key set) and carries its own values
         let de = table("de");
+        assert_eq!(de.len(), e.len(), "de size mismatch");
+        assert_eq!(
+            e.keys().collect::<std::collections::BTreeSet<_>>(),
+            de.keys().collect::<std::collections::BTreeSet<_>>(),
+            "de key set differs from en"
+        );
         assert_eq!(de.get("panel.calendars").copied(), Some("Kalender"));
         assert_eq!(de.get("panel.operate").copied(), Some("Bedienung"));
         assert_eq!(de.get("panel.shortcuts").copied(), Some("Tastenkürzel"));
         assert_eq!(de.get("nav.prev").copied(), Some("Zurück"));
         assert_eq!(de.get("rrule.scope").copied(), Some("dieser / dieser und folgende / alle"));
+        assert_eq!(de.get("events").copied(), Some("Termine"));
+        assert_eq!(de.get("sync_now").copied(), Some("Jetzt synchronisieren"));
     }
 
     #[test]
@@ -899,6 +1347,7 @@ mod tests {
             "login.exchange_failed",
             "login.userinfo_failed",
             "login.store_busy",
+            "login.keyring_failed",
             "login.ok",
             "login.no_db",
             "login.no_port",
@@ -918,8 +1367,8 @@ mod tests {
         for k in keys {
             assert_ne!(tr("ru", k), tr("en", k), "ru {k}");
             assert_ne!(tr("uk", k), tr("en", k), "uk {k}");
-            // de falls back to en for the partial overlay
-            assert_eq!(tr("de", k), tr("en", k), "de {k}");
+            // de carries its own German translation for every login string
+            assert_ne!(tr("de", k), tr("en", k), "de {k} should be translated");
         }
         // placeholders render through fmt_msg
         assert_eq!(
@@ -930,6 +1379,13 @@ mod tests {
         assert_eq!(
             fmt_msg(&tr("en", "login.exchange_failed").unwrap(), &["boom"]),
             "token exchange failed: boom"
+        );
+        assert_eq!(
+            fmt_msg(
+                &tr("en", "login.keyring_failed").unwrap(),
+                &["me@x"]
+            ),
+            "Signed in me@x, but the tokens could not be saved to the OS keyring — sign in again to fix"
         );
     }
 
@@ -947,14 +1403,14 @@ mod tests {
     }
 
     #[test]
-    fn placeholder_counts_match_across_en_ru_uk() {
+    fn placeholder_counts_match_across_all_catalogs() {
         fn count(s: &str) -> usize {
             s.matches("{}").count()
         }
         let e = en();
         for (k, v) in e {
             let want = count(v);
-            for tag in ["ru", "uk"] {
+            for tag in SUPPORTED_LOCALES {
                 let t = table(tag);
                 let got = count(t.get(k).copied().unwrap_or("<missing>"));
                 assert_eq!(got, want, "{tag} placeholder count mismatch for {k}");
@@ -976,9 +1432,50 @@ mod tests {
         for (k, v) in &overlay {
             assert_eq!(de.get(k).copied(), Some(*v), "de overlay value mismatch for {k}");
         }
-        // non-overlaid keys fall back to en
+        // non-overlaid keys would fall back to en; with the complete catalog
+        // every en key is overlaid, so de resolves the German value directly
         assert_eq!(tr("de", "view.agenda").unwrap(), "Agenda");
-        assert_eq!(tr("de", "login.ok").unwrap(), tr("en", "login.ok").unwrap());
+        assert_ne!(tr("de", "login.ok").unwrap(), tr("en", "login.ok").unwrap());
+        assert_eq!(tr("de", "login.ok").unwrap(), "angemeldet {}");
+    }
+
+    #[test]
+    fn de_is_complete_against_en() {
+        let en = en();
+        let de = table("de");
+        let overlay = de_overlay();
+        let en_keys: std::collections::BTreeSet<&str> = en.keys().copied().collect();
+        let de_keys: std::collections::BTreeSet<&str> = de.keys().copied().collect();
+        let overlay_keys: std::collections::BTreeSet<&str> = overlay.keys().copied().collect();
+        // (a) every en key exists in de
+        for k in &en_keys {
+            assert!(de_keys.contains(k), "de missing en key {k}");
+        }
+        // de has no keys beyond en (single ID source)
+        for k in &de_keys {
+            assert!(en_keys.contains(k), "de key {k} missing in en");
+        }
+        assert_eq!(
+            en_keys.len(),
+            de_keys.len(),
+            "key-set report: en {} vs de {} keys",
+            en_keys.len(),
+            de_keys.len()
+        );
+        // (b) no empty-string values in de
+        for (k, v) in &de {
+            assert!(!v.is_empty(), "de empty value for {k}");
+        }
+        // (c) de key-set vs en: identical, i.e. 100% coverage
+        let missing: Vec<&str> = en_keys.difference(&de_keys).copied().collect();
+        let extra: Vec<&str> = de_keys.difference(&en_keys).copied().collect();
+        assert!(missing.is_empty() && extra.is_empty(), "de vs en drift: missing={missing:?} extra={extra:?}");
+        // The merged table alone could hide an English fallback, so the German
+        // overlay itself must carry every key as well.
+        assert_eq!(
+            overlay_keys, en_keys,
+            "de overlay is not a complete catalog"
+        );
     }
 
     #[test]
@@ -1161,6 +1658,47 @@ mod tests {
     }
 
     #[test]
+    fn shell_and_mirror_keys_exist_in_all_locales() {
+        let keys = [
+            "conflict.keep_remote",
+            "shortcut.search_hint",
+            "login.keyring_failed",
+            "err.no_port",
+            "err.userinfo_failed",
+            "err.id_required",
+            "err.no_conflict",
+            "err.no_account",
+            "err.not_directory",
+            "err.event_not_found",
+            "err.network",
+        ];
+        for tag in SUPPORTED_LOCALES {
+            let t = table(tag);
+            for key in keys {
+                assert!(
+                    t.get(key).is_some_and(|value| !value.is_empty()),
+                    "{tag} missing {key}"
+                );
+            }
+        }
+
+        assert_eq!(tr("en", "conflict.keep_remote").unwrap(), "Keep remote");
+        assert_eq!(tr("ru", "conflict.keep_remote").unwrap(), "Оставить удалённую версию");
+        assert_eq!(tr("uk", "conflict.keep_remote").unwrap(), "Зберегти віддалену версію");
+        assert_eq!(tr("de", "conflict.keep_remote").unwrap(), "Remote-Version behalten");
+        assert_eq!(tr("en", "shortcut.search_hint").unwrap(), "Search (Ctrl+K)");
+        assert_eq!(tr("de", "shortcut.search_hint").unwrap(), "Suchen (Ctrl+K)");
+        assert_eq!(
+            fmt_msg(&tr("ru", "err.not_directory").unwrap(), &["C:\\tmp"]),
+            "не каталог: C:\\tmp"
+        );
+        assert_eq!(
+            fmt_msg(&tr("de", "err.network").unwrap(), &["offline"]),
+            "Netzwerkfehler: offline"
+        );
+    }
+
+    #[test]
     fn status_line_has_thirteen_placeholders_in_every_locale() {
         for tag in SUPPORTED_LOCALES {
             let tpl = tr(tag, "status.line").unwrap();
@@ -1250,5 +1788,186 @@ mod tests {
         assert_eq!(format_month("ru", 2026, 99), "Декабрь 2026");
         assert_eq!(format_month("uk", 2026, 0), "Січень 2026");
         assert_eq!(format_month("de", 2026, u32::MAX), "Dezember 2026");
+    }
+
+    #[test]
+    fn oauth_keys_exist_in_all_catalogs() {
+        // task B7: the client-credentials wizard strings — same rules as the
+        // login keys above (present + translated in every locale, de included)
+        let keys = [
+            "oauth.title",
+            "oauth.client_id",
+            "oauth.client_secret",
+            "oauth.save",
+            "oauth.saved",
+            "oauth.from_env",
+            "oauth.preview",
+            "oauth.test",
+            "oauth.test_ok",
+            "oauth.test_failed",
+            "oauth.missing",
+            "oauth.save_failed",
+        ];
+        // identical key sets across en/ru/uk (the global parity tests also
+        // cover de; repeated here so a future drift names the oauth keys)
+        let e = en();
+        for tag in LAUNCH_LOCALES {
+            let t = table(tag);
+            assert_eq!(
+                e.keys().collect::<std::collections::BTreeSet<_>>(),
+                t.keys().collect::<std::collections::BTreeSet<_>>(),
+                "{tag} key set differs from en"
+            );
+        }
+        // every key present and non-empty in all four locales
+        for tag in SUPPORTED_LOCALES {
+            let t = table(tag);
+            for k in keys {
+                let v = t.get(k).copied();
+                assert!(v.is_some_and(|s| !s.is_empty()), "{tag} missing {k}");
+            }
+        }
+        // ru/uk/de carry their own translations (never the en value)
+        for k in keys {
+            for tag in ["ru", "uk", "de"] {
+                assert_ne!(tr(tag, k), tr("en", k), "{tag} did not translate {k}");
+            }
+        }
+        // the placeholder-bearing keys render through fmt_msg (one arg each)
+        assert_eq!(
+            fmt_msg(&tr("en", "oauth.test_failed").unwrap(), &["invalid_client"]),
+            "Google rejected these credentials: invalid_client"
+        );
+        assert_eq!(
+            fmt_msg(&tr("de", "oauth.save_failed").unwrap(), &["boom"]),
+            "Die Zugangsdaten konnten nicht im Schlüsselbund gespeichert werden: boom"
+        );
+        // the wizard title in German (the value the task spec pins)
+        assert_eq!(tr("de", "oauth.title").unwrap(), "Google-API-Zugangsdaten");
+    }
+
+    #[test]
+    fn rec_keys_exist_in_all_catalogs() {
+        // task B6: the recurrence-builder + human-description strings. The
+        // fragments come from gcalendar_core::recurrence::parse_rrule and the
+        // shell (src/ui.rs) composes them — same rules as the oauth keys.
+        let keys = [
+            "rec.label",
+            "rec.freq.daily",
+            "rec.freq.weekly",
+            "rec.freq.monthly",
+            "rec.every_n_days",
+            "rec.every_n_weeks",
+            "rec.every_n_months",
+            "rec.byday.on",
+            "rec.and",
+            "rec.monthly_on_day",
+            "rec.count_times",
+            "rec.until_date",
+            "rec.exceptions",
+            "rec.added_dates",
+            "rec.unsupported",
+            "rec.preset.daily",
+            "rec.preset.weekly",
+            "rec.preset.monthly",
+            "rec.preset.weekdays",
+            "rec.custom",
+            "rec.freq.day",
+            "rec.freq.week",
+            "rec.freq.month",
+            "rec.interval",
+            "rec.day_of_month",
+            "rec.end_after",
+            "rec.times",
+            "rec.end_by",
+            "rec.date_hint",
+            "rec.show_raw",
+            "rec.hide_raw",
+            "rec.raw_hint",
+            "rec.clear",
+        ];
+        // identical key sets across en/ru/uk (the global parity tests also
+        // cover de; repeated here so a future drift names the rec keys)
+        let e = en();
+        for tag in LAUNCH_LOCALES {
+            let t = table(tag);
+            assert_eq!(
+                e.keys().collect::<std::collections::BTreeSet<_>>(),
+                t.keys().collect::<std::collections::BTreeSet<_>>(),
+                "{tag} key set differs from en"
+            );
+        }
+        // every key present and non-empty in all four locales
+        for tag in SUPPORTED_LOCALES {
+            let t = table(tag);
+            for k in keys {
+                let v = t.get(k).copied();
+                assert!(v.is_some_and(|s| !s.is_empty()), "{tag} missing {k}");
+            }
+        }
+        // ru/uk/de carry their own translations (never the en value) — except
+        // rec.count_times, the universal "× {n}" notation (mirrors
+        // nlp.recur.count, identical in every catalog by design)
+        for k in keys {
+            for tag in ["ru", "uk", "de"] {
+                if k == "rec.count_times" {
+                    continue;
+                }
+                assert_ne!(tr(tag, k), tr("en", k), "{tag} did not translate {k}");
+            }
+        }
+        // placeholder parity: template keys take exactly one argument, label
+        // keys none (the global count test enforces the same)
+        for k in [
+            "rec.every_n_days",
+            "rec.every_n_weeks",
+            "rec.every_n_months",
+            "rec.byday.on",
+            "rec.monthly_on_day",
+            "rec.count_times",
+            "rec.until_date",
+            "rec.exceptions",
+            "rec.added_dates",
+            "rec.unsupported",
+        ] {
+            for tag in SUPPORTED_LOCALES {
+                let tpl = tr(tag, k).unwrap();
+                assert_eq!(tpl.matches("{}").count(), 1, "{tag} {k} placeholder count");
+            }
+        }
+        // authoritative en values + real translations (the task-spec pins)
+        assert_eq!(tr("en", "rec.freq.weekly").unwrap(), "weekly");
+        assert_eq!(tr("ru", "rec.freq.weekly").unwrap(), "еженедельно");
+        assert_eq!(tr("uk", "rec.freq.weekly").unwrap(), "щотижня");
+        assert_eq!(tr("de", "rec.freq.weekly").unwrap(), "wöchentlich");
+        assert_eq!(tr("de", "rec.monthly_on_day").unwrap(), "monatlich am {}.");
+        assert_eq!(tr("ru", "rec.preset.weekdays").unwrap(), "будни");
+        assert_eq!(tr("uk", "rec.preset.weekdays").unwrap(), "будні");
+        // the description fragments render through fmt_msg
+        assert_eq!(
+            fmt_msg(&tr("en", "rec.until_date").unwrap(), &["12 Dec 2026"]),
+            " until 12 Dec 2026"
+        );
+        assert_eq!(fmt_msg(&tr("de", "rec.exceptions").unwrap(), &["3"]), "3 Ausnahmen");
+    }
+
+    #[test]
+    fn format_date_is_date_only_per_locale() {
+        // the task-spec anchor: “until 12 Dec 2026”
+        let d = chrono::NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        assert_eq!(format_date("en", &d), "12 Dec 2026");
+        assert_eq!(format_date("ru", &d), "12 декабря 2026");
+        assert_eq!(format_date("uk", &d), "12 грудня 2026");
+        assert_eq!(format_date("de", &d), "12. Dezember 2026");
+        // unknown tags fall back to the en form; no time component anywhere
+        assert_eq!(format_date("xx", &d), "12 Dec 2026");
+        for tag in SUPPORTED_LOCALES {
+            let s = format_date(tag, &d);
+            assert!(!s.contains(':'), "{tag} format_date must not carry a time");
+        }
+        // single-digit day: no leading zero
+        let d2 = chrono::NaiveDate::from_ymd_opt(2027, 1, 5).unwrap();
+        assert_eq!(format_date("en", &d2), "5 Jan 2027");
+        assert_eq!(format_date("de", &d2), "5. Januar 2027");
     }
 }
