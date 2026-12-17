@@ -43,6 +43,7 @@ fn main() {
             commands::task_lists_list,
             commands::tasks_list,
             commands::tasks_set,
+            commands::tasks_snooze,
             commands::sync_now,
             commands::sync_status,
             commands::sync_backup,
@@ -56,7 +57,9 @@ fn main() {
             commands::native_show_toast,
             commands::native_taskbar_set_enabled,
             commands::shortcuts_set,
-            commands::quick_add
+            commands::quick_add,
+            commands::export_ics,
+            commands::import_ics
         ])
         .setup(|app| {
             build_tray(app)?;

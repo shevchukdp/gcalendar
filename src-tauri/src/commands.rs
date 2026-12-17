@@ -46,11 +46,29 @@ impl AppState {
 
     async fn sync_now_impl(&mut self) {
         let client = HttpGoogle::new();
+        let (cid, sec) = client_creds();
         let accounts = self.db.list_accounts().unwrap_or_default();
+        let engine = SyncEngine::new(&self.db, &client);
+        // Tick-start maintenance (spec §5.6): sweep conflict rows past their
+        // 30-day retention once per cycle, before any account is flushed or
+        // pulled. This is the production caller of `Db::prune_conflicts` (which
+        // previously had no production caller). Best-effort: a sweep failure
+        // must not abort the cycle.
+        if let Err(e) = engine.prune_expired_conflicts(chrono::Utc::now()) {
+            eprintln!("gcalendar: conflict prune skipped this tick: {e}");
+        }
         for a in accounts {
             if let Some(mut tokens) = load_tokens(&a.id) {
-                let engine = SyncEngine::new(&self.db, &client);
-                let (cid, sec) = client_creds();
+                // Proactive refresh (spec §5.5): if the token is expired (or
+                // inside the 30 s margin) refresh it *before* any API call,
+                // reusing the same grant the 401 path uses. Best-effort and
+                // per-account: a transient grant failure keeps the old token and
+                // lets the sync run (the reactive 401 path recovers); a *dead*
+                // grant (invalid_grant) marks the account Reauth and stops its
+                // work this pass, exactly like the 401 path.
+                if engine.maybe_refresh(&a.id, &mut tokens, &cid, &sec).await.is_err() {
+                    continue;
+                }
                 // Push first, then pull: pulling while local ops are pending
                 // would manufacture a conflict for every locally edited entity
                 // (the eframe shell flushes in the same order).
@@ -104,12 +122,30 @@ fn accounts_json(db: &Db) -> Result<Vec<Account>, String> {
     db.list_accounts().map_err(err)
 }
 
+/// `accounts_add` body: the model's serde shape (the same IPC contract
+/// `accounts_list` emits, unchanged) plus `keyring_ok` — `false` when the
+/// OAuth tokens could not be written to the OS keyring, i.e. the account row
+/// exists but the tokens are lost and the account will need to sign in again.
+fn account_json(account: &Account, keyring_ok: bool) -> Value {
+    let mut v = serde_json::to_value(account).unwrap_or_default();
+    if let Value::Object(map) = &mut v {
+        map.insert("keyring_ok".into(), json!(keyring_ok));
+    }
+    v
+}
+
 #[tauri::command]
 pub async fn accounts_add(
     state: State<'_, Mutex<AppState>>,
     client_id: String,
-) -> Result<Account, String> {
+) -> Result<Value, String> {
     // 1) PKCE + state, 2) open authorize URL, 3) loopback capture, 4) exchange.
+    // Snapshot the shell locale before the first await: the command future
+    // must stay Send, and the guard cannot be held across the OAuth flow.
+    let locale = {
+        let st = state.lock().map_err(err)?;
+        st.locale()
+    };
     let pkce = gcalendar_google::auth::Pkce::new();
     let req_state = gcalendar_google::auth::make_state();
     // Ephemeral loopback port (RFC 8252 §7.3): bind 0, hand the number to
@@ -118,7 +154,7 @@ pub async fn accounts_add(
         .ok()
         .and_then(|l| l.local_addr().ok())
         .map(|a| a.port())
-        .ok_or("no free loopback port")?;
+        .ok_or_else(|| localize_error(&locale, "no free loopback port"))?;
     let url = gcalendar_google::auth::build_authorize_url(&client_id, port, &pkce, &req_state);
     if let Some(w) = app_open_url(&url) {
         let _ = w;
@@ -133,14 +169,20 @@ pub async fn accounts_add(
         return Err("state mismatch".into());
     }
     let (cid, sec) = client_creds();
-    let tokens = exchange_code(&cid, &sec, &code, &pkce.verifier, port).await?;
-    let (email, name) = fetch_userinfo(&tokens.access_token).await?;
+    let tokens = exchange_code(&locale, &cid, &sec, &code, &pkce.verifier, port).await?;
+    let (email, name) = fetch_userinfo(&locale, &tokens.access_token).await?;
     if email.is_empty() {
-        return Err("userinfo: could not resolve the signed-in profile".into());
+        return Err(localize_error(
+            &locale,
+            "userinfo: could not resolve the signed-in profile",
+        ));
     }
     let now = chrono::Utc::now();
     let account = Account {
-        id: uuid_v4(),
+        // unified mint shared with the eframe shell (`acc-<epoch-nanos>`);
+        // existing uuid-shaped rows stay valid — ids are opaque, and the
+        // keyring key format (`account:<id>/oauth_tokens`) is unchanged.
+        id: gcalendar_native::new_account_id(),
         provider: "google".into(),
         account_email: email,
         display_name: name,
@@ -153,10 +195,15 @@ pub async fn accounts_add(
         updated_at: now,
         revoked_at: None,
     };
-    save_tokens(&account.id, &tokens);
+    // The row is created even when the keyring write fails (the eframe shell
+    // behaves the same), so the frontend needs to see the failure instead of
+    // a silent "row created, tokens lost": `keyring_ok: false` lets the UI
+    // push a re-sign-in. Success stays success either way — the account row
+    // and profile are real; only the token store failed.
+    let keyring_ok = save_tokens(&account.id, &tokens).is_some();
     let st = state.lock().map_err(err)?;
     st.db.upsert_account(&account).map_err(err)?;
-    Ok(account)
+    Ok(account_json(&account, keyring_ok))
 }
 
 #[tauri::command]
@@ -269,9 +316,10 @@ pub fn events_create(
     payload: Value,
 ) -> Result<String, String> {
     let st = state.lock().map_err(err)?;
+    let locale = st.locale();
     let e = event_from_json(&payload, &account_id, &calendar_id)?;
     for p in e.validate() {
-        return Err(p);
+        return Err(localize_validation(&locale, &p));
     }
     st.db.upsert_event(&e).map_err(err)?;
     st.db
@@ -296,13 +344,17 @@ pub fn events_update(
     payload: Value,
 ) -> Result<(), String> {
     let st = state.lock().map_err(err)?;
-    let id = payload.get("id").and_then(|v| v.as_str()).ok_or("id required")?;
+    let locale = st.locale();
+    let id = payload
+        .get("id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| localize_error(&locale, "id required"))?;
     // Merge with the stored row first: a UI edit payload rarely echoes the
     // Google identity or attendee list, and those must survive an update.
     // An unknown id is an error (an update never fabricates a row), and an
     // event belonging to another account is invisible here (multi-account
     // isolation: commands are scoped by the `account_id` argument).
-    let old = find_event(&st.db, id).map_err(err)?;
+    let old = find_event_for(&st.db, id, &locale)?;
     if old.account_id != account_id {
         return Err("event does not belong to account".into());
     }
@@ -384,7 +436,7 @@ pub fn events_update(
     // Same gate as `events_create`: a merged row must stay valid before it is
     // stored or queued.
     for p in e.validate() {
-        return Err(p);
+        return Err(localize_validation(&locale, &p));
     }
     st.db.upsert_event(&e).map_err(err)?;
     st.db
@@ -410,6 +462,7 @@ pub fn events_delete(
     external_id: Option<String>,
 ) -> Result<(), String> {
     let st = state.lock().map_err(err)?;
+    let locale = st.locale();
     let now = chrono::Utc::now();
     // Scoped by account: a delete for account A must never touch account B's
     // rows, and an id that matches nothing here is an error, not a no-op.
@@ -419,7 +472,7 @@ pub fn events_delete(
     )
     .map_err(err)?;
     if n == 0 {
-        return Err("event not found".into());
+        return Err(localize_error(&locale, "event not found"));
     }
     st.db
         .enqueue(
@@ -445,7 +498,8 @@ pub fn events_move(
     target_calendar_id: String,
 ) -> Result<(), String> {
     let st = state.lock().map_err(err)?;
-    let e = find_event(&st.db, &id)?;
+    let locale = st.locale();
+    let e = find_event_for(&st.db, &id, &locale)?;
     let plan = gcalendar_core::models::transfer::move_plan(&e, &target_calendar_id);
     let moved = match plan {
         gcalendar_core::models::transfer::Plan::Moved(m) => m,
@@ -479,7 +533,8 @@ pub fn events_copy(
     target_account_id: String,
 ) -> Result<String, String> {
     let st = state.lock().map_err(err)?;
-    let e = find_event(&st.db, &id)?;
+    let locale = st.locale();
+    let e = find_event_for(&st.db, &id, &locale)?;
     let new_id = uuid_v4();
     let plan = gcalendar_core::models::transfer::copy_plan(&e, &target_calendar_id, new_id.clone());
     let copy = match plan {
@@ -580,6 +635,56 @@ pub fn tasks_set(
     Ok(())
 }
 
+/// Snooze a task's due date one rung up the task ladder (step indexes the
+/// reminder ladder; `gcalendar_core::policy::snooze_new_due` maps it to
+/// +1h/+4h/+12h/+1d). Durable like `tasks_set`: upsert + one `task/update`
+/// outbox op carrying the new due.
+#[tauri::command]
+pub fn tasks_snooze(state: State<'_, Mutex<AppState>>, task_id: String, step: usize) -> Result<(), String> {
+    let st = state.lock().map_err(err)?;
+    let lists = st.db.list_task_lists(None).map_err(err)?;
+    let mut found: Option<gcalendar_core::models::Task> = None;
+    for l in &lists {
+        if let Some(t) = st
+            .db
+            .list_tasks(&l.id)
+            .map_err(err)?
+            .into_iter()
+            .find(|t| t.id == task_id)
+        {
+            found = Some(t);
+            break;
+        }
+    }
+    let Some(mut task) = found else {
+        return Err("task not found".into());
+    };
+    let Some(due) = task.due else {
+        return Err("task has no due date".into());
+    };
+    task.due = Some(gcalendar_core::policy::snooze_new_due(due, step));
+    st.db.upsert_task(&task).map_err(err)?;
+    let payload = json!({
+        "taskListId": task.task_list_id,
+        "title": task.title,
+        "status": if task.status == gcalendar_core::models::TaskStatus::Completed { "completed" } else { "needsAction" },
+        "due": task.due.map(|d| d.to_rfc3339()),
+    });
+    st.db
+        .enqueue(
+            &task.account_id,
+            "task",
+            &task.id,
+            "update",
+            &uuid_v4(),
+            Some(&payload.to_string()),
+            None,
+            0,
+        )
+        .map_err(err)?;
+    Ok(())
+}
+
 // ---------- sync / conflicts ----------
 
 #[tauri::command]
@@ -613,9 +718,12 @@ pub fn conflicts_list(state: State<'_, Mutex<AppState>>, account_id: Option<Stri
     conflicts_json(&st.db, account_id.as_deref())
 }
 
-/// `conflicts_list` body. Expired rows (30-day retention, spec §5.6) are
-/// hidden, matching the eframe app's status line; `prune_conflicts` sweeps
-/// them from the table during sync.
+/// `conflicts_list` body. The read filters out rows past their 30-day
+/// retention (spec §5.6), so expired conflicts never reach the UI; the rows
+/// themselves are physically removed by the tick-start sweep —
+/// `SyncEngine::prune_expired_conflicts` (see `sync_now_impl`), which runs once
+/// per sync cycle before any account is flushed or pulled. The filter and the
+/// sweep are independent, so the list stays correct even between sweeps.
 fn conflicts_json(db: &Db, account_id: Option<&str>) -> Result<Vec<Value>, String> {
     let now = chrono::Utc::now();
     let cs = db.list_conflicts(account_id).map_err(err)?;
@@ -636,7 +744,9 @@ pub fn conflicts_resolve(
     keep_local: bool,
 ) -> Result<(), String> {
     let st = state.lock().map_err(err)?;
+    let locale = st.locale();
     resolve_conflict_in(&st.db, &id, keep_local)
+        .map_err(|e| localize_error(&locale, &e))
 }
 
 /// `resolve_conflict` — the command name the SvelteKit UI calls (spec §6):
@@ -649,7 +759,9 @@ pub fn resolve_conflict(
     side: Option<String>,
 ) -> Result<(), String> {
     let st = state.lock().map_err(err)?;
+    let locale = st.locale();
     resolve_conflict_in(&st.db, &id, side.as_deref() != Some("remote"))
+        .map_err(|e| localize_error(&locale, &e))
 }
 
 /// `conflicts_resolve` body: keep-local re-enqueues the local snapshot
@@ -720,7 +832,9 @@ pub fn quick_add(
     end: Option<String>,
 ) -> Result<String, String> {
     let st = state.lock().map_err(err)?;
-    quick_add_in(
+    let locale = st.locale();
+    quick_add_in_locale(
+        &locale,
         &st.db,
         &mode,
         &account_id,
@@ -734,6 +848,24 @@ pub fn quick_add(
 /// `quick_add` body (FR-13/14): one local row plus its outbox op.
 #[allow(clippy::too_many_arguments)]
 fn quick_add_in(
+    db: &Db,
+    mode: &str,
+    account_id: &str,
+    calendar_id: &str,
+    text: &str,
+    start: Option<&str>,
+    end: Option<&str>,
+) -> Result<String, String> {
+    quick_add_in_locale(
+        "en", db, mode, account_id, calendar_id, text, start, end,
+    )
+}
+
+/// Localized `quick_add` body. The locale is a snapshot of `AppState::locale`
+/// (the same value updated by `locale_set` / `settings_update`).
+#[allow(clippy::too_many_arguments)]
+fn quick_add_in_locale(
+    locale: &str,
     db: &Db,
     mode: &str,
     account_id: &str,
@@ -791,7 +923,13 @@ fn quick_add_in(
     };
     let problems = e.validate();
     if !problems.is_empty() {
-        return Err(problems.join("; "));
+        // Match the eframe shell: every core validation message is mapped to
+        // its `validation.*` catalog entry before the problems are joined.
+        let localized: Vec<String> = problems
+            .iter()
+            .map(|problem| localize_validation(locale, problem))
+            .collect();
+        return Err(localized.join("; "));
     }
     db.upsert_event(&e).map_err(err)?;
     db
@@ -809,13 +947,14 @@ pub fn accounts_get_status(
     id: String,
 ) -> Result<Value, String> {
     let st = state.lock().map_err(err)?;
+    let locale = st.locale();
     let a = st
         .db
         .list_accounts()
         .map_err(err)?
         .into_iter()
         .find(|a| a.id == id)
-        .ok_or("no such account")?;
+        .ok_or_else(|| localize_error(&locale, "no such account"))?;
     let pending = st.db.pending_ops(&id).map_err(err)?.len();
     Ok(json!({
         "id": a.id,
@@ -838,7 +977,8 @@ pub fn events_split_series(
     payload: Value,
 ) -> Result<(), String> {
     let st = state.lock().map_err(err)?;
-    let master = find_event(&st.db, &id)?;
+    let locale = st.locale();
+    let master = find_event_for(&st.db, &id, &locale)?;
     // The split rows belong to the master's account; a command scoped to
     // another account must not reshape this series (multi-account isolation).
     if master.account_id != account_id {
@@ -884,11 +1024,12 @@ pub fn events_split_series(
 #[tauri::command]
 pub fn sync_backup(state: State<'_, Mutex<AppState>>, dir: Option<String>) -> Result<String, String> {
     let st = state.lock().map_err(err)?;
+    let locale = st.locale();
     let target = match dir.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
         Some(d) => {
             let p = std::path::Path::new(d);
             if !p.is_dir() {
-                return Err(format!("not a directory: {d}"));
+                return Err(tr_msg(&locale, "err.not_directory", &[d]));
             }
             p.join("gcalendar.db.bak")
         }
@@ -902,6 +1043,122 @@ pub fn sync_backup(state: State<'_, Mutex<AppState>>, dir: Option<String>) -> Re
     Ok(out)
 }
 
+// ---------- iCal (.ics) export/import (spec: FR-ics) ----------
+
+/// `export_ics`: occurrences of the given account (or all accounts when
+/// `account_id` is empty) inside `[from, to]` as one expanded .ics document
+/// (each occurrence a single VEVENT — the same range the eframe header menu
+/// exports). The target directory is caller-supplied (the shell picks the
+/// file name), mirroring `sync_backup`. Returns the file path written.
+#[tauri::command]
+pub fn export_ics(
+    state: State<'_, Mutex<AppState>>,
+    account_id: String,
+    from: String,
+    to: String,
+    dir: Option<String>,
+) -> Result<String, String> {
+    let st = state.lock().map_err(err)?;
+    let locale = st.locale();
+    let from = parse_dt(&from);
+    let to = parse_dt(&to);
+    let scope = if account_id.trim().is_empty() {
+        None
+    } else {
+        Some(vec![account_id.trim().to_string()])
+    };
+    let events = st.db.list_events(scope.as_deref(), from, to).map_err(err)?;
+    let doc = gcalendar_core::export_ics_expanded(&events, from, to);
+    // A store with no events still yields a valid (empty) calendar document.
+    let target = match dir.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+        Some(d) => {
+            let p = std::path::Path::new(d);
+            if !p.is_dir() {
+                return Err(tr_msg(&locale, "err.not_directory", &[d]));
+            }
+            p.join(ics_file_name(from))
+        }
+        None => match st.db.path() {
+            Some(p) => {
+                std::path::Path::new(p)
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .join(ics_file_name(from))
+            }
+            None => std::env::temp_dir().join(ics_file_name(from)),
+        },
+    };
+    let out = target.to_string_lossy().to_string();
+    std::fs::write(&target, doc).map_err(err)?;
+    Ok(out)
+}
+
+/// `import_ics`: parse the file at `path` and merge every parseable VEVENT as
+/// a new local row in the shell store (provenance Local: no external id,
+/// source key or etag — the model has no provenance field, matching
+/// `transfer::copy_plan`). Account = primary, else first; calendar = the
+/// account's first, else `cal-local`. Returns the number of events stored.
+#[tauri::command]
+pub fn import_ics(state: State<'_, Mutex<AppState>>, path: String) -> Result<u32, String> {
+    let st = state.lock().map_err(err)?;
+    let content = std::fs::read_to_string(&path).map_err(err)?;
+    let imp = gcalendar_core::parse_ics(&content);
+    if imp.events.is_empty() {
+        return Err("no importable events in file".into());
+    }
+    let accounts = st.db.list_accounts().map_err(err)?;
+    let account = accounts
+        .iter()
+        .find(|a| a.is_primary)
+        .or_else(|| accounts.first())
+        .ok_or_else(|| "no account to import into".to_string())?;
+    let calendars = st.db.list_calendars(Some(&[account.id.clone()])).map_err(err)?;
+    let calendar = calendars
+        .first()
+        .map(|c| c.id.clone())
+        .unwrap_or_else(|| "cal-local".to_string());
+    let mut imported = 0u32;
+    for (i, draft) in imp.events.iter().enumerate() {
+        let mut e = draft.event.clone();
+        // A file UID would collide with `ux_events_account_external` on a
+        // re-import of the same file: drafts are new local rows, so the
+        // identity is always fresh and the draft id is only a fallback.
+        e.id = format!("local-ics-{}-{}", uuid_v4(), i);
+        e.account_id = account.id.clone();
+        e.calendar_id = calendar.clone();
+        e.external_id = None;
+        e.source_key = None;
+        e.etag = None;
+        let problems = e.validate();
+        if !problems.is_empty() {
+            continue; // per-event rejection, never a whole-file failure
+        }
+        st.db.upsert_event(&e).map_err(err)?;
+        st.db
+            .enqueue(
+                &account.id,
+                "event",
+                &e.id,
+                "insert",
+                &uuid_v4(),
+                Some(&google_event_payload(&e)),
+                None,
+                0,
+            )
+            .map_err(err)?;
+        imported += 1;
+    }
+    if imported == 0 {
+        return Err("no importable events in file".into());
+    }
+    Ok(imported)
+}
+
+/// Stable, human file name for an exported range: `gcalendar-YYYY-MM-DD.ics`.
+fn ics_file_name(from: chrono::DateTime<chrono::Utc>) -> String {
+    format!("gcalendar-{}.ics", from.format("%Y-%m-%d"))
+}
+
 /// `native.showToast`: reminder plan for one event, localized by the caller.
 #[tauri::command]
 pub fn native_show_toast(
@@ -909,7 +1166,8 @@ pub fn native_show_toast(
     event_id: String,
 ) -> Result<Vec<Value>, String> {
     let st = state.lock().map_err(err)?;
-    let ev = find_event(&st.db, &event_id)?;
+    let locale = st.locale();
+    let ev = find_event_for(&st.db, &event_id, &locale)?;
     let starts = gcalendar_core::expand_occurrences(
         &ev,
         chrono::DateTime::<chrono::Utc>::MIN_UTC,
@@ -967,6 +1225,50 @@ fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
+/// Render a catalog message for the shell's active locale.
+fn tr_msg(locale: &str, key: &str, args: &[&str]) -> String {
+    let template = gcalendar_i18n::tr(locale, key).unwrap_or_else(|| key.to_string());
+    gcalendar_i18n::fmt_msg(&template, args)
+}
+
+/// Maps `core::models::Event::validate` messages onto the same `validation.*`
+/// entries used by the eframe shell.
+fn localize_validation(locale: &str, msg: &str) -> String {
+    let key = match msg {
+        "summary is required" => "validation.summary",
+        "end must not be before start" => "validation.end_before_start",
+        "at most 5 reminders per event" => "validation.reminders_max",
+        "reminder amount must be 0..=40320 minutes" => "validation.reminder_amount",
+        "color_id must be within the 11-color Google palette" => "validation.color",
+        _ => return msg.to_string(),
+    };
+    tr_msg(locale, key, &[])
+}
+
+/// Localize the stable command errors that can cross the IPC boundary.
+/// `AppState::locale` is the shell's existing locale context and is updated by
+/// `locale_set` / `settings_update`; helpers without `State` receive a snapshot.
+fn localize_error(locale: &str, msg: &str) -> String {
+    match msg {
+        "no free loopback port" => tr_msg(locale, "err.no_port", &[]),
+        "userinfo: could not resolve the signed-in profile" => {
+            tr_msg(locale, "err.userinfo_failed", &[])
+        }
+        "id required" => tr_msg(locale, "err.id_required", &[]),
+        "no such conflict" => tr_msg(locale, "err.no_conflict", &[]),
+        "no such account" => tr_msg(locale, "err.no_account", &[]),
+        "event not found" => tr_msg(locale, "err.event_not_found", &[]),
+        "summary is required"
+        | "end must not be before start"
+        | "at most 5 reminders per event"
+        | "reminder amount must be 0..=40320 minutes"
+        | "color_id must be within the 11-color Google palette" => {
+            localize_validation(locale, msg)
+        }
+        _ => msg.to_string(),
+    }
+}
+
 fn parse_dt(s: &str) -> chrono::DateTime<chrono::Utc> {
     chrono::DateTime::parse_from_rfc3339(s)
         .map(|d| d.with_timezone(&chrono::Utc))
@@ -987,6 +1289,11 @@ fn find_event(db: &Db, id: &str) -> Result<Event, String> {
         .into_iter()
         .find(|e| e.id == id)
         .ok_or_else(|| "event not found".to_string())
+}
+
+/// `find_event` with the command error localized for the active shell locale.
+fn find_event_for(db: &Db, id: &str, locale: &str) -> Result<Event, String> {
+    find_event(db, id).map_err(|e| localize_error(locale, &e))
 }
 
 fn event_from_json(v: &Value, account_id: &str, calendar_id: &str) -> Result<Event, String> {
@@ -1102,6 +1409,7 @@ fn app_open_url(url: &str) -> Option<()> {
 }
 
 async fn exchange_code(
+    locale: &str,
     client_id: &str,
     client_secret: &str,
     code: &str,
@@ -1114,12 +1422,23 @@ async fn exchange_code(
         &client, client_id, client_secret, code, verifier, port,
     )
     .await
-    .map_err(|e| e)
+    .map_err(|e| {
+        let detail = e.to_string();
+        tr_msg(locale, "err.network", &[&detail])
+    })
 }
 
-async fn fetch_userinfo(access: &str) -> Result<(String, Option<String>), String> {
+async fn fetch_userinfo(
+    locale: &str,
+    access: &str,
+) -> Result<(String, Option<String>), String> {
     let client = reqwest::Client::new();
-    gcalendar_google::auth::fetch_userinfo(&client, access).await.map_err(|e| e)
+    gcalendar_google::auth::fetch_userinfo(&client, access)
+        .await
+        .map_err(|e| {
+            let detail = e.to_string();
+            tr_msg(locale, "err.network", &[&detail])
+        })
 }
 
 // ---------- tests (spec §6.1 IPC contract) ----------
@@ -1319,6 +1638,45 @@ mod tests {
     }
 
     #[test]
+    fn accounts_add_json_flags_keyring_failure_without_losing_the_row_shape() {
+        // The keyring here is the real OS credential store (this suite has no
+        // fake for it) and `accounts_add` needs a live OAuth loopback, so the
+        // failure contract is pinned at the smallest testable boundary: the
+        // JSON the frontend receives — full `Account` shape plus `keyring_ok`.
+        let acc = account_row();
+        let ok = account_json(&acc, true);
+        assert_eq!(ok["keyring_ok"], json!(true));
+        assert_eq!(ok["id"], "a1");
+        assert_eq!(ok["account_email"], "u@example.com");
+        assert_eq!(ok["status"], "connected");
+        // a keyring failure still returns the row (it exists in the DB) but
+        // flags the lost tokens — success with `keyring_ok: false`, not an error
+        let lost = account_json(&acc, false);
+        assert_eq!(lost["keyring_ok"], json!(false));
+        assert_eq!(lost["id"], "a1");
+        assert_eq!(lost["account_email"], "u@example.com");
+        // the flag is purely additive: same keys in both cases, model shape + 1
+        assert_eq!(keys(&ok), keys(&lost));
+        assert_eq!(keys(&ok).len(), keys(&serde_json::to_value(&acc).unwrap()).len() + 1);
+    }
+
+    #[test]
+    fn unified_account_ids_keep_the_eframe_shape_and_the_keyring_key_contract() {
+        // Both shells mint through `gcalendar_native::new_account_id`, so a
+        // Tauri-created row keeps the eframe shape `acc-<epoch-nanos>` and
+        // stays readable by both shells (the keyring key format is unchanged).
+        // The eframe binary cannot be imported into this suite; the shared
+        // generator is the smallest testable boundary for the cross-shell pin.
+        let id = gcalendar_native::new_account_id();
+        let tail = id.trim_prefix("acc-");
+        assert!(!tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()), "{id}");
+        assert_eq!(
+            gcalendar_native::keyring_token_key(&id),
+            format!("account:{id}/oauth_tokens")
+        );
+    }
+
+    #[test]
     fn events_list_window_and_emitted_keys() {
         let st = state();
         let db = &st.lock().unwrap().db;
@@ -1463,6 +1821,75 @@ mod tests {
     #[test]
     fn locale_list_matches_the_frontend_catalog() {
         assert_eq!(locale_list(), vec!["en", "ru", "uk", "de"]);
+    }
+
+    #[test]
+    fn command_errors_follow_the_active_locale() {
+        let app = mock_app(db_with_account());
+        let s = app.state::<Mutex<AppState>>();
+        locale_set(s.clone(), "ru".into()).unwrap();
+
+        assert_eq!(
+            events_update(s.clone(), "a1".into(), json!({"summary": "No id"}))
+                .unwrap_err(),
+            "требуется идентификатор"
+        );
+        assert_eq!(
+            resolve_conflict(s.clone(), "missing".into(), None).unwrap_err(),
+            "конфликт не найден"
+        );
+        assert_eq!(
+            accounts_get_status(s.clone(), "missing".into()).unwrap_err(),
+            "аккаунт не найден"
+        );
+        assert_eq!(
+            events_delete(s.clone(), "a1".into(), "missing".into(), None).unwrap_err(),
+            "событие не найдено"
+        );
+
+        // Quick Add uses the same validation mapping as the eframe shell.
+        let validation = quick_add(
+            s.clone(),
+            "time".into(),
+            "a1".into(),
+            "c1".into(),
+            "   ".into(),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(validation, "название обязательно");
+        assert_eq!(
+            validation,
+            gcalendar_i18n::tr("ru", "validation.summary").unwrap()
+        );
+
+        let file = std::env::temp_dir().join(format!("gcal-shell-i18n-{}.txt", uuid_v4()));
+        std::fs::write(&file, b"x").unwrap();
+        let path = file.to_string_lossy().to_string();
+        assert_eq!(
+            sync_backup(s.clone(), Some(path.clone())).unwrap_err(),
+            format!("не каталог: {path}")
+        );
+        let _ = std::fs::remove_file(&file);
+
+        // OAuth paths are not practical to force in this suite; pin their
+        // stable catalog mappings at the same helper boundary.
+        assert_eq!(
+            localize_error("ru", "no free loopback port"),
+            "нет свободного локального порта"
+        );
+        assert_eq!(
+            localize_error(
+                "ru",
+                "userinfo: could not resolve the signed-in profile"
+            ),
+            "не удалось получить профиль вошедшего пользователя"
+        );
+        assert_eq!(
+            tr_msg("ru", "err.network", &["offline"]),
+            "ошибка сети: offline"
+        );
     }
 
     #[test]
@@ -2054,6 +2481,58 @@ mod tests {
     }
 
     #[test]
+    fn tasks_snooze_advances_due_and_queues_update() {
+        let db = db_with_account();
+        db.upsert_task_list(&gcalendar_core::models::TaskList {
+            id: "tl1".into(),
+            account_id: "a1".into(),
+            external_id: None,
+            title: "Errands".into(),
+            etag: None,
+            deleted_at: None,
+        })
+        .unwrap();
+        let due = chrono::DateTime::parse_from_rfc3339("2026-12-15T09:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        db.upsert_task(&gcalendar_core::models::Task {
+            id: "t1".into(),
+            account_id: "a1".into(),
+            task_list_id: "tl1".into(),
+            external_id: None,
+            title: "Buy milk".into(),
+            notes: None,
+            status: gcalendar_core::models::TaskStatus::NeedsAction,
+            due: Some(due),
+            parent_task_id: None,
+            position: None,
+            etag: None,
+            deleted_at: None,
+        })
+        .unwrap();
+        let app = mock_app(db);
+        let s = app.state::<Mutex<AppState>>();
+
+        // step 0 = first rung of the task ladder = +1h (time-of-day preserved)
+        tasks_snooze(s.clone(), "t1".into(), 0).unwrap();
+        let tasks = tasks_list(s.clone(), "tl1".into()).unwrap();
+        let new_due = tasks[0]["due"].as_str().unwrap();
+        assert_eq!(
+            chrono::DateTime::parse_from_rfc3339(new_due).unwrap(),
+            due + chrono::Duration::hours(1)
+        );
+        // durable outbox op for Google carrying the new due
+        let ops = outbox(&app, "a1");
+        assert_eq!(ops.len(), 1);
+        assert_eq!((ops[0].0.as_str(), ops[0].2.as_str()), ("task", "update"));
+        let payload: Value = serde_json::from_str(ops[0].3.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["due"], "2026-12-15T10:00:00+00:00");
+        // unknown task id → error, no op queued beyond the first
+        assert!(tasks_snooze(s, "ghost".into(), 0).is_err());
+        assert_eq!(outbox(&app, "a1").len(), 1);
+    }
+
+    #[test]
     fn conflicts_resolve_discard_side_removes_without_reenqueueing() {
         let db = db_with_account();
         db.put_conflict(&gcalendar_core::policy::ConflictRecord {
@@ -2321,6 +2800,145 @@ mod tests {
         );
         assert!(res.is_err(), "a file path must not be accepted");
         let _ = std::fs::remove_file(&file);
+    }
+
+    // ---------- iCal (.ics) export/import ----------
+
+    /// A tiny .ics document with two VEVENTs (one all-day, one UTC-time) and
+    /// a VEVENT without a SUMMARY that must be skipped with a warning.
+    const ICS_TWO_EVENTS: &str = "\
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//gcalendar//gcalendar 0.1.0//EN
+BEGIN:VEVENT
+UID:t-ics-1
+DTSTART:20261215T100000Z
+DTEND:20261215T103000Z
+SUMMARY:Imported timed
+DESCRIPTION:with a, comma
+END:VEVENT
+BEGIN:VEVENT
+UID:t-ics-2
+DTSTART;VALUE=DATE:20261220
+SUMMARY:Imported all-day
+END:VEVENT
+BEGIN:VEVENT
+DTSTART:20261216T090000Z
+END:VEVENT
+END:VCALENDAR
+";
+
+    #[test]
+    fn export_ics_command_writes_an_expanded_range_file() {
+        let db = db_with_account();
+        db.upsert_calendar(&calendar_row()).unwrap();
+        // a daily series inside the requested window → three single VEVENTs
+        db.upsert_event(&event_row("e1", dt(9, 0), dt(9, 30))).unwrap();
+        let dir = std::env::temp_dir().join(format!("gcal-shell-ics-{}", uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let returned = export_ics(
+            mock_app(db).state::<Mutex<AppState>>(),
+            "a1".into(),
+            "2026-12-15T00:00:00Z".into(),
+            "2026-12-17T23:59:59Z".into(),
+            Some(dir.to_string_lossy().to_string()),
+        )
+        .unwrap();
+        assert!(returned.ends_with(".ics"), "{returned}");
+        assert!(std::path::Path::new(&returned).is_file());
+        let doc = std::fs::read_to_string(&returned).unwrap();
+        assert!(doc.starts_with("BEGIN:VCALENDAR\n"));
+        assert!(doc.contains("PRODID:-//gcalendar//gcalendar 0.1.0//EN"));
+        // a daily series inside the 15th–17th window → three single VEVENTs
+        assert_eq!(doc.matches("BEGIN:VEVENT").count(), 3);
+        assert!(!doc.contains("RRULE:"));
+        for d in ["20261215", "20261216", "20261217"] {
+            assert!(doc.contains(&format!("DTSTART:{d}T090000")), "missing {d}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_ics_command_rejects_a_non_directory() {
+        let db = db_with_account();
+        let file = std::env::temp_dir().join(format!("gcal-shell-ics-notdir-{}.txt", uuid_v4()));
+        std::fs::write(&file, b"x").unwrap();
+        let res = export_ics(
+            mock_app(db).state::<Mutex<AppState>>(),
+            "a1".into(),
+            "2026-12-15T00:00:00Z".into(),
+            "2026-12-16T00:00:00Z".into(),
+            Some(file.to_string_lossy().to_string()),
+        );
+        assert!(res.is_err());
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn import_ics_command_stores_local_rows_with_their_identity_cleared() {
+        let p = std::env::temp_dir().join(format!("gcal-shell-import-{}.ics", uuid_v4()));
+        std::fs::write(&p, ICS_TWO_EVENTS).unwrap();
+
+        let db = db_with_account();
+        db.upsert_calendar(&calendar_row()).unwrap();
+        let app = mock_app(db);
+        let n = import_ics(app.state::<Mutex<AppState>>(), p.to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(n, 2, "the SUMMARY-less VEVENT must be skipped");
+
+        // `app.state()` returns a temporary `Ref`; bind it first so the
+        // lock guard below has a stable owner.
+        let state_ref = app.state::<Mutex<AppState>>();
+        let st = state_ref.lock().unwrap();
+        let evs = st
+            .db
+            .list_events(None, chrono::DateTime::<chrono::Utc>::MIN_UTC, chrono::DateTime::<chrono::Utc>::MAX_UTC)
+            .unwrap();
+        let imported = evs.iter().filter(|e| e.id.starts_with("local-ics-")).collect::<Vec<_>>();
+        assert_eq!(imported.len(), 2);
+        for e in &imported {
+            // provenance Local: no Google identity, no sync token
+            assert!(e.external_id.is_none(), "uid must not leak into external_id");
+            assert!(e.source_key.is_none());
+            assert!(e.etag.is_none());
+            assert_eq!(e.account_id, "a1");
+            assert_eq!(e.calendar_id, "c1");
+        }
+        // the timed event kept its instant, zone-free (Z suffix)
+        let timed = imported.iter().find(|e| e.summary == "Imported timed").unwrap();
+        assert_eq!(timed.start, dt(10, 0));
+        assert_eq!(timed.end, dt(10, 30));
+        assert_eq!(timed.description.as_deref(), Some("with a, comma"));
+        assert!(!timed.all_day);
+        // the all-day event spans one day at UTC midnight
+        let all_day = imported.iter().find(|e| e.summary == "Imported all-day").unwrap();
+        assert!(all_day.all_day);
+        assert_eq!(all_day.start, chrono::Utc.with_ymd_and_hms(2026, 12, 20, 0, 0, 0).unwrap());
+        assert_eq!(all_day.end, chrono::Utc.with_ymd_and_hms(2026, 12, 21, 0, 0, 0).unwrap());
+        // every imported row queued its outbox insert op
+        assert_eq!(st.db.pending_ops("a1").unwrap().len(), 2);
+        drop(st);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn import_ics_command_fails_cleanly_without_an_account_or_with_a_bad_file() {
+        // no account rows → FK would refuse the insert, so fail early
+        let db = Db::open_in_memory().unwrap();
+        let ics_path = std::env::temp_dir().join(format!("gcal-shell-import-{}.ics", uuid_v4()));
+        std::fs::write(&ics_path, ICS_TWO_EVENTS).unwrap();
+        let res = import_ics(mock_app(db).state::<Mutex<AppState>>(), ics_path.to_string_lossy().to_string());
+        assert!(res.is_err(), "no account → no import");
+
+        // a missing file is a plain error string, not a panic
+        let db = db_with_account();
+        let res = import_ics(
+            mock_app(db).state::<Mutex<AppState>>(),
+            std::env::temp_dir().join("definitely-not-here-ics.ics").to_string_lossy().to_string(),
+        );
+        assert!(res.is_err());
+        let _ = std::fs::remove_file(&ics_path);
     }
 
     #[test]
