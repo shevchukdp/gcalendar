@@ -1278,7 +1278,7 @@ fn parse_dt(s: &str) -> chrono::DateTime<chrono::Utc> {
 }
 
 fn uuid_v4() -> String {
-    use rand::Rng;
+    use rand::Fill;
     let mut b = [0u8; 16];
     rand::rng().fill(&mut b);
     format!("{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}",
