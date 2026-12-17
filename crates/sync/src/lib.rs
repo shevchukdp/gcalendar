@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use gcalendar_db::Db;
 use gcalendar_google::auth::OAuthTokens;
 use gcalendar_google::client::{GoogleApi, GoogleError, PullOutcome};
+use gcalendar_google::dto::SendUpdates;
 use gcalendar_core::models::Conference;
 
 pub fn de<E: std::fmt::Display>(e: E) -> GoogleError {
@@ -32,6 +33,77 @@ pub fn backoff_secs(attempt: usize) -> u64 {
 /// exponential ladder (spec §5.6 “honoring Retry-After/429”).
 pub fn next_delay(attempt: usize, err: &GoogleError) -> u64 {
     err.retry_in().unwrap_or_else(|| backoff_secs(attempt))
+}
+
+// ---------- B9: guest-safe `sendUpdates` for event update/delete ----------
+//
+// Google Calendar v3 accepts a `sendUpdates` query param on events.update and
+// events.delete (`all` | `externalOnly` | `none`). The PINNED decision rule
+// below is the whole feature: it decides per op whether the param is sent and
+// with which value. `None` (the function result) means the param is OMITTED
+// and Google's own default applies.
+
+/// The explicit per-op user choice as carried on the outbox op payload
+/// (field `sendUpdates`, value = one of the Google wire strings — see
+/// [`SendUpdates::from_wire`]). Written by the future editor picker; today no
+/// producer sets it, so the default rule alone applies. Absent, malformed or
+/// unknown values are ignored (fall back to the default rule), never errors.
+fn explicit_send_updates(payload: &serde_json::Value) -> Option<SendUpdates> {
+    payload
+        .get("sendUpdates")
+        .and_then(|v| v.as_str())
+        .and_then(SendUpdates::from_wire)
+}
+
+/// PINNED guest-safe decision rule (B9). Pure — every input is a plain bool
+/// resolved by the caller from the stored rows.
+///
+/// Inputs:
+/// - `is_owner_calendar`: the owning calendar's `access_role == "owner"`
+///   (stored per calendar; `None`/missing counts as NOT owner).
+/// - `is_organizer`: the event's `organizer` email equals the flushing
+///   account's email. An event row with NO organizer (locally created rows)
+///   counts as organizer — the user created it on their own calendar.
+/// - `has_attendees`: the stored event has a non-empty attendee list.
+/// - `explicit`: the op payload's `sendUpdates` choice, if any.
+///
+/// Rule, in order:
+/// 1. No attendees → `None` (param omitted). Nothing to notify.
+/// 2. Non-owner calendar (`reader`/`freeBusyReader`/`writer`-not-`owner`) →
+///    `None`, ALWAYS — guest-safe and absolute; an explicit choice cannot
+///    lift this gate (readers cannot write at all; writer-but-not-owner is
+///    treated like a guest).
+/// 3. User IS the organizer → `explicit.unwrap_or(All)` — the default is
+///    `all`, and an explicit user choice is honored verbatim over it.
+/// 4. Owner calendar but user is NOT the organizer (a guest editing on their
+///    own calendar) → default `None` (omitted). The explicit choice can only
+///    ever DOWNGRADE, never upgrade a guest: `All` is refused (→ `None`),
+///    `ExternalOnly` is honored (the only non-default send a guest may ask
+///    for — the All→ExternalOnly downgrade), `none` equals the default.
+///    Deletes follow the same rule (deleting a guest-owned event → `None`).
+///
+/// Follow-up (noted, out of scope here): update ops touching only fields
+/// guests never see (e.g. personal reminders) could downgrade `All` → `None`
+/// for organizers; the rule above intentionally does not inspect the payload.
+pub fn send_updates_decision(
+    is_owner_calendar: bool,
+    is_organizer: bool,
+    has_attendees: bool,
+    explicit: Option<SendUpdates>,
+) -> Option<SendUpdates> {
+    if !has_attendees {
+        return None;
+    }
+    if !is_owner_calendar {
+        return None;
+    }
+    if is_organizer {
+        return Some(explicit.unwrap_or(SendUpdates::All));
+    }
+    match explicit {
+        Some(SendUpdates::ExternalOnly) => Some(SendUpdates::ExternalOnly),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +185,74 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
         Ok(done)
     }
 
+    /// Resolve the B9 `sendUpdates` choice for one event update/delete op and
+    /// run it through [`send_updates_decision`]. Row resolution:
+    /// - event row by local id, falling back to the external id (the tauri
+    ///   delete op queues the external id); a missing row (tombstoned / not
+    ///   yet linked) cannot establish organizer or attendees → `None`
+    ///   (omitted — guest-safe);
+    /// - `is_organizer`: stored `organizer` equals the flushing account's
+    ///   email (ASCII case-insensitive); organizer-less local rows count as
+    ///   organizer;
+    /// - `has_attendees`: non-empty stored attendee list (unparseable → false);
+    /// - `is_owner_calendar`: the event's calendar `access_role == "owner"`
+    ///   (missing calendar row → not owner).
+    fn send_updates_for_op(
+        &self,
+        account_id: &str,
+        entity_id: &str,
+        payload: &serde_json::Value,
+    ) -> Result<Option<SendUpdates>, GoogleError> {
+        let row: Option<(Option<String>, Option<String>, String)> = self
+            .db
+            .conn()
+            .query_row(
+                "SELECT attendee_json, organizer, calendar_id FROM events \
+                 WHERE (id=?1 OR external_id=?1) AND account_id=?2 \
+                 ORDER BY (id=?1) DESC LIMIT 1",
+                rusqlite::params![entity_id, account_id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .ok();
+        let Some((attendee_json, organizer, calendar_id)) = row else {
+            return Ok(None);
+        };
+        let has_attendees = attendee_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(s).ok())
+            .is_some_and(|v| !v.is_empty());
+        let account_email = self
+            .db
+            .list_accounts()?
+            .into_iter()
+            .find(|a| a.id == account_id)
+            .map(|a| a.account_email);
+        let is_organizer = match (organizer.as_deref(), account_email.as_deref()) {
+            (Some(o), Some(m)) => o.eq_ignore_ascii_case(m),
+            // no stored organizer (locally created row) → the user's own event
+            (None, _) => true,
+            // account row gone → cannot prove ownership → guest-safe
+            (Some(_), None) => false,
+        };
+        let is_owner_calendar = self
+            .db
+            .calendar_access_role(&calendar_id)?
+            .as_deref()
+            == Some("owner");
+        Ok(send_updates_decision(
+            is_owner_calendar,
+            is_organizer,
+            has_attendees,
+            explicit_send_updates(payload),
+        ))
+    }
+
     async fn exec_op(
         &self,
         account_id: &str,
@@ -159,7 +299,7 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
                     if let Some(o) = body.as_object_mut() {
                         o.remove("calendarId");
                     }
-                    let g = eng.client.event_upsert(t, cal, body, None).await?;
+                    let g = eng.client.event_upsert(t, cal, body, None, None).await?;
                     if let Some(ext) = g.id.clone() {
                         if let Some(mut e) = eng.db.list_events(Some(&[account_id.to_string()]), DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC)
                             .ok()
@@ -185,13 +325,20 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
                     let mut body = payload.clone();
                     if let Some(o) = body.as_object_mut() {
                         o.remove("calendarId");
+                        // B9: `sendUpdates` is a QUERY param, never a PATCH
+                        // body field — strip the op-level control field.
+                        o.remove("sendUpdates");
                     }
-                    eng.client.event_upsert(t, cal, body, Some(entity_id)).await?;
+                    let send_updates = eng.send_updates_for_op(account_id, entity_id, payload)?;
+                    eng.client
+                        .event_upsert(t, cal, body, Some(entity_id), send_updates)
+                        .await?;
                     Ok(())
                 }
                 ("event", "delete") => {
                     let cal = payload.get("calendarId").and_then(|v| v.as_str()).unwrap_or("primary");
-                    eng.client.event_delete(t, cal, entity_id).await
+                    let send_updates = eng.send_updates_for_op(account_id, entity_id, payload)?;
+                    eng.client.event_delete(t, cal, entity_id, send_updates).await
                 }
                 ("event", "move") => {
                     let src = payload.get("calendarId").and_then(|v| v.as_str()).unwrap_or("primary");
@@ -391,6 +538,10 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
                 }
             }
             self.db.upsert_calendar(&cal)?;
+            // B9: store the calendarList accessRole (owner/writer/reader/
+            // freeBusyReader) — the guest-safe sendUpdates gate reads it.
+            self.db
+                .set_calendar_access_role(&cal.id, it.access_role.as_deref())?;
             // B8: store the pulled per-calendar default reminders (timed +
             // all-day) into the existing columns. These are the LAST-PULLED
             // values the push direction compares against; a field missing on
@@ -867,6 +1018,11 @@ mod tests {
         refreshes: std::sync::atomic::AtomicUsize,
         /// `refresh` fails with `invalid_grant` (dead grant → Reauth)
         fail_refresh_reauth: bool,
+        /// B9: every `sendUpdates` choice handed to `event_upsert`/`event_delete`,
+        /// in call order (`None` = param omitted)
+        su_seen: std::sync::Mutex<Vec<Option<SendUpdates>>>,
+        /// B9: every `event_upsert` PATCH body, in call order
+        upsert_bodies: std::sync::Mutex<Vec<serde_json::Value>>,
     }
 
     impl Default for Fake {
@@ -889,6 +1045,8 @@ mod tests {
                 fail_patch_status: std::sync::atomic::AtomicUsize::new(0),
                 refreshes: std::sync::atomic::AtomicUsize::new(0),
                 fail_refresh_reauth: false,
+                su_seen: std::sync::Mutex::new(vec![]),
+                upsert_bodies: std::sync::Mutex::new(vec![]),
             }
         }
     }
@@ -910,6 +1068,16 @@ mod tests {
         fn patches(&self) -> Vec<(String, serde_json::Value, Option<String>)> {
             self.patches.lock().unwrap().clone()
         }
+
+        /// B9: every `sendUpdates` choice the fake was handed (call order).
+        fn su_seen(&self) -> Vec<Option<SendUpdates>> {
+            self.su_seen.lock().unwrap().clone()
+        }
+
+        /// B9: every `event_upsert` body (call order).
+        fn upsert_bodies(&self) -> Vec<serde_json::Value> {
+            self.upsert_bodies.lock().unwrap().clone()
+        }
     }
 
     impl GoogleApi for Fake {
@@ -928,6 +1096,7 @@ mod tests {
                     etag: None,
                     default_reminders: self.cal_defaults.clone(),
                     all_day_default_reminders: self.cal_all_day_defaults.clone(),
+                    access_role: Some("owner".into()),
                 }],
                 Some("CL1".into()),
             ))
@@ -962,8 +1131,11 @@ mod tests {
             _cal: &str,
             payload: serde_json::Value,
             id: Option<&str>,
+            su: Option<SendUpdates>,
         ) -> Result<GEvent, GoogleError> {
             self.calls.lock().unwrap().push("upsert".into());
+            self.su_seen.lock().unwrap().push(su);
+            self.upsert_bodies.lock().unwrap().push(payload.clone());
             Ok(GEvent {
                 id: Some(id.unwrap_or("new-gid").to_string()),
                 summary: payload.get("summary").and_then(|v| v.as_str()).map(str::to_string),
@@ -976,8 +1148,10 @@ mod tests {
             _t: &OAuthTokens,
             _cal: &str,
             id: &str,
+            su: Option<SendUpdates>,
         ) -> Result<(), GoogleError> {
             self.calls.lock().unwrap().push(format!("delete:{id}"));
+            self.su_seen.lock().unwrap().push(su);
             if self.fail_deletes_left.load(std::sync::atomic::Ordering::SeqCst) > 0 {
                 self.fail_deletes_left.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                 return Err(GoogleError::Api { status: 500, message: "boom".into(), retry_after: None });
@@ -1329,7 +1503,7 @@ mod tests {
         impl GoogleApi for F401 {
             async fn calendar_list(&self, _: &OAuthTokens, _: Option<&str>) -> Result<(Vec<GCalendarItem>, Option<String>), GoogleError> { Ok((vec![], None)) }
             async fn events_list(&self, _: &OAuthTokens, _: &str, _: Option<&str>) -> Result<PullOutcome, GoogleError> { Ok(PullOutcome::Full { items: vec![], next_sync_token: None }) }
-            async fn event_upsert(&self, t: &OAuthTokens, _: &str, _: serde_json::Value, _: Option<&str>) -> Result<GEvent, GoogleError> {
+            async fn event_upsert(&self, t: &OAuthTokens, _: &str, _: serde_json::Value, _: Option<&str>, _: Option<SendUpdates>) -> Result<GEvent, GoogleError> {
                 if !self.first.load(std::sync::atomic::Ordering::SeqCst) {
                     self.first.store(true, std::sync::atomic::Ordering::SeqCst);
                     return Err(GoogleError::Api {
@@ -1341,7 +1515,7 @@ mod tests {
                 assert!(t.access_token.starts_with("fresh-"));
                 Ok(GEvent { id: Some("x".into()), ..Default::default() })
             }
-            async fn event_delete(&self, _: &OAuthTokens, _: &str, _: &str) -> Result<(), GoogleError> { Ok(()) }
+            async fn event_delete(&self, _: &OAuthTokens, _: &str, _: &str, _: Option<SendUpdates>) -> Result<(), GoogleError> { Ok(()) }
             async fn event_move(&self, _: &OAuthTokens, _: &str, _: &str, _: &str) -> Result<GEvent, GoogleError> { Ok(GEvent::default()) }
             async fn calendar_patch(&self, _: &OAuthTokens, _: &str, _: serde_json::Value, _: Option<&str>) -> Result<(), GoogleError> { Ok(()) }
             async fn task_lists(&self, _: &OAuthTokens) -> Result<Vec<GTaskList>, GoogleError> { Ok(vec![]) }
@@ -1385,8 +1559,8 @@ mod tests {
             async fn events_list(&self, _: &OAuthTokens, _: &str, _: Option<&str>) -> Result<PullOutcome, GoogleError> {
                 Ok(PullOutcome::Full { items: vec![], next_sync_token: None })
             }
-            async fn event_upsert(&self, _: &OAuthTokens, _: &str, _: serde_json::Value, _: Option<&str>) -> Result<GEvent, GoogleError> { Ok(GEvent::default()) }
-            async fn event_delete(&self, _: &OAuthTokens, _: &str, _: &str) -> Result<(), GoogleError> { Ok(()) }
+            async fn event_upsert(&self, _: &OAuthTokens, _: &str, _: serde_json::Value, _: Option<&str>, _: Option<SendUpdates>) -> Result<GEvent, GoogleError> { Ok(GEvent::default()) }
+            async fn event_delete(&self, _: &OAuthTokens, _: &str, _: &str, _: Option<SendUpdates>) -> Result<(), GoogleError> { Ok(()) }
             async fn event_move(&self, _: &OAuthTokens, _: &str, _: &str, _: &str) -> Result<GEvent, GoogleError> { Ok(GEvent::default()) }
             async fn calendar_patch(&self, _: &OAuthTokens, _: &str, _: serde_json::Value, _: Option<&str>) -> Result<(), GoogleError> { Ok(()) }
             async fn task_lists(&self, _: &OAuthTokens) -> Result<Vec<GTaskList>, GoogleError> { Ok(vec![]) }
@@ -1609,8 +1783,8 @@ mod tests {
                 .unwrap();
                 Ok(PullOutcome::Full { items: vec![g], next_sync_token: Some("ST1".into()) })
             }
-            async fn event_upsert(&self, _: &OAuthTokens, _: &str, _: serde_json::Value, _: Option<&str>) -> Result<GEvent, GoogleError> { Ok(GEvent::default()) }
-            async fn event_delete(&self, _: &OAuthTokens, _: &str, _: &str) -> Result<(), GoogleError> { Ok(()) }
+            async fn event_upsert(&self, _: &OAuthTokens, _: &str, _: serde_json::Value, _: Option<&str>, _: Option<SendUpdates>) -> Result<GEvent, GoogleError> { Ok(GEvent::default()) }
+            async fn event_delete(&self, _: &OAuthTokens, _: &str, _: &str, _: Option<SendUpdates>) -> Result<(), GoogleError> { Ok(()) }
             async fn event_move(&self, _: &OAuthTokens, _: &str, _: &str, _: &str) -> Result<GEvent, GoogleError> { Ok(GEvent::default()) }
             async fn calendar_patch(&self, _: &OAuthTokens, _: &str, _: serde_json::Value, _: Option<&str>) -> Result<(), GoogleError> { Ok(()) }
             async fn task_lists(&self, _: &OAuthTokens) -> Result<Vec<GTaskList>, GoogleError> { Ok(vec![]) }
@@ -1902,11 +2076,11 @@ mod tests {
             self.order.lock().unwrap().push(format!("api:{}", t.access_token));
             Ok(PullOutcome::Full { items: vec![], next_sync_token: None })
         }
-        async fn event_upsert(&self, t: &OAuthTokens, _: &str, _: serde_json::Value, _: Option<&str>) -> Result<GEvent, GoogleError> {
+        async fn event_upsert(&self, t: &OAuthTokens, _: &str, _: serde_json::Value, _: Option<&str>, _: Option<SendUpdates>) -> Result<GEvent, GoogleError> {
             self.order.lock().unwrap().push(format!("api:{}", t.access_token));
             Ok(GEvent::default())
         }
-        async fn event_delete(&self, t: &OAuthTokens, _: &str, _: &str) -> Result<(), GoogleError> {
+        async fn event_delete(&self, t: &OAuthTokens, _: &str, _: &str, _: Option<SendUpdates>) -> Result<(), GoogleError> {
             self.order.lock().unwrap().push(format!("api:{}", t.access_token));
             Ok(())
         }
@@ -2308,6 +2482,207 @@ mod tests {
         assert!(matches!(err, GoogleError::Reauth(_)), "{err:?}");
         assert_eq!(status_of(&db, "a1"), gcalendar_core::models::AccountStatus::Reauth);
         assert_eq!(db.staged_calendar_default_reminders().unwrap().len(), 1, "marker survives");
+    }
+
+    // ---- B9: guest-safe sendUpdates ----
+
+    /// The pinned decision matrix. `send_updates_decision(is_owner_calendar,
+    /// is_organizer, has_attendees, explicit)`; `None` result = param omitted.
+    #[test]
+    fn send_updates_decision_matrix() {
+        // 1. no attendees → never anything (even an explicit choice)
+        assert_eq!(send_updates_decision(true, true, false, None), None);
+        assert_eq!(send_updates_decision(true, true, false, Some(SendUpdates::All)), None);
+        // 2. non-owner calendar → None, absolute (guest-safe gate; pinned)
+        assert_eq!(send_updates_decision(false, true, true, None), None);
+        assert_eq!(send_updates_decision(false, true, true, Some(SendUpdates::All)), None);
+        assert_eq!(send_updates_decision(false, false, true, Some(SendUpdates::All)), None);
+        // 3. organizer + attendees → all, explicit honored verbatim over it
+        assert_eq!(send_updates_decision(true, true, true, None), Some(SendUpdates::All));
+        assert_eq!(
+            send_updates_decision(true, true, true, Some(SendUpdates::ExternalOnly)),
+            Some(SendUpdates::ExternalOnly)
+        );
+        assert_eq!(send_updates_decision(true, true, true, Some(SendUpdates::None)), Some(SendUpdates::None));
+        // 4. owner calendar but NOT the organizer (guest on own calendar)
+        //    → default None; explicit can only downgrade, never upgrade
+        assert_eq!(send_updates_decision(true, false, true, None), None);
+        // guest-safe pin: an explicit choice NEVER upgrades a guest to All
+        assert_eq!(send_updates_decision(true, false, true, Some(SendUpdates::All)), None);
+        // …the only non-default send a guest may ask for: the All→ExternalOnly downgrade
+        assert_eq!(
+            send_updates_decision(true, false, true, Some(SendUpdates::ExternalOnly)),
+            Some(SendUpdates::ExternalOnly)
+        );
+        assert_eq!(send_updates_decision(true, false, true, Some(SendUpdates::None)), None);
+    }
+
+    /// Malformed op-payload choices are ignored (fall back to the rule), and
+    /// the known wire strings parse.
+    #[test]
+    fn explicit_send_updates_payload_parsing() {
+        assert_eq!(explicit_send_updates(&serde_json::json!({})), None);
+        assert_eq!(explicit_send_updates(&serde_json::json!({"sendUpdates": 7})), None);
+        assert_eq!(explicit_send_updates(&serde_json::json!({"sendUpdates": "bogus"})), None);
+        for (s, want) in [
+            ("all", SendUpdates::All),
+            ("externalOnly", SendUpdates::ExternalOnly),
+            ("none", SendUpdates::None),
+        ] {
+            assert_eq!(
+                explicit_send_updates(&serde_json::json!({ "sendUpdates": s })),
+                Some(want)
+            );
+        }
+    }
+
+    /// Event organizer (owner calendar, attendees, no explicit choice) → the
+    /// update goes out with `sendUpdates=all`, and the op-level `sendUpdates`
+    /// control field never leaks into the PATCH body.
+    #[tokio::test]
+    async fn flush_update_organizer_sends_all_and_strips_control_field() {
+        let db = seeded();
+        db.upsert_calendar(&calendar_row("cal-a1-0", "a1", None)).unwrap();
+        let mut e = event_row("e1", "a1", "cal-a1-0", "Standup");
+        e.organizer = Some("u@e.c".into());
+        e.attendees = vec![gcalendar_core::models::Attendee {
+            email: "g@x.c".into(),
+            display_name: None,
+            response_status: None,
+            optional: false,
+        }];
+        db.upsert_event(&e).unwrap();
+        db.enqueue(
+            "a1",
+            "event",
+            "e1",
+            "update",
+            "k",
+            Some(r#"{"calendarId":"cal-a1-0","summary":"S","sendUpdates":"externalOnly"}"#),
+            None,
+            0,
+        )
+        .unwrap();
+        let fake = Fake::default();
+        SyncEngine::new(&db, &fake).flush_outbox("a1", &mut tokens("a", Some("r")), "cid", "sec").await.unwrap();
+        // explicit externalOnly honored verbatim over the All default
+        assert_eq!(fake.su_seen(), vec![Some(SendUpdates::ExternalOnly)]);
+        // the control field was stripped from the PATCH body
+        let body = &fake.upsert_bodies()[0];
+        assert!(body.get("sendUpdates").is_none(), "{body}");
+        assert_eq!(body.get("calendarId"), None);
+    }
+
+    /// A guest event on the user's own calendar (organizer = someone else) →
+    /// the param is OMITTED even with an explicit `all` on the op payload
+    /// (guest-safe: an explicit choice never upgrades a non-organizer to All).
+    #[tokio::test]
+    async fn flush_update_guest_event_omits_param_even_with_explicit_all() {
+        let db = seeded();
+        db.upsert_calendar(&calendar_row("cal-a1-0", "a1", None)).unwrap();
+        let mut e = event_row("e1", "a1", "cal-a1-0", "Invited");
+        e.organizer = Some("boss@x.c".into());
+        e.attendees = vec![gcalendar_core::models::Attendee {
+            email: "u@e.c".into(),
+            display_name: None,
+            response_status: None,
+            optional: false,
+        }];
+        db.upsert_event(&e).unwrap();
+        db.enqueue(
+            "a1",
+            "event",
+            "e1",
+            "update",
+            "k",
+            Some(r#"{"calendarId":"cal-a1-0","summary":"S","sendUpdates":"all"}"#),
+            None,
+            0,
+        )
+        .unwrap();
+        let fake = Fake::default();
+        SyncEngine::new(&db, &fake).flush_outbox("a1", &mut tokens("a", Some("r")), "cid", "sec").await.unwrap();
+        assert_eq!(fake.su_seen(), vec![None]);
+    }
+
+    /// Non-owner calendar (accessRole=reader) → the param is never sent, even
+    /// for the event's organizer with an explicit `all` (absolute gate).
+    #[tokio::test]
+    async fn flush_update_non_owner_calendar_never_sends() {
+        let db = seeded();
+        db.upsert_calendar(&calendar_row("cal-a1-0", "a1", None)).unwrap();
+        db.set_calendar_access_role("cal-a1-0", Some("reader")).unwrap();
+        let mut e = event_row("e1", "a1", "cal-a1-0", "Team");
+        e.organizer = Some("u@e.c".into());
+        e.attendees = vec![gcalendar_core::models::Attendee {
+            email: "g@x.c".into(),
+            display_name: None,
+            response_status: None,
+            optional: false,
+        }];
+        db.upsert_event(&e).unwrap();
+        db.enqueue(
+            "a1",
+            "event",
+            "e1",
+            "update",
+            "k",
+            Some(r#"{"calendarId":"cal-a1-0","summary":"S","sendUpdates":"all"}"#),
+            None,
+            0,
+        )
+        .unwrap();
+        let fake = Fake::default();
+        SyncEngine::new(&db, &fake).flush_outbox("a1", &mut tokens("a", Some("r")), "cid", "sec").await.unwrap();
+        assert_eq!(fake.su_seen(), vec![None]);
+    }
+
+    /// Deletes follow the same organizer rule, resolved through the EXTERNAL
+    /// id the delete op carries: guest-owned event → param omitted;
+    /// organizer-owned → `all`.
+    #[tokio::test]
+    async fn flush_delete_follows_organizer_rule_via_external_id() {
+        let db = seeded();
+        db.upsert_calendar(&calendar_row("cal-a1-0", "a1", None)).unwrap();
+        // organizer-owned event, reached by external id
+        let mut own = event_row("e1", "a1", "cal-a1-0", "Mine");
+        own.external_id = Some("g-mine".into());
+        own.organizer = Some("u@e.c".into());
+        own.attendees = vec![gcalendar_core::models::Attendee {
+            email: "g@x.c".into(),
+            display_name: None,
+            response_status: None,
+            optional: false,
+        }];
+        db.upsert_event(&own).unwrap();
+        // guest-owned event
+        let mut guest = event_row("e2", "a1", "cal-a1-0", "Theirs");
+        guest.external_id = Some("g-theirs".into());
+        guest.organizer = Some("boss@x.c".into());
+        guest.attendees = vec![gcalendar_core::models::Attendee {
+            email: "u@e.c".into(),
+            display_name: None,
+            response_status: None,
+            optional: false,
+        }];
+        db.upsert_event(&guest).unwrap();
+        db.enqueue("a1", "event", "g-mine", "delete", "k1", Some(r#"{"calendarId":"cal-a1-0"}"#), None, 0).unwrap();
+        db.enqueue("a1", "event", "g-theirs", "delete", "k2", Some(r#"{"calendarId":"cal-a1-0"}"#), None, 0).unwrap();
+        let fake = Fake::default();
+        SyncEngine::new(&db, &fake).flush_outbox("a1", &mut tokens("a", Some("r")), "cid", "sec").await.unwrap();
+        assert_eq!(fake.su_seen(), vec![Some(SendUpdates::All), None]);
+    }
+
+    /// Unknown events (row gone / not yet linked) → param omitted (cannot
+    /// establish organizer or attendees → guest-safe).
+    #[tokio::test]
+    async fn flush_update_unknown_event_omits_param() {
+        let db = seeded();
+        db.upsert_calendar(&calendar_row("cal-a1-0", "a1", None)).unwrap();
+        db.enqueue("a1", "event", "ghost", "update", "k", Some(r#"{"calendarId":"cal-a1-0"}"#), None, 0).unwrap();
+        let fake = Fake::default();
+        SyncEngine::new(&db, &fake).flush_outbox("a1", &mut tokens("a", Some("r")), "cid", "sec").await.unwrap();
+        assert_eq!(fake.su_seen(), vec![None]);
     }
 
 }

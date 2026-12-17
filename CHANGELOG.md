@@ -7,7 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Planned (0.1.2 — wave B remainder)
+### Added (0.1.2 wave — integration)
+
+- eframe 0.38 shell port (egui 0.38.1: panel builders, `App::logic`/`ui` split,
+  `ImageData`/`ColorImage`, theme-aware styling) and the x11/wayland eframe
+  backend features — the Linux release build now links a real winit backend,
+  so the release publishes Windows, Linux and macOS zips (v0.1.1 and later).
+- Taskbar pill pure model (`crates/native/src/pill.rs`: countdown formatting,
+  up-next content, sync badge) and the keep-alive tray popover (380×520,
+  created once, hide-not-destroy, tray menu + global hotkey).
+- Rebindable global hotkey for the keep-alive popover: default
+  `Ctrl+Alt+Space`, persisted as `shortcut:global`, editable in
+  Settings → Shortcuts; the Tauri shell re-registers it live
+  (`shortcuts_set`), eframe-side writes apply at the next shell launch.
+- Meeting-provider classifier (`crates/core/src/providers.rs`): 13 providers
+  with URL-over-hint precedence (38 tests); "Join"-style label mapping for
+  toasts/detail panels is a 0.2 consumer.
+- Demo → Google one-click migration (B12): pure plan in `crates/core/src/migration.rs`
+  (`classify_demo_rows` / `migration_ops`), `Db::migrate_demo_rows(promote)`
+  executor (promote = flip demo calendars to local + enqueue event/task
+  outbox inserts under `tx_group "demo_migration"` with idempotency keys;
+  discard = terminate pending/failed queue rows + FK-ordered hard delete),
+  the `migrate_demo_rows` Tauri command, the Settings MigrationModal
+  (auto-triggered on first sign-in) and 17 `migration.*` strings ×4 locales.
+- `sendUpdates` guest-safe editing (B9): `sendUpdates` query parameter on
+  event upserts, the sync decision rule and the outbox payload field
+  (all / externalOnly / none); 9 new sync decision tests.
+- Release workflow: version-aware zip names (tag → root `Cargo.toml`
+  fallback) and a staging-directory fix — the Linux/macOS packaging steps
+  now actually produce their archives (previously "Zip file structure
+  invalid").
+- TypeScript 6.0.3 + a `*.css` module shim: svelte-check 4.8.1's peer
+  range accepts `^6` (not `^7.0`), so the dependabot TS 7 bump lands as a
+  later tier.
+- Main-branch protection: `main` is now ruleset-protected (no force-push /
+  delete, PR required, merge gated on the `rust` / `shell` / `frontend`
+  CI jobs); tags and releases are unaffected.
+
+### Planned (0.1.2 - wave B remainder)
 
 - Windows taskbar widget (deskband11lib + floating-pill fallback) and the
   keep-alive tray popover (Up-Next hero, agenda, type-to-quick-add).

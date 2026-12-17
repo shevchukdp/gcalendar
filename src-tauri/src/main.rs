@@ -68,7 +68,7 @@ fn main() {
                 let st = app.state::<Mutex<AppState>>();
                 st.lock().unwrap().locale()
             };
-            for label in ["main", "popover", "quickadd"] {
+            for label in ["main", "popover", "quickadd", "pill-popover"] {
                 if let Some(w) = app.get_webview_window(label) {
                     // The tag comes from the settings table, so it is escaped as
                     // a JSON string and set through the DOM API — never
@@ -88,12 +88,72 @@ fn main() {
                     .visible(false)
                     .build();
             }
+            // B4 — keep-alive tray popover (380×520), created once then hidden.
+            // We use a separate label so it doesn't conflict with the original §5.3 popover.
+            let _ = tauri::WebviewWindowBuilder::new(app, "pill-popover", tauri::WebviewUrl::App("popover.html".into()))
+                .title("gcalendar")
+                .inner_size(380.0, 520.0)
+                .always_on_top(true)
+                .visible(false)
+                .build();
+            // Global hotkey for the keep-alive popover (B4): persisted
+            // `shortcut:global` binding (written by `shortcuts_set`, which
+            // live-reapplies it), default Ctrl+Alt+Space.
+            crate::reapply_global_shortcut(app.handle());
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("gcalendar shell");
 
     app.run(|_, _| {});
+}
+
+/// Show + focus the keep-alive pill popover (single instance, hide-not-destroy).
+/// Generic over the runtime: the tray handler passes the Wry `&App` (deref to
+/// `&AppHandle`), the global-shortcut callback passes its `&AppHandle<R>`.
+fn show_pill_popover<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    if let Some(w) = app.get_webview_window("pill-popover") {
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+/// Register (or re-register) the keep-alive popover hotkey (B4).
+///
+/// The binding is the persisted `shortcut:global` setting (written by the
+/// `shortcuts_set` command, which live-reapplies it via this function);
+/// when unset the default is `Ctrl+Alt+Space`. `unregister_all` first, so
+/// at most one live binding exists and rebinds swap combos cleanly.
+/// `try_state` makes this a no-op when the plugin is not loaded (bare
+/// mock-app unit tests, or builds without the plugin).
+pub fn reapply_global_shortcut<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    use tauri_plugin_global_shortcut::{GlobalShortcut, ShortcutState};
+
+    let Some(gs_state) = app.try_state::<GlobalShortcut<R>>() else {
+        return; // plugin not loaded for this runtime (e.g. unit-test mock)
+    };
+    let combo = {
+        let st = app.state::<Mutex<AppState>>();
+        commands::settings_get(st, "shortcut:global".into())
+            .ok()
+            .flatten()
+    };
+    let combo = match combo {
+        Some(c) if !c.trim().is_empty() => c,
+        _ => "Ctrl+Alt+Space".to_string(),
+    };
+
+    let gs = gs_state.inner();
+    let _ = gs.unregister_all();
+    if let Err(e) = gs.on_shortcut(combo.as_str(), |app, _shortcut, event| {
+        if event.state == ShortcutState::Pressed {
+            show_pill_popover(app);
+        }
+    }) {
+        // Registration failure must never take the app down: the tray menu
+        // item keeps the popover reachable.
+        eprintln!("gcalendar: global shortcut '{combo}' registration failed: {e}");
+    }
 }
 
 /// Tray menu strings come from the same i18n catalog as the UI (spec §5.7).
@@ -111,6 +171,7 @@ fn build_tray(app: &mut tauri::App) -> tauri::Result<()> {
             &MenuItem::with_id(app, "sync", t("sync_now"), true, None::<&str>)?,
             &MenuItem::with_id(app, "quickadd", t("quickadd"), true, None::<&str>)?,
             &MenuItem::with_id(app, "settings", t("settings"), true, None::<&str>)?,
+            &MenuItem::with_id(app, "pill-popover", t("popover.open_app"), true, None::<&str>)?,
             &MenuItem::with_id(app, "quit", t("quit"), true, None::<&str>)?,
         ],
     )?;
@@ -136,6 +197,9 @@ fn build_tray(app: &mut tauri::App) -> tauri::Result<()> {
                 }
             }
             "quit" => app.exit(0),
+            "pill-popover" => {
+                show_pill_popover(app);
+            }
             _ => {}
         })
         .build(app)?;

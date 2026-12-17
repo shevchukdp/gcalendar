@@ -1795,7 +1795,7 @@ impl GCalendarApp {
             return;
         }
         // Single-letter shortcuts must never fire while a text field has focus.
-        if ctx.wants_keyboard_input() {
+        if ctx.egui_wants_keyboard_input() {
             return;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::K) && i.modifiers.ctrl) {
@@ -2213,7 +2213,9 @@ fn demo_conflicts(now: &DateTime<Utc>) -> Vec<ConflictRecord> {
 }
 
 fn save_png(ctx: &egui::Context, app: &mut GCalendarApp, path: &str) {
-    let size = ctx.screen_rect().size();
+    // 0.38: `Context::screen_rect` is gone; the viewport rect (the full area
+    // egui was given, == the old screen rect for a plain window) replaces it.
+    let size = ctx.viewport_rect().size();
     let w = size.x.max(1.0);
     let h = size.y.max(1.0);
     let rgba = snap::capture(app, [w, h]);
@@ -2230,28 +2232,35 @@ fn save_png(ctx: &egui::Context, app: &mut GCalendarApp, path: &str) {
 }
 
 impl eframe::App for GCalendarApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.frame += 1;
+    /// Per-frame bookkeeping: runs before every `ui` call, and — unlike the
+    /// old 0.31 `update` — also while the window is hidden, so the sync poll
+    /// and the reminder scheduler keep ticking in the background. No ui is
+    /// shown here (egui 0.38 runs no pass for hidden windows).
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_login();
         self.poll_sync();
         self.poll_oauth_test();
         self.tick_reminders();
         self.handle_shortcuts(ctx);
         self.maybe_auto_sync(ctx);
-        ui::draw(ctx, self);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.frame += 1;
+        ui::draw(ui, self);
         // task B7: the credentials wizard floats above every view, drawn
         // from the login plumbing (ui.rs stays untouched for the other
         // agents working in parallel).
         if self.oauth_wizard.is_some() {
-            draw_oauth_wizard(ctx, self);
+            draw_oauth_wizard(ui.ctx(), self);
         }
 
         if let Some(path) = self.screenshot.clone() {
             if self.frame >= SCREENSHOT_FRAMES {
-                save_png(ctx, self, &path);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                save_png(ui.ctx(), self, &path);
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             } else {
-                ctx.request_repaint();
+                ui.ctx().request_repaint();
             }
         }
     }

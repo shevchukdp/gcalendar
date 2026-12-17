@@ -120,6 +120,45 @@ pub struct GEvent {
     pub conference_data: Option<GConference>,
 }
 
+/// Google Calendar v3 `sendUpdates` query parameter on the event
+/// update/delete endpoints (B9). The engine decides per op whether the
+/// parameter is sent at all (`None` = omitted → Google's own default);
+/// when sent, this is the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendUpdates {
+    /// `sendUpdates=all` — notifications to every guest.
+    All,
+    /// `sendUpdates=externalOnly` — notifications to non-Google-Calendar
+    /// guests only.
+    ExternalOnly,
+    /// `sendUpdates=none` — no notifications.
+    None,
+}
+
+impl SendUpdates {
+    /// The wire value carried on the query string and in the outbox op
+    /// payload's `sendUpdates` field (B9).
+    pub fn wire(self) -> &'static str {
+        match self {
+            SendUpdates::All => "all",
+            SendUpdates::ExternalOnly => "externalOnly",
+            SendUpdates::None => "none",
+        }
+    }
+
+    /// Parse a wire value (op payload / query string). Unknown values are
+    /// rejected (`None`) so a malformed stored choice falls back to the
+    /// engine's default rule instead of being sent verbatim.
+    pub fn from_wire(s: &str) -> Option<Self> {
+        match s {
+            "all" => Some(SendUpdates::All),
+            "externalOnly" => Some(SendUpdates::ExternalOnly),
+            "none" => Some(SendUpdates::None),
+            _ => None,
+        }
+    }
+}
+
 // ---------- create-request conference data ----------
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -162,6 +201,11 @@ pub struct GCalendarItem {
     /// Same, for all-day events (B8).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub all_day_default_reminders: Vec<GOverride>,
+    /// calendarList `accessRole` (`owner`|`writer`|`reader`|`freeBusyReader`),
+    /// stored per calendar row (B9). The sync engine's guest-safe `sendUpdates`
+    /// gate reads the stored column — non-owner calendars never email guests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_role: Option<String>,
 }
 
 // ---------- Tasks v1 ----------
@@ -562,6 +606,35 @@ mod tests {
         assert_eq!(back[1].amount, 1440);
         assert_eq!(back[1].unit, ReminderUnit::Minute);
         assert_eq!(back[1].method, r[1].method);
+    }
+
+    // ---- B9: sendUpdates wire enum + calendarList accessRole ----
+
+    #[test]
+    fn send_updates_wire_roundtrip() {
+        for (v, wire) in [
+            (SendUpdates::All, "all"),
+            (SendUpdates::ExternalOnly, "externalOnly"),
+            (SendUpdates::None, "none"),
+        ] {
+            assert_eq!(v.wire(), wire);
+            assert_eq!(SendUpdates::from_wire(wire), Some(v));
+        }
+        // unknown / malformed stored choices are rejected, never forwarded
+        assert_eq!(SendUpdates::from_wire("ALL"), None);
+        assert_eq!(SendUpdates::from_wire("everybody"), None);
+        assert_eq!(SendUpdates::from_wire(""), None);
+    }
+
+    #[test]
+    fn calendar_item_access_role_present_and_absent() {
+        let with: GCalendarItem =
+            serde_json::from_str(r#"{"id":"c1","accessRole":"reader"}"#).unwrap();
+        assert_eq!(with.access_role.as_deref(), Some("reader"));
+        // absent on the wire → None (the field is not serialized back either)
+        let bare = GCalendarItem { id: "c1".into(), ..Default::default() };
+        let raw = serde_json::to_string(&bare).unwrap();
+        assert!(!raw.contains("accessRole"), "{raw}");
     }
 
     #[test]

@@ -27,7 +27,7 @@ pub fn capture(app: &mut GCalendarApp, size: [f32; 2]) -> Vec<u8> {
     raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(size[0], size[1])));
     raw.time = Some(0.0);
 
-    let out = ctx.run(raw, |ui| ui::draw(ui, app));
+    let mut out = ctx.run_ui(raw, |ui| ui::draw(ui, app));
     let ppp = out.pixels_per_point.max(0.1);
     let w = (size[0] * ppp).round() as usize;
     let h = (size[1] * ppp).round() as usize;
@@ -35,20 +35,41 @@ pub fn capture(app: &mut GCalendarApp, size: [f32; 2]) -> Vec<u8> {
         return Vec::new();
     }
 
+    // egui 0.38: every texture — the font atlas included — arrives as an
+    // `ImageData::Color` (0.31's `ImageData::Font` coverage buffer is gone;
+    // the atlas stores glyphs as premultiplied white, exactly the format the
+    // blend in `draw_tri` expects), and one texture may carry several deltas
+    // per frame: a full upload first, then glyph patches (`ImageDelta::pos`).
     let mut texes: HashMap<TextureId, Tex> = HashMap::new();
-    for (id, delta) in &out.textures_delta.set {
-        let (px, size) = match &delta.image {
-            egui::ImageData::Color(img) => (img.pixels.clone(), img.size),
-            egui::ImageData::Font(img) => (
-                img.pixels
-                    .iter()
-                    .map(|&a| Color32::from_white_alpha((a * 255.0) as u8))
-                    .collect(),
-                img.size,
-            ),
-        };
-        texes.insert(*id, Tex { px, w: size[0].max(1), h: size[1].max(1) });
+    for (id, deltas) in &out.textures_delta.set {
+        for delta in deltas {
+            // `ImageData` has the single `Color` variant in 0.38 — an
+            // irrefutable binding, no unreachable branch.
+            let egui::ImageData::Color(img) = &delta.image;
+            match delta.pos {
+                None => {
+                    let (px, res) = (img.pixels().to_vec(), img.resolution());
+                    texes.insert(*id, Tex { px, w: res[0].max(1), h: res[1].max(1) });
+                }
+                Some(pos) => {
+                    // A patch of an existing texture: blit it into place.
+                    if let Some(t) = texes.get_mut(id) {
+                        let pw = img.resolution()[0].max(1);
+                        for (y, row) in img.pixels().chunks(pw).enumerate() {
+                            for (x, c) in row.iter().enumerate() {
+                                let (tx, ty) = (pos[0] + x, pos[1] + y);
+                                if tx < t.w && ty < t.h {
+                                    t.px[ty * t.w + tx] = *c;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
+    // `TexturesDelta` debug-asserts on drop while deltas are unapplied.
+    out.textures_delta.clear();
 
     let canvas = if app.dark {
         Color32::from_rgb(0x13, 0x13, 0x14)

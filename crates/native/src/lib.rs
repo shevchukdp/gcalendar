@@ -2,6 +2,16 @@
 //! tray model, taskbar fallback, shortcut map. Win32/WinRT wiring itself
 //! lives in the Tauri shell; this crate is pure and testable.
 
+/// Per-popover pre-warm delay (spec §5.8 / B4): the window is pre-warmed
+/// 300 ms after the tray hover before being shown, so the initial render is
+/// instantaneous. The window is created once and then hidden (never destroyed).
+/// Hover pre-warm budget (ms) for the tray popover: the window is kept
+/// alive (hidden, not destroyed) and shown within this budget on tray
+/// interaction. Reserved for the platform pre-warm hook — Tauri v2's tray
+/// API exposes no hover event, so the shell currently shows the window
+/// directly (hide-not-destroy makes the cost just a WebView2 warm-up).
+pub const POPOVER_PREWARM_MS: u64 = 300;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -151,6 +161,7 @@ pub fn countdown(now: DateTime<Utc>, next: DateTime<Utc>) -> (i64, i64) {
 
 pub mod scheduler;
 pub mod toast;
+pub mod pill;
 
 //
 // This crate never touches the keyring or the registry — the shells (egui

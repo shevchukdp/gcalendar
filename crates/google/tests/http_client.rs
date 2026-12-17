@@ -5,6 +5,7 @@ mod common;
 
 use common::{MockServer, Reply, client_for, query_params, tokens};
 use gcalendar_google::client::{GoogleApi, GoogleError, PullOutcome};
+use gcalendar_google::dto::SendUpdates;
 
 fn api_status(err: &GoogleError) -> Option<(u16, &str)> {
     match err {
@@ -249,7 +250,7 @@ async fn events_list_410_only_affects_events_list_not_other_endpoints() {
 async fn event_delete_410_is_api_error_410() {
     let server = MockServer::start(vec![Reply::json(410, r#"{"error":{"message":"Resource deleted"}}"#)]).await;
     let client = client_for(&server);
-    let err = client.event_delete(&tokens(), "primary", "e1").await.unwrap_err();
+    let err = client.event_delete(&tokens(), "primary", "e1", None).await.unwrap_err();
     assert_eq!(api_status(&err), Some((410, "gone")));
     assert_eq!(err.retry_in(), None);
 }
@@ -366,7 +367,10 @@ async fn event_upsert_create_posts_json_payload_and_parses_event() {
         "start": {"dateTime": "2026-12-15T09:00:00Z"},
         "end": {"dateTime": "2026-12-15T10:00:00Z"}
     });
-    let ev = client.event_upsert(&tokens(), "primary", payload.clone(), None).await.unwrap();
+    let ev = client
+        .event_upsert(&tokens(), "primary", payload.clone(), None, None)
+        .await
+        .unwrap();
     assert_eq!(ev.id.as_deref(), Some("new-1"));
     assert_eq!(ev.summary.as_deref(), Some("Created"));
     assert_eq!(ev.etag.as_deref(), Some("\"e1\""));
@@ -377,6 +381,8 @@ async fn event_upsert_create_posts_json_payload_and_parses_event() {
     assert_eq!(reqs[0].path, "/calendar/calendars/primary/events");
     assert_eq!(reqs[0].json_body(), payload);
     assert!(reqs[0].header("content-type").unwrap().starts_with("application/json"));
+    // inserts never carry the sendUpdates param (B9: update/delete concern)
+    assert_eq!(reqs[0].query_param("sendUpdates"), None);
 }
 
 #[tokio::test]
@@ -388,13 +394,57 @@ async fn event_upsert_update_patches_event_id() {
     .await;
     let client = client_for(&server);
     let payload = serde_json::json!({"summary": "Updated"});
-    let ev = client.event_upsert(&tokens(), "primary", payload.clone(), Some("ev-1")).await.unwrap();
+    let ev = client
+        .event_upsert(&tokens(), "primary", payload.clone(), Some("ev-1"), None)
+        .await
+        .unwrap();
     assert_eq!(ev.summary.as_deref(), Some("Updated"));
 
     let reqs = server.records();
     assert_eq!(reqs[0].method, "PATCH");
     assert_eq!(reqs[0].path, "/calendar/calendars/primary/events/ev-1");
     assert_eq!(reqs[0].json_body(), payload);
+    // B9: no choice passed → the param is absent entirely (Google's default)
+    assert_eq!(reqs[0].query_param("sendUpdates"), None);
+}
+
+#[tokio::test]
+async fn event_upsert_update_sends_send_updates_query_when_chosen() {
+    let server = MockServer::start(vec![Reply::json(200, r#"{"id":"ev-1"}"#)]).await;
+    let client = client_for(&server);
+    client
+        .event_upsert(
+            &tokens(),
+            "primary",
+            serde_json::json!({"summary": "Updated"}),
+            Some("ev-1"),
+            Some(SendUpdates::All),
+        )
+        .await
+        .unwrap();
+    let reqs = server.records();
+    assert_eq!(reqs[0].method, "PATCH");
+    assert_eq!(reqs[0].query_param("sendUpdates").as_deref(), Some("all"));
+}
+
+#[tokio::test]
+async fn event_upsert_external_only_wire_value() {
+    let server = MockServer::start(vec![Reply::json(200, r#"{"id":"ev-1"}"#)]).await;
+    let client = client_for(&server);
+    client
+        .event_upsert(
+            &tokens(),
+            "primary",
+            serde_json::json!({}),
+            Some("ev-1"),
+            Some(SendUpdates::ExternalOnly),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        server.records()[0].query_param("sendUpdates").as_deref(),
+        Some("externalOnly")
+    );
 }
 
 #[tokio::test]
@@ -406,7 +456,7 @@ async fn event_upsert_error_status_maps_to_api_error() {
     .await;
     let client = client_for(&server);
     let err = client
-        .event_upsert(&tokens(), "primary", serde_json::json!({"summary": "x"}), Some("ev-1"))
+        .event_upsert(&tokens(), "primary", serde_json::json!({"summary": "x"}), Some("ev-1"), None)
         .await
         .unwrap_err();
     assert_eq!(api_status(&err), Some((403, "Forbidden")));
@@ -416,11 +466,26 @@ async fn event_upsert_error_status_maps_to_api_error() {
 async fn event_delete_sends_delete_and_accepts_204() {
     let server = MockServer::start(vec![Reply::empty(204)]).await;
     let client = client_for(&server);
-    client.event_delete(&tokens(), "primary", "ev/1").await.unwrap();
+    client.event_delete(&tokens(), "primary", "ev/1", None).await.unwrap();
     let reqs = server.records();
     assert_eq!(reqs[0].method, "DELETE");
     assert_eq!(reqs[0].path, "/calendar/calendars/primary/events/ev/1");
     assert_eq!(reqs[0].header("authorization"), Some("Bearer test-access-token"));
+    // B9: no choice passed → the param is absent entirely
+    assert_eq!(reqs[0].query_param("sendUpdates"), None);
+}
+
+#[tokio::test]
+async fn event_delete_sends_send_updates_query_when_chosen() {
+    let server = MockServer::start(vec![Reply::empty(204)]).await;
+    let client = client_for(&server);
+    client
+        .event_delete(&tokens(), "primary", "ev-1", Some(SendUpdates::None))
+        .await
+        .unwrap();
+    let reqs = server.records();
+    assert_eq!(reqs[0].method, "DELETE");
+    assert_eq!(reqs[0].query_param("sendUpdates").as_deref(), Some("none"));
 }
 
 #[tokio::test]

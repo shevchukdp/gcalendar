@@ -772,6 +772,43 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
         Ok(())
     }
 
+    // ---------- calendar access role (B9: guest-safe sendUpdates gate) ----------
+    //
+    // The `calendars.access_role` column exists in the V2 schema
+    // ('owner'|'writer'|'reader'|'freeBusyReader', CHECK-constrained) but is
+    // NOT part of the core `Calendar` model, so the sync engine reads it
+    // through this accessor instead. No schema migration is needed.
+
+    /// Stored `access_role` of a calendar (`None` when the row is missing,
+    /// soft-deleted, or was never populated). The sync engine treats `None`
+    /// as "not the owner" for the guest-safe default.
+    pub fn calendar_access_role(&self, calendar_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT access_role FROM calendars WHERE id=?1 AND deleted_at IS NULL",
+                params![calendar_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// Store the calendarList `accessRole` pulled from Google (B9). Only the
+    /// four CHECK-constrained values are written; anything else (or `None`)
+    /// leaves the stored value untouched. No-op for a missing row.
+    pub fn set_calendar_access_role(&self, calendar_id: &str, role: Option<&str>) -> Result<()> {
+        let Some(role) = role else { return Ok(()) };
+        if !matches!(role, "owner" | "writer" | "reader" | "freeBusyReader") {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE calendars SET access_role=?2 WHERE id=?1 AND deleted_at IS NULL",
+            params![calendar_id, role],
+        )?;
+        Ok(())
+    }
+
     // ---------- calendar default reminders (B8: per-calendar 2-way sync) ----------
     //
     // The two `calendars` columns hold the LAST-PULLED values (the pull path
@@ -1972,6 +2009,28 @@ mod tests {
         let _ = (s1, s2);
     }
 
+    // ---- B9: calendars.access_role accessor (no schema change) ----
+
+    #[test]
+    fn calendar_access_role_roundtrip_and_guards() {
+        let db = open();
+        db.upsert_calendar(&cal()).unwrap();
+        // fresh rows default to 'owner' (schema default, model has no field)
+        assert_eq!(db.calendar_access_role("c1").unwrap().as_deref(), Some("owner"));
+        // reader stored → guest-safe gate input
+        db.set_calendar_access_role("c1", Some("reader")).unwrap();
+        assert_eq!(db.calendar_access_role("c1").unwrap().as_deref(), Some("reader"));
+        // only the four CHECK-constrained values are written; junk is ignored
+        db.set_calendar_access_role("c1", Some("root")).unwrap();
+        assert_eq!(db.calendar_access_role("c1").unwrap().as_deref(), Some("reader"));
+        db.set_calendar_access_role("c1", None).unwrap();
+        assert_eq!(db.calendar_access_role("c1").unwrap().as_deref(), Some("reader"));
+        // missing row → None (no error)
+        assert_eq!(db.calendar_access_role("ghost").unwrap(), None);
+        db.set_calendar_access_role("ghost", Some("owner")).unwrap(); // no-op
+        assert_eq!(db.calendar_access_role("ghost").unwrap(), None);
+    }
+
     #[test]
     fn conflict_retention_prunes() {
         let db = open();
@@ -2051,5 +2110,381 @@ mod tests {
         let evs = db.list_events(None, dt(0, 0), dt(23, 59)).unwrap();
         assert_eq!(evs.len(), 1); // count preserved
         assert_eq!(evs[0].account_id, "google-1");
+    }
+}
+
+// ---------- demo → Google migration (wave-B B12) ----------
+
+/// Result of a single demo-migration run (see [`Db::migrate_demo_rows`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MigrationResult {
+    /// Demo rows promoted: flipped calendars + enqueued event/task inserts.
+    pub promoted: u64,
+    /// Demo rows hard-deleted by a discard (events + tasks + task lists + calendars).
+    pub discarded: u64,
+}
+
+impl Db {
+    /// One-shot demo → Google migration (wave-B B12, backend half).
+    ///
+    /// Only *demo* rows are touched: rows belonging to a calendar with
+    /// `provenance = 'demo'` (events via `calendar_id`, task lists via the
+    /// demo calendars' `account_id`, tasks via `task_list_id`). User rows
+    /// and cursors are never modified.
+    ///
+    /// * `promote = true` — in one transaction, flips every demo calendar to
+    ///   `provenance = 'local'` and enqueues an outbox `insert` op for each
+    ///   demo event/task (the `event`/`task` entities the sync engine
+    ///   understands). Payloads follow the quick-add convention: the local
+    ///   row's JSON plus an explicit `calendarId` / `taskListId` routing key,
+    ///   all under `tx_group = "demo_migration"`. Google-side creation of the
+    ///   promoted calendars/task lists is a documented follow-up: until it
+    ///   lands the queued inserts retry on the backoff ladder (or are
+    ///   terminated by a later discard).
+    /// * `promote = false` — terminates the pending/failed queue rows that
+    ///   reference demo ids, then hard-deletes in FK order:
+    ///   events → tasks → task_lists → calendars.
+    ///
+    /// Idempotent: a second run classifies an empty demo set and is a no-op.
+    pub fn migrate_demo_rows(&mut self, promote: bool) -> Result<MigrationResult> {
+        use gcalendar_core::migration::{classify_demo_rows, migration_ops, MigrationOpKind};
+
+        // Classify against the full live row set (all accounts).
+        let calendars = self.list_calendars(None)?;
+        let events = self.list_events(None, DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC)?;
+        let task_lists = self.list_task_lists(None)?;
+        let mut tasks = Vec::new();
+        for tl in &task_lists {
+            tasks.extend(self.list_tasks(&tl.id)?);
+        }
+
+        let inventory = classify_demo_rows(&calendars, &events, &task_lists, &tasks);
+        let ops = migration_ops(&inventory, promote);
+        if ops.is_empty() {
+            return Ok(MigrationResult::default());
+        }
+
+        let by_ev: std::collections::HashMap<&str, &Event> =
+            events.iter().map(|e| (e.id.as_str(), e)).collect();
+        let by_task: std::collections::HashMap<&str, &Task> =
+            tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+
+        let tx = self.conn.transaction()?;
+        let mut promoted: u64 = 0;
+        let mut discarded: u64 = 0;
+        let mut step: i64 = 0;
+        for op in &ops {
+            match op.kind {
+                MigrationOpKind::Promote => match op.entity {
+                    "calendar" => {
+                        // Flip only: the Google-side calendar create is a
+                        // follow-up, so no outbox op is enqueued for it.
+                        tx.execute(
+                            "UPDATE calendars SET provenance='local', deleted_at=NULL WHERE id=?1",
+                            params![op.id],
+                        )?;
+                        promoted += 1;
+                    }
+                    "event" => {
+                        let e = by_ev[op.id.as_str()];
+                        let row = serde_json::to_value(e).map_err(DbError::Json)?;
+                        let payload = migration_payload(&row, "calendarId", &e.calendar_id);
+                        // Mirror of `Db::enqueue`, on the migration tx: the
+                        // same sync_queue columns, `pending` state, now stamp.
+                        tx.execute(
+                            "INSERT INTO sync_queue(account_id, entity, entity_id, action, idempotency_key, payload_json, tx_group, step_index, state, created_at)
+                             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'pending',?9)",
+                            params![
+                                e.account_id,
+                                "event",
+                                &e.id,
+                                "insert",
+                                format!("migrate_promote_{id}", id = e.id),
+                                payload,
+                                "demo_migration",
+                                step,
+                                iso(&Utc::now())
+                            ],
+                        )?;
+                        step += 1;
+                        promoted += 1;
+                    }
+                    "task" => {
+                        let t = by_task[op.id.as_str()];
+                        let row = serde_json::to_value(t).map_err(DbError::Json)?;
+                        let payload = migration_payload(&row, "taskListId", &t.task_list_id);
+                        tx.execute(
+                            "INSERT INTO sync_queue(account_id, entity, entity_id, action, idempotency_key, payload_json, tx_group, step_index, state, created_at)
+                             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'pending',?9)",
+                            params![
+                                t.account_id,
+                                "task",
+                                &t.id,
+                                "insert",
+                                format!("migrate_promote_{id}", id = t.id),
+                                payload,
+                                "demo_migration",
+                                step,
+                                iso(&Utc::now())
+                            ],
+                        )?;
+                        step += 1;
+                        promoted += 1;
+                    }
+                    _ => {}
+                },
+                MigrationOpKind::Discard => {
+                    let n = match op.entity {
+                        "event" => tx.execute("DELETE FROM events WHERE id=?1", params![op.id])?,
+                        "task" => tx.execute("DELETE FROM tasks WHERE id=?1", params![op.id])?,
+                        "task_list" => tx.execute("DELETE FROM task_lists WHERE id=?1", params![op.id])?,
+                        "calendar" => tx.execute("DELETE FROM calendars WHERE id=?1", params![op.id])?,
+                        _ => 0,
+                    };
+                    // Terminate the pending/failed outbox ops that reference the row.
+                    tx.execute(
+                        "DELETE FROM sync_queue WHERE entity_id=?1 AND state IN ('pending','failed')",
+                        params![op.id],
+                    )?;
+                    discarded += n as u64;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(MigrationResult { promoted, discarded })
+    }
+}
+
+/// Quick-add-convention payload: the local row's JSON plus the explicit
+/// routing key (`calendarId` / `taskListId`); the sync engine strips the key
+/// before calling Google.
+fn migration_payload(row: &serde_json::Value, routing_key: &str, routing_value: &str) -> String {
+    let mut v = row.clone();
+    if let Some(o) = v.as_object_mut() {
+        o.insert(routing_key.into(), serde_json::Value::String(routing_value.to_string()));
+    }
+    v.to_string()
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn dt(h: u32, mi: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 15, h, mi, 0).unwrap()
+    }
+
+    fn account(id: &str) -> Account {
+        Account {
+            id: id.into(),
+            provider: "google".into(),
+            account_email: format!("{id}@example.com"),
+            display_name: Some(id.into()),
+            is_primary: false,
+            status: AccountStatus::Connected,
+            created_at: dt(8, 0),
+            updated_at: dt(8, 0),
+            revoked_at: None,
+        }
+    }
+
+    fn demo_calendar(id: &str) -> Calendar {
+        Calendar {
+            id: id.into(),
+            account_id: "demo1".into(),
+            external_id: None,
+            summary: format!("Demo {id}"),
+            time_zone: Some("UTC".into()),
+            is_primary: false,
+            is_selected: true,
+            provenance: Provenance::Demo,
+            sync_token: None,
+            etag: None,
+            deleted_at: None,
+        }
+    }
+
+    fn user_calendar() -> Calendar {
+        Calendar {
+            id: "c1".into(),
+            account_id: "a1".into(),
+            external_id: Some("ext1".into()),
+            summary: "Primary".into(),
+            time_zone: Some("UTC".into()),
+            is_primary: true,
+            is_selected: true,
+            provenance: Provenance::Google,
+            sync_token: None,
+            etag: None,
+            deleted_at: None,
+        }
+    }
+
+    fn demo_event(id: &str, cal: &str) -> Event {
+        Event {
+            id: id.into(),
+            account_id: "demo1".into(),
+            calendar_id: cal.into(),
+            external_id: Some(format!("g-{id}")),
+            source_key: None,
+            summary: format!("Demo event {id}"),
+            description: None,
+            location: None,
+            start: dt(9, 0),
+            end: dt(10, 0),
+            all_day: false,
+            start_timezone: None,
+            end_timezone: None,
+            rrule: None,
+            exdates: vec![],
+            rdates: vec![],
+            recurring_event_id: None,
+            original_start_time: None,
+            reminders: vec![],
+            attendees: vec![],
+            organizer: None,
+            conferences: vec![],
+            status: EventStatus::Confirmed,
+            visibility: Visibility::Default,
+            color_id: None,
+            etag: None,
+            deleted_at: None,
+        }
+    }
+
+    fn demo_task_list(id: &str) -> TaskList {
+        TaskList {
+            id: id.into(),
+            account_id: "demo1".into(),
+            external_id: Some(format!("g-tl-{id}")),
+            title: format!("Demo list {id}"),
+            etag: None,
+            deleted_at: None,
+        }
+    }
+
+    fn demo_task(id: &str, list: &str) -> Task {
+        Task {
+            id: id.into(),
+            account_id: "demo1".into(),
+            task_list_id: list.into(),
+            external_id: Some(format!("g-{id}")),
+            title: format!("Demo task {id}"),
+            notes: None,
+            status: TaskStatus::NeedsAction,
+            due: None,
+            parent_task_id: None,
+            position: None,
+            etag: None,
+            deleted_at: None,
+        }
+    }
+
+    fn demo_store() -> Db {
+        let db = Db::open_in_memory().unwrap();
+        db.upsert_account(&account("a1")).unwrap();
+        db.upsert_account(&account("demo1")).unwrap();
+        db.upsert_calendar(&user_calendar()).unwrap();
+        db.upsert_calendar(&demo_calendar("dc1")).unwrap();
+        db.upsert_event(&demo_event("de1", "dc1")).unwrap();
+        db.upsert_event(&Event {
+            id: "ue1".into(),
+            account_id: "a1".into(),
+            calendar_id: "c1".into(),
+            external_id: Some("g-ue1".into()),
+            summary: "User event".into(),
+            ..demo_event("ue1", "c1")
+        })
+        .unwrap();
+        db.upsert_task_list(&demo_task_list("dtl1")).unwrap();
+        db.upsert_task(&demo_task("dt1", "dtl1")).unwrap();
+        db
+    }
+
+    #[test]
+    fn empty_demo_is_a_noop() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.upsert_account(&account("a1")).unwrap();
+        db.upsert_calendar(&user_calendar()).unwrap();
+        assert_eq!(db.migrate_demo_rows(true).unwrap(), MigrationResult::default());
+        assert_eq!(db.migrate_demo_rows(false).unwrap(), MigrationResult::default());
+    }
+
+    #[test]
+    fn promote_flips_calendars_and_enqueues_event_task_inserts() {
+        let mut db = demo_store();
+        // A pre-existing pending op on a user row must survive untouched.
+        db.enqueue("a1", "event", "ue1", "update", "k-user", Some("{}"), None, 0).unwrap();
+
+        let r = db.migrate_demo_rows(true).unwrap();
+        assert_eq!(r, MigrationResult { promoted: 3, discarded: 0 });
+
+        // The demo calendar is flipped; the user calendar keeps its provenance.
+        let cals = db.list_calendars(None).unwrap();
+        assert_eq!(cals.iter().find(|c| c.id == "dc1").unwrap().provenance, Provenance::Local);
+        assert_eq!(cals.iter().find(|c| c.id == "c1").unwrap().provenance, Provenance::Google);
+
+        // Exactly two new ops: the demo event + task inserts, in step order.
+        let demo_ops = db.pending_ops("demo1").unwrap();
+        assert_eq!(demo_ops.len(), 2);
+        let pairs: Vec<(String, String)> =
+            demo_ops.iter().map(|o| (o.1.clone(), o.2.clone())).collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("event".into(), "de1".into()),
+                ("task".into(), "dt1".into()),
+            ]
+        );
+        // Both share the migration tx group; the event payload carries the
+        // routing key (quick-add convention).
+        assert!(demo_ops.iter().all(|o| o.5.as_deref() == Some("demo_migration")));
+        let e_payload = db
+            .pending_ops("demo1")
+            .unwrap()
+            .into_iter()
+            .find(|o| o.2 == "de1")
+            .map(|o| o.4.unwrap())
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&e_payload).unwrap();
+        assert_eq!(v["calendarId"], "dc1");
+        assert_eq!(v["summary"], "Demo event de1");
+        // The user account's queue is untouched by the demo migration.
+        assert_eq!(db.pending_ops("a1").unwrap().len(), 1);
+        // Idempotent: nothing left to migrate.
+        assert_eq!(db.migrate_demo_rows(true).unwrap(), MigrationResult::default());
+    }
+
+    #[test]
+    fn discard_removes_demo_rows_in_fk_order_and_terminates_queue_rows() {
+        let mut db = demo_store();
+        // Pending ops that must be terminated with their rows.
+        db.enqueue("demo1", "event", "de1", "insert", "k-de1", Some("{}"), Some("demo_migration"), 0).unwrap();
+        db.enqueue("demo1", "task", "dt1", "insert", "k-dt1", Some("{}"), Some("demo_migration"), 1).unwrap();
+
+        let r = db.migrate_demo_rows(false).unwrap();
+        assert_eq!(r, MigrationResult { promoted: 0, discarded: 4 });
+
+        // All four demo tables are empty of the demo rows.
+        assert!(!db.list_calendars(None).unwrap().iter().any(|c| c.id == "dc1"));
+        assert!(!db.list_events(Some(&["demo1".to_string()]), dt(0, 0), dt(23, 59)).unwrap().iter().any(|e| e.id == "de1"));
+        assert!(db.list_task_lists(Some(&["demo1".to_string()])).unwrap().is_empty());
+        assert!(db.list_tasks("dtl1").unwrap().is_empty());
+        // Terminated the pending demo ops; the user op survives.
+        assert!(db.pending_ops("demo1").unwrap().is_empty());
+        assert_eq!(db.pending_ops("a1").unwrap().len(), 0); // a1 had no queue rows here
+        // User calendar + event intact.
+        assert!(db.list_calendars(None).unwrap().iter().any(|c| c.id == "c1"));
+        assert!(db.list_events(Some(&["a1".to_string()]), dt(0, 0), dt(23, 59)).unwrap().iter().any(|e| e.id == "ue1"));
+        // Idempotent: a second discard is a no-op.
+        assert_eq!(db.migrate_demo_rows(false).unwrap(), MigrationResult::default());
+    }
+
+    #[test]
+    fn discard_leaves_no_trace_of_demo_task_lists() {
+        let mut db = demo_store();
+        db.migrate_demo_rows(false).unwrap();
+        assert!(db.list_task_lists(None).unwrap().is_empty());
     }
 }

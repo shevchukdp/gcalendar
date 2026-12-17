@@ -2,6 +2,6 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "The webview only invokes app-defined commands (accounts/events/tasks/sync/settings); those need no ACL entry, so this capability deliberately grants no core or plugin permissions.",
-  "windows": ["main", "popover", "quickadd"],
+  "windows": ["main", "popover", "quickadd", "pill-popover"],
   "permissions": []
 }

@@ -76,10 +76,10 @@ impl GoogleApi for Noop {
     async fn events_list(&self, _: &OAuthTokens, _: &str, _: Option<&str>) -> Result<PullOutcome, GoogleError> {
         Ok(PullOutcome::Full { items: vec![], next_sync_token: None })
     }
-    async fn event_upsert(&self, _: &OAuthTokens, _: &str, _: serde_json::Value, _: Option<&str>) -> Result<GEvent, GoogleError> {
+    async fn event_upsert(&self, _: &OAuthTokens, _: &str, _: serde_json::Value, _: Option<&str>, _: Option<gcalendar_google::dto::SendUpdates>) -> Result<GEvent, GoogleError> {
         Ok(GEvent::default())
     }
-    async fn event_delete(&self, _: &OAuthTokens, _: &str, _: &str) -> Result<(), GoogleError> {
+    async fn event_delete(&self, _: &OAuthTokens, _: &str, _: &str, _: Option<gcalendar_google::dto::SendUpdates>) -> Result<(), GoogleError> {
         Ok(())
     }
     async fn event_move(&self, _: &OAuthTokens, _: &str, _: &str, _: &str) -> Result<GEvent, GoogleError> {

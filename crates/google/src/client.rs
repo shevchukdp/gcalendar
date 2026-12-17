@@ -5,7 +5,7 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use super::auth::OAuthTokens;
-use super::dto::{GCalendarItem, GEvent, GTask, GTaskList};
+use super::dto::{GCalendarItem, GEvent, GTask, GTaskList, SendUpdates};
 
 pub const CALENDAR_BASE: &str = "https://www.googleapis.com/calendar/v3";
 pub const TASKS_BASE: &str = "https://tasks.googleapis.com/tasks/v1";
@@ -66,19 +66,27 @@ pub trait GoogleApi: Send + Sync {
         sync_token: Option<&str>,
     ) -> impl std::future::Future<Output = Result<PullOutcome, GoogleError>> + Send;
 
+    /// `PATCH`/`POST …/events` — create (`event_id = None`) or update
+    /// (`event_id = Some`). `send_updates` carries the Google `sendUpdates`
+    /// query param (B9); `None` omits it entirely (Google's own default
+    /// applies). Insert callers pass `None` — the param is an update/delete
+    /// concern in this engine.
     fn event_upsert(
         &self,
         tokens: &OAuthTokens,
         calendar_id: &str,
         payload: serde_json::Value,
         event_id: Option<&str>,
+        send_updates: Option<SendUpdates>,
     ) -> impl std::future::Future<Output = Result<GEvent, GoogleError>> + Send;
 
+    /// `DELETE …/events/{id}` with the same `sendUpdates` choice (B9).
     fn event_delete(
         &self,
         tokens: &OAuthTokens,
         calendar_id: &str,
         event_id: &str,
+        send_updates: Option<SendUpdates>,
     ) -> impl std::future::Future<Output = Result<(), GoogleError>> + Send;
 
     /// events.move between calendars of the same account.
@@ -286,12 +294,17 @@ impl GoogleApi for HttpGoogle {
         calendar_id: &str,
         payload: serde_json::Value,
         event_id: Option<&str>,
+        send_updates: Option<SendUpdates>,
     ) -> Result<GEvent, GoogleError> {
         let req = match event_id {
             Some(id) => self.http.patch(format!("{}/calendars/{calendar_id}/events/{id}", self.calendar)),
             None => self.http.post(format!("{}/calendars/{calendar_id}/events", self.calendar)),
         };
-        let resp = Self::check(self.bearer(req.json(&payload), tokens).send().await?).await?;
+        let mut req = req.json(&payload);
+        if let Some(su) = send_updates {
+            req = req.query(&[("sendUpdates", su.wire())]);
+        }
+        let resp = Self::check(self.bearer(req, tokens).send().await?).await?;
         Ok(resp.json().await?)
     }
 
@@ -300,10 +313,14 @@ impl GoogleApi for HttpGoogle {
         tokens: &OAuthTokens,
         calendar_id: &str,
         event_id: &str,
+        send_updates: Option<SendUpdates>,
     ) -> Result<(), GoogleError> {
-        let req = self
+        let mut req = self
             .http
             .delete(format!("{}/calendars/{calendar_id}/events/{event_id}", self.calendar));
+        if let Some(su) = send_updates {
+            req = req.query(&[("sendUpdates", su.wire())]);
+        }
         Self::check(self.bearer(req, tokens).send().await?).await?;
         Ok(())
     }

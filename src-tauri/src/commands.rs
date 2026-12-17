@@ -685,6 +685,24 @@ pub fn tasks_snooze(state: State<'_, Mutex<AppState>>, task_id: String, step: us
     Ok(())
 }
 
+// ---------- demo → Google migration ----------
+
+/// Promote (`true`) or discard (`false`) every demo row in one DB transaction.
+/// The executor's counts are the IPC contract; discard intentionally uses the
+/// same entry point with `promote = false`.
+#[tauri::command]
+pub fn migrate_demo_rows(
+    state: State<'_, Mutex<AppState>>,
+    promote: bool,
+) -> Result<Value, String> {
+    let mut st = state.lock().map_err(err)?;
+    let result = st.db.migrate_demo_rows(promote).map_err(err)?;
+    Ok(json!({
+        "promoted": result.promoted,
+        "discarded": result.discarded,
+    }))
+}
+
 // ---------- sync / conflicts ----------
 
 #[tauri::command]
@@ -1209,16 +1227,24 @@ pub fn native_taskbar_set_enabled(
 }
 
 /// `shortcuts.set`: one binding per app profile, stored with the rest.
+/// Rebinding the popover binding (`id == "global"`) is applied live to the
+/// OS-level hotkey; other profiles feed the 0.2 per-profile quick-add hotkey.
 #[tauri::command]
-pub fn shortcuts_set(
+pub fn shortcuts_set<R: tauri::Runtime>(
     state: State<'_, Mutex<AppState>>,
+    app: tauri::AppHandle<R>,
     id: String,
     combo: String,
 ) -> Result<(), String> {
     let st = state.lock().map_err(err)?;
     st.db
         .set_setting(&format!("shortcut:{id}"), &combo)
-        .map_err(err)
+        .map_err(err)?;
+    drop(st);
+    if id == "global" {
+        crate::reapply_global_shortcut(&app);
+    }
+    Ok(())
 }
 
 // ---------- helpers ----------
@@ -2745,8 +2771,8 @@ mod tests {
         let app = mock_app(db_with_account());
         let s = app.state::<Mutex<AppState>>();
 
-        shortcuts_set(s.clone(), "global".into(), "Ctrl+Alt+N".into()).unwrap();
-        shortcuts_set(s.clone(), "work".into(), "Ctrl+Alt+M".into()).unwrap();
+        shortcuts_set(s.clone(), app.handle().clone(), "global".into(), "Ctrl+Alt+N".into()).unwrap();
+        shortcuts_set(s.clone(), app.handle().clone(), "work".into(), "Ctrl+Alt+M".into()).unwrap();
         assert_eq!(
             settings_get(s.clone(), "shortcut:global".into()).unwrap().as_deref(),
             Some("Ctrl+Alt+N")

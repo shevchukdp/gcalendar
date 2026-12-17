@@ -113,7 +113,24 @@ pub fn tokens(dark: bool) -> Tokens {
 }
 
 /// Installs the GM3 look; also used when the theme is toggled at runtime.
+///
+/// egui 0.38 keeps one [`egui::Style`] per [`egui::Theme`] and picks between
+/// them with the context's theme preference (0.31 had a single global style).
+/// Both theme styles are therefore installed with the same GM3 overrides, and
+/// the preference is pinned to `dark` so the app's own toggle — not the OS —
+/// decides which style is active (the 0.31 behaviour, where `set_style`
+/// replaced the one and only style).
 pub fn install(ctx: &egui::Context, dark: bool) {
+    ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
+    ctx.set_style_of(egui::Theme::Dark, gm3_style(true));
+    ctx.set_style_of(egui::Theme::Light, gm3_style(false));
+    // Pixels-per-point is left to eframe: forcing 1.0 would ignore Windows
+    // display scaling (125 % / 150 %) and render the UI physically tiny.
+    install_fonts(ctx);
+}
+
+/// The GM3 [`egui::Style`] for one theme: the 0.31 token overrides, unchanged.
+fn gm3_style(dark: bool) -> egui::Style {
     let t = tokens(dark);
     let mut style = egui::Style::default();
     style.visuals = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
@@ -136,10 +153,7 @@ pub fn install(ctx: &egui::Context, dark: bool) {
     v.selection.bg_fill = t.accent_container;
     v.selection.stroke = Stroke::new(1.0_f32, t.accent);
     style.spacing.item_spacing = Vec2::new(8.0, 5.0);
-    ctx.set_style(style);
-    // Pixels-per-point is left to eframe: forcing 1.0 would ignore Windows
-    // display scaling (125 % / 150 %) and render the UI physically tiny.
-    install_fonts(ctx);
+    style
 }
 
 /// DESIGN.md typography. The web shell uses the `Plus Jakarta Sans → Inter →
@@ -163,34 +177,22 @@ fn num(s: impl Into<String>, size: f32, color: Color32) -> RichText {
     RichText::new(s.into()).font(FontId::monospace(size)).color(color)
 }
 
-pub fn draw(ctx: &egui::Context, app: &mut GCalendarApp) {
+/// Draws one frame. egui 0.38 hands the app the root [`egui::Ui`] (no margin,
+/// no background) instead of a bare [`egui::Context`]: the panels are shown
+/// into that `Ui`, and — unlike 0.31, where the central panel did not consume
+/// the root cursor — the `CentralPanel` must come **last**, after every edge
+/// panel. The status bar and the detail panel therefore no longer overlap the
+/// central area; it ends exactly where they begin.
+pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
     let t = tokens(app.dark);
-    egui::TopBottomPanel::top("header").exact_height(44.0).show(ctx, |ui| header(ui, app, &t));
+    // The windows (palette, dialogs, toasts) are ctx-shown, as before.
+    let ctx = ui.ctx().clone();
+    egui::Panel::top("header").exact_size(44.0).show(ui, |ui| header(ui, app, &t));
     if app.sidebar_open {
-        egui::SidePanel::left("sidebar").exact_width(230.0).show(ctx, |ui| sidebar(ui, app, &t));
+        egui::Panel::left("sidebar").exact_size(230.0).show(ui, |ui| sidebar(ui, app, &t));
     }
     let detail_id = app.selected.clone();
-    egui::CentralPanel::default().show(ctx, |ui| match app.view {
-        ViewMode::Day => {
-            let days = [app.anchor];
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| time_grid(ui, app, &t, &days));
-        }
-        ViewMode::Week => {
-            let days = week_days(app.anchor);
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| time_grid(ui, app, &t, &days));
-        }
-        ViewMode::Month => {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| month_view(ui, app, &t));
-        }
-        ViewMode::Agenda => agenda_view(ui, app, &t),
-    });
-    egui::TopBottomPanel::bottom("status").exact_height(20.0).show(ctx, |ui| {
+    egui::Panel::bottom("status").exact_size(20.0).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.label(strong(
@@ -211,26 +213,47 @@ pub fn draw(ctx: &egui::Context, app: &mut GCalendarApp) {
     {
         // The panel can outgrow the window (5 reminders + attendees + conference
         // + editor), so it scrolls instead of clipping its bottom.
-        egui::SidePanel::right("detail").exact_width(268.0).show(ctx, |ui| {
+        egui::Panel::right("detail").exact_size(268.0).show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| detail(ui, app, &t, &ev));
         });
     }
+    egui::CentralPanel::default().show(ui, |ui| match app.view {
+        ViewMode::Day => {
+            let days = [app.anchor];
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| time_grid(ui, app, &t, &days));
+        }
+        ViewMode::Week => {
+            let days = week_days(app.anchor);
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| time_grid(ui, app, &t, &days));
+        }
+        ViewMode::Month => {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| month_view(ui, app, &t));
+        }
+        ViewMode::Agenda => agenda_view(ui, app, &t),
+    });
     if app.palette_open {
-        palette(ctx, app, &t);
+        palette(&ctx, app, &t);
     }
     if app.quickadd_open {
-        quick_add(ctx, app, &t);
+        quick_add(&ctx, app, &t);
     }
     if app.ics_import_open {
-        ics_import_window(ctx, app, &t);
+        ics_import_window(&ctx, app, &t);
     }
     if app.storage_prompt {
-        storage_chooser(ctx, app, &t);
+        storage_chooser(&ctx, app, &t);
     }
+    migration_modal(&ctx, app, &t);
     if !app.notifications.is_empty() {
-        reminder_toasts(ctx, app, &t);
+        reminder_toasts(&ctx, app, &t);
     }
 }
 
@@ -391,6 +414,369 @@ fn storage_chooser(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
     }
 }
 
+// ------------------------------------------------------ demo data migration
+
+/// Transient state for the demo → Google dialog. It lives in egui's persisted
+/// frame data (like `RecurrenceDraft`) so the app model and its startup code do
+/// not need a parallel set of UI-only fields.
+#[derive(Clone, Default)]
+pub struct MigrationModal {
+    open: bool,
+    dismissed: bool,
+    confirm: Option<MigrationAction>,
+    result: Option<gcalendar_db::MigrationResult>,
+    error: Option<String>,
+    job: std::sync::Arc<std::sync::Mutex<MigrationJob>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MigrationAction {
+    Promote,
+    Discard,
+}
+
+impl MigrationAction {
+    fn promote(self) -> bool {
+        self == Self::Promote
+    }
+}
+
+#[derive(Clone, Default)]
+struct MigrationJob {
+    busy: bool,
+    outcome: Option<Result<gcalendar_db::MigrationResult, String>>,
+}
+
+fn migration_modal_id() -> egui::Id {
+    egui::Id::unique("demo-migration-modal")
+}
+
+fn migration_inventory(app: &GCalendarApp) -> gcalendar_core::migration::DemoInventory {
+    gcalendar_core::migration::classify_demo_rows(
+        &app.calendars,
+        &app.events,
+        &app.task_lists,
+        &app.tasks,
+    )
+}
+
+fn has_demo_rows(inventory: &gcalendar_core::migration::DemoInventory) -> bool {
+    !inventory.calendars.is_empty()
+        || !inventory.events.is_empty()
+        || !inventory.task_lists.is_empty()
+        || !inventory.tasks.is_empty()
+}
+
+/// Manual entry point in the settings/sidebar section. Automatic presentation
+/// happens after the first account with tokens appears (see `migration_modal`).
+fn open_migration_modal(ctx: &egui::Context) {
+    let id = migration_modal_id();
+    let mut modal = ctx
+        .data_mut(|d| d.get_persisted::<MigrationModal>(id))
+        .unwrap_or_default();
+    modal.open = true;
+    modal.dismissed = false;
+    modal.confirm = None;
+    modal.result = None;
+    modal.error = None;
+    ctx.data_mut(|d| d.insert_persisted(id, modal));
+}
+
+fn apply_migration_outcome(
+    app: &mut GCalendarApp,
+    modal: &mut MigrationModal,
+    outcome: Result<gcalendar_db::MigrationResult, String>,
+) {
+    match outcome {
+        Ok(result) => {
+            modal.result = Some(result);
+            modal.error = None;
+            // Promotion flips provenance; discard removes rows. Both need the
+            // same full snapshot refresh so no deleted/promoted row lingers.
+            app.reload_from_db();
+        }
+        Err(error) => modal.error = Some(error),
+    }
+}
+
+fn start_migration(
+    ctx: &egui::Context,
+    app: &mut GCalendarApp,
+    modal: &mut MigrationModal,
+    action: MigrationAction,
+) {
+    modal.confirm = None;
+    modal.result = None;
+    modal.error = None;
+    let Some(db) = app.db.as_ref() else {
+        modal.error = Some(
+            gcalendar_i18n::tr(&app.locale, "login.no_db")
+                .unwrap_or_else(|| "login.no_db".into()),
+        );
+        return;
+    };
+    let path = db.path().map(str::to_string);
+    if let Some(path) = path {
+        {
+            let mut job = modal.job.lock().unwrap_or_else(|p| p.into_inner());
+            job.busy = true;
+            job.outcome = None;
+        }
+        modal.open = true;
+        let job = std::sync::Arc::clone(&modal.job);
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let outcome = gcalendar_db::Db::open(&path)
+                .and_then(|mut db| db.migrate_demo_rows(action.promote()))
+                .map_err(|e| e.to_string());
+            let mut job = job.lock().unwrap_or_else(|p| p.into_inner());
+            job.outcome = Some(outcome);
+            job.busy = false;
+            drop(job);
+            repaint.request_repaint();
+        });
+    } else {
+        // Screenshot/test stores are in-memory and cannot be reopened by path.
+        // Their transaction is small and runs against the existing connection.
+        let outcome = app
+            .db
+            .as_mut()
+            .expect("db checked above")
+            .migrate_demo_rows(action.promote())
+            .map_err(|e| e.to_string());
+        apply_migration_outcome(app, modal, outcome);
+    }
+}
+
+/// Post-sign-in demo-data prompt, also available on demand from the sidebar.
+/// The first click only selects an action; a second, explicit confirmation is
+/// required before the transactional executor runs.
+fn migration_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
+    let id = migration_modal_id();
+    let mut modal = ctx
+        .data_mut(|d| d.get_persisted::<MigrationModal>(id))
+        .unwrap_or_default();
+
+    let outcome = {
+        let mut job = modal.job.lock().unwrap_or_else(|p| p.into_inner());
+        job.outcome.take()
+    };
+    if let Some(outcome) = outcome {
+        apply_migration_outcome(app, &mut modal, outcome);
+    }
+    let busy = modal.job.lock().unwrap_or_else(|p| p.into_inner()).busy;
+    let inventory = migration_inventory(app);
+    let demo_rows = has_demo_rows(&inventory);
+
+    if !demo_rows && modal.result.is_none() && !busy {
+        modal.open = false;
+    }
+    // Minimal automatic trigger: the first successful sign-in refreshes
+    // `has_tokens`; never stack this behind the first-run storage chooser.
+    if demo_rows
+        && app.has_tokens
+        && !app.storage_prompt
+        && !modal.dismissed
+        && modal.result.is_none()
+    {
+        modal.open = true;
+    }
+
+    if modal.open {
+        let mut start = None;
+        let mut back = false;
+        let mut defer = false;
+        let mut close = false;
+        let events = inventory.events.len().to_string();
+        let tasks = inventory.tasks.len().to_string();
+        egui::Window::new(
+            gcalendar_i18n::tr(&app.locale, "migration.title").unwrap_or_default(),
+        )
+        .id(egui::Id::unique("demo-migration-window"))
+        .default_pos([340.0, 160.0])
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            if busy {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(txt(
+                        gcalendar_i18n::tr(&app.locale, "migration.busy")
+                            .unwrap_or_default(),
+                        12.0,
+                        t.muted,
+                    ));
+                });
+                ui.horizontal(|ui| {
+                    ui.add_enabled(
+                        false,
+                        egui::Button::new(
+                            gcalendar_i18n::tr(&app.locale, "migration.promote")
+                                .unwrap_or_default(),
+                        ),
+                    );
+                    ui.add_enabled(
+                        false,
+                        egui::Button::new(
+                            gcalendar_i18n::tr(&app.locale, "migration.discard")
+                                .unwrap_or_default(),
+                        ),
+                    );
+                });
+            } else if let Some(result) = modal.result {
+                let (key, count) = if result.promoted > 0 {
+                    ("migration.promoted", result.promoted)
+                } else if result.discarded > 0 {
+                    ("migration.discarded", result.discarded)
+                } else {
+                    ("migration.noop", 0)
+                };
+                let template = gcalendar_i18n::tr(&app.locale, key).unwrap_or_default();
+                let count = count.to_string();
+                ui.add(
+                    egui::Label::new(txt(
+                        gcalendar_i18n::fmt_msg(&template, &[&count]),
+                        12.0,
+                        t.text2,
+                    ))
+                    .wrap(),
+                );
+                if ui
+                    .button(txt(
+                        gcalendar_i18n::tr(&app.locale, "migration.close")
+                            .unwrap_or_default(),
+                        12.0,
+                        t.accent,
+                    ))
+                    .clicked()
+                {
+                    close = true;
+                }
+            } else if let Some(action) = modal.confirm {
+                let key = if action.promote() {
+                    "migration.confirm_promote"
+                } else {
+                    "migration.confirm_discard"
+                };
+                let template = gcalendar_i18n::tr(&app.locale, key).unwrap_or_default();
+                ui.add(
+                    egui::Label::new(txt(
+                        gcalendar_i18n::fmt_msg(&template, &[&events, &tasks]),
+                        12.0,
+                        t.text2,
+                    ))
+                    .wrap(),
+                );
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(txt(
+                            gcalendar_i18n::tr(&app.locale, "migration.confirm")
+                                .unwrap_or_default(),
+                            12.0,
+                            t.accent,
+                        ))
+                        .clicked()
+                    {
+                        start = Some(action);
+                    }
+                    if ui
+                        .button(
+                            gcalendar_i18n::tr(&app.locale, "migration.cancel")
+                                .unwrap_or_default(),
+                        )
+                        .clicked()
+                    {
+                        back = true;
+                    }
+                });
+            } else {
+                ui.add(
+                    egui::Label::new(txt(
+                        gcalendar_i18n::tr(&app.locale, "migration.description")
+                            .unwrap_or_default(),
+                        12.0,
+                        t.text2,
+                    ))
+                    .wrap(),
+                );
+                let template =
+                    gcalendar_i18n::tr(&app.locale, "migration.counts").unwrap_or_default();
+                ui.label(txt(
+                    gcalendar_i18n::fmt_msg(&template, &[&events, &tasks]),
+                    12.0,
+                    t.text,
+                ));
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(txt(
+                            gcalendar_i18n::tr(&app.locale, "migration.promote")
+                                .unwrap_or_default(),
+                            12.0,
+                            t.accent,
+                        ))
+                        .clicked()
+                    {
+                        modal.confirm = Some(MigrationAction::Promote);
+                    }
+                    if ui
+                        .button(txt(
+                            gcalendar_i18n::tr(&app.locale, "migration.discard")
+                                .unwrap_or_default(),
+                            12.0,
+                            t.now,
+                        ))
+                        .clicked()
+                    {
+                        modal.confirm = Some(MigrationAction::Discard);
+                    }
+                    if ui
+                        .button(
+                            gcalendar_i18n::tr(&app.locale, "migration.later")
+                                .unwrap_or_default(),
+                        )
+                        .clicked()
+                    {
+                        defer = true;
+                    }
+                });
+            }
+            if let Some(error) = &modal.error {
+                let template =
+                    gcalendar_i18n::tr(&app.locale, "migration.failed").unwrap_or_default();
+                ui.add(
+                    egui::Label::new(txt(
+                        gcalendar_i18n::fmt_msg(&template, &[error]),
+                        11.0,
+                        t.now,
+                    ))
+                    .wrap(),
+                );
+            }
+        });
+
+        if back {
+            modal.confirm = None;
+        }
+        if defer {
+            modal.open = false;
+            modal.dismissed = true;
+            modal.confirm = None;
+            modal.error = None;
+        }
+        if close {
+            modal.open = false;
+            modal.dismissed = false;
+            modal.result = None;
+            modal.error = None;
+        }
+        if let Some(action) = start {
+            start_migration(ctx, app, &mut modal, action);
+        }
+    }
+
+    ctx.data_mut(|d| d.insert_persisted(id, modal));
+}
+
 // ------------------------------------------------------------------ header
 
 fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
@@ -439,7 +825,7 @@ fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                 .hint_text(gcalendar_i18n::tr(&app.locale, "search").unwrap_or_default())
                 .desired_width(search_w),
         );
-        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        if resp.lost_focus() && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter)) {
             app.palette_open = true;
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -448,9 +834,10 @@ fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
             }
             // .ics import/export share one "more" menu: there is no native
             // file dialog in this stack, so import is a path-typing window
-            // (same pattern as the first-run storage chooser). egui 0.31
-            // exposes the dropdown as a free function, not a builder widget.
-            egui::menu::menu_button(ui, txt("⋯", 11.0, t.text), |ui| {
+            // (same pattern as the first-run storage chooser). egui 0.38 moved
+            // the dropdown from the `egui::menu` module to a `Ui` method
+            // (backed by `Popup::menu`).
+            ui.menu_button(txt("⋯", 11.0, t.text), |ui| {
                 if ui.button(gcalendar_i18n::tr(&app.locale, "ics.export_range").unwrap_or_default()).clicked() {
                     app.export_ics_range();
                 }
@@ -672,6 +1059,43 @@ fn sidebar(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                 ui.label(txt(label, 10.5, t.muted));
             });
         }
+        // Rebindable OS hotkey for the keep-alive popover (B4): persisted in
+        // the shared settings table. The Tauri shell applies `shortcuts_set`
+        // changes live; eframe-side writes are picked up at the next shell
+        // launch (or live if the change went through a shell surface).
+        {
+            let current = app
+                .db
+                .as_ref()
+                .and_then(|d| d.setting("shortcut:global").ok().flatten())
+                .unwrap_or_else(|| "Ctrl+Alt+Space".into());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(txt(
+                    gcalendar_i18n::tr(&app.locale, "shortcut.popover_hotkey")
+                        .unwrap_or_default(),
+                    10.5,
+                    t.muted,
+                ));
+                let mut combo = current;
+                if ui
+                    .add(egui::TextEdit::singleline(&mut combo).desired_width(110.0))
+                    .changed()
+                {
+                    let trimmed = combo.trim().to_string();
+                    let value = if trimmed.is_empty() {
+                        "Ctrl+Alt+Space".into()
+                    } else {
+                        trimmed
+                    };
+                    if let Some(d) = app.db.as_ref() {
+                        let _ = d.set_setting("shortcut:global", &value);
+                    }
+                    app.status_line =
+                        gcalendar_i18n::tr(&app.locale, "shortcut.saved").unwrap_or_default();
+                }
+            });
+        }
         ui.add_space(5.0);
         ui.label(strong(gcalendar_i18n::tr(&app.locale, "panel.sync").unwrap_or_default(), 12.0, t.text));
         // per-account health lines, same strings as the tray (§5.8)
@@ -705,6 +1129,19 @@ fn sidebar(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                 _ => t.muted,
             };
             ui.label(txt(line, 10.5, color));
+        }
+        // Demo migration is automatic after sign-in, with a settings/sidebar
+        // entry point for users who chose "Not now" or want to review it first.
+        if has_demo_rows(&migration_inventory(app)) {
+            ui.add_space(5.0);
+            if ui
+                .small_button(
+                    gcalendar_i18n::tr(&app.locale, "migration.open").unwrap_or_default(),
+                )
+                .clicked()
+            {
+                open_migration_modal(ui.ctx());
+            }
         }
         // §5.4 profile: where the store lives, with a way to move it.
         ui.add_space(5.0);
@@ -1273,7 +1710,7 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
     }
 
     for c in &cards {
-        let id = ui.id().with(("card", c.day_idx, c.idx, c.ev.id.as_str()));
+        let id = ui.scope_id().with(("card", c.day_idx, c.idx, c.ev.id.as_str()));
         draw_card(ui, app, t, c.rect, &c.ev, &c.start, id);
     }
 
@@ -1748,7 +2185,7 @@ fn month_view(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                     .stroke(Stroke::new(1.0_f32, t.grid))
                     .inner_margin(4.0)
                     .corner_radius(4.0);
-                let id = ui.id().with(("month", i));
+                let id = ui.scope_id().with(("month", i));
                 let ir = frame.show(ui, |ui| {
                     ui.set_min_width(col_w - 8.0);
                     ui.set_max_width(col_w - 8.0);
@@ -2357,7 +2794,7 @@ fn recurrence_editor(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: 
     let locked = parts.has_unsupported();
 
     // draft state (egui persisted data, keyed by event id)
-    let draft_id = egui::Id::new(("recurrence-draft", ev.id.as_str()));
+    let draft_id = egui::Id::unique(("recurrence-draft", ev.id.as_str()));
     let mut draft = ui
         .ctx()
         .data_mut(|d| d.get_persisted::<RecurrenceDraft>(draft_id))
@@ -2428,7 +2865,7 @@ fn recurrence_editor(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: 
                 (RecurrenceFreq::Monthly, "rec.freq.month"),
             ] {
                 if ui
-                    .add_enabled(!locked, egui::SelectableLabel::new(draft.freq == f, tr(key)))
+                    .add_enabled(!locked, egui::Button::selectable(draft.freq == f, tr(key)))
                     .clicked()
                 {
                     draft.freq = f;
@@ -2457,7 +2894,7 @@ fn recurrence_editor(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: 
                         .unwrap_or(monday);
                     let name = gcalendar_i18n::weekday_name(&locale, &d);
                     if ui
-                        .add_enabled(!locked, egui::SelectableLabel::new(draft.byday[i], name))
+                        .add_enabled(!locked, egui::Button::selectable(draft.byday[i], name))
                         .clicked()
                     {
                         draft.byday[i] = !draft.byday[i];
@@ -2999,7 +3436,7 @@ fn ics_import_window(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                 11.0,
                 t.muted,
             ));
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
                 app.ics_import_open = false;
             }
         });
