@@ -38,9 +38,14 @@ loopback redirect (RFC 8252). Steps:
 
 1. Create a Google Cloud project, enable **Google Calendar API** and
    **Google Tasks API**, and create an OAuth client ID of type **Desktop app**.
-2. Set the client in the environment:
-   `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` (a desktop client normally has
-   a secret; a public client may leave it empty).
+2. Provide the client to the app — either in the app (recommended): when you
+   click **Add account** without stored credentials, a **Google API
+   credentials** dialog opens; enter the client id and secret, check the pair
+   with **Test**, and **Save** stores them in the OS keyring (key
+   `oauth_client` — never in SQLite). Or in the environment (fallback):
+   `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` (a desktop client normally
+   has a secret; a public client may leave it empty). A stored keyring entry
+   takes precedence over the environment variables.
 3. Click **Add account** in the sidebar. The default browser opens the Google
    consent page; the app listens on a free `127.0.0.1` port for the redirect
    (`http://localhost:<port>`), validates `state`, exchanges the code with PKCE
@@ -49,9 +54,9 @@ loopback redirect (RFC 8252). Steps:
    `com.gcalendar.desktop`, key `account:<id>/oauth_tokens` — never in SQLite.
 
 Requested scopes: Calendar (read/write), Tasks (read/write), and basic profile
-(`userinfo.email`, `userinfo.profile`). Without the environment variables the
-sign-in reports `sign-in needs GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET in the
-environment` and the app keeps running on the demo dataset. Repeat **Add
+(`userinfo.email`, `userinfo.profile`). Without stored or environment credentials, the
+sign-in opens the **Google API credentials** dialog and the app keeps
+running on the demo dataset. Repeat **Add
 account** for every Google account you want in the app.
 
 ## Accounts

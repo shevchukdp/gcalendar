@@ -1,10 +1,9 @@
 # gcalendar
 
-[![CI](https://github.com/shevchukdp/gcalendar/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/shevchukdp/gcalendar/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/shevchukdp/gcalendar?sort=semver&display_name=tag)](https://github.com/shevchukdp/gcalendar/releases/latest)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-edition%202024-orange.svg)](https://www.rust-lang.org/)
-[![eframe](https://img.shields.io/badge/UI-eframe%200.31-5c6bc0.svg)](https://github.com/emilk/egui)
+[Repository](https://github.com/shevchukdp/gcalendar) ·
+[Release v0.1.0](https://github.com/shevchukdp/gcalendar/releases/tag/v0.1.0) ·
+Docs: [USER-GUIDE](docs/USER-GUIDE.md) · [SECURITY](SECURITY.md) ·
+[LIVE-OAUTH](docs/LIVE-OAUTH.md)
 
 **gcalendar** is a fast, offline-first desktop client for **Google Calendar** and
 **Google Tasks** — multi-account, multi-locale, and built in Rust with
@@ -27,6 +26,7 @@ a durable outbox that keeps working when the network doesn't.
 - [Packaging](#packaging)
 - [Versioning](#versioning)
 - [Privacy & security](#privacy--security)
+- [Upcoming / 0.1.1](#upcoming--011)
 - [Documentation](#documentation)
 - [Credits](#credits)
 - [License](#license)
@@ -68,9 +68,11 @@ a durable outbox that keeps working when the network doesn't.
 | --- | --- |
 | ![Month view](docs/screenshot-month.png) | ![Day view](docs/screenshot-day.png) |
 
-| Agenda | Localized UI (`--locale ru`) |
-| --- | --- |
-| ![Agenda view](docs/screenshot-agenda.png) | ![Russian locale](docs/screenshot-ru.png) |
+| Agenda | Localized UI (`--locale ru`) | Localized UI (`--locale de`) |
+| --- | --- | --- |
+| ![Agenda view](docs/screenshot-agenda.png) | ![Russian locale](docs/screenshot-ru.png) | ![German locale](docs/screenshot-de.png) |
+
+<!-- screenshot-de added in 0.1.1 work -->
 
 All screenshots are rendered headlessly by the release binary itself:
 
@@ -80,6 +82,7 @@ All screenshots are rendered headlessly by the release binary itself:
 .\target\release\gcalendar.exe --screenshot docs\screenshot-day.png --view day --locale en
 .\target\release\gcalendar.exe --screenshot docs\screenshot-agenda.png --view agenda --locale en
 .\target\release\gcalendar.exe --screenshot docs\screenshot-ru.png --view week --locale ru
+.\target\release\gcalendar.exe --screenshot docs\screenshot-de.png --view month --locale de
 ```
 
 `--view` accepts `month`, `week`, `day` or `agenda`; `--locale` accepts `en`,
@@ -123,7 +126,13 @@ OAuth client — no shared client, no middleman server.
 2. Configure the OAuth consent screen (External is fine; add your own Google
    account as a test user if the app is in *Testing*).
 3. Create an OAuth client ID of type **Desktop app**.
-4. Provide the client to gcalendar through the environment — put these in your
+4. Provide the client to gcalendar — either in the app (recommended) or through
+   the environment (fallback). In the app: when you click **Add account**
+   without stored credentials, a **Google API credentials** dialog opens;
+   enter the client id and secret, check the pair with **Test**, and **Save**
+   stores them in the OS keyring (never in SQLite). A stored keyring entry
+   takes precedence over the environment variables. For the environment route,
+   put these in your
    user environment variables or launch from a shell that sets them:
 
    ```powershell
@@ -145,8 +154,8 @@ OAuth client — no shared client, no middleman server.
 
 Requested scopes: Calendar (read/write events and calendars), Tasks (read/write
 task lists and tasks), and basic profile (`userinfo.email`,
-`userinfo.profile`). Without the environment variables the app keeps running
-on the demo snapshot and sign-in reports what is missing.
+`userinfo.profile`). Without stored or environment credentials the app keeps running on the demo
+snapshot and sign-in opens the **Google API credentials** dialog.
 
 ## How sync works
 
@@ -157,10 +166,10 @@ on the demo snapshot and sign-in reports what is missing.
 - **Incremental pull** — each calendar stores its Google `nextSyncToken`. Pulls
   are incremental until Google answers `410 Gone`: the cursor is cleared, a
   full resync runs, and the fresh cursor is stored.
-- **Errors** — `401` triggers one token refresh and one retry; `403` with
-  `invalid_grant` (or a rejected refresh) marks only that account as needing
-  re-authorization; `429`/`503` with `Retry-After` is honoured ahead of the
-  backoff ladder.
+- **Errors** — `401` on an API call triggers one token refresh and one retry;
+  an `invalid_grant` error from the token endpoint (typically HTTP `400`)
+  marks only that account as needing re-authorization; `429`/`503` with
+  `Retry-After` is honoured ahead of the backoff ladder.
 - **Cadence** — background poll every 180 s, pulls throttled to one per 15 s,
   per-account backoff `[10, 30, 120, 600, 1800]` s.
 - **Conflicts** — last-writer-wins keyed on `updated_at`; when both sides
@@ -278,6 +287,23 @@ Releases are tagged `vX.Y.Z` on `main` with notes from
 - No telemetry, no analytics, no gcalendar-operated servers.
 - Please report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
+## Upcoming / 0.1.1
+
+In-progress work already tracked for the next release (none shipped yet):
+
+- **Cross-platform release builds** — Linux and macOS release artifacts
+  alongside the existing Windows x64 build *(in progress)*.
+- **Windows InnoSetup installer + Tauri updater** — installer and updater
+  pipeline wired in `src-tauri`, with the updater public key still a
+  placeholder *(in progress)*.
+- **Opt-in live-smoke CI** — the `GCAL_LIVE`-gated smoke test runs in
+  `.github/workflows/ci.yml` only when the repo variable `GCAL_LIVE` is set
+  with real Google credentials *(in progress)*.
+- **Full German catalog** — the `de` overlay grows into a complete `de`
+  catalog in `crates/i18n` *(in progress)*.
+- **Multi-account isolation test suite** — dedicated tests in `crates/sync`
+  and `crates/db` for cross-account isolation *(in progress)*.
+
 ## Documentation
 
 - [User Guide](docs/USER-GUIDE.md) — views, editing, tasks, Quick Add, sync,
@@ -285,7 +311,10 @@ Releases are tagged `vX.Y.Z` on `main` with notes from
 - [Changelog](CHANGELOG.md) — notable changes per version.
 - [Contributing](CONTRIBUTING.md) — development setup, test matrix, PR
   checklist, conventions.
-- [Security Policy](SECURITY.md)
+- [Security Policy](SECURITY.md) — keyring-only token storage, OAuth PKCE
+  (S256), 30-day conflict retention, vulnerability reporting.
+- [Live OAuth](docs/LIVE-OAUTH.md) — how to wire real Google credentials and
+  run the `GCAL_LIVE`-gated smoke test.
 - [Mechanics sheet](mechanics.json) / [MECHANICS.md](MECHANICS.md) — tuned
   constants and how they were derived.
 

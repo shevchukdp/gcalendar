@@ -100,7 +100,7 @@ App settings are a single JSON row keyed **`app_settings`** (12-byte key at `0x1
 | Quick Add length snap | 30 | minutes | `submit_quick_add`: `snap(30)` on the start time |
 | Screenshot frames | 120 | frames | `SCREENSHOT_FRAMES` (rebuild only) |
 | Launch locales | en, ru, uk | tags | `gcalendar_i18n::LAUNCH_LOCALES` |
-| Registry locales | en, ru, uk, de | tags | `gcalendar_i18n::SUPPORTED_LOCALES`; `de` is an additive partial overlay on en; the `ui_locale` setting is normalised through `gcalendar_i18n::resolve_locale` |
+| Registry locales | en, ru, uk, de | tags | `gcalendar_i18n::SUPPORTED_LOCALES`; `de` is a **complete** catalog (verified against en by `de_is_complete_against_en`); the `ui_locale` setting is normalised through `gcalendar_i18n::resolve_locale` |
 
 ## CLI (rebuild only)
 
@@ -114,10 +114,34 @@ App settings are a single JSON row keyed **`app_settings`** (12-byte key at `0x1
 
 ## Schema version in this rebuild
 
-`gcalendar_db::CURRENT_SCHEMA_VERSION = 2`, stored as `settings('_schema_version','2')`. V1 is the
+`gcalendar_db::CURRENT_SCHEMA_VERSION = 3`, stored as `settings('_schema_version','3')`. V1 is the
 reference shape above (account-agnostic); V2 adds `accounts` plus `account_id` / `external_id` /
 `source_key` on every Google entity, and opens a V1 file in place with a count-checked backfill.
-The extra `accounts` table is an intentional difference from the target (spec §5.4/§5.5).
+The extra `accounts` table is an intentional difference from the target (spec §5.4/§5.5). V3 adds
+the `calendars_fts` FTS5 external-content table (+ its `cal_ai` / `cal_ad` / `cal_au` triggers) so
+calendar names are searchable through the unified `search_all` query; the V2→V3 migration
+recreates the missing FTS table, reinstalls all FTS triggers and rebuilds every FTS index.
+
+## Boot/wake catch-up scheduler (pure, `crates/native/src/scheduler.rs`)
+
+| Value | Number | Unit | Source / behaviour |
+|---|---|---|---|
+| Sleep-drift threshold | 45 | s | `gcalendar_native::scheduler::SLEEP_DRIFT_SECS`: drift = wall elapsed − monotonic elapsed (negative → 0, i.e. a backwards monotonic epoch counts as sleep); **strictly greater than** 45 s ⇒ sleep/catch-up tick, exactly 45 s ⇒ normal tick |
+| Drop window (shell default) | 10 | minutes | `CatchUpInput::drop_after_mins`; a row more than `drop_after_mins` past its `due_at` (strict) is discarded as `MissedBeyondDrop` — the boundary itself still fires |
+| Per-row filter order | — | — | `AlreadyFired` → `MissedBeyondDrop` → not-yet-due (fires on neither) → `Stale` (catch-up pass only: `due_at < today_start_utc`, where `today_start_utc` is the local midnight resolved by the shell — the module does no tz math) |
+| Normal tick | — | — | no dedup, input order preserved; late-but-in-window rows fire late (the same-day rule is a catch-up-only concept) |
+| Catch-up dedup | — | — | per event: the surviving row with the **largest** `offset_mins` fires; the rest are `MultiOffsetDedup`; ties go to the first `dedupe_key` in lexicographic order; dedup applies only to rows that survive the fired/missed/stale filters |
+| Dedupe key format | — | — | `dedupe_key_for(event_id, offset_mins, day)` = `{event_id}\|{offset_mins}\|{day:%F}` (e.g. `eventX\|10\|2026-12-15`; negative offsets format as `-5`) |
+
+## NL quick-add parser (pure, `crates/core/src/nlp.rs`)
+
+| Value | Number | Unit | Source / behaviour |
+|---|---|---|---|
+| Default event duration for a parsed clock | 60 | minutes | `gcalendar_core::nlp::DEFAULT_EVENT_MINUTES`: a wall clock without an explicit `/duration` anchors `end = start + 60 min` (the plain, unparsed quick-add dialog keeps its own `now → now+snap(30)` default — the parser only acts when it parsed a time) |
+| Confidence levels | 3 | — | **High** = explicit time range / all-day day word / clock + explicit duration; **Medium** = anything temporal that needs inference (default duration, or day/duration words without a wall clock, which leaves `start: None`); **Low** = no temporal parse at all (whole input stays the title; `start`/`end` stay `None`) |
+| Locale strictness | — | — | day words, soft times, recurrence words and word-unit durations resolve **only in their own locale** (pinned both ways: `heute` is de-only, `завтра` ru-only, `сегодня` en-only…); structural syntax (clocks, ranges, `#tag`, `@loc`, letter units `m/min/h/hr`) is universal; locale tags normalise like i18n (`ru-UA` → ru, unknown → en) |
+| Weekday resolution | — | — | a weekday name resolves to the next occurrence **including today**; `будни`/`будні`/workdays resolve to the next Mon–Fri day **strictly after** today |
+| Receiving the parse | — | — | the quick-add receipt (en/ru/uk/de `nlp.receipt.*`/`nlp.recur.*` keys) shows the parsed when/repeats/calendar/location; **High/Medium** override the dialog's `(start, end, all_day)` on submit — typed text beats a dragged grid slot; **Low** leaves the existing dialog defaults untouched; `#calendar` hints match the account's calendars case-insensitively |
 
 ## Unresolved
 

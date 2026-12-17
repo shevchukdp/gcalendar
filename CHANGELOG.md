@@ -5,6 +5,106 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Planned (0.1.2 — wave B remainder)
+
+- Windows taskbar widget (deskband11lib + floating-pill fallback) and the
+  keep-alive tray popover (Up-Next hero, agenda, type-to-quick-add).
+- OS-level WinRT toast dispatch for the `gcal://` protocol + catch-up
+  scheduler tick host (pure models already shipped in 0.1.1).
+- `sendUpdates` guest-safe editing (all/externalOnly/none).
+- Demo→Google 1-click migration (promote local data, discard or promote
+  sub-calendars).
+- Calendar-reminders modal (the per-calendar `defaultReminders` backend
+  shipped in 0.1.1) and the per-event `useDefault` display inheritance.
+
+## [0.1.1] - 2026-12-17
+
+### Added
+
+- ICS export/import: master-form and range-expanded export, tolerant import
+  (per-event validation, RFC 5545 folding, `VALARM`→reminders, `TZID`/zone
+  handling) in `crates/core/src/ics.rs`; toolbar "⋯" menu in the eframe
+  shell and `export_ics`/`import_ics` commands in the Tauri shell; 6 new
+  `ics.*` strings in all four locales.
+- Real full-text search: unified `search_all` over events, tasks and
+  calendars on FTS5 (schema V3, per-table triggers), BM25 ranking for
+  multi-token queries and a case-insensitive LIKE fallback on FTS syntax
+  errors. The search palette now runs a database query scoped to the
+  selected account instead of an in-memory title filter.
+- In-app OAuth client-credentials wizard: client id/secret stored in the OS
+  keyring (`oauth_client`), keyring→environment precedence, masked secret
+  preview, "from environment" hint and a one-click Test dry-run; 13 new
+  `oauth.*` strings in all four locales.
+- Multilingual quick-add parser (en/ru/uk/de): relative day words, soft
+  times, word durations, recurrence hints, `#calendar` / `@location` tokens,
+  confidence levels and a live parse-receipt above the quick-add input; 13
+  new `nlp.*` strings in all four locales.
+- Task due/overdue badges in the sidebar and Agenda, plus a time-granular
+  snooze ladder (+1 h / +4 h / +12 h / +1 d, clamped to +1 d) and a
+  `tasks_snooze` Tauri command; 4 new `task.*` strings in all four locales.
+- RRULE builder in the event editor: presets (daily, weekly, monthly,
+  weekdays, monthly-on-day-N), custom frequency/interval/weekday/
+  day-of-month/end controls, live human-readable description, unknown-token
+  verbatim rendering and a "show raw" escape hatch; 33 new `rec.*` strings
+  in all four locales.
+- Drag-to-reschedule and edge-resize on the week/day time grid (15-min
+  snap, duration-preserving clamps to the 06:00–23:00 window, 6-px bottom
+  resize band); recurring-instance cards are refused with a status toast;
+  3 new `grid.*` strings in all four locales.
+- Google Meet creation: `conference_data.create_request` on event-create
+  requests (omitted entirely unless requested), conference mapping from the
+  create ack into the local `Event.conferences`, and a deleted-before-flush
+  tombstone guard so an unshipped create for a deleted local row never
+  reaches Google.
+- Per-calendar `defaultReminders` / `allDayDefaultReminders` two-way sync:
+  pulled into the existing calendar columns, pushed back as a single
+  best-effort `PATCH /calendars/{id}` when staged values differ (401 →
+  refresh + one retry, 429 → backoff, 410 → full resync; a failed push never
+  blocks the rest of the cycle).
+- Windows toast model and `gcal://` deep-link protocol, pure and fully
+  tested in `crates/native`: toast XML with action buttons, deterministic
+  action precedence (conference > location > default) and protocol
+  round-trip. OS-level WinRT dispatch ships with the Tauri-shell surface.
+- Boot/wake catch-up scheduler, pure in `crates/native`: wall-vs-monotonic
+  drift > 45 s triggers a same-day catch-up with per-event multi-offset
+  dedup (largest offset wins, tie-break to the first dedupe key) and a
+  configurable drop window for long-missed reminders.
+- Proactive token refresh with a 60 s skew ahead of each sync cycle, and a
+  30-day prune of expired LWW conflict rows.
+- Cross-platform release builds: Linux and macOS artifacts alongside the
+  existing Windows x64 zip.
+- Windows InnoSetup installer (`scripts/build-installer.ps1`, `packaging/`)
+  and the Tauri updater pipeline in `src-tauri` (the updater public key is
+  still a placeholder).
+- Opt-in live-smoke CI: the `GCAL_LIVE`-gated smoke test
+  (`.github/workflows/live-smoke.yml`) when the repo variable is set with
+  real Google credentials.
+- Full German catalog: the partial `de` overlay is now a complete catalog
+  covering every key prefix, verified against `en`; the German screenshot
+  (`docs/screenshot-de.png`) is in the README gallery.
+- Multi-account isolation test suites in `crates/sync` and `crates/db`.
+- Localized Tauri command errors (the shell snapshots the active locale
+  before OAuth awaits) and localized Svelte-mirror surfaces (conflict
+  button, search hint, quick-add labels, `fmtDate`/`fmtTime` formatting).
+
+### Changed
+
+- RFC 3339 offset-aware EXDATE/RDATE matching in `crates/core`:
+  `EXDATE`/`RDATE` values in RFC 3339 form (e.g. `2026-12-20T09:00:00+02:00`,
+  as delivered by the Google `exdate` field) are normalized to UTC before
+  matching against expanded occurrences, so they correctly remove (or
+  re-add) the occurrence instead of being dropped.
+- Tauri shell hardening: account ids now come from
+  `gcalendar_native::new_account_id()`, and a failed keyring write raises a
+  `keyring_ok` flag (surfaced via `login.keyring_failed`) instead of
+  masquerading as a successful login.
+- Client-credential resolution: the keyring `oauth_client` entry wins over
+  `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` environment variables
+  (blank keyring entries fall through); the environment variables remain as
+  a documented fallback.
+
 ## [0.1.0] - 2026-12-16
 
 The idea was inspired by [Tempora](https://github.com/Raincl-oud/Tempora);
