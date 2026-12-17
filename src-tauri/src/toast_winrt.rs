@@ -36,25 +36,29 @@
 //! returns `Ok(())` so the command layer and its tests stay
 //! cross-platform.
 
+use gcalendar_core::providers::MeetingProvider;
 use gcalendar_native::toast::{build_toast_xml, ToastAction, ToastSpec};
 
 /// Display a toast for `spec`.
 ///
-/// Best-effort contract: the caller logs the error and continues — the
+/// `tag` is the caller's locale tag (en/ru/uk/de): the button labels come
+/// from the `join.toast.*` i18n matrix (B4), localized via the tag.
+///
+/// Best-effort contract: the caller logs the error and continues - the
 /// reminder plan (returned by `native_show_toast`) is the command's
 /// contract, the toast is a courtesy surface.
 ///
 /// * **Windows**: WinRT `Windows.UI.Notifications` via the `windows` crate.
-/// * **Non-Windows**: clean no-op `Ok(())` — the frontend mirror owns the
+/// * **Non-Windows**: clean no-op `Ok(())` - the frontend mirror owns the
 ///   display there (0.2).
-pub fn show_toast(spec: &ToastSpec) -> Result<(), String> {
+pub fn show_toast(spec: &ToastSpec, tag: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        show_toast_win(spec)
+        show_toast_win(spec, tag)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = spec; // the plan still crosses IPC; display is the mirror's job
+        let _ = (spec, tag); // the plan still crosses IPC; display is the mirror's job
         Ok(())
     }
 }
@@ -95,7 +99,7 @@ fn action_labels(spec: &ToastSpec) -> (&'static str, Option<&'static str>) {
 /// WinRT statics (`GetDefault`) are implemented by the `windows` crate via
 /// a background join, so no message pump is required.
 #[cfg(target_os = "windows")]
-fn show_toast_win(spec: &ToastSpec) -> Result<(), String> {
+fn show_toast_win(spec: &ToastSpec, tag: &str) -> Result<(), String> {
     use windows::{
         Data::Xml::Dom::XmlDocument,
         UI::Notifications::{ToastNotification, ToastNotificationManager},
@@ -103,8 +107,11 @@ fn show_toast_win(spec: &ToastSpec) -> Result<(), String> {
     use windows::core::HSTRING;
 
     let (title, body) = toast_texts(spec);
-    let (action_label, snooze_label) = action_labels(spec);
-    let xml = build_toast_xml(spec, &title, &body, action_label, snooze_label);
+    let (_, snooze_label) = action_labels(spec);
+    // `MeetingProvider::Other`: the spec carries no conference URI (the
+    // platform classifier is a 0.2 follow-on), so the button labels are the
+    // neutral "Join meeting" / "Open event" set, localized via `tag`.
+    let xml = build_toast_xml(spec, &title, &body, &MeetingProvider::Other, tag, snooze_label);
 
     let doc = XmlDocument::new().map_err(|e| format!("XmlDocument: {e:?}"))?;
     doc.LoadXml(&HSTRING::from(xml.as_str()))
@@ -153,7 +160,7 @@ mod tests {
     #[test]
     fn show_toast_noop_path() {
         let s = spec(ToastAction::Join(ToastPlatform::Zoom));
-        let r = show_toast(&s);
+        let r = show_toast(&s, "en");
         #[cfg(not(target_os = "windows"))]
         assert!(r.is_ok(), "non-Windows must be a clean no-op: {r:?}");
         #[cfg(target_os = "windows")]
@@ -196,7 +203,7 @@ mod tests {
     #[test]
     fn windows_path_xml_carries_the_gcal_urls() {
         let s = spec(ToastAction::GoToEvent);
-        let xml = build_toast_xml(&s, "T", "B", "Open event", Some("Snooze"));
+        let xml = build_toast_xml(&s, "T", "B", &MeetingProvider::Other, "en", Some("Snooze"));
         for url in ["gcal://event?event=e1", "gcal://snooze?event=e1&mins=1"] {
             assert!(parse_protocol_url(url).is_ok(), "{url}");
             assert!(xml.contains(url), "missing {url} in:\n{xml}");

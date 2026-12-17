@@ -1194,7 +1194,7 @@ pub fn native_show_toast(
     state: State<'_, Mutex<AppState>>,
     event_id: String,
 ) -> Result<Vec<Value>, String> {
-    let (plan, ev) = {
+    let (plan, ev, locale) = {
         let st = state.lock().map_err(err)?;
         let locale = st.locale();
         let ev = find_event_for(&st.db, &event_id, &locale)?;
@@ -1214,10 +1214,10 @@ pub fn native_show_toast(
                 })
             })
             .collect();
-        (plan, ev)
+        (plan, ev, locale)
     };
     if plan.iter().any(|r| r.get("popup").and_then(Value::as_bool) == Some(true)) {
-        if let Err(e) = crate::toast_winrt::show_toast(&toast_spec_for_event(&ev)) {
+        if let Err(e) = crate::toast_winrt::show_toast(&toast_spec_for_event(&ev), &locale) {
             eprintln!("gcalendar: native toast failed (plan still returned): {e}");
         }
     }
