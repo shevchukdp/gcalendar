@@ -149,7 +149,9 @@ pub fn countdown(now: DateTime<Utc>, next: DateTime<Utc>) -> (i64, i64) {
     (secs / 60, secs % 60)
 }
 
-// ---------- pure OS-glue naming (spec §5.5/§5.8) ----------
+pub mod scheduler;
+pub mod toast;
+
 //
 // This crate never touches the keyring or the registry — the shells (egui
 // app, Tauri commands) own the IO. These constants/helpers are the single
@@ -162,6 +164,35 @@ pub const KEYRING_SERVICE: &str = "com.gcalendar.desktop";
 /// Tokens live in the OS keyring only — never in SQLite or logs.
 pub fn keyring_token_key(account_id: &str) -> String {
     format!("account:{account_id}/oauth_tokens")
+}
+
+/// Keyring key for the install's OAuth *client* credentials (task B7):
+/// `oauth_client` in the same [`KEYRING_SERVICE`] as the per-account tokens.
+/// The stored value is the JSON shape of [`OAuthClientCreds`]. Like the
+/// tokens, the IO is owned by the shells (egui: `src/main.rs`, resolution:
+/// `gcalendar_google::auth`); this crate pins the name + shape only.
+pub const KEYRING_OAUTH_CLIENT_KEY: &str = "oauth_client";
+
+/// The install's Google OAuth client credentials as stored under
+/// [`KEYRING_OAUTH_CLIENT_KEY`]: JSON `{"client_id": ..., "client_secret": ...}`
+/// (field order = declaration order). Secrets live in the OS keyring only —
+/// never in SQLite or logs. The secret may be empty (public clients,
+/// SECURITY.md); only the client id gates sign-in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthClientCreds {
+    pub client_id: String,
+    pub client_secret: String,
+}
+
+/// New account id, unified across shells: `acc-<epoch-nanoseconds>` — the
+/// human-readable shape the eframe shell has always used. The Tauri shell
+/// previously minted uuid-shaped ids there; existing uuid-shaped rows stay
+/// valid (ids are opaque strings everywhere — nothing parses the shape) and
+/// the keyring key format (`account:<id>/oauth_tokens`) is unchanged, so both
+/// shells keep reading rows minted by either. Both shells must mint new ids
+/// through this helper so the shapes cannot drift apart again.
+pub fn new_account_id() -> String {
+    format!("acc-{}", Utc::now().timestamp_nanos_opt().unwrap_or_default())
 }
 
 /// Catalog key for a shortcut label: `shortcut.<what>` (rendered by the
@@ -391,5 +422,22 @@ mod tests {
         assert_ne!(a[1].dedupe_key, b[1].dedupe_key);
         // key carries the start timestamp so restarts dedupe correctly
         assert!(a[1].dedupe_key.contains(&dt(9, 0).timestamp().to_string()));
+    }
+
+    // ---- unified account-id shape (both shells mint through here) ----
+
+    #[test]
+    fn new_account_id_keeps_the_eframe_shape_and_stays_unique() {
+        let a = new_account_id();
+        // prefix + all-digit epoch-nanoseconds tail: the eframe shape
+        let tail = a.trim_prefix("acc-");
+        assert!(a.starts_with("acc-"), "{a}");
+        assert!(!tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()), "{a}");
+        // two calls differ; the sleep steps past the clock granularity so the
+        // uniqueness pin never flakes on a coarse system clock
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert_ne!(a, new_account_id());
+        // the keyring key contract is unchanged for the new shape
+        assert_eq!(keyring_token_key(&a), format!("account:{a}/oauth_tokens"));
     }
 }

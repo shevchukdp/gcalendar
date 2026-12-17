@@ -289,6 +289,52 @@ fn keyring_token_key_matches_the_format_used_by_both_shells() {
     assert_eq!(keyring_token_key(id), format!("account:{id}/oauth_tokens"));
 }
 
+// ---------- OAuth client-credentials key (task B7) ----------
+//
+// Same reasoning as the token-key tests above: the live round-trip through
+// the real OS store is *not* done here (side effects would outlive the test
+// and `keyring` is not a dependency of this pure crate — the shells own the
+// IO). What is pinned at the helper boundary: the key name, the service it
+// shares with the tokens, and the exact JSON shape the shells must
+// serialize/parse around `keyring::Entry`.
+
+#[test]
+fn keyring_oauth_client_key_is_the_shared_install_wide_key() {
+    assert_eq!(native::KEYRING_OAUTH_CLIENT_KEY, "oauth_client");
+    // one service per app: the client credentials live beside the tokens
+    assert_eq!(native::KEYRING_SERVICE, "com.gcalendar.desktop");
+    // the install-wide key never collides with a per-account token key
+    assert_ne!(native::KEYRING_OAUTH_CLIENT_KEY, keyring_token_key("a1"));
+    assert!(!native::KEYRING_OAUTH_CLIENT_KEY.contains('/'));
+}
+
+#[test]
+fn oauth_client_creds_json_shape_and_roundtrip() {
+    // the stored value is exactly {"client_id": ..., "client_secret": ...}
+    let creds = native::OAuthClientCreds {
+        client_id: "cid.apps.googleusercontent.com".into(),
+        client_secret: "s3cr3t-value".into(),
+    };
+    let json = serde_json::to_string(&creds).unwrap();
+    assert_eq!(
+        json,
+        r#"{"client_id":"cid.apps.googleusercontent.com","client_secret":"s3cr3t-value"}"#
+    );
+    let back: native::OAuthClientCreds = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, creds);
+    // a public client (empty secret) round-trips through the same shape
+    let public = native::OAuthClientCreds {
+        client_id: "cid".into(),
+        client_secret: String::new(),
+    };
+    let json = serde_json::to_string(&public).unwrap();
+    assert!(json.contains(r#""client_secret":""#), "{json}");
+    assert_eq!(serde_json::from_str::<native::OAuthClientCreds>(&json).unwrap(), public);
+    // garbage never parses as credentials (the reader degrades to None)
+    assert!(serde_json::from_str::<native::OAuthClientCreds>("not json").is_err());
+    assert!(serde_json::from_str::<native::OAuthClientCreds>("{}").is_err());
+}
+
 // ---------- taskbar / tray model ----------
 
 #[test]
