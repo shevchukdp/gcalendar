@@ -445,6 +445,95 @@ fn invalid_or_missing_dates_do_not_panic() {
     assert!(!e.all_day);
 }
 
+// ---------- create-request conference data ----------
+
+/// Test that `GEventCreateConference` round-trips with `create_request` present.
+#[test]
+fn create_request_conference_data_round_trip_with_meet() {
+    let json = r#"{
+        "create_request": {
+            "conference_solution": "HS_meet_conference",
+            "status": "initialized",
+            "signature": ""
+        },
+        "conference_data_version": 1
+    }"#;
+
+    let conf: gcalendar_google::dto::GEventCreateConference = serde_json::from_str(json).unwrap();
+    assert!(conf.create_request.is_some());
+    let cr = conf.create_request.as_ref().unwrap();
+    assert_eq!(cr.conference_solution.as_deref(), Some("HS_meet_conference"));
+    assert_eq!(cr.status.as_deref(), Some("initialized"));
+    assert_eq!(cr.signature.as_deref(), Some(""));
+
+    let v = serde_json::to_value(&conf).unwrap();
+    assert!(v.get("create_request").is_some());
+    assert_eq!(
+        v["create_request"]["conference_solution"],
+        "HS_meet_conference"
+    );
+    assert_eq!(v["create_request"]["status"], "initialized");
+    assert_eq!(v["create_request"]["signature"], "");
+    assert_eq!(v["conference_data_version"], 1);
+
+    let conf2: gcalendar_google::dto::GEventCreateConference = serde_json::from_value(v).unwrap();
+    let solution = conf2.create_request.as_ref().and_then(|r| r.conference_solution.as_deref());
+    assert_eq!(solution, Some("HS_meet_conference"));
+}
+
+/// Test that `GEventCreateConference` round-trips without `create_request` (absent).
+#[test]
+fn create_request_conference_data_round_trip_without_meet() {
+    let json = r#"{
+        "conference_data_version": 1
+    }"#;
+
+    let conf: gcalendar_google::dto::GEventCreateConference = serde_json::from_str(json).unwrap();
+    assert!(conf.create_request.is_none());
+    assert_eq!(conf.conference_data_version, Some(1));
+
+    let v = serde_json::to_value(&conf).unwrap();
+    assert!(v.get("create_request").is_none(), "create_request must be absent when None");
+    assert_eq!(v["conference_data_version"], 1);
+
+    let conf2: gcalendar_google::dto::GEventCreateConference = serde_json::from_value(v).unwrap();
+    // GCreateRequest does not implement PartialEq, compare inner fields
+    assert_eq!(
+        conf2.create_request.map(|r| (r.conference_solution, r.status, r.signature)),
+        conf.create_request.map(|r| (r.conference_solution, r.status, r.signature))
+    );
+    assert_eq!(conf2.conference_data_version, Some(1));
+}
+
+/// Test that `GCreateRequest` round-trips individual fields.
+#[test]
+fn create_request_individual_fields_round_trip() {
+    let json = r#"{
+        "conference_solution": "HS_meet_conference",
+        "status": "initialized",
+        "signature": "some-signature"
+    }"#;
+
+    let cr: gcalendar_google::dto::GCreateRequest = serde_json::from_str(json).unwrap();
+    assert_eq!(cr.conference_solution.as_deref(), Some("HS_meet_conference"));
+    assert_eq!(cr.status.as_deref(), Some("initialized"));
+    assert_eq!(cr.signature.as_deref(), Some("some-signature"));
+
+    let v = serde_json::to_value(&cr).unwrap();
+    assert_eq!(
+        v["conference_solution"],
+        "HS_meet_conference"
+    );
+    assert_eq!(v["status"], "initialized");
+    assert_eq!(v["signature"], "some-signature");
+
+    let cr2: gcalendar_google::dto::GCreateRequest = serde_json::from_value(v).unwrap();
+    // GCreateRequest does not implement PartialEq, compare fields individually
+    assert_eq!(cr2.conference_solution, cr.conference_solution);
+    assert_eq!(cr2.status, cr.status);
+    assert_eq!(cr2.signature, cr.signature);
+}
+
 // ---------- Calendar list item ----------
 
 #[test]

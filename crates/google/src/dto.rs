@@ -31,7 +31,7 @@ pub struct GReminders {
     pub overrides: Vec<GOverride>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GOverride {
     pub method: String, // popup | email
@@ -120,7 +120,27 @@ pub struct GEvent {
     pub conference_data: Option<GConference>,
 }
 
+// ---------- create-request conference data ----------
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GEventCreateConference {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_request: Option<GCreateRequest>,
+    #[serde(default)]
+    pub conference_data_version: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GCreateRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conference_solution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GCalendarItem {
     pub id: String,
@@ -134,6 +154,14 @@ pub struct GCalendarItem {
     pub selected: Option<bool>,
     #[serde(default)]
     pub etag: Option<String>,
+    /// Per-calendar default reminders for timed events (B8). Read side maps a
+    /// missing field to empty; the write side skips empty so an unchanged
+    /// calendar patch stays minimal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_reminders: Vec<GOverride>,
+    /// Same, for all-day events (B8).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub all_day_default_reminders: Vec<GOverride>,
 }
 
 // ---------- Tasks v1 ----------
@@ -293,6 +321,50 @@ pub fn map_event(g: &GEvent, account_id: &str, calendar_id: &str, local_id: &str
     }
 }
 
+impl GEvent {
+    /// Google's `reminders.useDefault` flag: when `Some(true)` and the mapped
+    /// `Event::reminders` is empty, the event inherits the owning calendar's
+    /// default reminders at *display* time (UI follow-up; B8 pins the mapping).
+    /// Absent on the wire → `None` ("unknown", not "false").
+    pub fn use_default_reminders(&self) -> Option<bool> {
+        self.reminders.as_ref().and_then(|r| r.use_default)
+    }
+}
+
+/// Google wire overrides (`{method, minutes}`) → core reminders. Missing or
+/// unknown methods degrade to `Popup`; the wire carries minutes only, so the
+/// unit is always `Minute` (B8, per-calendar defaults + event overrides).
+pub fn reminders_from_wire(overrides: &[GOverride]) -> Vec<Reminder> {
+    overrides
+        .iter()
+        .map(|o| Reminder {
+            method: if o.method.eq_ignore_ascii_case("email") {
+                ReminderMethod::Email
+            } else {
+                ReminderMethod::Popup
+            },
+            amount: o.minutes,
+            unit: ReminderUnit::Minute,
+        })
+        .collect()
+}
+
+/// Core reminders → Google wire overrides. `minutes_before` folds the unit
+/// into minutes (a 1-day reminder becomes `minutes: 1440`), matching what
+/// Google accepts on `defaultReminders` / event overrides.
+pub fn reminders_to_wire(reminders: &[Reminder]) -> Vec<GOverride> {
+    reminders
+        .iter()
+        .map(|r| GOverride {
+            method: match r.method {
+                ReminderMethod::Email => "email".to_string(),
+                ReminderMethod::Popup => "popup".to_string(),
+            },
+            minutes: r.minutes_before(),
+        })
+        .collect()
+}
+
 pub fn map_calendar(g: &GCalendarItem, account_id: &str, local_id: &str) -> Calendar {
     Calendar {
         id: local_id.to_string(),
@@ -428,5 +500,89 @@ mod tests {
         assert!(c.is_primary);
         assert!(c.is_selected); // default true when absent
         assert_eq!(c.provenance, Provenance::Google);
+    }
+
+    // ---- B8: per-calendar default reminders + event useDefault ----
+
+    #[test]
+    fn calendar_item_defaults_missing_map_to_empty() {
+        // Read side: a calendarList entry without the fields maps to empty vecs.
+        let c: GCalendarItem = serde_json::from_str(r#"{"id":"c1","summary":"P"}"#).unwrap();
+        assert!(c.default_reminders.is_empty());
+        assert!(c.all_day_default_reminders.is_empty());
+    }
+
+    #[test]
+    fn calendar_item_default_reminders_roundtrip() {
+        let c: GCalendarItem = serde_json::from_str(
+            r#"{"id":"c1","defaultReminders":[{"method":"popup","minutes":10},{"method":"email","minutes":1440}],
+                "allDayDefaultReminders":[{"method":"popup","minutes":60}]}"#,
+        )
+        .unwrap();
+        assert_eq!(c.default_reminders.len(), 2);
+        assert_eq!(c.default_reminders[0].method, "popup");
+        assert_eq!(c.default_reminders[1].minutes, 1440);
+        assert_eq!(c.all_day_default_reminders.len(), 1);
+        assert_eq!(c.all_day_default_reminders[0].minutes, 60);
+
+        // Wire round-trip preserves both fields.
+        let raw = serde_json::to_string(&c).unwrap();
+        let back: GCalendarItem = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back, c);
+
+        // Mapped reminders keep the event-override semantics (minutes → Minute).
+        let d = reminders_from_wire(&c.default_reminders);
+        assert_eq!(d[0].method, ReminderMethod::Popup);
+        assert_eq!(d[1].method, ReminderMethod::Email);
+        assert!(d.iter().all(|r| r.unit == ReminderUnit::Minute));
+    }
+
+    #[test]
+    fn calendar_item_defaults_skip_serializing_when_empty() {
+        // Write side: an unchanged calendar patch stays minimal — no empty
+        // `defaultReminders` arrays are emitted.
+        let c = GCalendarItem { id: "c1".into(), ..Default::default() };
+        let raw = serde_json::to_string(&c).unwrap();
+        assert!(!raw.contains("defaultReminders"), "{raw}");
+        assert!(!raw.contains("allDayDefaultReminders"), "{raw}");
+    }
+
+    #[test]
+    fn reminders_wire_roundtrip_folds_units_to_minutes() {
+        let r = vec![
+            Reminder { method: ReminderMethod::Popup, amount: 10, unit: ReminderUnit::Minute },
+            Reminder { method: ReminderMethod::Email, amount: 1, unit: ReminderUnit::Day },
+        ];
+        let wire = reminders_to_wire(&r);
+        assert_eq!(wire[0].minutes, 10);
+        assert_eq!(wire[1].minutes, 1440);
+        let back = reminders_from_wire(&wire);
+        assert_eq!(back[0], r[0]);
+        // the wire is minutes-only: the day unit folds into minutes
+        assert_eq!(back[1].amount, 1440);
+        assert_eq!(back[1].unit, ReminderUnit::Minute);
+        assert_eq!(back[1].method, r[1].method);
+    }
+
+    #[test]
+    fn event_use_default_reminders_true_false_absent() {
+        let yes: GEvent = serde_json::from_str(
+            r#"{"id":"e1","reminders":{"useDefault":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(yes.use_default_reminders(), Some(true));
+        let no: GEvent = serde_json::from_str(
+            r#"{"id":"e1","reminders":{"useDefault":false,"overrides":[{"method":"popup","minutes":5}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(no.use_default_reminders(), Some(false));
+        // absent flag → None ("unknown"), and no reminders object at all → None
+        let bare: GEvent = serde_json::from_str(r#"{"id":"e1"}"#).unwrap();
+        assert_eq!(bare.use_default_reminders(), None);
+        let no_flag: GEvent = serde_json::from_str(
+            r#"{"id":"e1","reminders":{"overrides":[{"method":"popup","minutes":5}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(no_flag.use_default_reminders(), None);
     }
 }

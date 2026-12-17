@@ -90,6 +90,20 @@ pub trait GoogleApi: Send + Sync {
         destination: &str,
     ) -> impl std::future::Future<Output = Result<GEvent, GoogleError>> + Send;
 
+    /// `PATCH /calendars/{calendarId}` — mutable calendar fields, used by the
+    /// per-calendar default-reminders push (B8). `payload` carries only the
+    /// changed fields (`defaultReminders` / `allDayDefaultReminders` as
+    /// `[{method, minutes}]`). `etag`, when present, is sent as a conditional
+    /// `If-Match` header (412 on conflict). The response body is ignored —
+    /// the next calendarList pull re-stores the authoritative values.
+    fn calendar_patch(
+        &self,
+        tokens: &OAuthTokens,
+        calendar_id: &str,
+        payload: serde_json::Value,
+        etag: Option<&str>,
+    ) -> impl std::future::Future<Output = Result<(), GoogleError>> + Send;
+
     fn task_lists(
         &self,
         tokens: &OAuthTokens,
@@ -307,6 +321,25 @@ impl GoogleApi for HttpGoogle {
         )).query(&[("destination", destination)]);
         let resp = Self::check(self.bearer(req, tokens).send().await?).await?;
         Ok(resp.json().await?)
+    }
+
+    async fn calendar_patch(
+        &self,
+        tokens: &OAuthTokens,
+        calendar_id: &str,
+        payload: serde_json::Value,
+        etag: Option<&str>,
+    ) -> Result<(), GoogleError> {
+        let mut req = self
+            .http
+            .patch(format!("{}/calendars/{calendar_id}", self.calendar))
+            .json(&payload);
+        if let Some(tag) = etag {
+            req = req.header("If-Match", tag);
+        }
+        let resp = Self::check(self.bearer(req, tokens).send().await?).await?;
+        let _ = resp;
+        Ok(())
     }
 
     async fn task_lists(

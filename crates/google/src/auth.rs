@@ -1,10 +1,14 @@
 //! OAuth 2.0 Authorization Code + PKCE S256 with loopback redirect
 //! (spec §5.5). One OAuth client per install; per-account grants keyed by
-//! `account:<uuid>/oauth_tokens` in the OS keyring.
+//! `account:<uuid>/oauth_tokens` in the OS keyring. The install's client
+//! credentials resolve keyring-first (wizard-stored) then environment —
+//! see [`client_credentials`].
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use gcalendar_native::{OAuthClientCreds, KEYRING_OAUTH_CLIENT_KEY, KEYRING_SERVICE};
 
 pub const SCOPES: &str = "https://www.googleapis.com/auth/calendar \
 https://www.googleapis.com/auth/tasks \
@@ -56,6 +60,101 @@ impl OAuthTokens {
         // refresh slightly early to avoid boundary races
         self.expires_at == 0 || now_epoch >= self.expires_at - 30
     }
+}
+
+// ---------- install client credentials (task B7) ----------
+//
+// Resolution precedence (the contract the shells rely on):
+//   1. the OS keyring — `oauth_client` under `KEYRING_SERVICE`, written by
+//      the in-app credentials wizard (src/main.rs);
+//   2. the `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` environment variables
+//      (back-compat for scripted/CI setups; the secret may be blank for a
+//      public client — SECURITY.md).
+// The IO itself is thin (one keyring read + two env reads); the ordering
+// rules live in the pure `resolve_client_credentials` so they are unit-
+// testable without touching the OS store or the process environment.
+
+/// Environment variable names for the back-compat client-credentials
+/// fallback (documented in README / SECURITY.md / docs/LIVE-OAUTH.md).
+pub const ENV_CLIENT_ID: &str = "GOOGLE_CLIENT_ID";
+pub const ENV_CLIENT_SECRET: &str = "GOOGLE_CLIENT_SECRET";
+
+/// Placeholder the shells substitute when no client id is configured. A
+/// client id equal to this counts as *not configured*: sign-in blocks with
+/// `login.needs_creds` (the docs pin this sentinel).
+pub const CLIENT_ID_PLACEHOLDER: &str = "GCAL_CLIENT_ID";
+/// Placeholder secret the shells used to substitute; treated as blank
+/// (public client) rather than sent verbatim to Google.
+pub const CLIENT_SECRET_PLACEHOLDER: &str = "GCAL_CLIENT_SECRET";
+
+/// The wizard-stored client credentials from the OS keyring (`oauth_client`
+/// under [`KEYRING_SERVICE`]). `None` = absent, unreadable or unparsable —
+/// callers fall through to the environment.
+pub fn load_keyring_client() -> Option<OAuthClientCreds> {
+    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_OAUTH_CLIENT_KEY).ok()?;
+    let raw = entry.get_password().ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Client credentials from the environment only (back-compat path).
+pub fn env_client() -> Option<OAuthClientCreds> {
+    resolve_client_credentials(
+        None,
+        std::env::var(ENV_CLIENT_ID).ok(),
+        std::env::var(ENV_CLIENT_SECRET).ok(),
+    )
+}
+
+/// The install's Google OAuth client credentials.
+///
+/// **Precedence (contract):** the keyring `oauth_client` entry wins; when it
+/// is absent (or carries a blank client id) the `GOOGLE_CLIENT_ID` /
+/// `GOOGLE_CLIENT_SECRET` environment variables are used instead. `None` =
+/// nothing configured anywhere: sign-in blocks with `login.needs_creds` and
+/// the shell opens the credentials wizard.
+pub fn client_credentials() -> Option<OAuthClientCreds> {
+    resolve_client_credentials(
+        load_keyring_client(),
+        std::env::var(ENV_CLIENT_ID).ok(),
+        std::env::var(ENV_CLIENT_SECRET).ok(),
+    )
+}
+
+/// Pure precedence resolution — keyring first, then environment (see the
+/// [`client_credentials`] doc for the contract this implements).
+///
+/// Rules pinned by the unit tests below:
+/// - a keyring entry with a non-blank client id always wins over env;
+/// - a keyring entry with a blank client id falls through to env;
+/// - an env id that is blank or the [`CLIENT_ID_PLACEHOLDER`] sentinel
+///   counts as "not configured";
+/// - a missing/blank secret is fine (public client), and the
+///   [`CLIENT_SECRET_PLACEHOLDER`] sentinel is treated as blank.
+pub fn resolve_client_credentials(
+    keyring: Option<OAuthClientCreds>,
+    env_id: Option<String>,
+    env_secret: Option<String>,
+) -> Option<OAuthClientCreds> {
+    if let Some(c) = keyring
+        && !c.client_id.trim().is_empty()
+    {
+        return Some(c);
+    }
+    let id = env_id.unwrap_or_default();
+    let id = id.trim();
+    if id.is_empty() || id == CLIENT_ID_PLACEHOLDER {
+        return None;
+    }
+    let secret = env_secret.unwrap_or_default();
+    let secret = if secret.trim() == CLIENT_SECRET_PLACEHOLDER {
+        String::new()
+    } else {
+        secret
+    };
+    Some(OAuthClientCreds {
+        client_id: id.to_string(),
+        client_secret: secret,
+    })
 }
 
 pub fn build_authorize_url(client_id: &str, port: u16, pkce: &Pkce, state: &str) -> String {
@@ -255,5 +354,86 @@ mod tests {
         let t = OAuthTokens { access_token: "a".into(), refresh_token: None, expires_at: 100 };
         assert!(t.is_expired(70)); // within 30s margin
         assert!(!t.is_expired(60));
+    }
+
+    // ---- client-credentials precedence (task B7) ----
+    //
+    // The pure resolver is tested directly: no live keyring and no process
+    // environment is touched here (the OS store belongs to the shells, and
+    // mutating env vars in parallel tests would race).
+
+    #[test]
+    fn keyring_credentials_win_over_env() {
+        let keyring = Some(OAuthClientCreds {
+            client_id: "kr-id".into(),
+            client_secret: "kr-secret".into(),
+        });
+        let got = resolve_client_credentials(
+            keyring.clone(),
+            Some("env-id".into()),
+            Some("env-secret".into()),
+        );
+        assert_eq!(got, keyring, "the wizard-stored entry must win");
+    }
+
+    #[test]
+    fn env_fallback_when_keyring_absent() {
+        let got = resolve_client_credentials(
+            None,
+            Some("env-id".into()),
+            Some("env-secret".into()),
+        );
+        assert_eq!(
+            got,
+            Some(OAuthClientCreds {
+                client_id: "env-id".into(),
+                client_secret: "env-secret".into(),
+            })
+        );
+        // public client: a missing secret is fine and stays blank
+        let got = resolve_client_credentials(None, Some("env-id".into()), None).unwrap();
+        assert_eq!(got.client_id, "env-id");
+        assert_eq!(got.client_secret, "");
+    }
+
+    #[test]
+    fn blank_keyring_entry_falls_through_to_env() {
+        let blank = Some(OAuthClientCreds { client_id: "   ".into(), client_secret: "s".into() });
+        let got =
+            resolve_client_credentials(blank, Some("env-id".into()), Some("env-secret".into()));
+        assert_eq!(got.unwrap().client_id, "env-id");
+    }
+
+    #[test]
+    fn placeholders_and_blanks_count_as_unconfigured() {
+        // nothing anywhere
+        assert!(resolve_client_credentials(None, None, None).is_none());
+        // the env-id sentinel (what the shells substituted pre-wizard) is
+        // "not configured", not a real client
+        assert!(resolve_client_credentials(
+            None,
+            Some(CLIENT_ID_PLACEHOLDER.into()),
+            None
+        )
+        .is_none());
+        assert!(resolve_client_credentials(None, Some("  ".into()), None).is_none());
+        // the env-secret sentinel is treated as blank (public client), not
+        // sent verbatim to Google
+        let got = resolve_client_credentials(
+            None,
+            Some("real-id".into()),
+            Some(CLIENT_SECRET_PLACEHOLDER.into()),
+        )
+        .unwrap();
+        assert_eq!(got.client_secret, "");
+        // ids are trimmed; secrets are kept verbatim once past the sentinel
+        let got = resolve_client_credentials(
+            None,
+            Some(" real-id ".into()),
+            Some(" s3cret ".into()),
+        )
+        .unwrap();
+        assert_eq!(got.client_id, "real-id");
+        assert_eq!(got.client_secret, " s3cret ");
     }
 }

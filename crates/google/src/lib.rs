@@ -6,4 +6,7 @@ pub mod dto;
 
 pub use auth::{OAuthTokens, Pkce, build_authorize_url, make_state, parse_redirect};
 pub use client::{GoogleApi, HttpGoogle, PullOutcome};
-pub use dto::{GCalendarItem, GEvent, GTask, GTaskList, map_calendar, map_event, map_task, map_task_list};
+pub use dto::{
+    GCalendarItem, GEvent, GTask, GTaskList, map_calendar, map_event, map_task, map_task_list,
+    reminders_from_wire, reminders_to_wire,
+};
