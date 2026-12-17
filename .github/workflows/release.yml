@@ -1,6 +1,7 @@
 name: Release
 
-# Builds the Windows x64 package with scripts/package.ps1 and publishes it as a
+# Builds the Windows x64 package with scripts/package.ps1 plus plain
+# cross-platform binaries (Linux x64, macOS x64) and publishes them as a
 # GitHub Release.
 #
 # Trigger behaviour:
@@ -136,4 +137,154 @@ jobs:
         run: |
           Write-Host "Dry run complete (workflow_dispatch without a 'tag' input)."
           Write-Host "Artifact 'gcalendar-windows-x64' contains the packaged zip + SHA256SUMS.txt."
+          Write-Host "No GitHub Release was created or modified."
+
+  build-other-platforms:
+    name: Build ${{ matrix.os }} ${{ matrix.arch }}
+    # Plain binaries for the platforms without a dedicated packaging script:
+    # root workspace only (src-tauri is a standalone workspace and stays out),
+    # binary + LICENSE + README.md zipped the way scripts/package.ps1 names
+    # the Windows zip. Both legs upload into the same GitHub Release the
+    # windows job creates or updates (with --clobber, so re-runs are safe);
+    # on dry-run dispatches they are stored as artifacts instead.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        # macos-latest is x64 on GitHub Actions; arm64 needs its own label
+        # and is not used by this repository's workflows, so it is skipped.
+        include:
+          - os: ubuntu-latest
+            arch: x64
+          - os: macos-latest
+            arch: x64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache cargo registry and build output
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          # Root workspace lock file only; src-tauri is a separate workspace
+          # with its own cache in ci.yml.
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      # Root workspace only; src-tauri is a standalone workspace with its own
+      # Cargo.lock and is never built by release packaging.
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Stage release package
+        # Plain binary + LICENSE + README.md (mirrors the payload of
+        # scripts/package.ps1 minus the Windows exe) so the archive stays
+        # self-contained for manual installs.
+        shell: bash
+        run: |
+          set -euo pipefail
+          os="$RUNNER_OS"
+          case "$os" in
+            Linux)  os=linux ;;
+            macOS)  os=macos ;;
+            *) echo "::error::Unsupported RUNNER_OS '$os' for release packaging"; exit 1 ;;
+          esac
+          zip_name="gcalendar-0.1.0-${os}-${{ matrix.arch }}.zip"
+          if [ ! -f target/release/gcalendar ]; then
+            echo "::error::target/release/gcalendar not found after cargo build --release"
+            exit 1
+          fi
+          if [ ! -f README.md ] || [ ! -f LICENSE ]; then
+            echo "::error::Missing README.md or LICENSE at the repository root"
+            exit 1
+          fi
+          mkdir -p "release/${zip_name}"
+          cp target/release/gcalendar "release/${zip_name}/gcalendar"
+          cp README.md "release/${zip_name}/README.md"
+          cp LICENSE "release/${zip_name}/LICENSE"
+          ( cd "release/${zip_name}" && zip -qry "../${zip_name}" . )
+          rm -rf "release/${zip_name}"
+          if [ ! -s "release/${zip_name}" ]; then
+            echo "::error::Zip was not created: release/${zip_name}"
+            exit 1
+          fi
+          # sha256sum-compatible line, mirroring scripts/package.ps1.
+          sha256sum "release/${zip_name}" > "release/SHA256SUMS-${{ matrix.os }}-${{ matrix.arch }}.txt"
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            tag="$REF_NAME"
+          else
+            # Tag names never contain whitespace; strip anything accidental
+            # around the dispatch input.
+            tag="$(printf '%s' "$INPUT_TAG" | tr -d '[:space:]')"
+          fi
+          # Guard against garbage (and GITHUB_OUTPUT injection via newlines).
+          if [ -n "$tag" ] && ! printf '%s' "$tag" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/+~-]*$'; then
+            echo "::error::Invalid tag '$tag' (allowed: alphanumerics and . _ / + ~ -)"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ -n "$tag" ]; then
+            echo "Publishing release for tag: $tag"
+          else
+            echo "No tag given - dry-run: packaging only, no GitHub Release will be touched."
+          fi
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gcalendar-${{ matrix.os }}-${{ matrix.arch }}
+          path: |
+            release/gcalendar-0.1.0-${{ matrix.os }}-${{ matrix.arch }}.zip
+            release/SHA256SUMS-${{ matrix.os }}-${{ matrix.arch }}.txt
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release
+        if: steps.meta.outputs.tag != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          assets=(
+            "release/gcalendar-0.1.0-${{ matrix.os }}-${{ matrix.arch }}.zip"
+          )
+          if [ -f "release/SHA256SUMS-${{ matrix.os }}-${{ matrix.arch }}.txt" ]; then
+            assets+=("release/SHA256SUMS-${{ matrix.os }}-${{ matrix.arch }}.txt")
+          fi
+          # Refuse to publish against a tag that does not exist on the remote;
+          # this protects workflow_dispatch typos from creating phantom
+          # releases (gh would otherwise create the tag at the default branch).
+          if ! git ls-remote --exit-code --tags origin "refs/tags/$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "::error::Tag '$RELEASE_TAG' does not exist on origin - create and push it first."
+            exit 1
+          fi
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists - uploading assets."
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+          else
+            gh release create "$RELEASE_TAG" "${assets[@]}" --generate-notes
+          fi
+
+      - name: Dry-run summary
+        if: steps.meta.outputs.tag == ''
+        run: |
+          Write-Host "Dry run complete (workflow_dispatch without a 'tag' input)."
+          Write-Host "Artifact 'gcalendar-${{ matrix.os }}-${{ matrix.arch }}' contains the packaged zip + SHA256SUMS."
           Write-Host "No GitHub Release was created or modified."

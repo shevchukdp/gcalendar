@@ -1,0 +1,61 @@
+name: Live smoke
+
+# Live smoke test against the real Google Calendar / OAuth endpoints
+# (crates/google/tests/live_smoke.rs).
+#
+# Gated on the repository variable GCAL_LIVE:
+#   * GCAL_LIVE unset or != '1' -> the job is skipped (no runner consumed);
+#   * to enable it, set the repository variable GCAL_LIVE=1 AND the
+#     repository secrets GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET with a
+#     real Google OAuth client (Credentials > OAuth client ID for the
+#     Calendar API).
+#
+# Runs on push to main and on manual workflow_dispatch, so a live run can
+# always be triggered on demand even when the gate is on.
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+# Least privilege: the job only reads the repository.
+permissions:
+  contents: read
+
+jobs:
+  live-smoke:
+    name: Live Google smoke (gated on GCAL_LIVE)
+    runs-on: windows-latest
+    # The "repository variable exists" gate: the job only starts when the
+    # maintainer has set GCAL_LIVE=1 in Settings > Variables > Actions.
+    # The test itself re-checks GCAL_LIVE and skips when unset, so an
+    # accidental enable with the gate already off is a no-op, not a failure.
+    if: vars.GCAL_LIVE == '1'
+    env:
+      GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+      GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+      GCAL_LIVE: '1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache cargo registry and build output
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          # Root workspace lock file only; '**/Cargo.lock' would also match
+          # src-tauri/Cargo.lock and needlessly invalidate this cache whenever
+          # the (separate) Tauri workspace changes its dependencies.
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Run live smoke test
+        run: cargo test -p gcalendar-google --test live_smoke -- --nocapture
