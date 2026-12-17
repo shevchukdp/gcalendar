@@ -264,6 +264,84 @@ fn calendar_sync_token_update_and_soft_delete_hides_row() {
     assert!(db.list_calendars(None).unwrap().is_empty());
 }
 
+// ---------- calendar default reminders (B8: per-calendar 2-way sync) ----------
+
+fn rem(method: ReminderMethod, amount: i64) -> Reminder {
+    Reminder { method, amount, unit: ReminderUnit::Minute }
+}
+
+/// The two existing `calendars` columns round-trip canonical core-`Reminder`
+/// JSON through the typed accessors, and the raw JSON shape is pinned.
+#[test]
+fn calendar_default_reminders_columns_roundtrip() {
+    let db = seeded_db();
+    // never pulled → empty vecs, not an error
+    assert_eq!(db.calendar_default_reminders("c1").unwrap(), Some((vec![], vec![])));
+    assert_eq!(db.calendar_default_reminders("missing").unwrap(), None);
+
+    let timed = vec![rem(ReminderMethod::Popup, 10), rem(ReminderMethod::Email, 1440)];
+    let all_day = vec![rem(ReminderMethod::Popup, 60)];
+    db.set_calendar_default_reminders("c1", &timed, &all_day).unwrap();
+    assert_eq!(db.calendar_default_reminders("c1").unwrap(), Some((timed.clone(), all_day.clone())));
+
+    // the stored shape is the same canonical core-Reminder JSON the events
+    // `reminder_json` column uses
+    let raw: (String, String) = db
+        .conn()
+        .query_row(
+            "SELECT default_reminders_json, all_day_default_reminders_json FROM calendars WHERE id='c1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        raw.0,
+        r#"[{"method":"popup","amount":10,"unit":"minute"},{"method":"email","amount":1440,"unit":"minute"}]"#
+    );
+    assert_eq!(raw.1, r#"[{"method":"popup","amount":60,"unit":"minute"}]"#);
+
+    // a soft-deleted row reads as absent; the write is a no-op for it
+    let mut deleted = db.list_calendars(None).unwrap().into_iter().next().unwrap();
+    deleted.deleted_at = Some(day(12, 0));
+    db.upsert_calendar(&deleted).unwrap();
+    assert_eq!(db.calendar_default_reminders("c1").unwrap(), None);
+    db.set_calendar_default_reminders("c1", &[], &[]).unwrap();
+}
+
+/// The staged-marker lifecycle (the UI modal's write path): stage → list →
+/// overwrite → clear, keyed by local calendar id.
+#[test]
+fn staged_calendar_default_reminders_lifecycle() {
+    let db = seeded_db();
+    db.upsert_calendar(&calendar("c2", "a1", Some("ext-2"), "Second")).unwrap();
+    assert!(db.staged_calendar_default_reminders().unwrap().is_empty());
+
+    db.stage_calendar_default_reminders("c1", &[rem(ReminderMethod::Popup, 20)], &[]).unwrap();
+    db.stage_calendar_default_reminders("c2", &[], &[rem(ReminderMethod::Popup, 90)]).unwrap();
+    let staged = db.staged_calendar_default_reminders().unwrap();
+    assert_eq!(staged.len(), 2);
+    assert_eq!(staged[0].0, "c1");
+    assert_eq!(staged[0].1, vec![rem(ReminderMethod::Popup, 20)]);
+    assert_eq!(staged[0].2, vec![]);
+    assert_eq!(staged[1].0, "c2");
+    assert_eq!(staged[1].2, vec![rem(ReminderMethod::Popup, 90)]);
+
+    // re-staging overwrites in place (still one entry for c1)
+    db.stage_calendar_default_reminders("c1", &[rem(ReminderMethod::Email, 5)], &[rem(ReminderMethod::Popup, 30)])
+        .unwrap();
+    let staged = db.staged_calendar_default_reminders().unwrap();
+    assert_eq!(staged.iter().filter(|(id, _, _)| id == "c1").count(), 1);
+    assert_eq!(staged.iter().find(|(id, _, _)| id == "c1").unwrap().1, vec![rem(ReminderMethod::Email, 5)]);
+
+    // clearing one marker leaves the other
+    db.clear_staged_calendar_default_reminders("c1").unwrap();
+    let staged = db.staged_calendar_default_reminders().unwrap();
+    assert_eq!(staged.iter().map(|(id, _, _)| id.as_str()).collect::<Vec<_>>(), vec!["c2"]);
+    // clearing again is idempotent
+    db.clear_staged_calendar_default_reminders("c1").unwrap();
+    assert_eq!(db.staged_calendar_default_reminders().unwrap().len(), 1);
+}
+
 #[test]
 fn event_upsert_list_roundtrip_all_fields_and_update_in_place() {
     let db = seeded_db();
@@ -777,7 +855,7 @@ fn settings_set_get_overwrite_and_missing() {
     assert_eq!(db.setting("last_sync:a1").unwrap().as_deref(), Some(""));
     // other keys untouched
     assert_eq!(db.setting("missing").unwrap(), None);
-    assert_eq!(db.setting("_schema_version").unwrap().as_deref(), Some("2"));
+    assert_eq!(db.setting("_schema_version").unwrap().as_deref(), Some(CURRENT_SCHEMA_VERSION.to_string().as_str()));
 }
 
 // ---------- backup ----------

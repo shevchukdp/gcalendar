@@ -6,14 +6,24 @@ use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 
 use gcalendar_core::models::{
-    Account, AccountId, AccountStatus, Calendar, Event, EventStatus, Provenance, Task, TaskList,
-    TaskStatus, Visibility,
+    Account, AccountId, AccountStatus, Calendar, Event, EventStatus, Provenance, Reminder, Task,
+    TaskList, TaskStatus, Visibility,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub const CURRENT_SCHEMA_VERSION: i64 = 3;
+
+/// Settings-kv key prefix for staged (locally edited, not yet pushed)
+/// per-calendar default reminders, keyed by local calendar id. The value is
+/// one JSON object `{"defaultReminders":[…], "allDayDefaultReminders":[…]}` of
+/// canonical core-`Reminder` arrays. See
+/// [`Db::stage_calendar_default_reminders`] / [`Db::staged_calendar_default_reminders`].
+pub const STAGED_CALENDAR_DEFAULTS_PREFIX: &str = "cal_defaults_staged:";
 
 /// FTS5 external-content sync triggers. Recreated (dropped first) for both a
-/// fresh V2 schema and the V1→V2 migration so migrated stores keep FTS in sync.
+/// fresh schema and the migrations so every store version ends up with FTS in
+/// sync. Each trigger keeps its external-content table consistent on
+/// INSERT/UPDATE/DELETE; the DELETE/UPDATE 'delete' form is what an
+/// external-content FTS5 table requires to forget a row (spec §5.4).
 const FTS_TRIGGERS_SQL: &str = r#"
 DROP TRIGGER IF EXISTS events_ai;
 DROP TRIGGER IF EXISTS events_ad;
@@ -21,6 +31,9 @@ DROP TRIGGER IF EXISTS events_au;
 DROP TRIGGER IF EXISTS tasks_ai;
 DROP TRIGGER IF EXISTS tasks_ad;
 DROP TRIGGER IF EXISTS tasks_au;
+DROP TRIGGER IF EXISTS cal_ai;
+DROP TRIGGER IF EXISTS cal_ad;
+DROP TRIGGER IF EXISTS cal_au;
 
 CREATE TRIGGER events_ai AFTER INSERT ON events BEGIN
   INSERT INTO events_fts(rowid, id, account_id, summary, description, location)
@@ -51,6 +64,21 @@ CREATE TRIGGER tasks_au AFTER UPDATE ON tasks BEGIN
   INSERT INTO tasks_fts(rowid, id, account_id, title, notes)
     VALUES (new.rowid, new.id, new.account_id, new.title, new.notes);
 END;
+
+CREATE TRIGGER cal_ai AFTER INSERT ON calendars BEGIN
+  INSERT INTO calendars_fts(rowid, id, account_id, summary)
+    VALUES (new.rowid, new.id, new.account_id, new.summary);
+END;
+CREATE TRIGGER cal_ad AFTER DELETE ON calendars BEGIN
+  INSERT INTO calendars_fts(calendars_fts, rowid, id, account_id, summary)
+    VALUES ('delete', old.rowid, old.id, old.account_id, old.summary);
+END;
+CREATE TRIGGER cal_au AFTER UPDATE ON calendars BEGIN
+  INSERT INTO calendars_fts(calendars_fts, rowid, id, account_id, summary)
+    VALUES ('delete', old.rowid, old.id, old.account_id, old.summary);
+  INSERT INTO calendars_fts(rowid, id, account_id, summary)
+    VALUES (new.rowid, new.id, new.account_id, new.summary);
+END;
 "#;
 
 #[derive(Debug, Error)]
@@ -66,6 +94,55 @@ pub enum DbError {
 }
 
 pub type Result<T> = std::result::Result<T, DbError>;
+
+/// One full-text hit, whatever entity it came from. This is the single
+/// entry point the search box consumes: it spans events, tasks and calendars
+/// so the palette searches all of them, not just event titles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchHit {
+    Event(Event),
+    Task(Task),
+    Calendar(Calendar),
+}
+
+impl SearchHit {
+    /// Owning account, so callers can scope to the selected account (FR-15).
+    pub fn account_id(&self) -> &str {
+        match self {
+            SearchHit::Event(e) => &e.account_id,
+            SearchHit::Task(t) => &t.account_id,
+            SearchHit::Calendar(c) => &c.account_id,
+        }
+    }
+
+    /// Primary display text: the event/task summary or the calendar summary.
+    pub fn title(&self) -> &str {
+        match self {
+            SearchHit::Event(e) => &e.summary,
+            SearchHit::Task(t) => &t.title,
+            SearchHit::Calendar(c) => &c.summary,
+        }
+    }
+
+    pub fn as_event(&self) -> Option<&Event> {
+        match self {
+            SearchHit::Event(e) => Some(e),
+            _ => None,
+        }
+    }
+    pub fn as_task(&self) -> Option<&Task> {
+        match self {
+            SearchHit::Task(t) => Some(t),
+            _ => None,
+        }
+    }
+    pub fn as_calendar(&self) -> Option<&Calendar> {
+        match self {
+            SearchHit::Calendar(c) => Some(c),
+            _ => None,
+        }
+    }
+}
 
 pub struct Db {
     conn: Connection,
@@ -174,12 +251,14 @@ impl Db {
         match self.schema_version()? {
             0 => self.create_v2(),
             1 => self.migrate_v1_to_v2(),
+            2 => self.migrate_v2_to_v3(),
             v if v == CURRENT_SCHEMA_VERSION => Ok(()),
             v => Err(DbError::Other(format!("unknown schema version {v}"))),
         }
     }
 
-    /// Full V2 schema (spec §5.4).
+    /// Full schema (spec §5.4). V2 shape plus the calendars FTS table
+    /// introduced at V3.
     fn create_v2(&self) -> Result<()> {
         self.conn.execute_batch(
             r#"
@@ -334,12 +413,17 @@ CREATE VIRTUAL TABLE IF NOT EXISTS tasks_fts USING fts5(
   id UNINDEXED, account_id UNINDEXED, title, notes, content='tasks',
   content_rowid='rowid', tokenize='unicode61 remove_diacritics 2'
 );
+
+CREATE VIRTUAL TABLE IF NOT EXISTS calendars_fts USING fts5(
+  id UNINDEXED, account_id UNINDEXED, summary, content='calendars',
+  content_rowid='rowid', tokenize='unicode61 remove_diacritics 2'
+);
 "#,
         )?;
         self.conn.execute_batch(FTS_TRIGGERS_SQL)?;
         self.rebuild_fts()?;
         self.conn.execute(
-            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '2')",
+            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '3')",
             [],
         )?;
         Ok(())
@@ -410,6 +494,11 @@ CREATE VIRTUAL TABLE events_fts USING fts5(
 DROP TABLE IF EXISTS tasks_fts;
 CREATE VIRTUAL TABLE tasks_fts USING fts5(
   id UNINDEXED, account_id UNINDEXED, title, notes, content='tasks',
+  content_rowid='rowid', tokenize='unicode61 remove_diacritics 2'
+);
+DROP TABLE IF EXISTS calendars_fts;
+CREATE VIRTUAL TABLE calendars_fts USING fts5(
+  id UNINDEXED, account_id UNINDEXED, summary, content='calendars',
   content_rowid='rowid', tokenize='unicode61 remove_diacritics 2'
 );
 "#,
@@ -498,8 +587,44 @@ CREATE VIRTUAL TABLE tasks_fts USING fts5(
                 "migration count mismatch: {backup_count} -> {after}"
             )));
         }
+        // V1 lands straight at the current shape: the FTS batch above already
+        // creates all three external-content tables and installs every trigger,
+        // so no separate V2→V3 step is needed on this path.
         self.conn.execute(
-            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '2')",
+            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '3')",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// V2→V3: add the `calendars_fts` external-content table and install the
+    /// calendar triggers on stores that already exist at V2. Existing
+    /// `events_fts` / `tasks_fts` tables are kept; every FTS index is
+    /// rebuilt afterwards so the new table is populated and all tables are
+    /// consistent with the current row set.
+    fn migrate_v2_to_v3(&self) -> Result<()> {
+        // Only create calendars_fts if it does not already exist (idempotent).
+        let has_cal_fts: i64 = self
+            .conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='calendars_fts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_cal_fts == 0 {
+            self.conn.execute(
+                "CREATE VIRTUAL TABLE calendars_fts USING fts5(
+                    id UNINDEXED, account_id UNINDEXED, summary, content='calendars',
+                    content_rowid='rowid', tokenize='unicode61 remove_diacritics 2'
+                )",
+                [],
+            )?;
+        }
+        self.conn.execute_batch(FTS_TRIGGERS_SQL)?;
+        self.rebuild_fts()?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '3')",
             [],
         )?;
         Ok(())
@@ -531,7 +656,8 @@ CREATE VIRTUAL TABLE tasks_fts USING fts5(
     fn rebuild_fts(&self) -> Result<()> {
         self.conn.execute_batch(
             "INSERT INTO events_fts(events_fts) VALUES('rebuild');
-             INSERT INTO tasks_fts(tasks_fts) VALUES('rebuild');",
+             INSERT INTO tasks_fts(tasks_fts) VALUES('rebuild');
+             INSERT INTO calendars_fts(calendars_fts) VALUES('rebuild');",
         )?;
         Ok(())
     }
@@ -643,6 +769,125 @@ CREATE VIRTUAL TABLE tasks_fts USING fts5(
     pub fn set_calendar_sync_token(&self, id: &str, token: Option<&str>) -> Result<()> {
         self.conn
             .execute("UPDATE calendars SET sync_token=?2 WHERE id=?1", params![id, token])?;
+        Ok(())
+    }
+
+    // ---------- calendar default reminders (B8: per-calendar 2-way sync) ----------
+    //
+    // The two `calendars` columns hold the LAST-PULLED values (the pull path
+    // writes them; they are what the push direction compares against). Local
+    // edits staged by the calendar-reminders modal live in the settings kv
+    // under [`STAGED_CALENDAR_DEFAULTS_PREFIX`] until the sync pushes them.
+    // Both sides serialize the core `Reminder` model, so comparisons are typed
+    // (`Vec<Reminder>` equality), never string-based.
+
+    /// Store the last-pulled default reminders (timed + all-day) of a calendar
+    /// into the existing `default_reminders_json` / `all_day_default_reminders_json`
+    /// columns. Canonical core-`Reminder` JSON; a no-op for a missing or
+    /// soft-deleted row.
+    pub fn set_calendar_default_reminders(
+        &self,
+        calendar_id: &str,
+        default_reminders: &[Reminder],
+        all_day_default_reminders: &[Reminder],
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE calendars SET default_reminders_json=?2, all_day_default_reminders_json=?3
+             WHERE id=?1 AND deleted_at IS NULL",
+            params![
+                calendar_id,
+                json(&default_reminders)?,
+                json(&all_day_default_reminders)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Last-pulled default reminders of a calendar (`None` when the row is
+    /// missing or soft-deleted). Empty vecs when never pulled.
+    pub fn calendar_default_reminders(
+        &self,
+        calendar_id: &str,
+    ) -> Result<Option<(Vec<Reminder>, Vec<Reminder>)>> {
+        let row: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT default_reminders_json, all_day_default_reminders_json
+                 FROM calendars WHERE id=?1 AND deleted_at IS NULL",
+                params![calendar_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(d, ad)| {
+            let d = serde_json::from_str(&d).unwrap_or_default();
+            let ad = serde_json::from_str(&ad).unwrap_or_default();
+            (d, ad)
+        }))
+    }
+
+    /// Stage a local edit of a calendar's default reminders (the UI
+    /// calendar-reminders modal calls this so the edit reaches the sync push
+    /// path). Idempotent: re-staging overwrites the previous marker. The
+    /// marker is the sync cycle's trigger — see
+    /// `SyncEngine::push_staged_calendar_default_reminders`.
+    pub fn stage_calendar_default_reminders(
+        &self,
+        calendar_id: &str,
+        default_reminders: &[Reminder],
+        all_day_default_reminders: &[Reminder],
+    ) -> Result<()> {
+        let value = serde_json::json!({
+            "defaultReminders": default_reminders,
+            "allDayDefaultReminders": all_day_default_reminders,
+        });
+        self.set_setting(
+            &format!("{STAGED_CALENDAR_DEFAULTS_PREFIX}{calendar_id}"),
+            &value.to_string(),
+        )
+    }
+
+    /// All staged (locally edited, not yet pushed) markers, ordered by
+    /// calendar id: `(calendar_id, default_reminders, all_day_default_reminders)`.
+    /// Corrupt entries are skipped, not cleared.
+    pub fn staged_calendar_default_reminders(
+        &self,
+    ) -> Result<Vec<(String, Vec<Reminder>, Vec<Reminder>)>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT key, value FROM settings WHERE key LIKE '{}%' ORDER BY key",
+            STAGED_CALENDAR_DEFAULTS_PREFIX
+        ))?;
+        let rows = st.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (key, value) = row?;
+            let Some(id) = key.strip_prefix(STAGED_CALENDAR_DEFAULTS_PREFIX) else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&value) else {
+                continue;
+            };
+            let parse = |field: &str| -> Option<Vec<Reminder>> {
+                v.get(field)
+                    .and_then(|x| serde_json::from_value::<Vec<Reminder>>(x.clone()).ok())
+            };
+            let (Some(d), Some(ad)) = (parse("defaultReminders"), parse("allDayDefaultReminders"))
+            else {
+                continue;
+            };
+            out.push((id.to_string(), d, ad));
+        }
+        Ok(out)
+    }
+
+    /// Drop the staged marker (after a successful push, or when the staged
+    /// values equal the last-pulled ones — nothing to push).
+    pub fn clear_staged_calendar_default_reminders(&self, calendar_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM settings WHERE key=?1",
+            params![format!("{STAGED_CALENDAR_DEFAULTS_PREFIX}{calendar_id}")],
+        )?;
         Ok(())
     }
 
@@ -769,6 +1014,195 @@ CREATE VIRTUAL TABLE tasks_fts USING fts5(
         )?;
         let rows = st.query_map(params![query, limit as i64], map_task)?;
         rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    // ---------- unified full-text search (the search box path) ----------
+    //
+    // `search_all` is the single entry point the UI search box uses. It spans
+    // all three external-content FTS5 tables (events `summary`/`description`/
+    // `location`, tasks `title`/`notes`, calendars `summary`).
+    //
+    // How the user query reaches SQLite:
+    //   1. FTS5 path — the query is passed verbatim as an FTS5 expression and
+    //      matched against each table. This preserves FTS5 semantics (prefix
+    //      `term*`, phrases `"a b"`, AND/OR/NOT, unicode61 case + diacritic
+    //      folding).
+    //   2. LIKE fallback — if the query is *not* a valid FTS5 expression
+    //      (SQLite rejects it with "fts5: syntax error" at statement step, not
+    //      at prepare), the whole query is re-run as a `LIKE` substring match:
+    //      every whitespace-separated word must appear in at least one indexed
+    //      column of a row, words ANDed together, ASCII case-insensitive.
+    //      This is what keeps a stray `a AND` or bare `(` from erroring.
+    //
+    // Ranking (BM25 is FTS5's default `rank`; lower is a better match):
+    //   * multi-token queries (2+ whitespace-separated words) are ordered by
+    //     `rank` within each table, so a row repeating the term outranks one
+    //     that mentions it once;
+    //   * a single-token query is a simple match and is ordered by base-table
+    //     `rowid` (stable insertion order), because a single term carries no
+    //     meaningful BM25 discrimination.
+    // The three per-table, already-ordered lists are then merged round-robin
+    // so a top hit of each entity type surfaces before a second hit of any
+    // single type, and the merged list is truncated to `limit`.
+
+    /// Full-text search over events, tasks and calendars. See the module note
+    /// above for the FTS5 / LIKE-fallback / ranking contract.
+    ///
+    /// `account` scopes results to a single account (FR-15: the palette must not
+    /// leak another account's data); `None` searches every account.
+    ///
+    /// Empty or whitespace-only queries return an empty vec (they are not
+    /// valid FTS5 expressions and there is nothing to `LIKE` on either).
+    pub fn search_all(&self, query: &str, account: Option<&str>, limit: usize) -> Result<Vec<SearchHit>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(vec![]);
+        }
+        // 2+ whitespace-separated words → rank-ordered (BM25); a lone word is a
+        // simple match ordered by insertion (rowid).
+        let by_rank = trimmed.split_whitespace().count() >= 2;
+        let raw = match self.search_all_fts(trimmed, limit, by_rank) {
+            Ok(hits) => hits,
+            // Not a valid FTS5 expression → fall back to LIKE so the search box
+            // still returns something sane instead of surfacing a raw error.
+            Err(rusqlite::Error::SqliteFailure(_, msg))
+                if msg.as_deref().map_or(false, |m| m.contains("fts5: syntax error")) =>
+            {
+                self.search_all_like(trimmed, limit)?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        Ok(apply_account_filter(raw, account))
+    }
+
+    /// The FTS5 path of [`search_all`]: one `MATCH` per indexed table, each
+    /// joined back to its base table to drop soft-deleted rows. Propagates the
+    /// raw rusqlite error so the caller can detect an FTS5 "syntax error" and
+    /// fall back to [`Db::search_all_like`].
+    fn search_all_fts(
+        &self,
+        query: &str,
+        limit: usize,
+        by_rank: bool,
+    ) -> std::result::Result<Vec<SearchHit>, rusqlite::Error> {
+        let lim = limit as i64;
+
+        // Events: summary / description / location.
+        let ev_order = if by_rank { "f.rank" } else { "e.rowid" };
+        let ev_sql = format!(
+            "SELECT e.id, e.account_id, e.calendar_id, e.external_id, e.source_key, e.summary, e.description, e.location, e.start, e.end, e.all_day, e.start_tz, e.end_tz, e.rrule, e.exdate_json, e.rdate_json, e.recurring_event_id, e.original_start_time, e.reminder_json, e.attendee_json, e.organizer, e.conference_json, e.status, e.visibility, e.color_id, e.etag, e.deleted_at
+             FROM events_fts f JOIN events e ON e.rowid=f.rowid
+             WHERE events_fts MATCH ?1 AND e.deleted_at IS NULL
+             ORDER BY {ev_order} LIMIT ?2"
+        );
+        let mut ev_st = self.conn.prepare(&ev_sql)?;
+        let ev_hits: Vec<SearchHit> = ev_st
+            .query_map(params![query, lim], map_event)?
+            .collect::<std::result::Result<Vec<Event>, _>>()?
+            .into_iter()
+            .map(SearchHit::Event)
+            .collect();
+
+        // Tasks: title / notes.
+        let tk_order = if by_rank { "f.rank" } else { "t.rowid" };
+        let tk_sql = format!(
+            "SELECT t.id, t.account_id, t.task_list_id, t.external_id, t.title, t.notes, t.status, t.due, t.parent_task_id, t.position, t.etag, t.deleted_at
+             FROM tasks_fts f JOIN tasks t ON t.rowid=f.rowid
+             WHERE tasks_fts MATCH ?1 AND t.deleted_at IS NULL
+             ORDER BY {tk_order} LIMIT ?2"
+        );
+        let mut tk_st = self.conn.prepare(&tk_sql)?;
+        let tk_hits: Vec<SearchHit> = tk_st
+            .query_map(params![query, lim], map_task)?
+            .collect::<std::result::Result<Vec<Task>, _>>()?
+            .into_iter()
+            .map(SearchHit::Task)
+            .collect();
+
+        // Calendars: summary.
+        let cal_order = if by_rank { "f.rank" } else { "c.rowid" };
+        let cal_sql = format!(
+            "SELECT c.id, c.account_id, c.external_id, c.summary, c.time_zone, c.is_primary, c.is_selected, c.provenance, c.sync_token, c.etag, c.deleted_at
+             FROM calendars_fts f JOIN calendars c ON c.rowid=f.rowid
+             WHERE calendars_fts MATCH ?1 AND c.deleted_at IS NULL
+             ORDER BY {cal_order} LIMIT ?2"
+        );
+        let mut cal_st = self.conn.prepare(&cal_sql)?;
+        let cal_hits: Vec<SearchHit> = cal_st
+            .query_map(params![query, lim], map_calendar)?
+            .collect::<std::result::Result<Vec<Calendar>, _>>()?
+            .into_iter()
+            .map(SearchHit::Calendar)
+            .collect();
+
+        Ok(interleave_round_robin(vec![ev_hits, tk_hits, cal_hits], limit))
+    }
+
+    /// The `LIKE` fallback of [`search_all`], used when the query is not valid
+    /// FTS5 syntax. For each base table, every whitespace-separated word must
+    /// appear (ASCII case-insensitive substring) in at least one of its indexed
+    /// columns; words are ANDed together. Ordered by base `rowid`.
+    fn search_all_like(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        let words: Vec<String> = query
+            .split_whitespace()
+            .map(|w| format!("%{}%", escape_like(w)))
+            .collect();
+        if words.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let (ev_sql, ev_binds) = like_select(
+            "e.id, e.account_id, e.calendar_id, e.external_id, e.source_key, e.summary, e.description, e.location, e.start, e.end, e.all_day, e.start_tz, e.end_tz, e.rrule, e.exdate_json, e.rdate_json, e.recurring_event_id, e.original_start_time, e.reminder_json, e.attendee_json, e.organizer, e.conference_json, e.status, e.visibility, e.color_id, e.etag, e.deleted_at",
+            "e",
+            "events",
+            &["summary", "description", "location"],
+            &words,
+            limit as i64,
+        );
+        let ev_hits: Vec<SearchHit> = self
+            .conn
+            .prepare(&ev_sql)?
+            .query_map(rusqlite::params_from_iter(ev_binds.iter()), map_event)?
+            .collect::<std::result::Result<Vec<Event>, _>>()?
+            .into_iter()
+            .map(SearchHit::Event)
+            .collect();
+
+        let (tk_sql, tk_binds) = like_select(
+            "t.id, t.account_id, t.task_list_id, t.external_id, t.title, t.notes, t.status, t.due, t.parent_task_id, t.position, t.etag, t.deleted_at",
+            "t",
+            "tasks",
+            &["title", "notes"],
+            &words,
+            limit as i64,
+        );
+        let tk_hits: Vec<SearchHit> = self
+            .conn
+            .prepare(&tk_sql)?
+            .query_map(rusqlite::params_from_iter(tk_binds.iter()), map_task)?
+            .collect::<std::result::Result<Vec<Task>, _>>()?
+            .into_iter()
+            .map(SearchHit::Task)
+            .collect();
+
+        let (cal_sql, cal_binds) = like_select(
+            "c.id, c.account_id, c.external_id, c.summary, c.time_zone, c.is_primary, c.is_selected, c.provenance, c.sync_token, c.etag, c.deleted_at",
+            "c",
+            "calendars",
+            &["summary"],
+            &words,
+            limit as i64,
+        );
+        let cal_hits: Vec<SearchHit> = self
+            .conn
+            .prepare(&cal_sql)?
+            .query_map(rusqlite::params_from_iter(cal_binds.iter()), map_calendar)?
+            .collect::<std::result::Result<Vec<Calendar>, _>>()?
+            .into_iter()
+            .map(SearchHit::Calendar)
+            .collect();
+
+        Ok(interleave_round_robin(vec![ev_hits, tk_hits, cal_hits], limit))
     }
 
     // ---------- tasks ----------
@@ -1098,6 +1532,107 @@ CREATE VIRTUAL TABLE tasks_fts USING fts5(
             )
             .optional()?
             .map(|s| parse(&s)))
+    }
+}
+
+// ---------- search helpers ----------
+
+/// Escape a substring for a `LIKE` predicate: `%`, `_` and the escape
+/// character `\` must be quoted with a leading backslash so they match
+/// literally. The SQL uses `ESCAPE '\'`.
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch == '%' || ch == '_' || ch == '\\' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Build one table's `LIKE` fallback `SELECT` plus its bound parameter list.
+///
+/// Every word (already wrapped as `%word%`) must appear in at least one of
+/// `columns`; words are ANDed together, columns ORed. `ESCAPE '\'` makes
+/// [`escape_like`] meaningful. Results are ordered by base `rowid` and capped
+/// at `limit`.
+fn like_select(
+    columns: &str,
+    alias: &str,
+    table: &str,
+    indexed: &[&str],
+    words: &[String],
+    limit: i64,
+) -> (String, Vec<rusqlite::types::Value>) {
+    let mut cond = String::new();
+    let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        if i > 0 {
+            cond.push_str(" AND ");
+        }
+        cond.push('(');
+        for (j, col) in indexed.iter().enumerate() {
+            if j > 0 {
+                cond.push_str(" OR ");
+            }
+            cond.push_str(&format!(
+                "lower({alias}.{col}) LIKE ?{} ESCAPE '\\'",
+                binds.len() + 1
+            ));
+            // The column is lowercased, so the pattern must be too (ASCII
+            // case-insensitive match). `%` and the `\` escape are ASCII and
+            // survive `to_lowercase` unchanged.
+            binds.push(rusqlite::types::Value::Text(w.to_lowercase()));
+        }
+        cond.push(')');
+    }
+    let sql = format!(
+        "SELECT {columns} FROM {table} {alias}
+         WHERE {alias}.deleted_at IS NULL AND {cond}
+         ORDER BY {alias}.rowid LIMIT ?{}",
+        binds.len() + 1
+    );
+    binds.push(rusqlite::types::Value::Integer(limit));
+    (sql, binds)
+}
+
+/// Merge the per-table, already-ordered hit lists round-robin: the first event,
+/// first task, first calendar, then the second of each that remains, and so on.
+/// This keeps one hit of each entity type visible before a second hit of any
+/// single type, and truncates to `limit`. Per-table order (rank/rowid) is
+/// preserved by taking from the front of each list.
+fn interleave_round_robin(lists: Vec<Vec<SearchHit>>, limit: usize) -> Vec<SearchHit> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(limit.min(lists.iter().map(Vec::len).sum::<usize>()));
+    let mut idx = vec![0usize; lists.len()];
+    while out.len() < limit {
+        let mut appended = false;
+        for (i, list) in lists.iter().enumerate() {
+            if out.len() >= limit {
+                break;
+            }
+            if idx[i] < list.len() {
+                out.push(list[idx[i]].clone());
+                idx[i] += 1;
+                appended = true;
+            }
+        }
+        if !appended {
+            break;
+        }
+    }
+    out
+}
+
+/// Keep only hits owned by `account`; `None` keeps everything. Applied after
+/// the per-table FTS/LIKE queries (FR-15 account scoping).
+fn apply_account_filter(hits: Vec<SearchHit>, account: Option<&str>) -> Vec<SearchHit> {
+    match account {
+        Some(a) => hits.into_iter().filter(|h| h.account_id() == a).collect(),
+        None => hits,
     }
 }
 
@@ -1510,7 +2045,7 @@ mod tests {
         .unwrap();
         let db = Db { conn, path: None };
         db.migrate().unwrap();
-        assert_eq!(db.schema_version().unwrap(), 2);
+        assert_eq!(db.schema_version().unwrap(), 3);
         let accs = db.list_accounts().unwrap();
         assert!(accs.iter().any(|a| a.id == "google-1"));
         let evs = db.list_events(None, dt(0, 0), dt(23, 59)).unwrap();

@@ -213,7 +213,7 @@ fn v1_to_v2_migration_on_disk_backfills_columns_triggers_and_indexes() {
 
     // FTS5 sync triggers present
     let triggers = master_names(&db, "trigger");
-    for t in ["events_ai", "events_ad", "events_au", "tasks_ai", "tasks_ad", "tasks_au"] {
+    for t in ["events_ai", "events_ad", "events_au", "tasks_ai", "tasks_ad", "tasks_au", "cal_ai", "cal_ad", "cal_au"] {
         assert!(triggers.contains(&t.to_string()), "missing trigger {t}");
     }
 
@@ -254,7 +254,7 @@ fn reopening_existing_store_is_noop_and_idempotent() {
         db.upsert_calendar(&calendar("c1", "a1")).unwrap();
     }
     let db = Db::open(&path_s).unwrap();
-    assert_eq!(db.setting("_schema_version").unwrap().as_deref(), Some("2"));
+    assert_eq!(db.setting("_schema_version").unwrap().as_deref(), Some(CURRENT_SCHEMA_VERSION.to_string().as_str()));
     assert_eq!(db.list_accounts().unwrap().len(), 1);
     assert!(master_names(&db, "trigger").contains(&"events_ai".to_string()));
     assert!(table_columns(&db, "events").contains(&"account_id".to_string()));
@@ -272,10 +272,10 @@ fn reopening_existing_store_is_noop_and_idempotent() {
     }
     {
         let db = Db::open(&v1_s).unwrap();
-        assert_eq!(db.setting("_schema_version").unwrap().as_deref(), Some("2"));
+        assert_eq!(db.setting("_schema_version").unwrap().as_deref(), Some(CURRENT_SCHEMA_VERSION.to_string().as_str()));
     }
     let db2 = Db::open(&v1_s).unwrap(); // second open of the migrated store
-    assert_eq!(db2.setting("_schema_version").unwrap().as_deref(), Some("2"));
+    assert_eq!(db2.setting("_schema_version").unwrap().as_deref(), Some(CURRENT_SCHEMA_VERSION.to_string().as_str()));
     assert_eq!(db2.list_events(None, dt(0, 0), dt(23, 59)).unwrap().len(), 2);
     drop(db2);
     let _ = std::fs::remove_dir_all(&dir1);
@@ -613,7 +613,7 @@ fn backup_file_store_roundtrips_conflicts_reminders_and_schema() {
     }
 
     let copy = Db::open(&dst_s).unwrap();
-    assert_eq!(copy.setting("_schema_version").unwrap().as_deref(), Some("2"));
+    assert_eq!(copy.setting("_schema_version").unwrap().as_deref(), Some(CURRENT_SCHEMA_VERSION.to_string().as_str()));
     assert_eq!(copy.list_accounts().unwrap().len(), 1);
     assert_eq!(copy.list_events(None, dt(0, 0), dt(23, 59)).unwrap().len(), 1);
     assert_eq!(copy.list_conflicts(Some("a1")).unwrap().len(), 1);
