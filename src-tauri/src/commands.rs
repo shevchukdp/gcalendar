@@ -845,7 +845,9 @@ pub fn quick_add(
     )
 }
 
-/// `quick_add` body (FR-13/14): one local row plus its outbox op.
+/// `quick_add` body (FR-13/14): one local row plus its outbox op. Test-only
+/// non-localized wrapper (the command itself uses `quick_add_in_locale`).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn quick_add_in(
     db: &Db,
