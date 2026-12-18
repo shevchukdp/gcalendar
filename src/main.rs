@@ -72,6 +72,38 @@ pub enum MotionMode {
     Off,
 }
 
+/// Agenda scope (design-copy N27): "21 days" (the existing 21-day window,
+/// default) or "all" (±5 years around the anchor). The choice persists in
+/// the `agenda_scope` settings row (the `shortcut:global`/`sync_policy`
+/// pattern: read at startup in `GCalendarApp::new`, written on change in
+/// `ui::set_agenda_scope`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgendaScope {
+    /// anchor .. anchor + `agenda_days` − 1 (the 21-day window by default).
+    TwentyOneDays,
+    /// anchor − 5y .. anchor + 5y (the design copy pins ±5 years).
+    All,
+}
+
+impl AgendaScope {
+    /// The value stored in the `agenda_scope` settings row.
+    pub const fn key(self) -> &'static str {
+        match self {
+            AgendaScope::TwentyOneDays => "21d",
+            AgendaScope::All => "all",
+        }
+    }
+
+    /// Resolve a stored settings row; anything that is not "21d"/"all"
+    /// (missing, corrupted, legacy) falls back to the 21-day default.
+    pub const fn from_stored(stored: &str) -> Self {
+        match stored {
+            "all" => AgendaScope::All,
+            _ => AgendaScope::TwentyOneDays,
+        }
+    }
+}
+
 /// In-progress drag-to-create gesture on the week/day time grid: a press on
 /// an empty slot, the drag that stretches a ghost block, and the release that
 /// hands the drawn `[start, end)` to Quick Add. Held on the app struct as
