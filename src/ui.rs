@@ -5,7 +5,7 @@ use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc};
 use eframe::egui::{self, Color32, FontId, Frame, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
 use gcalendar_core::grid::{DragKind, Window, naive_to_utc};
-use gcalendar_core::models::{AccountStatus, Event, EventStatus, ReminderUnit, Task, TaskStatus};
+use gcalendar_core::models::{AccountStatus, Attendee, Event, EventStatus, Reminder, ReminderUnit, Task, TaskStatus};
 use gcalendar_core::palette;
 use gcalendar_core::policy::{detect_overlap, snooze_new_due, task_due_state, DueState};
 use gcalendar_core::Clock;
@@ -137,6 +137,14 @@ const HOUR_PX: f32 = 42.0;
 const GRID_HEADER_H: f32 = 20.0;
 const ALL_DAY_H: f32 = 20.0;
 const GRID_PAD_H: f32 = 6.0;
+/// Task D10: the detail drawer is Tempora's 392 px right slide-over
+/// (`max-w-[392px]`, EventDetailDrawer.svelte:87); the egui panel was 268 px.
+/// egui panels carry no slide animation — the static panel is the accepted
+/// egui-side deviation for D10.
+const DETAIL_PANEL_WIDTH: f32 = 392.0;
+/// The copy-link pill flips to "Copied" for 1.8 s (Tempora
+/// EventDetailDrawer.svelte:70-81), then flips back.
+const DETAIL_COPIED_MS: i64 = 1800;
 
 pub struct Tokens {
     pub canvas: Color32,
@@ -369,7 +377,9 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
     {
         // The panel can outgrow the window (5 reminders + attendees + conference
         // + editor), so it scrolls instead of clipping its bottom.
-        egui::Panel::right("detail").exact_size(268.0).show(ui, |ui| {
+        egui::Panel::right("detail")
+            .exact_size(DETAIL_PANEL_WIDTH)
+            .show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -4812,167 +4822,340 @@ fn snooze_task(app: &mut GCalendarApp, task_id: &str) {
 
 // ------------------------------------------------------------------ detail
 
+/// Task D10: the detail drawer upgrade. The egui panel keeps its static right
+/// slide-over (no slide animation — egui panels don't animate; accepted), but
+/// adopts Tempora's 392 px width, header action cluster, 20 px title with the
+/// declined line-through, pending outbox chips, read-only hint card, the Join
+/// CTA row with the 1.8 s "Copied" pill, the icon info rows, the pre-wrapped
+/// description, the organizer/attendee block with RSVP chips, and the footer.
+///
+/// The inline editor (summary / all-day / colour / recurrence builder) stays
+/// inside the panel: in gcalendar the detail panel *is* the editor, so the
+/// header Pencil and the footer pill both go through the canonical
+/// `selected` + `editor_open` open path.
 fn detail(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: &Event) {
-    ui.add_space(3.0);
-    ui.label(strong(ev.summary.clone(), 14.0, t.text));
-    if ev.all_day {
-        ui.label(txt(gcalendar_i18n::tr(&app.locale, "quickadd.all_day").unwrap_or_default(), 12.0, t.muted));
-    } else {
-        ui.label(txt(format!("{} – {}", app.hm(&ev.start), app.hm(&ev.end)), 12.0, t.text2));
-    }
-    if let Some(c) = app.calendars.iter().find(|c| c.id == ev.calendar_id) {
-        ui.label(txt(format!("{} · {}", c.summary, c.time_zone.clone().unwrap_or_default()), 11.0, t.muted));
-    }
-    // The recurrence builder (task B6): presets + custom + raw hatch over
-    // the same `Event.rrule` field and commit path as before; the human
-    // description replaces the old monospaced raw-string line.
-    recurrence_editor(ui, app, t, ev);
+    let locale = app.locale.clone();
+    let tr = |k: &str| gcalendar_i18n::tr(&locale, k).unwrap_or_else(|| k.to_string());
+    // cloned up front: the header closure below also mints `app` mutably
+    // (the delete path), and a live `&Calendar` borrow would collide
+    let cal_summary = app
+        .calendars
+        .iter()
+        .find(|c| c.id == ev.calendar_id)
+        .map(|c| c.summary.clone());
+    let me = app
+        .accounts
+        .iter()
+        .find(|a| a.id == ev.account_id)
+        .map(|a| a.account_email.clone());
+    let own = own_response_status(&ev.attendees, me.as_deref());
 
-    // useDefault checkbox: when ON, display calendar default reminders instead
-    // of the event's own reminders (display inheritance only; event row keeps
-    // its own list untouched). State stored in egui's persisted data keyed by event id.
-    let use_default_id = egui::Id::unique(("use_default_reminders", ev.id.as_str()));
-    let mut use_default = ctx
-        .data_mut(|d| d.get_persisted::<bool>(use_default_id))
-        .unwrap_or(true); // DEFAULT ON
-    if ui
-        .checkbox(&mut use_default, txt(gcalendar_i18n::tr(&app.locale, "reminder_editor.use_default").unwrap_or_default(), 11.0, t.text2))
-        .changed()
-    {
-        ctx.data_mut(|d| d.insert_persisted(use_default_id, use_default));
-    }
-    ui.add_space(4.0);
-
-    // Determine which reminders to display: calendar defaults if use_default is ON,
-    // otherwise the event's own reminders.
-    let display_reminders = if use_default {
-        if let Some(cal) = app.calendars.iter().find(|c| c.id == ev.calendar_id) {
-            if let Some(db) = &app.db {
-                if let Ok(Some((timed, all_day))) = db.calendar_default_reminders(&cal.id) {
-                    if ev.all_day {
-                        all_day
-                    } else {
-                        timed
-                    }
-                } else {
-                    ev.reminders.clone()
-                }
-            } else {
-                ev.reminders.clone()
-            }
-        } else {
-            ev.reminders.clone()
-        }
-    } else {
-        ev.reminders.clone()
-    };
-
-    for (ri, r) in display_reminders.iter().enumerate() {
-        ui.horizontal(|ui| {
-            ui.label(txt(
-                format!(
-                    "{} {} · {}",
-                    r.amount,
-                    unit_name(app, r.unit),
-                    gcalendar_i18n::tr(
-                        &app.locale,
-                        if r.method == gcalendar_core::models::ReminderMethod::Email {
-                            "reminder.email"
-                        } else {
-                            "reminder.popup"
-                        }
-                    )
-                    .unwrap_or_default()
-                ),
-                11.0,
-                t.muted,
-            ));
-            if ui
-                .small_button(txt(gcalendar_i18n::tr(&app.locale, "snooze").unwrap_or_default(), 11.0, t.accent))
-                .clicked()
-            {
-                // one ladder step per press: 1 → 5 → 10 → 30 minutes, stored
-                // per dedupe key so the ladder survives a restart (FR-8).
-                let minutes = app.snooze_press(ev, ri);
-                let tpl = gcalendar_i18n::tr(&app.locale, "status.snoozed").unwrap_or_default();
-                app.status_line = gcalendar_i18n::fmt_msg(
-                    &tpl,
-                    &[
-                        &gcalendar_i18n::tr(&app.locale, "snooze").unwrap_or_default(),
-                        &minutes.to_string(),
-                    ],
-                );
-            }
-        });
-    }
-    for a in &ev.attendees {
-        let status = a
-            .response_status
-            .as_deref()
-            .map(|s| response_status_label(&app.locale, s))
-            .unwrap_or_default();
-        let name = a.display_name.clone().unwrap_or_else(|| a.email.clone());
+    // ---- header: calendar dot + name · edit / delete / close ----
+    ui.horizontal(|ui| {
+        let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+        ui.painter()
+            .circle_filled(dot.center(), 4.0, palette_color(ev.color_id, t));
         ui.label(txt(
-            if status.is_empty() { format!("• {name}") } else { format!("• {name} · {status}") },
-            11.0,
+            cal_summary.clone().unwrap_or_default(),
+            12.0,
             t.text2,
         ));
+        // right_to_left: first inserted lands rightmost → visual order
+        // Pencil · Trash · X from left to right.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if detail_icon_button(ui, t, DetailGlyph::Close, t.text2, &tr("detail.close")) {
+                // D21: Esc owns the overlay cascade; the X is the panel's own
+                // dismiss affordance (same effect as `EscTarget::Detail`).
+                app.selected = None;
+            }
+            if detail_icon_button(ui, t, DetailGlyph::Trash, t.danger, &tr("detail.delete")) {
+                delete_event_from_detail(app, ev);
+            }
+            if detail_icon_button(ui, t, DetailGlyph::Pencil, t.text2, &tr("detail.view_full_details"))
+            {
+                app.selected = Some(ev.id.clone());
+                app.editor_open = true;
+            }
+        });
+    });
+
+    // ---- title: 20 px, line-through when the signed-in user declined ----
+    ui.add_space(2.0);
+    let mut title = RichText::new(ev.summary.clone())
+        .size(20.0)
+        .color(t.text)
+        .strong();
+    if title_struck(own) {
+        title = title.strikethrough();
     }
+    ui.label(title);
+
+    // ---- pending outbox chips (warning) ----
+    let ops = app
+        .db
+        .as_ref()
+        .and_then(|db| db.pending_ops(&ev.account_id).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(_seq, entity, entity_id, action, payload, _group, _step)| {
+            (entity, entity_id, action, payload)
+        })
+        .collect::<Vec<_>>();
+    let pending = pending_ops_for_event(&ops, &ev.id, ev.external_id.as_deref());
+    if !pending.is_empty() {
+        ui.add_space(4.0);
+        let label =
+            gcalendar_i18n::fmt_msg(&tr("sync.pending"), &[&pending.len().to_string()]);
+        // a queued guest-notification choice (B9 `sendUpdates` in the op
+        // payload) gets the "staged, pending sync" tooltip on the chip
+        let hover = if pending.iter().any(|p| p.send_updates_queued) {
+            tr("reminder_editor.staged")
+        } else {
+            String::new()
+        };
+        detail_chip(ui, t, t.warning, t.warning_bg, t.warning_border, label, &hover);
+    }
+
+    // ---- read-only hint card (calendar access_role reader/freeBusyReader) ----
+    let read_only = app
+        .db
+        .as_ref()
+        .and_then(|db| db.calendar_access_role(&ev.calendar_id).ok().flatten())
+        .is_some_and(|role| matches!(role.as_str(), "reader" | "freeBusyReader"));
+    if read_only {
+        ui.add_space(6.0);
+        egui::Frame::NONE
+            .fill(t.surface)
+            .stroke(Stroke::new(1.0, t.border))
+            .corner_radius(10.0)
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                    draw_detail_glyph(ui.painter(), rect, DetailGlyph::Lock, t.muted);
+                    ui.add_space(2.0);
+                    ui.add(egui::Label::new(txt(tr("detail.read_only_hint"), 11.0, t.text2)).wrap());
+                });
+            });
+    }
+
+    // ---- Join CTA row: flex-1 accent pill + copy-link border pill ----
     if !ev.conferences.is_empty() {
-        let join_label = gcalendar_i18n::tr(&app.locale, "join.button").unwrap_or_default();
-        let copy_label = gcalendar_i18n::tr(&app.locale, "join.copy").unwrap_or_default();
+        ui.add_space(8.0);
+        let join_label = tr("join.button");
         for c in ev.conferences.iter().take(3) {
             let provider = gcalendar_core::providers::classify_meeting(
                 &c.entry_point,
                 (!c.name.trim().is_empty()).then_some(c.name.as_str()),
             );
             let label = conference_join_label(provider, &join_label);
+            let url = c.entry_point.clone();
             ui.horizontal(|ui| {
-                if ui
-                    .small_button(txt(label.clone(), 11.0, t.accent))
-                    .on_hover_text(c.entry_point.clone())
-                    .clicked()
-                {
-                    // Reuse the app's existing per-OS browser helper. It admits
-                    // HTTPS only (remote conference data must never launch
-                    // javascript:/file:/data:); unsupported schemes fall back
-                    // to the raw URI in the status line.
-                    if !crate::open_https(&c.entry_point) {
-                        app.status_line = c.entry_point.clone();
+                // The accent pill takes the leftover width (flex-1); the
+                // copy-link border pill keeps a fixed slot.
+                let copy_w = 92.0;
+                let join_w = (ui.available_width() - copy_w - 8.0).max(120.0);
+                // Accent-pill foreground: `canvas` is white on light and
+                // near-black on dark, i.e. the readable ink on `accent` in
+                // both themes (Tokens carries no dedicated on-accent).
+                let on_accent = t.canvas;
+                let join_btn = ui
+                    .add_sized(
+                        Vec2::new(join_w, 30.0),
+                        egui::Button::new(txt(label.clone(), 12.5, on_accent))
+                            .fill(t.accent)
+                            .corner_radius(15.0),
+                    )
+                    .on_hover_text(url.clone());
+                // Video / ExternalLink glyphs painted at the pill edges (the
+                // bundled fonts carry ▶ ↗ but no lucide video/link glyph).
+                ui.painter().text(
+                    Pos2::new(join_btn.rect.left() + 12.0, join_btn.rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "▶",
+                    FontId::monospace(10.0),
+                    on_accent,
+                );
+                ui.painter().text(
+                    Pos2::new(join_btn.rect.right() - 12.0, join_btn.rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    "↗",
+                    FontId::monospace(9.0),
+                    on_accent,
+                );
+                if join_btn.clicked() {
+                    // Same HTTPS-only browser helper as before (B5): remote
+                    // conference data must never launch javascript:/file:/data:;
+                    // unsupported schemes fall back to the status line.
+                    if !crate::open_https(&url) {
+                        app.status_line = url.clone();
                     }
                 }
-                if ui
-                    .small_button(txt(copy_label.clone(), 11.0, t.muted))
-                    .on_hover_text(c.entry_point.clone())
-                    .clicked()
-                {
+                // Copy-link border pill: "Copied" for 1.8 s after a copy.
+                let copied_id = egui::Id::unique(("detail-copied-at", url.as_str()));
+                let stored = ctx.data_mut(|d| d.get_persisted::<i64>(copied_id));
+                let copied = copied_active(stored, now_ms());
+                let copy_btn = ui
+                    .add_sized(
+                        Vec2::new(copy_w, 30.0),
+                        egui::Button::new(txt(
+                            if copied { tr("detail.copied") } else { tr("detail.copy_link") },
+                            11.0,
+                            t.text2,
+                        ))
+                        .fill(t.surface)
+                        .stroke(Stroke::new(1.0, t.border))
+                        .corner_radius(15.0),
+                    )
+                    .on_hover_text(url.clone());
+                if copy_btn.clicked() {
                     // egui 0.38 copies through a CopyText output command.
-                    ui.ctx().copy_text(c.entry_point.clone());
-                    app.status_line =
-                        gcalendar_i18n::tr(&app.locale, "join.copied").unwrap_or_default();
+                    ctx.copy_text(url.clone());
+                    ctx.data_mut(|d| d.insert_persisted(copied_id, now_ms()));
+                    // wake up once so the pill flips back on its own
+                    ctx.request_repaint_after(std::time::Duration::from_millis(
+                        DETAIL_COPIED_MS as u64 + 100,
+                    ));
+                    app.status_line = tr("join.copied");
                 }
             });
         }
         if ev.conferences.len() > 3 {
+            ui.label(txt(tr("join.more"), 11.0, t.muted));
+        }
+    }
+
+    // ---- icon info rows: Clock · Repeat · MapPin · Bell ----
+    ui.add_space(8.0);
+    detail_row(ui, t, RowIcon::Painted(DetailGlyph::Clock), |ui| {
+        ui.label(txt(schedule_text(app, ev), 12.0, t.text));
+        if !ev.all_day {
+            let tz = ev
+                .start_timezone
+                .clone()
+                .or_else(|| app.display_tz.clone())
+                .unwrap_or_default();
+            if !tz.is_empty() {
+                ui.label(txt(tz, 11.0, t.muted));
+            }
+        }
+    });
+    if ev.is_recurring() {
+        let parts = parse_rrule(ev.rrule.as_deref().unwrap_or(""));
+        let desc = describe_recurrence(&locale, &parts, ev.exdates.len(), ev.rdates.len());
+        if !desc.is_empty() {
+            detail_row(ui, t, RowIcon::Text("↻", 12.0), |ui| {
+                ui.add(egui::Label::new(txt(desc, 11.5, t.text2)).wrap());
+            });
+        }
+    }
+    if let Some(loc) = ev.location.as_deref().filter(|s| !s.trim().is_empty()) {
+        let maps = ev.maps_url();
+        detail_row(ui, t, RowIcon::Painted(DetailGlyph::Pin), |ui| {
+            ui.add(egui::Label::new(txt(loc.to_string(), 11.5, t.text)).wrap());
+            if let Some(u) = maps {
+                if ui
+                    .small_button(txt(tr("open_map"), 10.5, t.accent))
+                    .clicked()
+                {
+                    crate::open_browser(&u);
+                }
+            }
+        });
+    }
+    // Bell row: the C4 useDefault inheritance + the snooze ladder, restyled
+    // under the icon with the two new text states.
+    detail_row(ui, t, RowIcon::Painted(DetailGlyph::Bell), |ui| {
+        let use_default_id = egui::Id::unique(("use_default_reminders", ev.id.as_str()));
+        let mut use_default = ctx
+            .data_mut(|d| d.get_persisted::<bool>(use_default_id))
+            .unwrap_or(true); // DEFAULT ON
+        if ui
+            .checkbox(
+                &mut use_default,
+                txt(tr("reminder_editor.use_default"), 10.5, t.text2),
+            )
+            .changed()
+        {
+            ctx.data_mut(|d| d.insert_persisted(use_default_id, use_default));
+        }
+        let display = effective_reminders(app, ev, use_default);
+        for (ri, r) in display.iter().enumerate() {
+            let method = if r.method == gcalendar_core::models::ReminderMethod::Email {
+                "reminder.email"
+            } else {
+                "reminder.popup"
+            };
+            ui.horizontal(|ui| {
+                ui.label(txt(
+                    format!("{} {} · {}", r.amount, unit_name(app, r.unit), tr(method)),
+                    11.0,
+                    t.text2,
+                ));
+                if ui
+                    .small_button(txt(tr("snooze"), 10.5, t.accent))
+                    .clicked()
+                {
+                    // one ladder step per press: 1 → 5 → 10 → 30 minutes,
+                    // stored per dedupe key (FR-8).
+                    let minutes = app.snooze_press(ev, ri);
+                    let tpl = gcalendar_i18n::tr(&app.locale, "status.snoozed").unwrap_or_default();
+                    app.status_line = gcalendar_i18n::fmt_msg(
+                        &tpl,
+                        &[
+                            &gcalendar_i18n::tr(&app.locale, "snooze").unwrap_or_default(),
+                            &minutes.to_string(),
+                        ],
+                    );
+                }
+            });
+        }
+        if display.is_empty() {
             ui.label(txt(
-                gcalendar_i18n::tr(&app.locale, "join.more").unwrap_or_default(),
+                if use_default {
+                    tr("detail.using_calendar_default")
+                } else {
+                    tr("detail.no_reminders")
+                },
                 11.0,
                 t.muted,
             ));
+        } else if use_default {
+            ui.label(txt(tr("detail.using_calendar_default"), 10.5, t.muted));
+        }
+    });
+
+    // ---- description (pre-wrap) ----
+    if let Some(desc) = ev.description.as_deref().filter(|s| !s.trim().is_empty()) {
+        ui.separator();
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(txt(desc.to_string(), 11.5, t.text2)).wrap());
+    }
+
+    // ---- organizer + attendees with RSVP chips ----
+    if !ev.attendees.is_empty() || ev.organizer.is_some() {
+        ui.separator();
+        ui.add_space(4.0);
+        if let Some(org) = ev.organizer.as_deref().filter(|s| !s.trim().is_empty()) {
+            ui.label(txt(format!("{}: {}", tr("detail.organizer"), org), 11.0, t.muted));
+        }
+        for a in &ev.attendees {
+            let name = a.display_name.clone().unwrap_or_else(|| a.email.clone());
+            let suffix = if is_self_attendee(&a.email, me.as_deref()) {
+                format!(" {}", tr("detail.self_suffix"))
+            } else {
+                String::new()
+            };
+            let tone = rsvp_tone(a.response_status.as_deref());
+            let (fg, bg, border) = rsvp_chip_colors(tone, t);
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(txt(format!("{name}{suffix}"), 11.5, t.text)).truncate());
+                detail_chip(ui, t, fg, bg, border, tr(rsvp_chip_key(tone)), "");
+            });
         }
     }
-    if let Some(loc) = &ev.location {
-        ui.label(txt(format!("{}: {}", gcalendar_i18n::tr(&app.locale, "location").unwrap_or_default(), loc), 11.0, t.text2));
-        if let Some(u) = ev.maps_url() {
-            ui.add(egui::Label::new(egui::RichText::new(u.as_str()).monospace()).wrap());
-            if ui
-                .small_button(txt(gcalendar_i18n::tr(&app.locale, "open_map").unwrap_or_default(), 11.0, t.accent))
-                .clicked()
-            {
-                crate::open_browser(&u);
-            }
-        }
-    }
+
+    // ---- inline editor (gcalendar edits events inside the panel) ----
     ui.separator();
     if let Some(i) = app.events.iter().position(|e| e.id == ev.id) {
         let mut summary = app.events[i].summary.clone();
@@ -5012,6 +5195,9 @@ fn detail(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut GCalendarApp, t: &To
                 }
             }
         });
+        // The recurrence builder (task B6): presets + custom + raw hatch over
+        // the same `Event.rrule` field and commit path as before.
+        recurrence_editor(ui, app, t, ev);
     }
     let motion = match app.animation {
         crate::MotionMode::Full => "motion.full",
@@ -5046,6 +5232,505 @@ fn detail(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut GCalendarApp, t: &To
                 app.resolve_conflict(&cf.id, false);
             }
         });
+    }
+
+    // ---- footer: own RSVP chip (read-only) + the editor pill ----
+    // No RSVP write path exists in gcalendar (the outbox carries no attendee
+    // changes and no `responseStatus` op), so the Yes/Maybe/No pills are not
+    // faked: the footer shows the signed-in user's current response as a
+    // read-only chip and the editor pill as the primary action. Wiring a real
+    // `events.respond` op is the documented follow-up.
+    ui.separator();
+    ui.horizontal(|ui| {
+        if let Some(status) = own {
+            let tone = rsvp_tone(Some(status));
+            let (fg, bg, border) = rsvp_chip_colors(tone, t);
+            detail_chip(ui, t, fg, bg, border, tr(rsvp_chip_key(tone)), "");
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(
+                    egui::Button::new(txt(tr("detail.view_full_details"), 12.0, t.on_accent_container))
+                        .fill(t.accent_container)
+                        .stroke(Stroke::new(1.0, t.accent))
+                        .corner_radius(15.0),
+                )
+                .clicked()
+            {
+                app.selected = Some(ev.id.clone());
+                app.editor_open = true;
+            }
+        });
+    });
+}
+
+/// Milliseconds since the Unix epoch (the copy-pill timestamp).
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// One painted glyph of the detail panel. The bundled fonts (Ubuntu-Light +
+/// Hack + egui-icons) carry no pencil / trash / lock / clock / pin / bell
+/// glyph — verified against the TTF `cmap` tables — so these are painted as
+/// line art instead of text glyphs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DetailGlyph {
+    Pencil,
+    Trash,
+    Close,
+    Lock,
+    Clock,
+    Pin,
+    Bell,
+}
+
+/// Row icon: a painted [`DetailGlyph`], or a text glyph the bundled monospace
+/// font does carry (e.g. '↻' for the recurrence row).
+#[derive(Clone, Copy)]
+enum RowIcon {
+    Painted(DetailGlyph),
+    Text(&'static str, f32),
+}
+
+/// Paints one [`DetailGlyph`] into `r` as line art, centred on the rect.
+fn draw_detail_glyph(p: &egui::Painter, r: Rect, glyph: DetailGlyph, color: Color32) {
+    let stroke = Stroke::new(1.4, color);
+    let pt = |x: f32, y: f32| Pos2::new(r.min.x + x * r.width(), r.min.y + y * r.height());
+    let unit = r.width().min(r.height());
+    match glyph {
+        DetailGlyph::Close => {
+            p.line_segment([pt(0.25, 0.25), pt(0.75, 0.75)], stroke);
+            p.line_segment([pt(0.25, 0.75), pt(0.75, 0.25)], stroke);
+        }
+        DetailGlyph::Pencil => {
+            // body: closed parallelogram + a divider across the tip
+            p.add(egui::Shape::convex_polygon(
+                vec![pt(0.22, 0.78), pt(0.62, 0.26), pt(0.76, 0.40), pt(0.36, 0.92)],
+                Color32::TRANSPARENT,
+                stroke,
+            ));
+            p.line_segment([pt(0.56, 0.34), pt(0.70, 0.48)], stroke);
+        }
+        DetailGlyph::Trash => {
+            p.line_segment([pt(0.18, 0.26), pt(0.82, 0.26)], stroke); // lid
+            p.line_segment([pt(0.40, 0.26), pt(0.40, 0.16)], stroke); // handle
+            p.line_segment([pt(0.40, 0.16), pt(0.60, 0.16)], stroke);
+            p.line_segment([pt(0.60, 0.16), pt(0.60, 0.26)], stroke);
+            p.line_segment([pt(0.28, 0.26), pt(0.34, 0.86)], stroke); // body
+            p.line_segment([pt(0.72, 0.26), pt(0.66, 0.86)], stroke);
+            p.line_segment([pt(0.34, 0.86), pt(0.66, 0.86)], stroke);
+            p.line_segment([pt(0.45, 0.38), pt(0.47, 0.74)], stroke); // ribs
+            p.line_segment([pt(0.55, 0.38), pt(0.53, 0.74)], stroke);
+        }
+        DetailGlyph::Lock => {
+            p.rect_stroke(
+                Rect::from_two_pos(pt(0.26, 0.44), pt(0.74, 0.86)),
+                2.0,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            p.line_segment([pt(0.36, 0.44), pt(0.36, 0.28)], stroke); // shackle
+            p.line_segment([pt(0.36, 0.28), pt(0.64, 0.28)], stroke);
+            p.line_segment([pt(0.64, 0.28), pt(0.64, 0.44)], stroke);
+            p.circle_filled(pt(0.5, 0.63), 0.07 * unit, color); // keyhole
+        }
+        DetailGlyph::Clock => {
+            let c = pt(0.5, 0.5);
+            p.circle_stroke(c, 0.38 * unit, stroke);
+            p.line_segment([c, pt(0.5, 0.24)], stroke);
+            p.line_segment([c, pt(0.68, 0.5)], stroke);
+        }
+        DetailGlyph::Pin => {
+            let c = pt(0.5, 0.36);
+            p.circle_stroke(c, 0.20 * unit, stroke);
+            p.line_segment([pt(0.36, 0.50), pt(0.5, 0.88)], stroke);
+            p.line_segment([pt(0.64, 0.50), pt(0.5, 0.88)], stroke);
+            p.circle_filled(c, 0.07 * unit, color);
+        }
+        DetailGlyph::Bell => {
+            p.line_segment([pt(0.5, 0.12), pt(0.5, 0.22)], stroke); // knob
+            p.line_segment([pt(0.5, 0.22), pt(0.30, 0.62)], stroke); // dome
+            p.line_segment([pt(0.5, 0.22), pt(0.70, 0.62)], stroke);
+            p.line_segment([pt(0.24, 0.62), pt(0.76, 0.62)], stroke); // rim
+            p.circle_filled(pt(0.5, 0.76), 0.07 * unit, color); // clapper
+        }
+    }
+}
+
+/// A 22×22 icon button: painted glyph, hover surface, accessible hover text.
+/// Returns true on click.
+fn detail_icon_button(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    glyph: DetailGlyph,
+    color: Color32,
+    hover: &str,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 6.0, t.hover);
+    }
+    draw_detail_glyph(ui.painter(), rect.shrink(4.0), glyph, color);
+    resp.on_hover_text(hover).clicked()
+}
+
+/// One info row: 16 px icon column + wrapping content.
+fn detail_row(ui: &mut egui::Ui, t: &Tokens, icon: RowIcon, body: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal_top(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+        match icon {
+            RowIcon::Painted(g) => draw_detail_glyph(ui.painter(), rect, g, t.muted),
+            RowIcon::Text(ch, size) => {
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    ch,
+                    FontId::monospace(size),
+                    t.muted,
+                );
+            }
+        }
+        ui.add_space(2.0);
+        ui.vertical(body);
+    });
+}
+
+/// A rounded status pill (pending chips, RSVP chips). `hover` (empty = none)
+/// attaches a tooltip to the pill's label.
+fn detail_chip(
+    ui: &mut egui::Ui,
+    _t: &Tokens,
+    fg: Color32,
+    bg: Color32,
+    border: Color32,
+    label: String,
+    hover: &str,
+) {
+    egui::Frame::NONE
+        .fill(bg)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(9.0)
+        .inner_margin(egui::Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            let label = ui.label(txt(label, 10.5, fg));
+            if !hover.is_empty() {
+                label.on_hover_text(hover);
+            }
+        });
+}
+
+/// Task D10 delete: tombstone the local row through the existing upsert path
+/// and queue the Google `delete` op the sync engine already executes
+/// (`crates/sync`: `("event","delete")` → `event_delete`, with the B9
+/// guest-safe `sendUpdates` rule). The op carries the Google event id as
+/// `entity_id` and the calendar's external id, mirroring how the reference
+/// Tauri delete queues its op. Local-only events (no external id) tombstone
+/// without an op — nothing to push. The row leaves `app.events` immediately
+/// so the panel closes; `list_events` filters tombstones on the next reload.
+fn delete_event_from_detail(app: &mut GCalendarApp, ev: &Event) {
+    let mut tomb = ev.clone();
+    tomb.deleted_at = Some(Utc::now());
+    if let Some(db) = app.db.as_ref()
+        && db.upsert_event(&tomb).is_ok()
+    {
+        if let Some(ext) = ev.external_id.as_deref() {
+            let cal_ext = app
+                .calendars
+                .iter()
+                .find(|c| c.id == ev.calendar_id)
+                .and_then(|c| c.external_id.clone())
+                .unwrap_or_else(|| ev.calendar_id.clone());
+            let payload = serde_json::json!({ "calendarId": cal_ext });
+            let _ = db.enqueue(
+                &ev.account_id,
+                "event",
+                ext,
+                "delete",
+                &format!("op-{}-delete", ev.id),
+                Some(&payload.to_string()),
+                None,
+                0,
+            );
+        }
+    }
+    app.events.retain(|e| e.id != ev.id);
+    app.selected = None;
+    app.editor_open = false;
+    app.status_line = app.build_status_line();
+}
+
+/// The reminders the Bell row displays: the calendar defaults when the useDefault
+/// checkbox is ON and the calendar row/store provides them, otherwise the
+/// event's own list (display inheritance only — the event row keeps its own
+/// list untouched).
+fn effective_reminders(app: &GCalendarApp, ev: &Event, use_default: bool) -> Vec<Reminder> {
+    if !use_default {
+        return ev.reminders.clone();
+    }
+    if let Some(cal) = app.calendars.iter().find(|c| c.id == ev.calendar_id) {
+        if let Some(db) = &app.db {
+            if let Ok(Some((timed, all_day))) = db.calendar_default_reminders(&cal.id) {
+                return if ev.all_day { all_day } else { timed };
+            }
+        }
+    }
+    ev.reminders.clone()
+}
+
+/// Tempora's schedule line (EventDetailDrawer.svelte:44-64): all-day spans show
+/// the date range (a single day shows "date · all day"), timed events show
+/// "date · hm – hm" and both ends across midnight.
+fn schedule_text(app: &GCalendarApp, ev: &Event) -> String {
+    let day = |d: &DateTime<Utc>| gcalendar_core::policy::local_date(app.display_tz.as_deref(), d);
+    if ev.all_day {
+        let start_day = day(&ev.start);
+        let end_inc = day(&ev.end) - chrono::Duration::days(1);
+        if end_inc <= start_day {
+            format!(
+                "{} · {}",
+                gcalendar_i18n::format_date(&app.locale, &start_day),
+                gcalendar_i18n::tr(&app.locale, "quickadd.all_day").unwrap_or_default()
+            )
+        } else {
+            format!(
+                "{} – {}",
+                gcalendar_i18n::format_date(&app.locale, &start_day),
+                gcalendar_i18n::format_date(&app.locale, &end_inc)
+            )
+        }
+    } else {
+        let sd = day(&ev.start);
+        let ed = day(&ev.end);
+        if sd == ed {
+            format!(
+                "{} · {} – {}",
+                gcalendar_i18n::format_date(&app.locale, &sd),
+                app.hm(&ev.start),
+                app.hm(&ev.end)
+            )
+        } else {
+            format!(
+                "{} {} – {} {}",
+                gcalendar_i18n::format_date(&app.locale, &sd),
+                app.hm(&ev.start),
+                gcalendar_i18n::format_date(&app.locale, &ed),
+                app.hm(&ev.end)
+            )
+        }
+    }
+}
+
+/// RSVP chip tone from a Google wire status (`accepted` / `declined` /
+/// `tentative` / `needsAction`); `None` and anything unknown read as the
+/// neutral "needs action" chip.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RsvpTone {
+    Accepted,
+    Declined,
+    Tentative,
+    NeedsAction,
+}
+
+fn rsvp_tone(status: Option<&str>) -> RsvpTone {
+    match status
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("accepted") => RsvpTone::Accepted,
+        Some("declined") => RsvpTone::Declined,
+        Some("tentative") => RsvpTone::Tentative,
+        _ => RsvpTone::NeedsAction,
+    }
+}
+
+fn rsvp_chip_key(tone: RsvpTone) -> &'static str {
+    match tone {
+        RsvpTone::Accepted => "detail.rsvp_accepted",
+        RsvpTone::Declined => "detail.rsvp_declined",
+        RsvpTone::Tentative => "detail.rsvp_tentative",
+        RsvpTone::NeedsAction => "detail.rsvp_needs_action",
+    }
+}
+
+/// RSVP chip colours: accepted = success, declined = danger, tentative =
+/// warning, everything else neutral (Tempora EventDetailDrawer.svelte:298-304).
+fn rsvp_chip_colors(tone: RsvpTone, t: &Tokens) -> (Color32, Color32, Color32) {
+    match tone {
+        RsvpTone::Accepted => (t.success, t.success_bg, t.success_border),
+        RsvpTone::Declined => (t.danger, t.danger_bg, t.danger_border),
+        RsvpTone::Tentative => (t.warning, t.warning_bg, t.warning_border),
+        RsvpTone::NeedsAction => (t.muted, t.surface, t.border),
+    }
+}
+
+/// "(you)" matching: the attendee is the signed-in account when the emails
+/// agree case-insensitively; without an account email nothing is "you".
+fn is_self_attendee(email: &str, me: Option<&str>) -> bool {
+    me.is_some_and(|m| !m.trim().is_empty() && m.eq_ignore_ascii_case(email.trim()))
+}
+
+/// The signed-in user's own response status on this event (the attendee row
+/// whose email matches the account), if any.
+fn own_response_status<'a>(attendees: &'a [Attendee], me: Option<&str>) -> Option<&'a str> {
+    attendees
+        .iter()
+        .find(|a| is_self_attendee(&a.email, me))
+        .and_then(|a| a.response_status.as_deref())
+}
+
+/// The 20 px title gets a line-through when the signed-in user declined the
+/// invitation (Tempora EventDetailDrawer.svelte:146).
+fn title_struck(own: Option<&str>) -> bool {
+    rsvp_tone(own) == RsvpTone::Declined
+}
+
+/// One pending outbox row as the detail panel sees it: the op action plus
+/// whether the payload carries an explicit queued `sendUpdates` choice (B9).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingOpView {
+    action: String,
+    send_updates_queued: bool,
+}
+
+/// Pure: which `sync_queue` rows belong to this event (by local id or Google
+/// id), in queue order. The panel turns the list into the warning pending
+/// chip; the per-row `send_updates_queued` flag records whether a guest
+/// notification choice is waiting in the same queue.
+fn pending_ops_for_event(
+    ops: &[(String, String, String, Option<String>)], // (entity, entity_id, action, payload_json)
+    event_id: &str,
+    external_id: Option<&str>,
+) -> Vec<PendingOpView> {
+    ops.iter()
+        .filter(|(entity, entity_id, _, _)| {
+            entity == "event"
+                && (entity_id == event_id
+                    || external_id.is_some_and(|x| x == entity_id))
+        })
+        .map(|(_, _, action, payload)| PendingOpView {
+            action: action.clone(),
+            send_updates_queued: payload
+                .as_deref()
+                .and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok())
+                .and_then(|v| {
+                    v.get("sendUpdates")
+                        .and_then(|s| s.as_str())
+                        .map(|s| !s.trim().is_empty())
+                })
+                .unwrap_or(false),
+        })
+        .collect()
+}
+
+/// The "Copied" pill state: true while the last copy happened less than
+/// [`DETAIL_COPIED_MS`] ago.
+fn copied_active(stored_ms: Option<i64>, now: i64) -> bool {
+    stored_ms.is_some_and(|t| now.saturating_sub(t) < DETAIL_COPIED_MS)
+}
+
+#[cfg(test)]
+mod detail_tests {
+    use super::*;
+
+    fn att(email: &str, status: Option<&str>) -> Attendee {
+        Attendee {
+            email: email.into(),
+            display_name: None,
+            response_status: status.map(str::to_string),
+            optional: false,
+        }
+    }
+
+    #[test]
+    fn rsvp_tone_maps_the_google_wire_statuses() {
+        assert_eq!(rsvp_tone(Some("accepted")), RsvpTone::Accepted);
+        assert_eq!(rsvp_tone(Some("declined")), RsvpTone::Declined);
+        assert_eq!(rsvp_tone(Some("tentative")), RsvpTone::Tentative);
+        assert_eq!(rsvp_tone(Some("needsAction")), RsvpTone::NeedsAction);
+        // case-insensitive; unknown and missing read as the neutral chip
+        assert_eq!(rsvp_tone(Some("ACCEPTED")), RsvpTone::Accepted);
+        assert_eq!(rsvp_tone(Some("bogus")), RsvpTone::NeedsAction);
+        assert_eq!(rsvp_tone(None), RsvpTone::NeedsAction);
+    }
+
+    #[test]
+    fn rsvp_chip_keys_are_distinct_and_catalogued_in_all_locales() {
+        let keys = [
+            rsvp_chip_key(RsvpTone::Accepted),
+            rsvp_chip_key(RsvpTone::Declined),
+            rsvp_chip_key(RsvpTone::Tentative),
+            rsvp_chip_key(RsvpTone::NeedsAction),
+        ];
+        for k in keys {
+            assert!(k.starts_with("detail.rsvp_"), "{k}");
+        }
+        assert_eq!(
+            keys.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            4,
+            "the four tones must own four distinct keys"
+        );
+        for tag in ["en", "ru", "uk", "de"] {
+            for k in keys {
+                assert!(gcalendar_i18n::tr(tag, k).is_some(), "{tag} missing {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn self_suffix_matches_the_signed_in_account_case_insensitively() {
+        assert!(is_self_attendee("Me@Example.com", Some("me@example.com")));
+        assert!(!is_self_attendee("other@example.com", Some("me@example.com")));
+        assert!(!is_self_attendee("me@example.com", None));
+        assert!(!is_self_attendee("me@example.com", Some("   ")));
+    }
+
+    #[test]
+    fn own_response_and_strikethrough_follow_the_self_attendee() {
+        let attendees = vec![att("ana@x", Some("accepted")), att("me@x", Some("declined"))];
+        let own = own_response_status(&attendees, Some("me@x"));
+        assert_eq!(own, Some("declined"));
+        assert!(title_struck(own));
+        // a different attendee's status never strikes the title
+        assert!(!title_struck(own_response_status(&attendees, Some("ana@x"))));
+        // no matching account → no strike
+        assert!(!title_struck(own_response_status(&attendees, None)));
+    }
+
+    #[test]
+    fn pending_ops_match_the_event_by_local_or_google_id() {
+        let ops: Vec<(String, String, String, Option<String>)> = vec![
+            ("event".into(), "ev-1".into(), "update".into(), None),
+            (
+                "event".into(),
+                "g-9".into(),
+                "delete".into(),
+                Some(r#"{"sendUpdates":"all"}"#.into()),
+            ),
+            ("task".into(), "ev-1".into(), "update".into(), None),
+            ("event".into(), "other".into(), "insert".into(), None),
+        ];
+        let mine = pending_ops_for_event(&ops, "ev-1", Some("g-9"));
+        assert_eq!(mine.len(), 2);
+        assert_eq!(mine[0].action, "update");
+        assert!(!mine[0].send_updates_queued);
+        assert_eq!(mine[1].action, "delete");
+        assert!(mine[1].send_updates_queued);
+        // no match → no chips
+        assert!(pending_ops_for_event(&ops, "nope", None).is_empty());
+        // external-id-only rows (the reference Tauri delete shape) still match
+        assert_eq!(pending_ops_for_event(&ops, "local-1", Some("g-9")).len(), 1);
+    }
+
+    #[test]
+    fn copied_pill_window_is_1800_ms() {
+        assert!(!copied_active(None, 5_000));
+        assert!(copied_active(Some(4_000), 5_799));
+        assert!(!copied_active(Some(4_000), 5_800));
+        // backwards clock skew: saturating_sub keeps the pill on, never off
+        assert!(copied_active(Some(4_000), 3_000));
     }
 }
 
@@ -5612,19 +6297,6 @@ fn conflict_reason(locale: &str, reason: &str) -> String {
             .unwrap_or_else(|| reason.to_string());
     }
     gcalendar_i18n::tr(locale, reason).unwrap_or_else(|| reason.to_string())
-}
-
-/// Attendee response status → localized label (Google sends `needsAction`,
-/// `accepted`, `declined`, `tentative`).
-fn response_status_label(locale: &str, status: &str) -> String {
-    let key = match status.trim().to_ascii_lowercase().as_str() {
-        "accepted" => "response.accepted",
-        "declined" => "response.declined",
-        "tentative" => "response.tentative",
-        "needsaction" | "" => "response.needs_action",
-        _ => return status.to_string(),
-    };
-    gcalendar_i18n::tr(locale, key).unwrap_or_else(|| status.to_string())
 }
 
 fn unit_name(app: &GCalendarApp, u: ReminderUnit) -> String {
