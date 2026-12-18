@@ -5,7 +5,7 @@ use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc};
 use eframe::egui::{self, Color32, FontId, Frame, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
 use gcalendar_core::grid::{DragKind, Window, naive_to_utc, PackedInput, pack_timed_events_default};
-use gcalendar_core::models::{AccountStatus, Attendee, Event, EventStatus, Reminder, ReminderUnit, Task, TaskStatus};
+use gcalendar_core::models::{AccountStatus, Attendee, Calendar, Event, EventStatus, Provenance, Reminder, ReminderUnit, Task, TaskStatus};
 use gcalendar_core::palette;
 use gcalendar_core::policy::{snooze_new_due, task_due_state, DueState};
 use gcalendar_core::Clock;
@@ -1984,6 +1984,8 @@ const SIDEBAR_FAB_RADIUS: f32 = 16.0;
 const MINI_CELL: f32 = 28.0;
 const MINI_GAP: f32 = 2.0;
 const MINI_NAV: f32 = 28.0;
+const SWATCH: f32 = 16.0;
+const CAL_ROW_H: f32 = 28.0;
 
 /// N24/D5 preempt window: an event starting in less than 15 minutes
 /// outranks a live event in the Up-Next card (design-copy N24/D5 rule:
@@ -2976,6 +2978,505 @@ mod sidebar_tests {
         assert_eq!(MINI_GAP, 2.0);
         assert_eq!(MINI_NAV, 28.0);
     }
+
+    #[test]
+    fn calendar_row_geometry_is_16px_swatch_in_28px_row() {
+        assert_eq!(SWATCH, 16.0);
+        assert_eq!(CAL_ROW_H, 28.0);
+        let row = Rect::from_min_size(Pos2::new(200.0, 40.0), Vec2::new(220.0, CAL_ROW_H));
+        let swatch = calendar_swatch_rect(row);
+        assert_eq!(swatch.width(), SWATCH);
+        assert_eq!(swatch.height(), SWATCH);
+        assert_eq!(swatch.left(), row.left() + 2.0);
+        assert_eq!(swatch.center().y, row.center().y);
+        let dots = calendar_more_dots_rect(row);
+        assert_eq!(dots.right(), row.right());
+        assert_eq!(dots.height(), CAL_ROW_H);
+    }
+
+    #[test]
+    fn calendar_row_colors_cycle_the_11_palette_ids() {
+        let t = tokens(false);
+        assert_eq!(calendar_row_color(0, &t), palette_color(Some(1), &t));
+        assert_eq!(calendar_row_color(10, &t), palette_color(Some(11), &t));
+        assert_eq!(calendar_row_color(11, &t), palette_color(Some(1), &t));
+        assert_eq!(calendar_row_color(21, &t), palette_color(Some(11), &t));
+    }
+
+    #[test]
+    fn calendar_swatch_check_color_matches_solid_pair() {
+        let swatch = GOOGLE_PALETTE[0];
+        let hex = color32_to_hex(swatch);
+        for (dark, mode) in [(false, "solid-light"), (true, "solid-dark")] {
+            let pair = palette::derive_pair(&hex, mode);
+            assert_eq!(
+                calendar_check_color(swatch, dark),
+                hex_color(&pair.solid, swatch)
+            );
+        }
+    }
+
+    #[test]
+    fn calendar_menu_anchor_clamps_and_falls_back() {
+        let row = Rect::from_min_size(Pos2::new(200.0, 40.0), Vec2::new(220.0, CAL_ROW_H));
+        assert_eq!(
+            calendar_menu_anchor(None, row),
+            Pos2::new(row.right(), row.top())
+        );
+        let inside = Pos2::new(250.0, 50.0);
+        assert_eq!(calendar_menu_anchor(Some(inside), row), inside);
+        assert_eq!(
+            calendar_menu_anchor(Some(Pos2::new(900.0, 10.0)), row),
+            Pos2::new(row.right(), row.top())
+        );
+    }
+
+    #[test]
+    fn calendar_menu_closes_only_on_outside_clicks() {
+        let menu = Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::new(180.0, 80.0));
+        assert!(calendar_menu_outside_click(menu, Some(Pos2::new(99.0, 100.0))));
+        assert!(!calendar_menu_outside_click(menu, None));
+        assert!(!calendar_menu_outside_click(menu, Some(Pos2::new(120.0, 120.0))));
+    }
+
+    #[test]
+    fn calendar_menu_labels_exist_in_all_four_locales() {
+        for locale in ["en", "ru", "uk", "de"] {
+            for key in [
+                "sidebar.my_calendars",
+                "sidebar.calendar_menu",
+                "sidebar.add_calendar",
+                "sidebar.primary_badge",
+                "reminder_editor.open",
+            ] {
+                assert!(
+                    gcalendar_i18n::tr(locale, key).is_some(),
+                    "{locale} missing {key}"
+                );
+            }
+        }
+    }
+}
+
+// -------------------------------------------------------- D5 calendar rows
+//
+// Tempora LeftSidebar calendar rows: a 16 px swatch checkbox (filled + painted
+// check when on, outline stroke when off), a 13 px truncated calendar name, a
+// 10 px localized Primary badge, and hover-revealed MoreVertical dots that open
+// the anchored `sidebar.calendar_menu` context menu. Right-click anywhere on a
+// row opens the same menu. Visibility toggles persist through
+// `persist_calendar_selection` (the stored preference path).
+
+/// Swatch colour for sidebar row `index`: palette colour ids cycle 1..=11
+/// exactly like the month chips and event dots.
+fn calendar_row_color(index: usize, t: &Tokens) -> Color32 {
+    palette_color(Some((index % 11 + 1) as u8), t)
+}
+
+/// Contrast-safe foreground for the painted check inside a filled swatch
+/// (`palette::derive_pair` solid tier, theme-aware like month chips).
+fn calendar_check_color(swatch: Color32, dark: bool) -> Color32 {
+    let hex = color32_to_hex(swatch);
+    let ctx_mode = if dark { "solid-dark" } else { "solid-light" };
+    let pair = palette::derive_pair(&hex, ctx_mode);
+    hex_color(&pair.solid, swatch)
+}
+
+/// Paint the 16 px calendar visibility swatch: on = filled rounded swatch +
+/// painted check glyph; off = rounded outline stroke (no fill).
+fn paint_calendar_swatch(
+    p: &egui::Painter,
+    rect: Rect,
+    color: Color32,
+    on: bool,
+    dark: bool,
+) {
+    if on {
+        p.rect_filled(rect, 4.0, color);
+        let check = calendar_check_color(color, dark);
+        let stroke = Stroke::new(1.6_f32, check);
+        let c = rect.center();
+        let knee = Pos2::new(c.x - 1.0, c.y + 2.2);
+        p.line_segment([Pos2::new(c.x - 3.2, c.y + 0.0), knee], stroke);
+        p.line_segment([knee, Pos2::new(c.x + 3.2, c.y - 2.6)], stroke);
+    } else {
+        p.rect_stroke(
+            rect,
+            4.0,
+            Stroke::new(1.2_f32, color),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+/// Geometry of a calendar row's swatch within the 28 px row.
+fn calendar_swatch_rect(row: Rect) -> Rect {
+    Rect::from_min_size(
+        Pos2::new(row.left() + 2.0, row.center().y - SWATCH / 2.0),
+        Vec2::new(SWATCH, SWATCH),
+    )
+}
+
+/// Hit/geometry slot for the hover-revealed MoreVertical dots (three vertical
+/// dots at the right edge of the row).
+fn calendar_more_dots_rect(row: Rect) -> Rect {
+    Rect::from_min_size(
+        Pos2::new(row.right() - 9.0, row.top()),
+        Vec2::new(9.0, row.height()),
+    )
+}
+
+/// Paint MoreVertical (three vertically stacked dots) at the right edge.
+fn paint_more_vertical_dots(p: &egui::Painter, dots_rect: Rect, color: Color32) {
+    let cx = dots_rect.center().x;
+    let cy = dots_rect.center().y;
+    for dy in [-4.0_f32, 0.0, 4.0] {
+        p.circle_filled(Pos2::new(cx, cy + dy), 1.2, color);
+    }
+}
+
+/// Paint `text` left-aligned at `pos` (vertical center) at `size`, truncating
+/// with `…` to fit `max_w` pixels.
+fn paint_text_truncated(
+    p: &egui::Painter,
+    pos: Pos2,
+    text: &str,
+    size: f32,
+    color: Color32,
+    max_w: f32,
+) {
+    let font = FontId::proportional(size);
+    let full_w = p.layout_no_wrap(text.to_string(), font.clone(), color).size().x;
+    if full_w <= max_w {
+        p.text(pos, egui::Align2::LEFT_CENTER, text.to_string(), font, color);
+        return;
+    }
+    let ellipsis = "…";
+    let ell_w = p
+        .layout_no_wrap(ellipsis.to_string(), font.clone(), color)
+        .size()
+        .x;
+    let mut out = String::new();
+    for ch in text.chars() {
+        let candidate = format!("{out}{ch}");
+        let w = p
+            .layout_no_wrap(candidate.clone(), font.clone(), color)
+            .size()
+            .x;
+        if w + ell_w > max_w {
+            break;
+        }
+        out.push(ch);
+    }
+    p.text(
+        pos,
+        egui::Align2::LEFT_CENTER,
+        format!("{out}{ellipsis}"),
+        font,
+        color,
+    );
+}
+
+/// D5 secondary-click anchor: the pointer press position when available,
+/// clamped to the row, else the row's top-right corner.
+fn calendar_menu_anchor(pointer: Option<Pos2>, row: Rect) -> Pos2 {
+    let p = pointer.unwrap_or(row.right_top());
+    Pos2::new(p.x.clamp(row.left(), row.right()), p.y.clamp(row.top(), row.bottom()))
+}
+
+/// D5 context menu dismissal predicate: a click outside the menu rect closes
+/// the menu (clicks inside keep it open, including its own option buttons).
+fn calendar_menu_outside_click(menu_rect: Rect, click_pos: Option<Pos2>) -> bool {
+    click_pos.is_some_and(|p| !menu_rect.contains(p))
+}
+
+/// Create a local sub-calendar under `account_id` (the calendar-menu option).
+/// Local provenance + selected visibility; persisted through the existing
+/// calendar preference path. Returns the new calendar id.
+fn add_local_subcalendar(app: &mut GCalendarApp, account_id: &str) -> String {
+    let mut n = app.calendars.len() as u32 + 1;
+    loop {
+        let id = format!("cal-local-{n}");
+        if !app.calendars.iter().any(|c| c.id == id) {
+            let base = gcalendar_i18n::tr(&app.locale, "panel.calendars")
+                .unwrap_or_else(|| "Calendar".into());
+            app.calendars.push(Calendar {
+                id: id.clone(),
+                account_id: account_id.to_string(),
+                external_id: None,
+                summary: format!("{base} {n}"),
+                time_zone: None,
+                is_primary: false,
+                is_selected: true,
+                provenance: Provenance::Local,
+                sync_token: None,
+                etag: None,
+                deleted_at: None,
+            });
+            app.persist_calendar_selection();
+            return id;
+        }
+        n += 1;
+    }
+}
+
+/// D5 My Calendars rows. Returns `true` when a row opened/replaced the context
+/// menu on this frame (used to avoid dismissing the freshly anchored menu on
+/// the same pointer click that opened it).
+fn draw_calendar_rows(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) -> bool {
+    ui.label(strong(
+        gcalendar_i18n::tr(&app.locale, "sidebar.my_calendars").unwrap_or_default(),
+        12.0,
+        t.text,
+    ));
+    ui.add_space(2.0);
+    let mut menu_opened = false;
+    let idx: Vec<usize> = app.calendars.iter().enumerate().map(|(i, _)| i).collect();
+    for i in idx {
+        let acc = app.selected_account.clone();
+        if let Some(a) = &acc
+            && app.calendars[i].account_id != *a
+        {
+            continue;
+        }
+        let cal_id = app.calendars[i].id.clone();
+        let cal_name = app.calendars[i].summary.clone();
+        let is_primary = app.calendars[i].is_primary;
+        let selected = app.calendars[i].is_selected;
+        let staged = has_staged_reminders(app, &cal_id);
+        let dot = calendar_row_color(i, t);
+
+        let row_w = ui.available_width();
+        let (row_rect, resp) =
+            ui.allocate_exact_size(Vec2::new(row_w, CAL_ROW_H), Sense::click());
+        let hovered = resp.hovered();
+        if hovered {
+            ui.painter().rect_filled(row_rect, 6.0, t.hover);
+        }
+
+        let swatch_rect = calendar_swatch_rect(row_rect);
+        paint_calendar_swatch(ui.painter(), swatch_rect, dot, selected, app.dark);
+        if staged {
+            // Staged reminder edits keep their amber indicator on the swatch.
+            ui.painter().circle_filled(
+                Pos2::new(swatch_rect.right() - 2.0, swatch_rect.top() + 2.0),
+                1.8,
+                t.warning,
+            );
+        }
+
+        let dots_rect = calendar_more_dots_rect(row_rect);
+        let badge_label = gcalendar_i18n::tr(&app.locale, "sidebar.primary_badge")
+            .unwrap_or_default();
+        let badge_font = FontId::proportional(10.0);
+        let badge_w = if is_primary {
+            ui.painter()
+                .layout_no_wrap(badge_label.clone(), badge_font.clone(), t.on_accent_container)
+                .size()
+                .x
+                + 6.0
+        } else {
+            0.0
+        };
+        let badge_rect = Rect::from_min_size(
+            Pos2::new(dots_rect.left() - badge_w - 4.0, row_rect.center().y - 7.0),
+            Vec2::new(badge_w, 14.0),
+        );
+        let name_pos = Pos2::new(swatch_rect.right() + 6.0, row_rect.center().y);
+        let name_max_w = (if is_primary {
+            badge_rect.left() - 4.0
+        } else {
+            dots_rect.left() - 4.0
+        } - name_pos.x)
+            .max(10.0);
+        paint_text_truncated(
+            ui.painter(),
+            name_pos,
+            &cal_name,
+            13.0,
+            t.text,
+            name_max_w,
+        );
+
+        if is_primary && badge_w > 0.0 {
+            ui.painter()
+                .rect_filled(badge_rect, 3.0, t.accent_container);
+            ui.painter().text(
+                Pos2::new(badge_rect.left() + 3.0, badge_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                badge_label,
+                badge_font,
+                t.on_accent_container,
+            );
+        }
+
+        // MoreVertical dots are revealed only while the row is hovered.
+        if hovered {
+            paint_more_vertical_dots(ui.painter(), dots_rect, t.text2);
+        }
+
+        if resp.secondary_clicked() {
+            let anchor =
+                calendar_menu_anchor(resp.interact_pointer_pos(), row_rect);
+            app.cal_menu = Some((cal_id.clone(), anchor));
+            menu_opened = true;
+        } else if resp.clicked() {
+            let click_pos = resp.interact_pointer_pos();
+            if click_pos.is_some_and(|p| swatch_rect.contains(p)) {
+                app.calendars[i].is_selected = !selected;
+                app.persist_calendar_selection();
+            } else if click_pos.is_some_and(|p| dots_rect.contains(p)) {
+                let anchor = Pos2::new(dots_rect.right() - 4.5, dots_rect.center().y);
+                app.cal_menu = Some((cal_id.clone(), anchor));
+                menu_opened = true;
+            }
+        }
+    }
+    menu_opened
+}
+
+/// The anchored calendar context menu (`sidebar.calendar_menu`) with the two
+/// existing options: `sidebar.add_calendar` (create a local sub-calendar) and
+/// `reminder_editor.open` (open the reminder editor for this calendar).
+fn render_calendar_menu(
+    ctx: &egui::Context,
+    app: &mut GCalendarApp,
+    t: &Tokens,
+    opened_this_frame: bool,
+) {
+    let Some((cal_id, anchor)) = app.cal_menu.clone() else {
+        return;
+    };
+    let Some(cal) = app.calendars.iter().find(|c| c.id == cal_id).cloned() else {
+        app.cal_menu = None;
+        return;
+    };
+    let cal_name = cal.summary.clone();
+    let cal_account = cal.account_id.clone();
+    let title = gcalendar_i18n::tr(&app.locale, "sidebar.calendar_menu").unwrap_or_default();
+    let add_label =
+        gcalendar_i18n::tr(&app.locale, "sidebar.add_calendar").unwrap_or_default();
+    let reminder_label =
+        gcalendar_i18n::tr(&app.locale, "reminder_editor.open").unwrap_or_default();
+
+    let mut add_calendar = false;
+    let mut open_reminder = false;
+    let menu_resp = egui::Area::new(egui::Id::unique("sidebar_calendar_menu"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(anchor)
+        .show(ctx, |ui| {
+            let frame = egui::Frame::NONE
+                .fill(t.dropdown)
+                .stroke(Stroke::new(1.0_f32, t.dropdown_border))
+                .shadow(egui::epaint::Shadow {
+                    color: t.shadow_md,
+                    offset: [0, 4],
+                    blur: 12,
+                    spread: 0,
+                })
+                .inner_margin(8.0)
+                .corner_radius(8.0);
+            frame
+                .show(ui, |ui| {
+                    ui.set_min_width(180.0);
+                    ui.label(strong(title.clone(), 12.0, t.text));
+                    ui.add_space(4.0);
+                    if ui.button(txt(add_label.clone(), 12.0, t.text)).clicked() {
+                        add_calendar = true;
+                    }
+                    if ui
+                        .button(txt(reminder_label.clone(), 12.0, t.text))
+                        .clicked()
+                    {
+                        open_reminder = true;
+                    }
+                })
+                .response
+                .rect
+        });
+    let menu_rect = menu_resp.inner;
+
+    if add_calendar {
+        add_local_subcalendar(app, &cal_account);
+    }
+    if open_reminder {
+        open_reminder_editor_modal(ctx, cal_id.clone(), cal_name);
+    }
+
+    let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let click_pos = ctx.input(|i| {
+        if i.pointer.any_click() {
+            i.pointer.latest_pos()
+        } else {
+            None
+        }
+    });
+    let outside = calendar_menu_outside_click(menu_rect, click_pos);
+    if add_calendar || open_reminder || esc || (!opened_this_frame && outside) {
+        app.cal_menu = None;
+    }
+}
+
+/// D5 account section rows above My Calendars: Tempora-style 28 px rows with a
+/// painted primary/open ring and truncated display name. Selection still goes
+/// through `selected_account`; the login/default/remove actions stay intact.
+fn draw_account_rows(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
+    ui.label(strong(
+        gcalendar_i18n::tr(&app.locale, "accounts").unwrap_or_default(),
+        12.0,
+        t.text,
+    ));
+    ui.add_space(2.0);
+    if ui
+        .selectable_label(
+            app.selected_account.is_none(),
+            gcalendar_i18n::tr(&app.locale, "all_accounts").unwrap_or_default(),
+        )
+        .clicked()
+    {
+        app.selected_account = None;
+    }
+    for i in 0..app.accounts.len() {
+        let a = &app.accounts[i];
+        let id = Some(a.id.clone());
+        let title = a
+            .display_name
+            .clone()
+            .unwrap_or_else(|| a.account_email.clone());
+        let is_primary = a.is_primary;
+        let row_w = ui.available_width();
+        let (row_rect, resp) =
+            ui.allocate_exact_size(Vec2::new(row_w, CAL_ROW_H), Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(row_rect, 6.0, t.hover);
+        }
+        let ring = Rect::from_min_size(
+            Pos2::new(row_rect.left() + 2.0, row_rect.center().y - SWATCH / 2.0),
+            Vec2::new(SWATCH, SWATCH),
+        );
+        if is_primary {
+            ui.painter().circle_filled(ring.center(), 6.5, t.accent);
+        } else {
+            ui.painter().circle_stroke(
+                ring.center(),
+                6.5,
+                Stroke::new(1.2_f32, t.accent),
+            );
+        }
+        let name_pos = Pos2::new(ring.right() + 6.0, row_rect.center().y);
+        let name_max_w = (row_rect.right() - 4.0 - name_pos.x).max(10.0);
+        paint_text_truncated(
+            ui.painter(),
+            name_pos,
+            &title,
+            13.0,
+            t.text,
+            name_max_w,
+        );
+        if resp.clicked() {
+            app.selected_account = id;
+        }
+    }
 }
 
 fn sidebar(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
@@ -2997,24 +3498,7 @@ fn sidebar(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
         ui.add_space(2.0);
         draw_up_next_card(ui, app, t, now);
         ui.add_space(5.0);
-        ui.label(strong(gcalendar_i18n::tr(&app.locale, "accounts").unwrap_or_default(), 12.0, t.text));
-        if ui
-            .selectable_label(app.selected_account.is_none(), gcalendar_i18n::tr(&app.locale, "all_accounts").unwrap_or_default())
-            .clicked()
-        {
-            app.selected_account = None;
-        }
-        for a in &app.accounts {
-            let id = Some(a.id.clone());
-            let title = a.display_name.clone().unwrap_or_else(|| a.account_email.clone());
-            let row = ui.horizontal(|ui| {
-                ui.label(txt(if a.is_primary { "●" } else { "○" }, 10.0, t.accent));
-                ui.selectable_label(app.selected_account == id, title).clicked()
-            });
-            if row.inner && app.selected_account != id {
-                app.selected_account = id;
-            }
-        }
+        draw_account_rows(ui, app, t);
         // account actions share the catalog with the tray (§5.7); wrap so a
         // narrow sidebar or expanded pseudo-locale never widens the panel
         ui.horizontal_wrapped(|ui| {
@@ -3044,45 +3528,8 @@ fn sidebar(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
         });
 
         ui.add_space(5.0);
-        ui.label(strong(gcalendar_i18n::tr(&app.locale, "panel.calendars").unwrap_or_default(), 12.0, t.text));
-        let idx: Vec<usize> = app.calendars.iter().enumerate().map(|(i, _)| i).collect();        for i in idx {
-            let acc = app.selected_account.clone();
-            let c = &app.calendars[i];
-            if let Some(a) = &acc
-                && c.account_id != *a
-            {
-                continue;
-            }
-            let dot = palette_color(Some((i % 11 + 1) as u8), t);
-            let cal_id = app.calendars[i].id.clone();
-            let cal_name = app.calendars[i].summary.clone();
-            let staged = has_staged_reminders(app, &cal_id);
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
-                ui.painter().circle_filled(rect.center(), 3.5, dot);
-                let mut sel = app.calendars[i].is_selected;
-                if ui.checkbox(&mut sel, txt(cal_name.clone(), 12.0, t.text)).clicked() {
-                    app.calendars[i].is_selected = sel;
-                    // visibility is a stored preference, not a session flag
-                    app.persist_calendar_selection();
-                }
-                // Staged indicator (amber dot) if this calendar has pending reminder changes
-                if staged {
-                    ui.painter().circle_filled(
-                        ui.cursor().min + egui::vec2(5.0, 5.0),
-                        4.0,
-                        egui::Color32::from_rgb(0xE8, 0xA8, 0x38), // amber
-                    );
-                }
-                // Reminders button
-                if ui
-                    .small_button(txt(gcalendar_i18n::tr(&app.locale, "reminder_editor.open").unwrap_or_default(), 11.0, t.accent))
-                    .clicked()
-                {
-                    open_reminder_editor_modal(ui.ctx(), cal_id, cal_name);
-                }
-            });
-        }
+        let menu_opened = draw_calendar_rows(ui, app, t);
+        render_calendar_menu(ui.ctx(), app, t, menu_opened);
 
         if app.tasks_open {
             ui.add_space(5.0);
