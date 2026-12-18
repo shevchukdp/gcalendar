@@ -232,6 +232,8 @@ export const EN: Cat = {
   "join.toast.snooze": "Snooze",
   "join.toast.open": "Open event",
   "join.toast.goto": "Go to calendar",
+  // sidebar Up-Next card + mini-month (N24/N25)
+  "sidebar.upnext": "Up next", "sidebar.join": "Join",
 };
 
 export const RU: Cat = {
@@ -458,6 +460,8 @@ export const RU: Cat = {
   "join.toast.snooze": "Отложить",
   "join.toast.open": "Открыть событие",
   "join.toast.goto": "В календарь",
+  // sidebar Up-Next card + mini-month (N24/N25)
+  "sidebar.upnext": "Далее", "sidebar.join": "Подключиться",
 };
 
 export const UK: Cat = {
@@ -684,6 +688,8 @@ export const UK: Cat = {
   "join.toast.snooze": "Відкласти",
   "join.toast.open": "Відкрити подію",
   "join.toast.goto": "До календаря",
+  // sidebar Up-Next card + mini-month (N24/N25)
+  "sidebar.upnext": "Далі", "sidebar.join": "Приєднатися",
 };
 
 // `de` covers the full en key set (100%), mirroring the Rust `de` catalog;
@@ -915,6 +921,8 @@ export const DE: Cat = {
   "join.toast.snooze": "Schieben",
   "join.toast.open": "Termin öffnen",
   "join.toast.goto": "Zum Kalender",
+  // sidebar Up-Next card + mini-month (N24/N25)
+  "sidebar.upnext": "Als Nächstes", "sidebar.join": "Beitreten",
 };
 
 const TABLES: Record<string, Cat> = { en: EN, ru: RU, uk: UK, de: DE };
