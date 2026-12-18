@@ -4,6 +4,7 @@
 //! recurrence expansion, conflict policy, locale-neutral formatting policies.
 
 pub mod models;
+pub mod palette;
 pub mod clock;
 pub mod grid;
 pub mod ics;

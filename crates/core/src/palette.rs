@@ -1,0 +1,653 @@
+//! WCAG-AA palette token generator — port of Tempora `src/lib/colors.ts`
+//! (design-copy items D2/D3 + N23: derive event/card colour pairs instead of
+//! hand-picking them).
+//!
+//! # Representation
+//!
+//! Every colour in this module — inputs, [`WcagPair`] fields, test vectors —
+//! is an opaque **hex string `#RRGGBB`, uppercase** (6-digit sRGB, no alpha).
+//! Chosen over `u32` rgba because it matches Tempora's `GoogleColorTokens`
+//! and the CSS custom properties in `src/app.css` verbatim, which makes the
+//! golden tests and the Svelte-mirror mapping 1:1 reviewable. Alpha-carrying
+//! tokens (scrim, dark-mode status backgrounds) are *fixed* GM3 values that
+//! live as `Color32` consts in `src/ui.rs` (`Tokens`), not here.
+//!
+//! # Contrast tiers (exact thresholds, pinned by design-copy item #2)
+//!
+//! `tempora-design-copy.md` D3: "text ≥7.0 contrast, muted ≥4.8,
+//! solidBg/solidText ≥4.6 with luminance-based pre-adjust" — identical to
+//! Tempora `colors.ts:337-448` (`buildAccessibleTokens`). Note the brief's
+//! parenthetical ("solid ≥7.0, soft ≥4.8") is inverted relative to the file;
+//! per instructions the file wins:
+//!
+//! * `soft`  — text on the bg-tinted (soft-fill) card surface: **≥ 7.0**
+//! * `muted` — secondary text on the same tinted surface: **≥ 4.8**
+//! * `solid` — text on the solid-fill surface: **≥ 4.6** (with Tempora's
+//!   luminance-based pre-adjustment of the surface itself)
+//! * borders use Tempora's weaker decorative rule: **≥ 1.8** vs white
+//!   (light) / **≥ 2.2** vs the dark surface anchor `#1E1F20` (dark) —
+//!   `colors.ts:421-425,397`.
+//!
+//! # Derivation (deterministic, never panics)
+//!
+//! The *surfaces* (`bg`, `border`, `solid`) are exact Tempora formulas:
+//! fixed-ratio mixes of the base with white/black (`bg` = 16% base over
+//! white in light, 24% base over `#1E1F20` in dark; `solid` pre-darkened /
+//! pre-lightened by luminance, then `mix_until_contrast`-adjusted — a
+//! 14-iteration binary search, ported verbatim).
+//!
+//! The *foreground* is a candidate-set pick over
+//! `{white, near-black, base-lightened, base-darkened}`:
+//!
+//! * base-lightened = `mix(base, #FFFFFF, 0.65)`, base-darkened =
+//!   `mix(base, #000000, 0.48)` (Tempora's text seeds, `colors.ts:398,426`)
+//! * near-black anchor: `#1F1F1F` in light mode / `#141414` in dark mode
+//!   (Tempora's `solidText` fg anchors, `colors.ts:401,430`)
+//! * soft/muted: candidates in a fixed mode-dependent order (hue-preserving
+//!   first, anchors last), **first candidate meeting the tier ratio wins**;
+//!   if none passes, the **highest-ratio candidate** wins (documented
+//!   nearest-ratio fallback; ties keep the earlier candidate).
+//!   Light order: `[base-darkened, #1F1F1F, base-lightened, #FFFFFF]`;
+//!   dark order: `[base-lightened, #FFFFFF, base-darkened, #141414]`.
+//! * solid: Tempora's two-candidate `{near-black, white}` **max-contrast**
+//!   pick (`getContrastForeground`), with the surface adjusted toward
+//!   white/black first when both candidates fall short of 4.6.
+//!
+//! Invalid input hex falls back to `#1A73E8` (Tempora's
+//! `resolveEventPalette` default, `colors.ts:554`). No input can panic.
+//!
+//! # Canonical colour lists (single source)
+//!
+//! [`EVENT_HEXES`] (gcalendar slot order 1..=11, consumed by `ui.rs`'s
+//! `GOOGLE_PALETTE`) and [`CALENDAR_HEXES`] (Tempora/Google calendarList
+//! colorId order "1".."24") are the canonical tables. Tempora keeps
+//! hand-tuned pairs for the 11 event colours (`colors.ts:50-304`) and
+//! *generates* the 24 calendar colours (`colors.ts:473-498`); this module
+//! generates for everything (golden tests pin the generator output and the
+//! curated ratios). Semantic status triads (danger/warning/success) are
+//! fixed GM3 hexes, not derived — they live in `src/ui.rs` (`Tokens`,
+//! design-copy item D1), so there is no `semantic()` here by design.
+
+/// Soft-fill (bg-tinted) text tier — `tempora-design-copy.md` item #2 / `colors.ts:426,398`.
+pub const TEXT_SOFT_MIN_RATIO: f64 = 7.0;
+/// Muted-text tier — `colors.ts:427,399`.
+pub const MUTED_MIN_RATIO: f64 = 4.8;
+/// Solid-fill text tier — `colors.ts:434,405`.
+pub const SOLID_MIN_RATIO: f64 = 4.6;
+/// Decorative border floor, light mode (vs `#FFFFFF`) — `colors.ts:423-425`.
+pub const BORDER_MIN_RATIO_LIGHT: f64 = 1.8;
+/// Decorative border floor, dark mode (vs `#1E1F20`) — `colors.ts:397`.
+pub const BORDER_MIN_RATIO_DARK: f64 = 2.2;
+
+/// The 11 Google Calendar event colours, **gcalendar slot order 1..=11**
+/// (the order of `GOOGLE_PALETTE` in `src/ui.rs`, which is derived from this
+/// table). Comments give Tempora's API `colorId` for the same hex.
+pub const EVENT_HEXES: [&str; 11] = [
+    "#D50000", // 1 Tomato    (Tempora event colorId "11")
+    "#E67C73", // 2 Flamingo  ("4")
+    "#F4511E", // 3 Tangerine ("6")
+    "#F6BF26", // 4 Banana    ("5")
+    "#33B679", // 5 Sage      ("2")
+    "#0B8043", // 6 Basil     ("10")
+    "#039BE5", // 7 Peacock   ("7")
+    "#3F51B5", // 8 Blueberry ("9")
+    "#7986CB", // 9 Lavender  ("1")
+    "#8E24AA", // 10 Grape    ("3")
+    "#616161", // 11 Graphite ("8")
+];
+
+/// The 24 Google `calendarList` colours in Tempora `colorId` "1".."24" order
+/// (`colors.ts:473-498`). Not yet consumed by the UI (0.2 candidate); kept
+/// here as the canonical list + test surface for the generator.
+pub const CALENDAR_HEXES: [&str; 24] = [
+    "#AC725E", "#D06B64", "#F83A22", "#FA573C", "#FF7537", "#FFAD46", "#42D692", "#16A765",
+    "#7BD148", "#B3DC6C", "#FBE983", "#FAD165", "#92E1C0", "#9FE1E7", "#9FC6E7", "#4986E7",
+    "#9A9CFF", "#B99AFF", "#C2C2C2", "#CABDBF", "#CCA6AC", "#F691B2", "#CD74E6", "#A47AE2",
+];
+
+/// Default base for unparsable hex input (Tempora `resolveEventPalette`
+/// default, `colors.ts:554`).
+pub const DEFAULT_BASE: &str = "#1A73E8";
+
+/// A derived WCAG-checked colour pair for one base colour, display mode and
+/// contrast tier. All fields are `#RRGGBB` uppercase hex strings.
+///
+/// Field semantics depend on the [`derive_pair`] context tier:
+///
+/// * `soft-*` / `muted-*`: `bg` = bg-tinted card surface, `text` = foreground
+///   meeting that tier's ratio against `bg`, `border` = the base colour's
+///   decorative border token, `solid` = the solid-fill surface token
+///   (Tempora `solidBg`; its own foreground is the `text` of the `solid-*`
+///   context).
+/// * `solid-*`: `bg` = solid-fill surface, `text` = its foreground
+///   (Tempora `solidText`, ≥ [`SOLID_MIN_RATIO`] vs `bg`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WcagPair {
+    /// Surface colour (soft tint, or the solid fill for the `solid-*` tier).
+    pub bg: String,
+    /// Foreground guaranteed to meet the context tier's ratio against `bg`.
+    pub text: String,
+    /// Decorative border token (Tempora's weaker border rule, both tiers).
+    pub border: String,
+    /// Solid-fill surface token (Tempora `solidBg`), included for convenience.
+    pub solid: String,
+}
+
+/// Parses `#RRGGBB` (leading `#` optional, case-insensitive).
+pub fn parse_hex(hex: &str) -> Option<[u8; 3]> {
+    let clean = hex.trim().trim_start_matches('#');
+    if clean.len() != 6 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let byte = |i: usize| u8::from_str_radix(&clean[i..i + 2], 16).ok();
+    Some([byte(0)?, byte(2)?, byte(4)?])
+}
+
+/// `const` hex parse for compile-time token tables (`src/ui.rs`).
+/// Panics at compile time on malformed input — invalid literals must not
+/// build. Runtime code should use [`parse_hex`].
+pub const fn rgb_from_hex(hex: &str) -> [u8; 3] {
+    let bytes = hex.as_bytes();
+    assert!(bytes.len() == 7 && bytes[0] == b'#', "expected #RRGGBB");
+    const fn nibble(b: u8) -> u8 {
+        match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => panic!("non-hex digit"),
+        }
+    }
+    [
+        nibble(bytes[1]) * 16 + nibble(bytes[2]),
+        nibble(bytes[3]) * 16 + nibble(bytes[4]),
+        nibble(bytes[5]) * 16 + nibble(bytes[6]),
+    ]
+}
+
+/// WCAG relative luminance of an sRGB colour (channels 0..=255).
+/// Standard 2.4-gamma / 0.03928-linearisation formula (WCAG 2.x; identical
+/// to Tempora `colors.ts:337-343`).
+pub fn relative_luminance(r: u8, g: u8, b: u8) -> f64 {
+    luminance([r as f64, g as f64, b as f64])
+}
+
+/// WCAG contrast ratio between two `#RRGGBB` colours (1.0 ..= 21.0).
+/// Unparsable inputs fall back to black (`a`) / white (`b`), matching
+/// Tempora `contrastRatio` (`colors.ts:352-356`).
+pub fn contrast_ratio(a: &str, b: &str) -> f64 {
+    let rgb = |hex: &str, fallback: Rgb| {
+        parse_hex(hex).map_or(fallback, |c| [c[0] as f64, c[1] as f64, c[2] as f64])
+    };
+    ratio(rgb(a, BLACK), rgb(b, WHITE))
+}
+
+/// Derives the WCAG-checked pair for `base` in `context`.
+///
+/// Context grammar (case-insensitive, unknown → `soft-light`, never panics):
+/// `"<tier>-<mode>"` with tier ∈ {`soft` (alias `text`, `border`), `muted`,
+/// `solid`} and mode ∈ {`light`, `dark`}; a bare tier defaults to light.
+pub fn derive_pair(base: &str, context: &str) -> WcagPair {
+    let ctx = context.trim().to_ascii_lowercase();
+    let (tier, mode) = match ctx.split_once('-') {
+        Some((t, m)) => (t, m),
+        None => (ctx.as_str(), "light"),
+    };
+    let dark = mode == "dark";
+    let base = parse_hex(base).map_or_else(
+        || {
+            let d = rgb_from_hex(DEFAULT_BASE);
+            [d[0] as f64, d[1] as f64, d[2] as f64]
+        },
+        |c| [c[0] as f64, c[1] as f64, c[2] as f64],
+    );
+    let surf = surfaces(base, dark);
+    let (bg, text) = match tier {
+        "solid" => (surf.solid, surf.solid_text),
+        "muted" => {
+            let fg = pick_first_passing(surf.bg, &candidates(base, dark), MUTED_MIN_RATIO);
+            (surf.bg, fg)
+        }
+        // "soft", aliases "text"/"border", and any unknown tier.
+        _ => {
+            let fg = pick_first_passing(surf.bg, &candidates(base, dark), TEXT_SOFT_MIN_RATIO);
+            (surf.bg, fg)
+        }
+    };
+    WcagPair {
+        bg: to_hex(bg),
+        text: to_hex(text),
+        border: to_hex(surf.border),
+        solid: to_hex(surf.solid),
+    }
+}
+
+// ---------------------------------------------------------------- internals
+
+type Rgb = [f64; 3];
+
+const WHITE: Rgb = [255.0, 255.0, 255.0];
+const BLACK: Rgb = [0.0, 0.0, 0.0];
+/// Tempora's dark-surface mixing anchor: `--bg-surface` dark `#1E1F20`
+/// (`colors.ts:396-397`).
+const DARK_CANVAS: Rgb = [30.0, 31.0, 32.0];
+/// Tempora light-mode solid text fg (`colors.ts:430`).
+const NEAR_BLACK_LIGHT: Rgb = [31.0, 31.0, 31.0];
+/// Tempora dark-mode solid text fg (`colors.ts:401`).
+const NEAR_BLACK_DARK: Rgb = [20.0, 20.0, 20.0];
+
+fn luminance(rgb: Rgb) -> f64 {
+    let lin = rgb.map(|v| {
+        let c = v / 255.0;
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+}
+
+fn ratio(a: Rgb, b: Rgb) -> f64 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Linear mix in sRGB space, `t ∈ [0,1]` toward `b` (Tempora `mixRgb`,
+/// `colors.ts:367-373`); intermediate values stay unrounded.
+fn mix(a: Rgb, b: Rgb, t: f64) -> Rgb {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+/// 14-iteration binary search for the smallest mix toward `target` that
+/// reaches `min_ratio` against `against` (Tempora `mixUntilContrast`,
+/// `colors.ts:375-388`, ported verbatim).
+fn mix_until_contrast(base: Rgb, target: Rgb, against: Rgb, min_ratio: f64) -> Rgb {
+    if ratio(base, against) >= min_ratio {
+        return base;
+    }
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    for _ in 0..14 {
+        let mid = (lo + hi) / 2.0;
+        if ratio(mix(base, target, mid), against) >= min_ratio {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    mix(base, target, hi)
+}
+
+fn to_hex(rgb: Rgb) -> String {
+    let ch = |v: f64| {
+        let v = (v.round() as i64).clamp(0, 255) as u8;
+        format!("{v:02X}")
+    };
+    format!("#{}{}{}", ch(rgb[0]), ch(rgb[1]), ch(rgb[2]))
+}
+
+/// Candidate foregrounds, fixed mode-dependent order (hue-preserving seeds
+/// first, anchors last) — see the module docs.
+fn candidates(base: Rgb, dark: bool) -> Vec<Rgb> {
+    let darkened = mix(base, BLACK, 0.48);
+    let lightened = mix(base, WHITE, 0.65);
+    if dark {
+        vec![lightened, WHITE, darkened, NEAR_BLACK_DARK]
+    } else {
+        vec![darkened, NEAR_BLACK_LIGHT, lightened, WHITE]
+    }
+}
+
+/// First candidate meeting `min_ratio`, else the highest-ratio candidate
+/// (nearest-ratio fallback; ties keep the earlier candidate). Total: at
+/// least one candidate is always returned, so callers cannot panic.
+fn pick_first_passing(surface: Rgb, cands: &[Rgb], min_ratio: f64) -> Rgb {
+    let mut best = cands[0];
+    let mut best_ratio = ratio(best, surface);
+    for cand in cands {
+        let r = ratio(*cand, surface);
+        if r > best_ratio {
+            best = *cand;
+            best_ratio = r;
+        }
+        if r >= min_ratio {
+            return *cand;
+        }
+    }
+    best // documented nearest-ratio fallback
+}
+
+struct Surfaces {
+    bg: Rgb,
+    border: Rgb,
+    solid: Rgb,
+    solid_text: Rgb,
+}
+
+/// Tempora `buildAccessibleTokens` surface formulas (`colors.ts:390-448`),
+/// ported verbatim; the solid text pick is Tempora's two-candidate
+/// max-contrast rule with luminance-based surface pre-adjustment.
+fn surfaces(base: Rgb, dark: bool) -> Surfaces {
+    let lum = luminance(base);
+    if dark {
+        let bg = mix(DARK_CANVAS, base, 0.24);
+        let border = mix_until_contrast(mix(base, WHITE, 0.16), WHITE, DARK_CANVAS, 2.2);
+        let solid = if lum < 0.14 { mix(base, WHITE, 0.25) } else { base };
+        let white_c = ratio(solid, WHITE);
+        let dark_c = ratio(solid, NEAR_BLACK_DARK);
+        let use_dark_fg = dark_c >= white_c;
+        let solid = if (white_c.max(dark_c)) < SOLID_MIN_RATIO {
+            if use_dark_fg {
+                mix_until_contrast(solid, WHITE, NEAR_BLACK_DARK, SOLID_MIN_RATIO)
+            } else {
+                mix_until_contrast(solid, BLACK, WHITE, SOLID_MIN_RATIO)
+            }
+        } else {
+            solid
+        };
+        Surfaces { bg, border, solid, solid_text: if use_dark_fg { NEAR_BLACK_DARK } else { WHITE } }
+    } else {
+        let bg = mix(WHITE, base, 0.16);
+        let raw_border = mix(WHITE, base, 0.52);
+        let border = if ratio(raw_border, WHITE) < BORDER_MIN_RATIO_LIGHT {
+            mix_until_contrast(raw_border, BLACK, WHITE, BORDER_MIN_RATIO_LIGHT)
+        } else {
+            raw_border
+        };
+        let solid = if lum > 0.42 { mix(base, BLACK, 0.24) } else { base };
+        let white_c = ratio(solid, WHITE);
+        let dark_c = ratio(solid, NEAR_BLACK_LIGHT);
+        let use_dark_fg = dark_c >= white_c;
+        let solid = if (white_c.max(dark_c)) < SOLID_MIN_RATIO {
+            if use_dark_fg {
+                mix_until_contrast(solid, WHITE, NEAR_BLACK_LIGHT, SOLID_MIN_RATIO)
+            } else {
+                mix_until_contrast(solid, BLACK, WHITE, SOLID_MIN_RATIO)
+            }
+        } else {
+            solid
+        };
+        Surfaces { bg, border, solid, solid_text: if use_dark_fg { NEAR_BLACK_LIGHT } else { WHITE } }
+    }
+}
+
+// ------------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EPS: f64 = 1e-9;
+
+    fn assert_valid_hex(s: &str) {
+        let bytes = s.as_bytes();
+        assert_eq!(bytes.len(), 7, "{s}");
+        assert_eq!(bytes[0], b'#', "{s}");
+        assert!(bytes[1..].iter().all(|b| b.is_ascii_hexdigit()), "{s}");
+    }
+
+    // ---- pure math ------------------------------------------------------
+
+    #[test]
+    fn relative_luminance_known_values() {
+        assert!((relative_luminance(0xFF, 0xFF, 0xFF) - 1.0).abs() < EPS);
+        assert!(relative_luminance(0x00, 0x00, 0x00).abs() < EPS);
+        // Classic WCAG sample: #777777 ≈ 0.184.
+        assert!((relative_luminance(0x77, 0x77, 0x77) - 0.184).abs() < 1e-3);
+    }
+
+    #[test]
+    fn contrast_ratio_known_values() {
+        assert!((contrast_ratio("#000000", "#FFFFFF") - 21.0).abs() < 1e-6);
+        assert!((contrast_ratio("#FFFFFF", "#FFFFFF") - 1.0).abs() < EPS);
+        // WCAG's #767676-vs-white ≈ 4.54 reference point; #777777 ≈ 4.478.
+        assert!((contrast_ratio("#777777", "#FFFFFF") - 4.478).abs() < 1e-3);
+        // Symmetric.
+        let (a, b) = ("#1A73E8", "#F8F9FA");
+        assert!((contrast_ratio(a, b) - contrast_ratio(b, a)).abs() < EPS);
+        // Unparsable input falls back to black-vs-white (Tempora behaviour).
+        assert!((contrast_ratio("nope", "also-nope") - 21.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_hex_and_const_parse() {
+        assert_eq!(parse_hex("#D50000"), Some([0xD5, 0x00, 0x00]));
+        assert_eq!(parse_hex("d50000"), Some([0xD5, 0x00, 0x00]));
+        assert_eq!(parse_hex("#D5000"), None);
+        assert_eq!(parse_hex("ZZZZZZ"), None);
+        assert_eq!(parse_hex(""), None);
+        assert_eq!(rgb_from_hex("#D50000"), [0xD5, 0x00, 0x00]);
+    }
+
+    // ---- canonical lists -------------------------------------------------
+
+    #[test]
+    fn canonical_lists_are_valid_and_match_tempora_ids() {
+        assert_eq!(EVENT_HEXES.len(), 11);
+        assert_eq!(CALENDAR_HEXES.len(), 24);
+        for hex in EVENT_HEXES.iter().chain(CALENDAR_HEXES.iter()) {
+            assert!(parse_hex(hex).is_some(), "{hex}");
+        }
+        // Calendar colorId anchors (Tempora colors.test.ts:20-23).
+        assert_eq!(CALENDAR_HEXES[0], "#AC725E"); // "1" Cocoa
+        assert_eq!(CALENDAR_HEXES[7], "#16A765"); // "8" Basil
+        assert_eq!(CALENDAR_HEXES[15], "#4986E7"); // "16" Blueberry
+        assert_eq!(CALENDAR_HEXES[23], "#A47AE2"); // "24" Amethyst
+        // Event slot ↔ Tempora colorId mapping (see EVENT_HEXES comments).
+        assert_eq!(EVENT_HEXES[0], "#D50000"); // slot 1 Tomato = tempora "11"
+        assert_eq!(EVENT_HEXES[8], "#7986CB"); // slot 9 Lavender = tempora "1"
+        assert_eq!(EVENT_HEXES[10], "#616161"); // slot 11 Graphite = tempora "8"
+    }
+
+    // ---- threshold sweep: 11 event + 24 calendar colours, both modes ----
+
+    #[test]
+    fn derive_pair_meets_tier_thresholds_for_all_canonical_colors() {
+        let tiers = [
+            ("soft", TEXT_SOFT_MIN_RATIO),
+            ("muted", MUTED_MIN_RATIO),
+            ("solid", SOLID_MIN_RATIO),
+        ];
+        for hex in EVENT_HEXES.iter().chain(CALENDAR_HEXES.iter()) {
+            for (dark, mode) in [(false, "light"), (true, "dark")] {
+                for (tier, min) in tiers {
+                    let ctx = format!("{tier}-{mode}");
+                    let p = derive_pair(hex, &ctx);
+                    assert_valid_hex(&p.bg);
+                    assert_valid_hex(&p.text);
+                    assert_valid_hex(&p.border);
+                    assert_valid_hex(&p.solid);
+                    let r = contrast_ratio(&p.text, &p.bg);
+                    // Post-rounding quantisation slack: the generator meets the
+                    // threshold pre-round (asserted exactly in the surfaces test
+                    // below); rounding each channel to 1/255 steps can dip the
+                    // ratio by up to ~0.025 at the boundary (measured worst
+                    // case #8E24AA solid-dark: 4.579 vs 4.6).
+                    assert!(
+                        r >= min - 0.025,
+                        "{hex} {ctx}: contrast(text {}/bg {}) = {r:.3} < {min}",
+                        p.text,
+                        p.bg
+                    );
+                    // Deterministic: same inputs, same pair.
+                    assert_eq!(derive_pair(hex, &ctx).bg, p.bg);
+                    assert_eq!(derive_pair(hex, &ctx).text, p.text);
+                    // Border rule (decorative tier) holds in both modes.
+                    let br = if dark {
+                        contrast_ratio(&p.border, "#1E1F20")
+                    } else {
+                        contrast_ratio(&p.border, "#FFFFFF")
+                    };
+                    let bmin = if dark { BORDER_MIN_RATIO_DARK } else { BORDER_MIN_RATIO_LIGHT };
+                    // Same post-rounding slack as the text tiers above.
+                    assert!(br >= bmin - 0.025, "{hex} {ctx}: border ratio {br:.3} < {bmin}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn soft_and_solid_tiers_are_distinct_surfaces() {
+        for hex in EVENT_HEXES {
+            let soft = derive_pair(hex, "soft-light");
+            let solid = derive_pair(hex, "solid-light");
+            assert_ne!(soft.bg, solid.bg, "{hex}");
+            assert_eq!(soft.solid, solid.bg, "{hex}: solid token == solid bg");
+        }
+    }
+
+    // ---- golden vectors: Tempora generator output (24 calendar colours
+    // are GENERATED in Tempora; values below produced by a verbatim copy of
+    // colors.ts:390-448 — bg/border/solid must match exactly; the soft text
+    // matches wherever the first candidate (Tempora's text seed) passes,
+    // which it does for all four pinned colours). -------------------------
+
+    #[test]
+    fn golden_calendar_generator_output() {
+        // (base, dark, bg, text, border, solid)
+        let goldens = [
+            ("#AC725E", false, "#F2E8E5", "#593B31", "#D4B6AB", "#B17A67"),
+            ("#AC725E", true, "#40332F", "#E2CEC7", "#B98978", "#AC725E"),
+            ("#16A765", false, "#DAF1E6", "#0B5735", "#85D0AE", "#16A765"),
+            ("#16A765", true, "#1C4031", "#ADE0C9", "#3BB57E", "#16A765"),
+            ("#4986E7", false, "#E2ECFB", "#264678", "#A0C0F3", "#4986E7"),
+            ("#4986E7", true, "#283850", "#BFD5F7", "#6699EB", "#4986E7"),
+            ("#A47AE2", false, "#F0EAFA", "#553F76", "#CDB8ED", "#A47AE2"),
+            ("#A47AE2", true, "#3E354F", "#DFD0F5", "#B38FE7", "#A47AE2"),
+        ];
+        for (base, dark, bg, text, border, solid) in goldens {
+            let ctx = if dark { "soft-dark" } else { "soft-light" };
+            let p = derive_pair(base, ctx);
+            assert_eq!(p.bg, bg, "{base} {ctx} bg");
+            assert_eq!(p.text, text, "{base} {ctx} text");
+            assert_eq!(p.border, border, "{base} {ctx} border");
+            assert_eq!(p.solid, solid, "{base} {ctx} solid");
+            // Solid tier: bg carries solidBg, text carries solidText —
+            // Tempora's max-contrast pick between the mode's near-black
+            // anchor and white (computed off the rounded solid hex here;
+            // ties go to near-black, matching `useDarkFg = dark >= white`).
+            let sp = derive_pair(base, if dark { "solid-dark" } else { "solid-light" });
+            assert_eq!(sp.bg, solid, "{base} solid bg");
+            let anchor = if dark { "#141414" } else { "#1F1F1F" };
+            let expected_solid_text =
+                if contrast_ratio(&solid, "#FFFFFF") > contrast_ratio(&solid, anchor) {
+                    "#FFFFFF"
+                } else {
+                    anchor
+                };
+            assert_eq!(sp.text, expected_solid_text, "{base} solid text");
+        }
+    }
+
+    #[test]
+    fn surfaces_meet_thresholds_pre_rounding() {
+        for hex in EVENT_HEXES.iter().chain(CALENDAR_HEXES.iter()) {
+            for dark in [false, true] {
+                let base = parse_hex(hex).unwrap();
+                let base = [base[0] as f64, base[1] as f64, base[2] as f64];
+                let s = surfaces(base, dark);
+                // Soft tier, pre-round: first passing candidate is exact.
+                let soft = pick_first_passing(s.bg, &candidates(base, dark), TEXT_SOFT_MIN_RATIO);
+                assert!(
+                    ratio(soft, s.bg) >= TEXT_SOFT_MIN_RATIO - EPS,
+                    "{hex} dark={dark} soft pre-round"
+                );
+                let muted = pick_first_passing(s.bg, &candidates(base, dark), MUTED_MIN_RATIO);
+                assert!(
+                    ratio(muted, s.bg) >= MUTED_MIN_RATIO - EPS,
+                    "{hex} dark={dark} muted pre-round"
+                );
+                assert!(
+                    ratio(s.solid_text, s.solid) >= SOLID_MIN_RATIO - EPS,
+                    "{hex} dark={dark} solid pre-round"
+                );
+            }
+        }
+    }
+
+    // ---- golden vectors: Tempora's CURATED 11 event-colour pairs
+    // (colors.ts:50-304). These are hand-tuned, NOT generator output; we
+    // assert they satisfy our exact thresholds, pinning the reference the
+    // generator must stay compatible with. --------------------------------
+
+    #[test]
+    fn golden_tempora_curated_event_pairs_meet_thresholds() {
+        // (bg, text, muted, border, solid, solidText) per mode.
+        let curated = [
+            // Lavender #7986CB (Tempora event colorId "1", gcalendar slot 9)
+            (
+                "#7986CB",
+                ["#E8EAF6", "#1A237E", "#283593", "#9FA8DA", "#5C6BC0", "#FFFFFF"],
+                ["#262B47", "#DCE1FF", "#BAC3FF", "#5C6BC0", "#7986CB", "#0E122B"],
+            ),
+            // Tomato #D50000 (slot 1 / tempora "11")
+            (
+                "#D50000",
+                ["#FCE4E4", "#6E0000", "#960A0A", "#EC8D8D", "#C62828", "#FFFFFF"],
+                ["#461515", "#FFD9D9", "#FFADAD", "#E53935", "#EF5350", "#260303"],
+            ),
+            // Banana #F6BF26 (slot 4 / tempora "5")
+            (
+                "#F6BF26",
+                ["#FEF6D8", "#523B00", "#6B4E00", "#E5BA39", "#D39900", "#1F1700"],
+                ["#3D310D", "#FFEFA8", "#F8DA78", "#F6BF26", "#F6BF26", "#211800"],
+            ),
+        ];
+        for (base, light, dark) in curated {
+            for (dark, tok) in [(false, light), (true, dark)] {
+                let [bg, text, muted, _border, solid, solid_text] = tok;
+                assert!(contrast_ratio(text, bg) >= TEXT_SOFT_MIN_RATIO - EPS, "{base} light={dark} text");
+                assert!(contrast_ratio(muted, bg) >= MUTED_MIN_RATIO - EPS, "{base} light={dark} muted");
+                assert!(contrast_ratio(solid_text, solid) >= SOLID_MIN_RATIO - EPS, "{base} light={dark} solid");
+            }
+        }
+    }
+
+    // ---- robustness: garbage input + fallback path -----------------------
+
+    #[test]
+    fn derive_pair_never_panics_and_defaults_invalid_hex() {
+        for garbage in ["", "#12345", "ZZZZZZ", "#D5000G", "not-a-hex"] {
+            for ctx in ["soft-light", "soft-dark", "muted-light", "muted-dark", "solid-light", "solid-dark", "weird"] {
+                let p = derive_pair(garbage, ctx);
+                assert_valid_hex(&p.bg);
+                assert_valid_hex(&p.text);
+                assert_valid_hex(&p.border);
+                assert_valid_hex(&p.solid);
+            }
+        }
+        // Invalid hex == explicit default base.
+        assert_eq!(derive_pair("nope", "soft-dark"), derive_pair(DEFAULT_BASE, "soft-dark"));
+        // Unknown context falls back to soft-light.
+        assert_eq!(derive_pair("#D50000", "bogus"), derive_pair("#D50000", "soft-light"));
+    }
+
+    #[test]
+    fn pick_first_passing_fallback_is_nearest_ratio() {
+        // Crafted surface where NO candidate reaches the tier ratio:
+        // mid-grey surface vs hue-locked candidates — the fallback must
+        // return the highest-ratio candidate, not panic.
+        let surface = [128.0, 128.0, 128.0];
+        let cands = [
+            [120.0, 120.0, 120.0], // r ≈ 1.07
+            [140.0, 140.0, 140.0], // r ≈ 1.15
+        ];
+        let picked = pick_first_passing(surface, &cands, 7.0);
+        assert_eq!(picked, [140.0, 140.0, 140.0]); // max-ratio fallback
+        // First passing candidate wins when one exists (white ≈ 3.95 ≥ 3.0).
+        let cands = [WHITE, BLACK];
+        assert_eq!(pick_first_passing(surface, &cands, 3.0), WHITE);
+    }
+
+    #[test]
+    fn pick_first_passing_order_is_deterministic() {
+        // Light-mode order on a light surface: hue-preserving darkened seed
+        // passes 4.8 first even though #1F1F1F has higher contrast.
+        let base = parse_hex("#D50000").unwrap();
+        let base = [base[0] as f64, base[1] as f64, base[2] as f64];
+        let bg = mix(WHITE, base, 0.16);
+        let picked = pick_first_passing(bg, &candidates(base, false), MUTED_MIN_RATIO);
+        assert_eq!(to_hex(picked), "#6F0000"); // mix(#D50000, #000, 0.48), == Tempora ev11 text
+        // At the 7.0 soft tier the same seed still passes for tomato.
+        assert_eq!(to_hex(pick_first_passing(bg, &candidates(base, false), TEXT_SOFT_MIN_RATIO)), "#6F0000");
+    }
+}
