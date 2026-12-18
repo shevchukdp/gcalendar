@@ -394,6 +394,9 @@ fn en() -> HashMap<&'static str, &'static str> {
         "topbar.tasks" => "Toggle tasks",
         "topbar.settings" => "Settings",
         "topbar.conflicts" => "Conflicts",
+        // event-card badges (task D2)
+        "card.live" => "Live",
+        "card.soon" => "Soon",
     }
 }
 
@@ -691,6 +694,9 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "topbar.tasks" => "Показать или скрыть задачи",
         "topbar.settings" => "Настройки",
         "topbar.conflicts" => "Конфликты",
+        // event-card badges (task D2)
+        "card.live" => "Идёт",
+        "card.soon" => "Скоро",
     }
 }
 
@@ -988,6 +994,9 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "topbar.tasks" => "Показати або сховати завдання",
         "topbar.settings" => "Налаштування",
         "topbar.conflicts" => "Конфлікти",
+        // event-card badges (task D2)
+        "card.live" => "Триває",
+        "card.soon" => "Скоро",
     }
 }
 
@@ -1371,6 +1380,9 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "topbar.tasks" => "Aufgaben umschalten",
         "topbar.settings" => "Einstellungen",
         "topbar.conflicts" => "Konflikte",
+        // event-card badges (task D2)
+        "card.live" => "Jetzt",
+        "card.soon" => "Gleich",
     }
 }
 
