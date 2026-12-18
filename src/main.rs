@@ -283,6 +283,19 @@ pub struct GCalendarApp {
     /// first pass always requests the initial scroll.
     seen_view: Option<ViewMode>,
     seen_anchor: Option<NaiveDate>,
+
+    /// Topbar (task D4): user-edited app title, persisted as the db setting
+    /// `header_title`; empty means fall back to the i18n `app.title`.
+    header_title: String,
+    /// True while the inline title editor is open (click title → TextEdit).
+    header_title_editing: bool,
+    /// Draft buffer for the inline title editor (commit on Enter/blur,
+    /// Esc reverts and discards).
+    header_title_draft: String,
+    /// Topbar (task D4): compact density toggle, persisted as db setting
+    /// `density` = "compact" | "comfortable". Visual grid wiring (hour height)
+    /// is deferred to the density-system item.
+    density_compact: bool,
 }
 
 impl GCalendarApp {
@@ -364,6 +377,16 @@ impl GCalendarApp {
             .as_ref()
             .and_then(|d| d.setting("sync_policy").ok().flatten())
             .unwrap_or_else(|| "incremental".into());
+        // Topbar (task D4): editable title + density preference.
+        let header_title = db
+            .as_ref()
+            .and_then(|d| d.setting("header_title").ok().flatten())
+            .unwrap_or_default();
+        let density_compact = db
+            .as_ref()
+            .and_then(|d| d.setting("density").ok().flatten())
+            .map(|v| v == "compact")
+            .unwrap_or(false);
         let initial_anchor = gcalendar_core::policy::local_date(display_tz.as_deref(), &now);
         let mut app = GCalendarApp {
             clock: SystemClock,
@@ -424,6 +447,10 @@ impl GCalendarApp {
             grid_scroll_pending: false,
             seen_view: None,
             seen_anchor: None,
+            header_title,
+            header_title_editing: false,
+            header_title_draft: String::new(),
+            density_compact,
         };
         ui::install(&cc.egui_ctx, app.dark);
         if let Some(d) = app.db.as_ref() {

@@ -1366,6 +1366,18 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
         rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// Total outbox rows still awaiting sync across all accounts: `pending`
+    /// plus `failed` (retried by the backoff ladder). `in_flight`/`blocked`
+    /// are excluded. Feeds the topbar sync-state chip (task D4); uses the
+    /// `(state, seq)` index.
+    pub fn pending_sync_count(&self) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM sync_queue WHERE state IN ('pending','failed')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Crash recovery: ops left `in_flight` by a previous run are no longer
     /// owned by anyone, so hand them back to the queue as `failed` (they will
     /// be retried once their backoff elapses). Returns the number recovered.
