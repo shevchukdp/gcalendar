@@ -394,6 +394,8 @@ fn en() -> HashMap<&'static str, &'static str> {
         "topbar.tasks" => "Toggle tasks",
         "topbar.settings" => "Settings",
         "topbar.conflicts" => "Conflicts",
+        // common (task D17)
+        "common.more_count" => "+{} more",
     }
 }
 
@@ -691,6 +693,8 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "topbar.tasks" => "Показать или скрыть задачи",
         "topbar.settings" => "Настройки",
         "topbar.conflicts" => "Конфликты",
+        // common (task D17)
+        "common.more_count" => "+{} ещё",
     }
 }
 
@@ -988,6 +992,8 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "topbar.tasks" => "Показати або сховати завдання",
         "topbar.settings" => "Налаштування",
         "topbar.conflicts" => "Конфлікти",
+        // common (task D17)
+        "common.more_count" => "+{} ще",
     }
 }
 
@@ -1371,6 +1377,8 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "topbar.tasks" => "Aufgaben umschalten",
         "topbar.settings" => "Einstellungen",
         "topbar.conflicts" => "Konflikte",
+        // common (task D17)
+        "common.more_count" => "+{} weitere",
     }
 }
 

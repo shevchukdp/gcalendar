@@ -4,7 +4,7 @@
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc};
 use eframe::egui::{self, Color32, FontId, Frame, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
-use gcalendar_core::grid::{DragKind, Window};
+use gcalendar_core::grid::{DragKind, Window, naive_to_utc};
 use gcalendar_core::models::{AccountStatus, Event, ReminderUnit, Task, TaskStatus};
 use gcalendar_core::palette;
 use gcalendar_core::policy::{detect_overlap, snooze_new_due, task_due_state, DueState};
@@ -3819,6 +3819,15 @@ fn short_weekday(tag: &str, d: &NaiveDate) -> String {
 
 // ------------------------------------------------------------------- month
 
+/// Maximum visible chips per month cell before "+N more" appears.
+const MONTH_CHIP_CAP: usize = 3;
+/// Chip height in pixels (≈ h-20px).
+const MONTH_CHIP_H: f32 = 20.0;
+/// Day number button diameter (h-6 min-w-6 rounded-full ≈ 24px).
+const MONTH_DAY_BTN_SIZE: f32 = 24.0;
+/// Overflow popover max height (max-h-56 ≈ 224px).
+const MONTH_POPOVER_MAX_H: f32 = 224.0;
+
 fn month_view(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
     let first = first_of_month(app.anchor);
     let lead = first.weekday().num_days_from_monday() as i64;
@@ -3845,70 +3854,388 @@ fn month_view(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
     // area); long titles are ellipsized instead of widening a column.
     let spacing = 4.0;
     let col_w = (((ui.available_width() - spacing * 6.0) / 7.0).floor() - 1.0).max(40.0);
+
     egui::Grid::new("month")
         .num_columns(7)
         .spacing(Vec2::new(spacing, spacing))
         .min_col_width(col_w)
         .max_col_width(col_w)
         .show(ui, |ui| {
+            // Weekday header row
             for i in 0..7i64 {
                 let d = base + chrono::Duration::days(i);
                 ui.add(egui::Label::new(txt(short_weekday(&app.locale, &d), 10.0, t.muted)).truncate());
             }
             ui.end_row();
+
+            // Day cells
             for i in 0..cells {
                 let d = base + chrono::Duration::days(i);
                 let in_month = d.month() == first.month();
                 let is_today = d == today;
-                let mut lines: Vec<String> = Vec::new();
-                if let Some(items) = occ_map.get(&d) {
-                    for (e, st) in items.iter().take(3) {
-                        let prefix = if e.all_day {
-                            String::new()
-                        } else {
-                            format!("{} ", app.hm(st))
-                        };
-                        lines.push(format!("{prefix}{}", e.summary));
-                    }
-                    if items.len() > 3 {
-                        lines.push(format!("+{}", items.len() - 3));
-                    }
-                }
+                let is_first_of_month = d.day() == 1;
+                let items = occ_map.get(&d).cloned().unwrap_or_default();
+
+                // Cell frame: out-of-month gets surface bg, in-month gets canvas/hover
+                let cell_fill = if !in_month {
+                    t.surface
+                } else if is_today {
+                    t.hover
+                } else {
+                    t.canvas
+                };
                 let frame = Frame::NONE
-                    .fill(if is_today { t.hover } else { t.canvas })
+                    .fill(cell_fill)
                     .stroke(Stroke::new(1.0_f32, t.grid))
                     .inner_margin(4.0)
                     .corner_radius(4.0);
-                let id = ui.scope_id().with(("month", i));
-                let ir = frame.show(ui, |ui| {
+
+                let _cell_id = ui.scope_id().with(("month_cell", i));
+                let cell_rect = frame.show(ui, |ui| {
                     ui.set_min_width(col_w - 8.0);
                     ui.set_max_width(col_w - 8.0);
-                    ui.label(num(
-                        d.day().to_string(),
-                        if is_today { 13.0 } else { 11.0 },
-                        if is_today {
-                            t.accent
-                        } else if in_month {
-                            t.text
+                    ui.set_min_height(80.0);
+
+                    // Day number button (top-left, circular)
+                    let _day_btn_rect = {
+                        let btn_size = MONTH_DAY_BTN_SIZE;
+                        let btn_rect = Rect::from_min_size(
+                            ui.cursor().min,
+                            Vec2::new(btn_size, btn_size),
+                        );
+                        let _btn_id = ui.make_persistent_id(("month_day_btn", i));
+                        let is_today_circle = is_today && in_month;
+
+                        let btn_fill = if is_today_circle { t.accent } else { Color32::TRANSPARENT };
+                        let btn_text_color = if is_today_circle { t.on_accent_container } else if in_month { t.text } else { t.muted };
+
+                        // 1st of month shows "1 Mon" style, otherwise just day number
+                        let day_label = if is_first_of_month {
+                            format!("{} {}", d.day(), short_weekday(&app.locale, &d))
                         } else {
-                            t.muted
-                        },
-                    ));
-                    for line in lines {
-                        let color = if in_month { t.text2 } else { t.muted };
-                        ui.add(egui::Label::new(num(line, 10.0, color)).truncate());
+                            d.day().to_string()
+                        };
+
+                        let resp = ui.allocate_rect(btn_rect, Sense::click());
+                        let painter = ui.painter();
+
+                        // Paint circular background
+                        if is_today_circle {
+                            painter.circle_filled(btn_rect.center(), btn_size / 2.0, btn_fill);
+                        } else if resp.hovered() {
+                            painter.circle_filled(btn_rect.center(), btn_size / 2.0, t.hover);
+                        }
+
+                        // Paint day text centered
+                        let font_size = if is_first_of_month { 9.0 } else { 11.0 };
+                        painter.text(
+                            btn_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            day_label,
+                            FontId::monospace(font_size),
+                            btn_text_color,
+                        );
+
+                        // Click on day number -> jump to Day view
+                        if resp.clicked() {
+                            app.anchor = d;
+                            app.view = ViewMode::Day;
+                        }
+
+                        // Advance cursor past the day button
+                        ui.advance_cursor_after_rect(btn_rect);
+                        btn_rect
+                    };
+
+                    ui.add_space(2.0);
+
+                    // Event chips
+                    let visible_chips = items.iter().take(MONTH_CHIP_CAP).collect::<Vec<_>>();
+                    let overflow_count = items.len().saturating_sub(MONTH_CHIP_CAP);
+
+                    for (e, st) in &visible_chips {
+                        draw_month_chip(ui, app, t, e, st);
                     }
-                });
-                let resp = ui.interact(ir.response.rect, id, Sense::click());
-                if resp.clicked() {
-                    app.anchor = d;
-                    app.view = ViewMode::Day;
+
+                    // "+N more" button
+                    if overflow_count > 0 {
+                        let _more_id = ui.make_persistent_id(("month_more", i));
+                        let more_tpl = gcalendar_i18n::tr(&app.locale, "common.more_count")
+                            .unwrap_or_else(|| "+{} more".to_string());
+                        let more_text = gcalendar_i18n::fmt_msg(
+                            &more_tpl,
+                            &[&overflow_count.to_string()],
+                        );
+                        let resp = ui.add_sized(
+                            [ui.available_width(), MONTH_CHIP_H],
+                            egui::Button::new(txt(more_text, 10.0, t.accent))
+                                .frame(false)
+                                .min_size(Vec2::ZERO)
+                                .wrap_mode(egui::TextWrapMode::Truncate),
+                        ).on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                        if resp.clicked() {
+                            // Toggle popover: if already open for this date, close; else open
+                            if app.month_overflow == Some(d) {
+                                app.month_overflow = None;
+                            } else {
+                                app.month_overflow = Some(d);
+                            }
+                        }
+                    }
+                }).response.rect;
+
+                // Close popover if clicking this cell's background (different from the open popover's date)
+                let frame_resp = ui.interact(cell_rect, ui.make_persistent_id(("month_cell_bg", i)), Sense::click());
+                if frame_resp.clicked() && app.month_overflow != Some(d) {
+                    app.month_overflow = None;
                 }
+
+                // Empty cell background click -> quick-create at 09:00
+                // This fires when clicking the cell background (not day button, chips, or +N more)
+                if frame_resp.clicked() && app.month_overflow != Some(d) {
+                    // Create a timed event at 09:00 on this date
+                    let day_start = gcalendar_core::policy::local_naive(app.display_tz.as_deref(), &Utc::now())
+                        .date()
+                        .and_hms_opt(9, 0, 0)
+                        .unwrap();
+                    // Convert to UTC in display timezone
+                    let tz = app.display_tz.as_deref();
+                    let start_utc = naive_to_utc(day_start, tz);
+                    let end_utc = start_utc + chrono::Duration::hours(1);
+
+                    app.quickadd_mode = QuickAddMode::TimeRange;
+                    app.quickadd_prefill = Some((start_utc, end_utc, false));
+                    app.quickadd_text.clear();
+                    app.quickadd_open = true;
+                    app.month_overflow = None; // Close any open popover
+                }
+
                 if (i + 1) % 7 == 0 {
                     ui.end_row();
                 }
             }
         });
+
+    // Render overflow popover if open
+    if let Some(popover_date) = app.month_overflow {
+        // Find the cell rect for anchoring (we need to track it)
+        // For simplicity, we'll render the popover at the cell's screen position
+        // using an egui::Area. We need to know the cell's rect.
+        // Since we can't easily get it after the grid, we'll use a different approach:
+        // store the cell rect during rendering, or use the cursor position.
+        // Let's use egui::Area with a fixed anchor near the cell.
+        render_month_overflow_popover(ui.ctx(), app, t, popover_date, &occ_map);
+    }
+}
+
+/// Draw a single month-view event chip (~20px tall).
+fn draw_month_chip(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: &Event, st: &DateTime<Utc>) {
+    let fill = palette_color(ev.color_id, t);
+    let hex = color32_to_hex(fill);
+    let ctx_mode = if app.dark { "soft-dark" } else { "soft-light" };
+    let solid_ctx = if app.dark { "solid-dark" } else { "solid-light" };
+
+    let pair = if ev.all_day {
+        palette::derive_pair(&hex, solid_ctx)
+    } else {
+        palette::derive_pair(&hex, ctx_mode)
+    };
+
+    let chip_bg = hex_color(&pair.bg, t.surface);
+    let chip_text = hex_color(&pair.text, t.text);
+    let chip_solid = hex_color(&pair.solid, fill);
+
+    let available_w = ui.available_width().max(60.0);
+    let chip_rect = ui.allocate_exact_size(Vec2::new(available_w, MONTH_CHIP_H), Sense::click()).0;
+
+    let p = ui.painter();
+    p.rect_filled(chip_rect, 4.0, chip_bg);
+    if ev.all_day {
+        // All-day: solid border using the solid color
+        p.rect_stroke(chip_rect, 4.0, Stroke::new(1.0, chip_solid), egui::StrokeKind::Inside);
+    }
+
+    // Layout: [8px dot for timed] [time for timed] [title] [Video icon] [Repeat icon]
+    let mut x = chip_rect.left() + 4.0;
+    let y_center = chip_rect.center().y;
+
+    if !ev.all_day {
+        // 8px color dot
+        let dot_r = 4.0;
+        p.circle_filled(Pos2::new(x + dot_r, y_center), dot_r, chip_solid);
+        x += dot_r * 2.0 + 4.0;
+
+        // Start time
+        let time_str = app.hm(st);
+        let time_galley = p.layout_no_wrap(time_str, FontId::monospace(9.0), chip_text);
+        p.galley(Pos2::new(x, y_center - time_galley.size().y / 2.0), time_galley.clone(), chip_text);
+        x += time_galley.size().x + 4.0;
+    }
+
+    // Title (truncated)
+    let title = &ev.summary;
+    let max_title_w = (chip_rect.right() - x - 8.0).max(20.0); // reserve space for icons
+    let title_galley = p.layout(
+        title.clone(),
+        FontId::proportional(10.0),
+        chip_text,
+        max_title_w,
+    );
+    let title_text = if title_galley.size().x > max_title_w {
+        // Truncate with ellipsis
+        let ellipsis = "…".to_string();
+        let ellipsis_w = p.layout_no_wrap(ellipsis.clone(), FontId::proportional(10.0), chip_text).size().x;
+        let avail = max_title_w - ellipsis_w;
+        let mut truncated = String::new();
+        for ch in title.chars() {
+            let test = format!("{}{}", truncated, ch);
+            let test_w = p.layout_no_wrap(test, FontId::proportional(10.0), chip_text).size().x;
+            if test_w > avail {
+                break;
+            }
+            truncated.push(ch);
+        }
+        format!("{}{}", truncated, ellipsis)
+    } else {
+        title.clone()
+    };
+    let final_galley = p.layout_no_wrap(title_text, FontId::proportional(10.0), chip_text);
+    p.galley(Pos2::new(x, y_center - final_galley.size().y / 2.0), final_galley.clone(), chip_text);
+    x += final_galley.size().x + 4.0;
+
+    // Trailing icons: Video (conferences) and Repeat (recurring)
+    let icon_size = 12.0;
+    if !ev.conferences.is_empty() {
+        // Video icon (simple rectangle with triangle - using text as placeholder)
+        let video_galley = p.layout_no_wrap("▶".to_string(), FontId::proportional(icon_size), chip_text);
+        p.galley(Pos2::new(x, y_center - video_galley.size().y / 2.0), video_galley.clone(), chip_text);
+        x += video_galley.size().x + 2.0;
+    }
+    if ev.is_recurring() {
+        let repeat_galley = p.layout_no_wrap("⟳".to_string(), FontId::proportional(icon_size), chip_text);
+        p.galley(Pos2::new(x, y_center - repeat_galley.size().y / 2.0), repeat_galley.clone(), chip_text);
+        // x += repeat_galley.size().x + 2.0;
+    }
+
+    let resp = ui.interact(chip_rect, ui.make_persistent_id(("month_chip", ev.id.as_str())), Sense::click());
+    if resp.clicked() {
+        app.selected = Some(ev.id.clone());
+        app.editor_open = true;
+        app.month_overflow = None; // Close popover on event click
+    }
+}
+
+/// Render the anchored overflow popover for a month cell.
+fn render_month_overflow_popover(
+    ctx: &egui::Context,
+    app: &mut GCalendarApp,
+    t: &Tokens,
+    date: NaiveDate,
+    occ_map: &std::collections::HashMap<NaiveDate, Vec<(Event, DateTime<Utc>)>>,
+) {
+    let items = occ_map.get(&date).cloned().unwrap_or_default();
+    if items.is_empty() {
+        app.month_overflow = None;
+        return;
+    }
+
+    // Header: "D Mon" + close button
+    let header = format!(
+        "{} {}",
+        date.day(),
+        gcalendar_i18n::weekday_name(&app.locale, &date)
+    );
+
+    // Use egui::Area anchored to the cursor position as a reasonable approximation
+    // (the "+N more" button was just clicked, so cursor is near it)
+    let cursor_pos = ctx.input(|i| i.pointer.latest_pos()).unwrap_or(Pos2::new(400.0, 300.0));
+
+    egui::Area::new(egui::Id::unique("month_overflow_popover"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(cursor_pos)
+        .show(ctx, |ui| {
+            let frame = egui::Frame::popup(&ctx.style_of(egui::Theme::Dark))
+                .fill(t.surface)
+                .stroke(Stroke::new(1.0, t.border))
+                .shadow(egui::epaint::Shadow {
+                    color: t.shadow_md,
+                    offset: [0, 4],
+                    blur: 12,
+                    spread: 0,
+                })
+                .inner_margin(8.0)
+                .corner_radius(egui::CornerRadius::same(12));
+
+            frame.show(ui, |ui| {
+                ui.set_max_height(MONTH_POPOVER_MAX_H);
+                ui.set_min_width(240.0);
+
+                // Header row
+                ui.horizontal(|ui| {
+                    ui.label(strong(header, 12.0, t.text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("✕").clicked() {
+                            app.month_overflow = None;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+
+                // Scrollable event list
+                egui::ScrollArea::vertical()
+                    .max_height(MONTH_POPOVER_MAX_H - 60.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (ev, st) in &items {
+                            ui.horizontal(|ui| {
+                                let fill = palette_color(ev.color_id, t);
+                                let hex = color32_to_hex(fill);
+                                let ctx_mode = if app.dark { "soft-dark" } else { "soft-light" };
+                                let pair = palette::derive_pair(&hex, ctx_mode);
+                                let dot_color = hex_color(&pair.solid, fill);
+
+                                // Color dot (8px)
+                                let dot_rect = ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover()).0;
+                                ui.painter().circle_filled(dot_rect.center(), 4.0, dot_color);
+
+                                // Time for timed events
+                                if !ev.all_day {
+                                    ui.label(txt(app.hm(st), 11.0, t.text2));
+                                } else {
+                                    ui.add_space(40.0); // align with timed events
+                                }
+
+                                // Title
+                                let title_resp = ui.add(
+                                    egui::Label::new(txt(ev.summary.clone(), 11.0, t.text))
+                                        .truncate()
+                                        .sense(Sense::click()),
+                                );
+                                if title_resp.clicked() {
+                                    app.selected = Some(ev.id.clone());
+                                    app.editor_open = true;
+                                    app.month_overflow = None;
+                                }
+
+                                // Trailing icons
+                                if !ev.conferences.is_empty() {
+                                    ui.label(txt("▶", 12.0, t.muted));
+                                }
+                                if ev.is_recurring() {
+                                    ui.label(txt("⟳", 12.0, t.muted));
+                                }
+                            });
+                            ui.add_space(2.0);
+                        }
+                    });
+            });
+        });
+}
+
+/// Helper to close the month overflow popover (called on view change, Esc, etc.)
+pub fn close_month_overflow(app: &mut GCalendarApp) {
+    app.month_overflow = None;
 }
 
 fn days_in_month(d: NaiveDate) -> u32 {
