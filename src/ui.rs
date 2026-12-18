@@ -59,9 +59,18 @@ pub const GOOGLE_PALETTE: [Color32; 11] = [
     Color32::from_rgb(0x61, 0x61, 0x61), // 11 Graphite
 ];
 
-const FIRST_HOUR: u32 = 6;
-const LAST_HOUR: u32 = 22;
+/// The week/day time grid spans the full day (task D6/N29: 00:00–24:00, was
+/// 06:00–22:00). The hour height stays the existing 42 px token — the design
+/// copy's 60/44 pair belongs to the density system (D12), which is not landed.
+const FIRST_HOUR: u32 = 0;
+const LAST_HOUR: u32 = 23;
 const HOUR_PX: f32 = 42.0;
+/// Day-header row, all-day strip row and bottom padding of the grid
+/// allocation — shared by `time_grid` and the scroll-target estimate
+/// (`scroll_target_px`) so the two can never drift apart (task D6/N29).
+const GRID_HEADER_H: f32 = 20.0;
+const ALL_DAY_H: f32 = 20.0;
+const GRID_PAD_H: f32 = 6.0;
 
 pub struct Tokens {
     pub canvas: Color32,
@@ -225,15 +234,11 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
     egui::CentralPanel::default().show(ui, |ui| match app.view {
         ViewMode::Day => {
             let days = [app.anchor];
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| time_grid(ui, app, &t, &days));
+            week_day_grid(ui, app, &t, &days);
         }
         ViewMode::Week => {
             let days = week_days(app.anchor);
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| time_grid(ui, app, &t, &days));
+            week_day_grid(ui, app, &t, &days);
         }
         ViewMode::Month => {
             egui::ScrollArea::vertical()
@@ -1707,7 +1712,8 @@ struct CardGeom {
 }
 
 /// Screen y → minutes from local midnight inside the visible grid window
-/// (clamped to `[start_min, 23:00]`); the inverse of the card y-mapping.
+/// (clamped to `[start_min, 24:00]` with the full-day window — task D6/N29);
+/// the inverse of the card y-mapping.
 fn grid_min_at(top: f32, start_min: f32, y: f32) -> f32 {
     let m = start_min + (y - top) / HOUR_PX * 60.0;
     m.clamp(start_min, (LAST_HOUR + 1) as f32 * 60.0)
@@ -1719,8 +1725,112 @@ fn grid_day_at(rect_left: f32, gutter: f32, col_w: f32, n: usize, x: f32) -> usi
     i.floor().clamp(0.0, (n.saturating_sub(1)) as f32) as usize
 }
 
-/// Week/day time grid: the 06:00–23:00 window with hour rows, lane layout
-/// for overlapping events, the all-day strip and the "now" line.
+// ------------------------------------------------- 24 h grid geometry (D6/N29)
+//
+// Pure helpers shared by the paint and the one-shot scroll-to-now; the egui
+// wiring around them is checked by hand, the math is unit-tested below.
+
+/// Grid-relative y (px from the grid top) of the now-line for `now_min`
+/// minutes past local midnight, inside the `FIRST_HOUR..=LAST_HOUR` window
+/// and clamped to it (task D6/N29).
+fn now_line_y(now_min: f32) -> f32 {
+    let start = FIRST_HOUR as f32 * 60.0;
+    let span = (LAST_HOUR + 1 - FIRST_HOUR) as f32; // hours
+    ((now_min - start) / 60.0 * HOUR_PX).clamp(0.0, span * HOUR_PX)
+}
+
+/// Screen y of the now-line: the grid's painted top (which already carries
+/// the scroll offset — `top` is derived from the allocated rect) plus the
+/// now position inside the window.
+fn now_line_screen_y(grid_top: f32, now_min: f32) -> f32 {
+    grid_top + now_line_y(now_min)
+}
+
+/// One-shot scroll offset (px) for the week/day grid: puts `now − 2 h` at the
+/// top edge, clamped to `[0, content_h − viewport_h]` (task D6/N29 — Tempora's
+/// `clamp(hours − 2, 0, 16) * hourHeight`, generalised to the 42 px hour and
+/// the real viewport). `content_h` mirrors `time_grid`'s allocation exactly.
+fn scroll_target_px(now_min: f32, strip_h: f32, viewport_h: f32) -> f32 {
+    let content_h =
+        GRID_HEADER_H + strip_h + (LAST_HOUR + 1 - FIRST_HOUR) as f32 * HOUR_PX + GRID_PAD_H;
+    let desired = GRID_HEADER_H + strip_h + (now_min - 120.0) / 60.0 * HOUR_PX;
+    desired.clamp(0.0, (content_h - viewport_h).max(0.0))
+}
+
+/// One day's all-day rollup for the strip: the first event (the painted chip
+/// and the B11 reschedule target) plus how many the day carries (the "+N"
+/// overflow count). `first: None` = the day is empty.
+struct AllDayCell {
+    first: Option<Event>,
+    count: usize,
+}
+
+/// Per-day all-day rollup, `days` order preserved. Shared by the strip paint
+/// in `time_grid` and the strip-height half of the scroll-target estimate in
+/// `week_day_grid` (task D6/N29) so neither can drift from the other.
+fn all_day_cells(
+    occ: &[(Event, DateTime<Utc>)],
+    days: &[NaiveDate],
+    tz_ref: Option<&str>,
+) -> Vec<AllDayCell> {
+    days.iter()
+        .map(|d| {
+            let mut first: Option<Event> = None;
+            let mut count = 0usize;
+            for (ev, st) in occ {
+                if !ev.all_day {
+                    continue;
+                }
+                let sd = gcalendar_core::policy::local_date(tz_ref, st);
+                let end_raw = ev.end - chrono::Duration::seconds(1);
+                let ed = gcalendar_core::policy::local_date(tz_ref, &end_raw.max(*st));
+                if *d >= sd && *d <= ed {
+                    if first.is_none() {
+                        first = Some(ev.clone());
+                    }
+                    count += 1;
+                }
+            }
+            AllDayCell { first, count }
+        })
+        .collect()
+}
+
+/// The week/day time grid inside its vertical scroll area (the same area the
+/// 06:00–22:00 grid already used — the full 24 h content simply scrolls in
+/// it, no new window). A pending scroll request (view/anchor change or boot —
+/// `GCalendarApp::grid_scroll_pending`, set in `logic`) is applied once as a
+/// `vertical_scroll_offset` of `scroll_target_px`; egui clamps it to the real
+/// scroll range, and the one-shot form never fights later user scrolling.
+fn week_day_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[NaiveDate]) {
+    let mut sa = egui::ScrollArea::vertical().auto_shrink([false, false]);
+    if app.grid_scroll_pending {
+        app.grid_scroll_pending = false;
+        let tz_ref = app.display_tz.as_deref();
+        let now = Utc::now();
+        let nl = gcalendar_core::policy::local_naive(tz_ref, &now);
+        let now_min = nl.hour() as f32 * 60.0 + nl.minute() as f32 + nl.second() as f32 / 60.0;
+        // The strip height is data-dependent; only this rare frame pays for
+        // the extra occurrence pass (shared `all_day_cells` rollup).
+        let (from, to) = range(app);
+        let strip_h = if all_day_cells(&app.occurrences(from, to), days, tz_ref)
+            .iter()
+            .any(|c| c.first.is_some())
+        {
+            ALL_DAY_H
+        } else {
+            0.0
+        };
+        let target = scroll_target_px(now_min, strip_h, ui.available_size().y);
+        sa = sa.vertical_scroll_offset(target);
+    }
+    sa.show(ui, |ui| time_grid(ui, app, t, days));
+}
+
+/// Week/day time grid: the full 00:00–24:00 window with hour rows, lane
+/// layout for overlapping events, the all-day strip and the "now" line
+/// (task D6/N29: the window was 06:00–22:00; the taller content scrolls in
+/// the same `ScrollArea` — see `week_day_grid`).
 ///
 /// # Drag-to-create — interaction contract (pinned)
 ///
@@ -1731,7 +1841,7 @@ fn grid_day_at(rect_left: f32, gutter: f32, col_w: f32, n: usize, x: f32) -> usi
 ///   below the day header, above the grid's bottom padding, not on an event
 ///   card) records the press; the start snaps to the 15-minute grid
 ///   (`gcalendar_core::grid::snap_drag`, nearest mark) inside the visible
-///   06:00–23:00 window. A press in the all-day strip switches the drag to
+///   00:00–24:00 window. A press in the all-day strip switches the drag to
 ///   all-day mode for that column's day. Presses on event cards, in the
 ///   gutter or in the header never create.
 /// - **Drag**: a translucent accent ghost block stretches to the pointer; the
@@ -1794,48 +1904,36 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
     let occ = app.occurrences(from, to);
     let n = days.len().max(1);
     let gutter = 52.0f32;
-    let header_h = 20.0;
+    let header_h = GRID_HEADER_H;
     let start_min = FIRST_HOUR * 60;
     let end_min = (LAST_HOUR + 1) * 60;
     let grid_h = (end_min - start_min) as f32 / 60.0 * HOUR_PX;
 
     // All-day strip (only when needed): first chip per day + "+N" overflow.
-    let mut all_day_lines: Vec<Option<String>> = vec![None; n];
+    // The rollup is shared with the scroll-target estimate in `week_day_grid`
+    // (task D6/N29) — same math, no second source of truth.
+    let cells = all_day_cells(&occ, days, tz_ref);
+    let all_day_lines: Vec<Option<String>> = cells
+        .iter()
+        .map(|c| {
+            c.first.as_ref().map(|ev| {
+                let extra = if c.count > 1 {
+                    format!(" +{}", c.count - 1)
+                } else {
+                    String::new()
+                };
+                format!("{}{extra}", ev.summary)
+            })
+        })
+        .collect();
     // The first all-day event per day — the chip the strip paints. A press on
     // a chip reschedules that event instead of drag-creating (task B11).
-    let mut all_day_first: Vec<Option<Event>> = vec![None; n];
-    for (i, d) in days.iter().enumerate() {
-        let mut labels: Vec<String> = Vec::new();
-        let mut first_ev: Option<Event> = None;
-        for (ev, st) in &occ {
-            if !ev.all_day {
-                continue;
-            }
-            let sd = gcalendar_core::policy::local_date(tz_ref, st);
-            let end_raw = ev.end - chrono::Duration::seconds(1);
-            let ed = gcalendar_core::policy::local_date(tz_ref, &end_raw.max(*st));
-            if *d >= sd && *d <= ed {
-                if first_ev.is_none() {
-                    first_ev = Some(ev.clone());
-                }
-                labels.push(ev.summary.clone());
-            }
-        }
-        if let Some(first) = labels.first() {
-            let extra = if labels.len() > 1 {
-                format!(" +{}", labels.len() - 1)
-            } else {
-                String::new()
-            };
-            all_day_lines[i] = Some(format!("{first}{extra}"));
-            all_day_first[i] = first_ev;
-        }
-    }
+    let all_day_first: Vec<Option<Event>> = cells.iter().map(|c| c.first.clone()).collect();
     let has_all_day = all_day_lines.iter().any(Option::is_some);
-    let all_day_h = if has_all_day { 20.0 } else { 0.0 };
+    let all_day_h = if has_all_day { ALL_DAY_H } else { 0.0 };
 
     let width = ui.available_width().max(320.0);
-    let total = Vec2::new(width, header_h + all_day_h + grid_h + 6.0);
+    let total = Vec2::new(width, header_h + all_day_h + grid_h + GRID_PAD_H);
     // `click_and_drag`: the grid itself is the drag surface for the
     // drag-to-create contract above; event cards keep their own click sense
     // on top (egui resolves the overlap — see the contract doc).
@@ -1905,21 +2003,13 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
         p.line(vec![Pos2::new(x, top), Pos2::new(x, grid.bottom())], Stroke::new(1.0_f32, t.grid));
     }
 
-    // "Now" line in the display zone.
-    let now_local = gcalendar_core::policy::local_naive(tz_ref, &now);
-    let mins = now_local.hour() * 60 + now_local.minute();
-    if (start_min..=end_min).contains(&mins) {
-        let y = top + (mins - start_min) as f32 / 60.0 * HOUR_PX;
-        p.line(vec![Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], Stroke::new(1.5_f32, t.now));
-    }
-
     // Card geometry for every column, computed up front: the drag-to-create
     // press needs to tell "empty slot" from "on a card" before the cards are
     // painted (they are painted below from the same data).
     let mut cards: Vec<CardGeom> = Vec::new();
     for (i, d) in days.iter().enumerate() {
         let x0 = rect.left() + gutter + i as f32 * col_w + 2.0;
-        // Only occurrences that intersect the visible 06:00–23:00 grid; the
+        // Only occurrences that intersect the visible 00:00–24:00 grid; the
         // positions are computed in the display zone so they agree with `app.hm`.
         let visible: Vec<(Event, DateTime<Utc>, f32, f32)> = occ
             .iter()
@@ -2195,6 +2285,43 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
         draw_card(ui, app, t, c.rect, &c.ev, &c.start, id);
     }
 
+    // "Now" line (task D6/N29): a 2 px line in the now token across the
+    // gutter + all columns, a 12 px dot overhanging the gutter/column
+    // boundary by 6 px (Tempora's `-ml-1.5` dot) and a small time chip in
+    // the gutter. Painted after the cards so it sits above them (the design
+    // copy's "z above cards"); only when one of the painted days is today
+    // (Tempora's `isTodayDay` gate — a week without today has no now-line).
+    if days.iter().any(|d| *d == today) {
+        let now_local = gcalendar_core::policy::local_naive(tz_ref, &now);
+        let mins = now_local.hour() as f32 * 60.0
+            + now_local.minute() as f32
+            + now_local.second() as f32 / 60.0;
+        let y = now_line_screen_y(top, mins);
+        p.line(
+            vec![Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+            Stroke::new(2.0_f32, t.now),
+        );
+        p.circle_filled(Pos2::new(rect.left() + gutter, y), 6.0, t.now);
+        // The time label ("14:37" / "2:37 PM" — the grid's own format via
+        // `app.hm`; a formatted time, no translation key): a chip in the now
+        // colour with the canvas colour as text, width-clamped so the 12-hour
+        // form never spills past the grid's left edge.
+        let label = app.hm(&now);
+        let w = ((label.chars().count() as f32) * 5.8 + 8.0).min(gutter - 6.0);
+        let chip = Rect::from_min_size(
+            Pos2::new(rect.left() + gutter - 4.0 - w, y - 7.0),
+            Vec2::new(w, 14.0),
+        );
+        p.rect_filled(chip, 3.0, t.now);
+        p.text(
+            Pos2::new(chip.center().x, y),
+            egui::Align2::CENTER_CENTER,
+            label.as_str(),
+            FontId::monospace(9.5),
+            t.canvas,
+        );
+    }
+
     // Drag-to-create ghost: a translucent accent block over the grid (no
     // event card), reusing the grid's rect/rounding style. All-day presses
     // highlight the pressed column's strip cell instead.
@@ -2354,7 +2481,7 @@ fn open_quickadd_from_grid(
 /// (task B11): built once per frame in `time_grid` while a card drag lives,
 /// shared by the ghost paint, the live label and the release commit.
 struct CardDragFrame<'a> {
-    /// y of the grid top (the 06:00 row) in screen coordinates.
+    /// y of the grid top (the 00:00 row — task D6/N29) in screen coordinates.
     top: f32,
     /// Minutes from local midnight at the grid top.
     start_min: f32,
@@ -4069,14 +4196,68 @@ mod tests {
 
     #[test]
     fn grid_min_at_maps_the_window_edges() {
-        // y == grid top → 06:00; one hour down (HOUR_PX) → 07:00
+        // y == grid top → `start_min`; one hour down (HOUR_PX) → +60 min
         assert_eq!(grid_min_at(100.0, 360.0, 100.0), 360.0);
         assert_eq!(grid_min_at(100.0, 360.0, 100.0 + HOUR_PX), 420.0);
-        // clamped both ways: above the grid and far below it
+        // clamped both ways: above the grid and far below it. The upper clamp
+        // moved with the full-day window (task D6/N29): 23:00 → 24:00.
         assert_eq!(grid_min_at(100.0, 360.0, -50.0), 360.0);
-        assert_eq!(grid_min_at(100.0, 360.0, 10_000.0), 1380.0);
+        assert_eq!(grid_min_at(100.0, 360.0, 10_000.0), 1440.0);
         // a 15-minute slot is a quarter of an hour row
         assert_eq!(grid_min_at(100.0, 360.0, 100.0 + HOUR_PX / 4.0), 375.0);
+    }
+
+    // ---- full 24 h grid geometry (task D6/N29): the pure helpers behind
+    // the scroll-to-now and the now-line ----
+
+    #[test]
+    fn grid_min_at_covers_the_full_day_window() {
+        // hour-row index math at the new 00:00–24:00 window edges
+        assert_eq!(grid_min_at(0.0, 0.0, -10.0), 0.0); // above 00:00 → midnight
+        assert_eq!(grid_min_at(0.0, 0.0, 0.0), 0.0);
+        assert_eq!(grid_min_at(0.0, 0.0, HOUR_PX), 60.0); // one hour row down
+        assert_eq!(grid_min_at(0.0, 0.0, 10_000.0), 1440.0); // below 24:00
+        assert_eq!(grid_min_at(0.0, 0.0, 23.0 * HOUR_PX), 1380.0); // 23:00 row
+    }
+
+    #[test]
+    fn now_line_y_spans_the_24h_window() {
+        assert_eq!(now_line_y(0.0), 0.0);
+        assert_eq!(now_line_y(720.0), 12.0 * HOUR_PX); // noon = mid-grid
+        assert_eq!(now_line_y(1440.0), 24.0 * HOUR_PX); // 24:00 = grid bottom
+        // clamped both ways
+        assert_eq!(now_line_y(-30.0), 0.0);
+        assert_eq!(now_line_y(1500.0), 24.0 * HOUR_PX);
+        // 14:37 → 14 h 37 m down the grid
+        let y = now_line_y(14.0 * 60.0 + 37.0);
+        assert!((y - (14.0 + 37.0 / 60.0) * HOUR_PX).abs() < 1e-3);
+    }
+
+    #[test]
+    fn now_line_screen_y_adds_the_grid_top() {
+        // the grid top already carries the scroll offset (allocated rect)
+        assert_eq!(now_line_screen_y(100.0, 735.0), 100.0 + now_line_y(735.0));
+        // a scrolled-past grid top can be negative; the line follows it
+        assert_eq!(now_line_screen_y(-40.0, 60.0), -40.0 + HOUR_PX);
+    }
+
+    #[test]
+    fn scroll_target_px_puts_now_minus_2h_at_the_top() {
+        // viewport 500 px → content = 20 + 0 + 24×42 + 6 = 1034, max 534
+        let vp = 500.0;
+        // 12:00 → 10:00 at the top: header 20 + 10 h × 42 = 440 (≤ max)
+        assert_eq!(scroll_target_px(12.0 * 60.0, 0.0, vp), 440.0);
+        // the all-day strip shifts the target by its row height
+        assert_eq!(scroll_target_px(12.0 * 60.0, ALL_DAY_H, vp), 460.0);
+        // 14:37 → desired 20 + 757/60 × 42 ≈ 549.9 > max → clamped to 534
+        let want = (20.0 + 757.0 / 60.0 * HOUR_PX).min(534.0);
+        assert!((scroll_target_px(14.0 * 60.0 + 37.0, 0.0, vp) - want).abs() < 1e-3);
+        // before 02:00 → now − 2 h is above midnight → top of the grid
+        assert_eq!(scroll_target_px(60.0, 0.0, vp), 0.0);
+        // late at night the target sits at the bottom clamp
+        assert_eq!(scroll_target_px(23.0 * 60.0 + 59.0, 0.0, vp), 534.0);
+        // a viewport taller than the content never scrolls
+        assert_eq!(scroll_target_px(14.0 * 60.0 + 37.0, 0.0, 1200.0), 0.0);
     }
 
     #[test]
