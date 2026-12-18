@@ -1985,22 +1985,21 @@ const MINI_CELL: f32 = 28.0;
 const MINI_GAP: f32 = 2.0;
 const MINI_NAV: f32 = 28.0;
 
-/// N24 preempt emphasis: amber — the same value as the staged-reminder dot
-/// painted further down this sidebar. D12's semantic danger/warning tokens
-/// have not landed in [`Tokens`] yet, so this stays a local constant (per
-/// the dispatch) and gets replaced when the triads arrive.
-const PREEMPT_AMBER: Color32 = Color32::from_rgb(0xE8, 0xA8, 0x38);
-/// Translucent amber fill (~12 % alpha) for the preempt card; reads as a
-/// warm tint on both the light and the dark canvas. Premultiplied for the
-/// const ctor: `0xE8·30/255≈0x1B`, `0xA8·30/255≈0x14`, `0x38·30/255≈0x07`.
-const PREEMPT_AMBER_FILL: Color32 = Color32::from_rgba_premultiplied(0x1B, 0x14, 0x07, 30);
-/// N24 preempt window: an event starting in less than 15 minutes gets the
-/// emphasis (design-copy N24/D5 rule: "preempt <15min").
+/// N24/D5 preempt window: an event starting in less than 15 minutes
+/// outranks a live event in the Up-Next card (design-copy N24/D5 rule:
+/// "event starting <15 min outranks live event").
 const PREEMPT_WINDOW_SECS: i64 = 15 * 60;
 
-/// N24 preempt predicate: true while `start` is strictly within the next
-/// 15 minutes (already-started events never qualify — the Up-Next card only
-/// shows occurrences with `start >= now`).
+/// D5 Up-Next card geometry: rounded border card with padding, and a
+/// rounded countdown chip (danger-bg for live, accent-container for
+/// upcoming).
+const UP_NEXT_CARD_PAD: f32 = 8.0;
+const UP_NEXT_CARD_RADIUS: f32 = 8.0;
+const UP_NEXT_CHIP_H: f32 = 20.0;
+const UP_NEXT_CHIP_RADIUS: f32 = 4.0;
+
+/// N24/D5 preempt predicate: true while `start` is strictly within the next
+/// 15 minutes (already-started events never qualify).
 fn is_up_next_preempt(now: DateTime<Utc>, start: DateTime<Utc>) -> bool {
     let secs = (start - now).num_seconds();
     secs > 0 && secs < PREEMPT_WINDOW_SECS
@@ -2014,18 +2013,125 @@ fn up_next_window(tz: Option<&str>, now: DateTime<Utc>) -> (DateTime<Utc>, DateT
     (now, to)
 }
 
-/// N24 selection: the earliest not-yet-started, not-ended, non-all-day
-/// occurrence in the (already windowed) list. All-day events have no
-/// meaningful start countdown; live events (started, not ended) are out of
-/// the card's scope — reminder toasts and the detail panel cover those.
+/// D5 card scan window: from the start of today in the display zone through
+/// the end of tomorrow, so currently-live occurrences that started today are
+/// included alongside upcoming ones.
+fn up_next_card_window(tz: Option<&str>, now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
+    let today = gcalendar_core::policy::local_date(tz, &now);
+    let (from, _) = gcalendar_core::policy::day_bounds(tz, today);
+    let (_, to) = gcalendar_core::policy::day_bounds(tz, today + chrono::Duration::days(1));
+    (from, to)
+}
+
+/// End instant of one concrete occurrence: recurring instances keep the
+/// master's duration instead of the master row's end date.
+fn occurrence_end(ev: &Event, st: DateTime<Utc>) -> DateTime<Utc> {
+    st + ev.end.signed_duration_since(ev.start)
+}
+
+/// D5 Up-Next selection with live-event support and the preempt rule:
+/// - upcoming events starting in <15 min (preempt) outrank live events;
+/// - otherwise a live event (started, not ended) outranks later upcoming;
+/// - otherwise the earliest upcoming non-all-day occurrence.
+/// Ordering/truncation is delegated to [`gcalendar_native::up_next`] — no
+/// duplicate sort logic here.
+#[derive(Debug, Clone)]
+struct UpNextSelection {
+    ev: Event,
+    start: DateTime<Utc>,
+    live: bool,
+}
+
+/// Feed the bucket through the shared native tray model ordering
+/// ([`gcalendar_native::up_next`]: start time then account id, stable) and
+/// resolve the top `TrayItem` back to its occurrence.
+fn earliest_by_native_up_next(
+    bucket: Vec<(Event, DateTime<Utc>)>,
+) -> Option<(Event, DateTime<Utc>)> {
+    let items: Vec<gcalendar_native::TrayItem> = bucket
+        .iter()
+        .map(|(ev, st)| gcalendar_native::TrayItem {
+            account_id: ev.account_id.clone(),
+            summary: ev.id.clone(), // stable id key to resolve the tray item back
+            start: *st,
+            is_task: false,
+        })
+        .collect();
+    let top = gcalendar_native::up_next(&items, 1).into_iter().next()?;
+    bucket.into_iter().find(|(ev, st)| {
+        ev.id == top.summary && ev.account_id == top.account_id && *st == top.start
+    })
+}
+
+fn select_up_next(
+    occ: &[(Event, DateTime<Utc>)],
+    now: DateTime<Utc>,
+) -> Option<UpNextSelection> {
+    let mut preempt: Vec<(Event, DateTime<Utc>)> = Vec::new();
+    let mut live: Vec<(Event, DateTime<Utc>)> = Vec::new();
+    let mut upcoming: Vec<(Event, DateTime<Utc>)> = Vec::new();
+    for (ev, st) in occ {
+        if ev.all_day {
+            continue;
+        }
+        let end = occurrence_end(ev, *st);
+        if end <= now {
+            continue;
+        }
+        if *st <= now {
+            live.push((ev.clone(), *st));
+        } else if is_up_next_preempt(now, *st) {
+            preempt.push((ev.clone(), *st));
+        } else {
+            upcoming.push((ev.clone(), *st));
+        }
+    }
+    if let Some((ev, st)) = earliest_by_native_up_next(preempt) {
+        return Some(UpNextSelection { ev, start: st, live: false });
+    }
+    if let Some((ev, st)) = earliest_by_native_up_next(live) {
+        return Some(UpNextSelection { ev, start: st, live: true });
+    }
+    earliest_by_native_up_next(upcoming).map(|(ev, st)| UpNextSelection {
+        ev,
+        start: st,
+        live: false,
+    })
+}
+
+/// Compatibility helper (same signature the sidebar tests pin): returns the
+/// selected event + start under the D5 preempt/live rules.
 fn pick_up_next(
     occ: &[(Event, DateTime<Utc>)],
     now: DateTime<Utc>,
 ) -> Option<(Event, DateTime<Utc>)> {
-    occ.iter()
-        .filter(|(ev, st)| !ev.all_day && *st >= now && ev.end > now)
-        .min_by_key(|(_, st)| *st)
-        .cloned()
+    select_up_next(occ, now).map(|s| (s.ev, s.start))
+}
+
+/// D5 countdown chip text: `sidebar.starts_in` / `sidebar.ends_in` templates
+/// with the localized `minutes_short` unit ("Starts in 45 min",
+/// "Начнётся через 45 мин", "Почнеться через 45 хв", "Beginnt in 45 Min.").
+fn up_next_chip_text(locale: &str, key: &str, minutes: i64) -> String {
+    let unit = gcalendar_i18n::tr(locale, "minutes_short")
+        .unwrap_or_else(|| "min".to_string());
+    let arg = format!("{} {}", minutes.max(1), unit);
+    let tpl = gcalendar_i18n::tr(locale, key).unwrap_or_default();
+    gcalendar_i18n::fmt_msg(&tpl, &[arg.as_str()])
+}
+
+/// Ceiling minute count for the chip (minimum 1 min, matching the pill
+/// formatter's ceiling rule for positive deltas).
+fn up_next_chip_minutes(now: DateTime<Utc>, target: DateTime<Utc>) -> i64 {
+    let secs = (target - now).num_seconds().max(0);
+    ((secs + 59) / 60).max(1)
+}
+
+/// Paint the lucide-style Clock icon for upcoming chips (circle + hands).
+fn paint_up_next_clock(painter: &egui::Painter, center: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.2_f32, color);
+    painter.circle_stroke(center, 3.6, stroke);
+    painter.line_segment([center, center + Vec2::new(0.0, -2.2)], stroke);
+    painter.line_segment([center, center + Vec2::new(1.7, 0.2)], stroke);
 }
 
 /// N24 countdown line, reusing the pill model's formatter
@@ -2122,11 +2228,12 @@ fn draw_create_fab(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
     ui.add_space(6.0);
 }
 
-/// N24: the Up-Next card at the top of the sidebar — next event summary +
-/// start time + live countdown, amber emphasis when the start is < 15 min
-/// away, a "Join …" affordance when the event carries a conference, and a
-/// whole-card click that opens the event through the existing
-/// selected + editor path.
+/// D5: the Up-Next card under the mini-month — rounded card with border and
+/// padding. Live event → danger-bg "Ends in …" chip; upcoming → accent
+/// container "Starts in …" chip with a painted Clock icon; title 13 semibold;
+/// time 12 muted; an accent-pill provider/platform Join button when the event
+/// carries a conference URL; <15 min preempt outranks a live event. Selection
+/// and ordering reuse the shared tray model from `crates/native`.
 fn draw_up_next_card(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, now: DateTime<Utc>) {
     ui.label(strong(
         gcalendar_i18n::tr(&app.locale, "sidebar.upnext").unwrap_or_default(),
@@ -2134,45 +2241,74 @@ fn draw_up_next_card(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, now:
         t.text,
     ));
     let tz = app.display_tz.clone();
-    let (from, to) = up_next_window(tz.as_deref(), now);
+    let (from, to) = up_next_card_window(tz.as_deref(), now);
     let occ = app.occurrences(from, to);
-    let Some((ev, start)) = pick_up_next(&occ, now) else {
+
+    // Build the shared tray model snapshot (accounts + native-ranked items).
+    // `up_next` from crates/native owns the deterministic order (start time,
+    // then account id); the card never duplicates that sort.
+    let tray_items: Vec<gcalendar_native::TrayItem> = occ
+        .iter()
+        .filter(|(ev, st)| !ev.all_day && occurrence_end(ev, *st) > now)
+        .map(|(ev, st)| gcalendar_native::TrayItem {
+            account_id: ev.account_id.clone(),
+            summary: ev.id.clone(),
+            start: *st,
+            is_task: false,
+        })
+        .collect();
+    let tray = gcalendar_native::TrayModel {
+        accounts: app
+            .accounts
+            .iter()
+            .map(|a| gcalendar_native::TrayAccount {
+                id: a.id.clone(),
+                label: a.display_name.clone().unwrap_or_else(|| a.account_email.clone()),
+                selected: app.selected_account.as_deref() == Some(a.id.as_str()),
+            })
+            .collect(),
+        up_next: gcalendar_native::up_next(&tray_items, 1),
+        pending_changes: app
+            .db
+            .as_ref()
+            .and_then(|d| d.pending_sync_count().ok())
+            .unwrap_or(0) as usize,
+    };
+    if tray.up_next.is_empty() {
         ui.label(txt(
-            gcalendar_i18n::tr(&app.locale, "no_events").unwrap_or_default(),
+            gcalendar_i18n::tr(&app.locale, "sidebar.no_upcoming").unwrap_or_default(),
+            11.0,
+            t.muted,
+        ));
+        ui.add_space(4.0);
+        return;
+    }
+    let Some(sel) = select_up_next(&occ, now) else {
+        ui.label(txt(
+            gcalendar_i18n::tr(&app.locale, "sidebar.no_upcoming").unwrap_or_default(),
             11.0,
             t.muted,
         ));
         ui.add_space(4.0);
         return;
     };
-    let preempt = is_up_next_preempt(now, start);
-    let (stroke, fill) = if preempt {
-        (
-            Stroke::new(1.0_f32, PREEMPT_AMBER),
-            PREEMPT_AMBER_FILL,
-        )
-    } else {
-        (Stroke::new(1.0_f32, t.border), t.surface)
-    };
+    let ev = sel.ev;
+    let start = sel.start;
+    let live = sel.live;
+
     let frame = Frame::NONE
-        .fill(fill)
-        .stroke(stroke)
-        .inner_margin(8.0)
-        .corner_radius(8.0);
+        .fill(t.surface)
+        .stroke(Stroke::new(1.0_f32, t.border))
+        .inner_margin(UP_NEXT_CARD_PAD)
+        .corner_radius(UP_NEXT_CARD_RADIUS);
     let mut join_clicked = false;
     let id = ui.scope_id().with("upnext_card");
     let ir = frame.show(ui, |ui| {
-        // summary, truncated to the card width
+        // title: 13 px semibold, truncated to the card width
         ui.add(
-            egui::Label::new(txt(
-                ev.summary.clone(),
-                12.0,
-                if preempt { PREEMPT_AMBER } else { t.text },
-            ))
-            .truncate(),
+            egui::Label::new(strong(ev.summary.clone(), 13.0, t.text)).truncate(),
         );
-        // time + countdown row; the Join affordance sits right when the
-        // event carries a conference
+        // time 12 muted
         let time_text = {
             let d = gcalendar_core::policy::local_date(tz.as_deref(), &start);
             let today = gcalendar_core::policy::local_date(tz.as_deref(), &now);
@@ -2185,14 +2321,66 @@ fn draw_up_next_card(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, now:
             }
         };
         ui.horizontal(|ui| {
-            ui.label(txt(time_text, 11.0, t.muted));
-            if let Some(text) = up_next_countdown_text(&app.locale, now, start) {
-                let color = if preempt { PREEMPT_AMBER } else { t.accent };
-                ui.label(txt(text, 11.0, color));
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(txt(time_text, 12.0, t.muted));
+
+            // Countdown chip: live = danger-bg / "Ends in …" (minutes to the
+            // occurrence end); upcoming = accent-container / "Starts in …" +
+            // Clock icon (minutes to the start).
+            let chip_target = if live {
+                occurrence_end(&ev, start)
+            } else {
+                start
+            };
+            let chip_key = if live {
+                "sidebar.ends_in"
+            } else {
+                "sidebar.starts_in"
+            };
+            let chip_text = up_next_chip_text(
+                &app.locale,
+                chip_key,
+                up_next_chip_minutes(now, chip_target),
+            );
+            let chip_fg = if live { t.danger } else { t.on_accent_container };
+            let chip_bg = if live {
+                t.danger_bg
+            } else {
+                t.accent_container
+            };
+            let galley = ui.painter().layout_no_wrap(
+                chip_text.clone(),
+                FontId::proportional(10.5),
+                chip_fg,
+            );
+            let icon_w = if live { 0.0 } else { 12.0 };
+            let chip_w = (galley.size().x + icon_w + 10.0)
+                .min(ui.available_width().max(24.0));
+            let chip_rect = ui
+                .allocate_exact_size(Vec2::new(chip_w, UP_NEXT_CHIP_H), Sense::hover())
+                .0;
+            ui.painter()
+                .rect_filled(chip_rect, UP_NEXT_CHIP_RADIUS, chip_bg);
+            let mut text_x = chip_rect.left() + 5.0;
+            if !live {
+                paint_up_next_clock(
+                    ui.painter(),
+                    Pos2::new(chip_rect.left() + 8.0, chip_rect.center().y),
+                    t.accent,
+                );
+                text_x += icon_w;
             }
-            // <= 30 s to start: the pill formatter's idle boundary — the
-            // start time above is the most useful "countdown" at that point.
-            if !ev.conferences.is_empty() {
+            ui.painter().text(
+                Pos2::new(text_x, chip_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                chip_text,
+                FontId::proportional(10.5),
+                chip_fg,
+            );
+        });
+        // Join accent pill + provider/platform label when a meeting URL exists
+        if !ev.conferences.is_empty() {
+            ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let c = &ev.conferences[0];
                     let provider = gcalendar_core::providers::classify_meeting(
@@ -2202,8 +2390,15 @@ fn draw_up_next_card(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, now:
                     let base =
                         gcalendar_i18n::tr(&app.locale, "sidebar.join").unwrap_or_default();
                     let label = conference_join_label(provider, &base);
+                    // Accent pill: fill accent, foreground canvas is readable
+                    // on accent in both themes (same pill pattern as the detail
+                    // drawer's Join CTA).
                     if ui
-                        .small_button(txt(label, 10.5, t.accent))
+                        .add(
+                            egui::Button::new(txt(label, 10.5, t.canvas))
+                                .fill(t.accent)
+                                .corner_radius(10.0),
+                        )
                         .on_hover_text(c.entry_point.clone())
                         .clicked()
                     {
@@ -2217,8 +2412,8 @@ fn draw_up_next_card(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, now:
                         }
                     }
                 });
-            }
-        });
+            });
+        }
     });
     // whole-card click; the Join button consumes its own clicks first
     let resp = ui.interact(ir.response.rect, id, Sense::click());
@@ -2525,7 +2720,18 @@ mod sidebar_tests {
     }
 
     #[test]
-    fn pick_up_next_skips_all_day_past_and_ended() {
+    fn up_next_card_window_includes_today_live_from_local_midnight() {
+        let now = dt(2026, 12, 18, 10, 0);
+        let (from, to) = up_next_card_window(None, now);
+        assert_eq!(from, dt(2026, 12, 18, 0, 0));
+        assert_eq!(to, dt_s(2026, 12, 19, 23, 59, 59));
+        // Kyiv is UTC+2 in winter: local midnight is 22:00Z the prior day
+        let (from_kyiv, _) = up_next_card_window(Some("Europe/Kyiv"), now);
+        assert_eq!(from_kyiv, dt(2026, 12, 17, 22, 0));
+    }
+
+    #[test]
+    fn pick_up_next_live_outranks_later_upcoming_and_skips_all_day_past_and_ended() {
         let now = dt(2026, 12, 18, 10, 0);
         let past = ev("past", dt(2026, 12, 18, 8, 0), dt(2026, 12, 18, 9, 0), false);
         let live = ev("live", dt(2026, 12, 18, 9, 30), dt(2026, 12, 18, 10, 30), false);
@@ -2544,15 +2750,92 @@ mod sidebar_tests {
             (soon.clone(), soon.start),
             (later.clone(), later.start),
         ];
+        // live event is ongoing; soon is 30 min away (>15 min, not preempt)
         let (picked, st) = pick_up_next(&occ, now).unwrap();
-        assert_eq!(picked.id, "soon");
-        assert_eq!(st, soon.start);
-        // nothing upcoming -> None (the live + all-day rows do not qualify)
+        assert_eq!(picked.id, "live");
+        assert_eq!(st, live.start);
+        // live-only + all-day: live qualifies under D5
         let only_live = vec![
             (live.clone(), live.start),
             (all_day_today.clone(), all_day_today.start),
         ];
-        assert!(pick_up_next(&only_live, now).is_none());
+        let (picked_live, _) = pick_up_next(&only_live, now).unwrap();
+        assert_eq!(picked_live.id, "live");
+        // nothing upcoming/live -> None
+        assert!(pick_up_next(&[(all_day_today.clone(), all_day_today.start)], now).is_none());
+        assert!(pick_up_next(&[(past.clone(), past.start)], now).is_none());
+    }
+
+    #[test]
+    fn pick_up_next_preempt_under_15_min_outranks_live() {
+        let now = dt(2026, 12, 18, 10, 0);
+        let live = ev("live", dt(2026, 12, 18, 9, 30), dt(2026, 12, 18, 10, 30), false);
+        let preempt = ev("preempt", dt(2026, 12, 18, 10, 10), dt(2026, 12, 18, 10, 40), false);
+        let exactly_15 = ev("edge", dt(2026, 12, 18, 10, 15), dt(2026, 12, 18, 10, 45), false);
+        let occ = vec![
+            (live.clone(), live.start),
+            (preempt.clone(), preempt.start),
+        ];
+        let sel = select_up_next(&occ, now).unwrap();
+        assert_eq!(sel.ev.id, "preempt");
+        assert_eq!(sel.start, preempt.start);
+        assert!(!sel.live);
+        // exactly 15 min is NOT preempt -> live wins
+        let occ_edge = vec![
+            (live.clone(), live.start),
+            (exactly_15.clone(), exactly_15.start),
+        ];
+        let sel_edge = select_up_next(&occ_edge, now).unwrap();
+        assert_eq!(sel_edge.ev.id, "live");
+        assert!(sel_edge.live);
+    }
+
+    #[test]
+    fn pick_up_next_live_flag_and_occurrence_end_for_recurring() {
+        let now = dt(2026, 12, 18, 10, 0);
+        let live = ev("live", dt(2026, 12, 18, 9, 30), dt(2026, 12, 18, 10, 30), false);
+        let sel = select_up_next(&[(live.clone(), live.start)], now).unwrap();
+        assert!(sel.live);
+        assert_eq!(occurrence_end(&live, live.start), live.end);
+        // a recurring occurrence keeps the master duration (2 h)
+        let master = ev("rec", dt(2026, 12, 1, 9, 0), dt(2026, 12, 1, 11, 0), false);
+        let st = dt(2026, 12, 18, 9, 30);
+        assert_eq!(occurrence_end(&master, st), dt(2026, 12, 18, 11, 30));
+        let sel_rec = select_up_next(&[(master.clone(), st)], now).unwrap();
+        assert!(sel_rec.live);
+    }
+
+    #[test]
+    fn up_next_chip_text_uses_starts_in_and_ends_in_templates() {
+        assert_eq!(
+            up_next_chip_text("en", "sidebar.starts_in", 45),
+            "Starts in 45 min"
+        );
+        assert_eq!(
+            up_next_chip_text("ru", "sidebar.starts_in", 45),
+            "Начнётся через 45 мин"
+        );
+        assert_eq!(
+            up_next_chip_text("uk", "sidebar.starts_in", 45),
+            "Почнеться через 45 хв"
+        );
+        assert_eq!(
+            up_next_chip_text("de", "sidebar.starts_in", 45),
+            "Beginnt in 45 Min."
+        );
+        assert_eq!(up_next_chip_text("en", "sidebar.ends_in", 10), "Ends in 10 min");
+        assert_eq!(up_next_chip_text("ru", "sidebar.ends_in", 10), "Закончится через 10 мин");
+        assert_eq!(up_next_chip_text("uk", "sidebar.ends_in", 10), "Закінчиться через 10 хв");
+        assert_eq!(up_next_chip_text("de", "sidebar.ends_in", 10), "Endet in 10 Min.");
+    }
+
+    #[test]
+    fn up_next_chip_minutes_rounds_up_with_floor_one() {
+        let now = dt(2026, 12, 18, 10, 0);
+        assert_eq!(up_next_chip_minutes(now, now + chrono::Duration::seconds(25)), 1);
+        assert_eq!(up_next_chip_minutes(now, now + chrono::Duration::minutes(1)), 1);
+        assert_eq!(up_next_chip_minutes(now, now + chrono::Duration::minutes(1) + chrono::Duration::seconds(1)), 2);
+        assert_eq!(up_next_chip_minutes(now, now + chrono::Duration::minutes(45)), 45);
     }
 
     #[test]
