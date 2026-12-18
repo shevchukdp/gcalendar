@@ -309,6 +309,15 @@ export const EN: Cat = {
   "detail.edit": "Edit",
   "detail.delete": "Delete",
   "detail.close": "Close",
+  // sidebar rebuild (task D5)
+  "sidebar.create": "Create",
+  "sidebar.starts_in": "Starts in {}",
+  "sidebar.ends_in": "Ends in {}",
+  "sidebar.no_upcoming": "No upcoming events soon",
+  "sidebar.my_calendars": "My Calendars",
+  "sidebar.add_calendar": "Create sub-calendar",
+  "sidebar.primary_badge": "Primary",
+  "sidebar.calendar_menu": "Calendar options",
 };
 
 export const RU: Cat = {
@@ -611,6 +620,15 @@ export const RU: Cat = {
   "detail.edit": "Изменить",
   "detail.delete": "Удалить",
   "detail.close": "Закрыть",
+  // sidebar rebuild (task D5)
+  "sidebar.create": "Создать",
+  "sidebar.starts_in": "Начнётся через {}",
+  "sidebar.ends_in": "Закончится через {}",
+  "sidebar.no_upcoming": "В ближайшее время событий нет",
+  "sidebar.my_calendars": "Мои календари",
+  "sidebar.add_calendar": "Создать подкалендарь",
+  "sidebar.primary_badge": "Основной",
+  "sidebar.calendar_menu": "Параметры календаря",
 };
 
 export const UK: Cat = {
@@ -913,6 +931,15 @@ export const UK: Cat = {
   "detail.edit": "Змінити",
   "detail.delete": "Видалити",
   "detail.close": "Закрити",
+  // sidebar rebuild (task D5)
+  "sidebar.create": "Створити",
+  "sidebar.starts_in": "Почнеться через {}",
+  "sidebar.ends_in": "Закінчиться через {}",
+  "sidebar.no_upcoming": "Найближчим часом подій немає",
+  "sidebar.my_calendars": "Мої календарі",
+  "sidebar.add_calendar": "Створити підкалендар",
+  "sidebar.primary_badge": "Основний",
+  "sidebar.calendar_menu": "Параметри календаря",
 };
 
 // `de` covers the full en key set (100%), mirroring the Rust `de` catalog;
@@ -1220,6 +1247,15 @@ export const DE: Cat = {
   "detail.edit": "Bearbeiten",
   "detail.delete": "Löschen",
   "detail.close": "Schließen",
+  // sidebar rebuild (task D5)
+  "sidebar.create": "Erstellen",
+  "sidebar.starts_in": "Beginnt in {}",
+  "sidebar.ends_in": "Endet in {}",
+  "sidebar.no_upcoming": "Bald stehen keine Termine an",
+  "sidebar.my_calendars": "Meine Kalender",
+  "sidebar.add_calendar": "Unterkalender erstellen",
+  "sidebar.primary_badge": "Primär",
+  "sidebar.calendar_menu": "Kalenderoptionen",
 };
 
 const TABLES: Record<string, Cat> = { en: EN, ru: RU, uk: UK, de: DE };

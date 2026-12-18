@@ -462,6 +462,17 @@ fn en() -> HashMap<&'static str, &'static str> {
         "detail.edit" => "Edit",
         "detail.delete" => "Delete",
         "detail.close" => "Close",
+        // sidebar rebuild (task D5): FAB + mini-month + Up Next + calendar rows.
+        // The N24/N25 `sidebar.upnext` / `sidebar.join` keys above are reused
+        // as the Up-Next heading and the Join button's action word.
+        "sidebar.create" => "Create",
+        "sidebar.starts_in" => "Starts in {}",
+        "sidebar.ends_in" => "Ends in {}",
+        "sidebar.no_upcoming" => "No upcoming events soon",
+        "sidebar.my_calendars" => "My Calendars",
+        "sidebar.add_calendar" => "Create sub-calendar",
+        "sidebar.primary_badge" => "Primary",
+        "sidebar.calendar_menu" => "Calendar options",
     }
 }
 
@@ -826,6 +837,15 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "detail.edit" => "Изменить",
         "detail.delete" => "Удалить",
         "detail.close" => "Закрыть",
+        // sidebar rebuild (task D5)
+        "sidebar.create" => "Создать",
+        "sidebar.starts_in" => "Начнётся через {}",
+        "sidebar.ends_in" => "Закончится через {}",
+        "sidebar.no_upcoming" => "В ближайшее время событий нет",
+        "sidebar.my_calendars" => "Мои календари",
+        "sidebar.add_calendar" => "Создать подкалендарь",
+        "sidebar.primary_badge" => "Основной",
+        "sidebar.calendar_menu" => "Параметры календаря",
     }
 }
 
@@ -1190,6 +1210,15 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "detail.edit" => "Змінити",
         "detail.delete" => "Видалити",
         "detail.close" => "Закрити",
+        // sidebar rebuild (task D5)
+        "sidebar.create" => "Створити",
+        "sidebar.starts_in" => "Почнеться через {}",
+        "sidebar.ends_in" => "Закінчиться через {}",
+        "sidebar.no_upcoming" => "Найближчим часом подій немає",
+        "sidebar.my_calendars" => "Мої календарі",
+        "sidebar.add_calendar" => "Створити підкалендар",
+        "sidebar.primary_badge" => "Основний",
+        "sidebar.calendar_menu" => "Параметри календаря",
     }
 }
 
@@ -1640,6 +1669,15 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "detail.edit" => "Bearbeiten",
         "detail.delete" => "Löschen",
         "detail.close" => "Schließen",
+        // sidebar rebuild (task D5)
+        "sidebar.create" => "Erstellen",
+        "sidebar.starts_in" => "Beginnt in {}",
+        "sidebar.ends_in" => "Endet in {}",
+        "sidebar.no_upcoming" => "Bald stehen keine Termine an",
+        "sidebar.my_calendars" => "Meine Kalender",
+        "sidebar.add_calendar" => "Unterkalender erstellen",
+        "sidebar.primary_badge" => "Primär",
+        "sidebar.calendar_menu" => "Kalenderoptionen",
     }
 }
 
