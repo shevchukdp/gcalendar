@@ -3241,7 +3241,6 @@ mod tests {
         assert_eq!(key_action(egui::Key::Home, false, false, KeyGate::Idle), None);
         assert_eq!(key_action(egui::Key::End, false, false, KeyGate::Idle), None);
     }
-    use super::mask_secret;
     use super::AgendaScope;
 
     #[test]
