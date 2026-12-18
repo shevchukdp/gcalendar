@@ -1408,9 +1408,544 @@ pub fn range(app: &GCalendarApp) -> (DateTime<Utc>, DateTime<Utc>) {
 
 // ----------------------------------------------------------------- sidebar
 
+/// N24 preempt emphasis: amber — the same value as the staged-reminder dot
+/// painted further down this sidebar. D12's semantic danger/warning tokens
+/// have not landed in [`Tokens`] yet, so this stays a local constant (per
+/// the dispatch) and gets replaced when the triads arrive.
+const PREEMPT_AMBER: Color32 = Color32::from_rgb(0xE8, 0xA8, 0x38);
+/// Translucent amber fill (~12 % alpha) for the preempt card; reads as a
+/// warm tint on both the light and the dark canvas. Premultiplied for the
+/// const ctor: `0xE8·30/255≈0x1B`, `0xA8·30/255≈0x14`, `0x38·30/255≈0x07`.
+const PREEMPT_AMBER_FILL: Color32 = Color32::from_rgba_premultiplied(0x1B, 0x14, 0x07, 30);
+/// N24 preempt window: an event starting in less than 15 minutes gets the
+/// emphasis (design-copy N24/D5 rule: "preempt <15min").
+const PREEMPT_WINDOW_SECS: i64 = 15 * 60;
+
+/// N24 preempt predicate: true while `start` is strictly within the next
+/// 15 minutes (already-started events never qualify — the Up-Next card only
+/// shows occurrences with `start >= now`).
+fn is_up_next_preempt(now: DateTime<Utc>, start: DateTime<Utc>) -> bool {
+    let secs = (start - now).num_seconds();
+    secs > 0 && secs < PREEMPT_WINDOW_SECS
+}
+
+/// N24 Up-Next scan window: from `now` through the end of tomorrow in the
+/// display zone ("today/tomorrow, not ended").
+fn up_next_window(tz: Option<&str>, now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
+    let today = gcalendar_core::policy::local_date(tz, &now);
+    let (_, to) = gcalendar_core::policy::day_bounds(tz, today + chrono::Duration::days(1));
+    (now, to)
+}
+
+/// N24 selection: the earliest not-yet-started, not-ended, non-all-day
+/// occurrence in the (already windowed) list. All-day events have no
+/// meaningful start countdown; live events (started, not ended) are out of
+/// the card's scope — reminder toasts and the detail panel cover those.
+fn pick_up_next(
+    occ: &[(Event, DateTime<Utc>)],
+    now: DateTime<Utc>,
+) -> Option<(Event, DateTime<Utc>)> {
+    occ.iter()
+        .filter(|(ev, st)| !ev.all_day && *st >= now && ev.end > now)
+        .min_by_key(|(_, st)| *st)
+        .cloned()
+}
+
+/// N24 countdown line, reusing the pill model's formatter
+/// ([`gcalendar_native::pill::format_countdown`]) so the sidebar carries the
+/// same locale-aware phrasing as the taskbar pill ("in 45 min" per catalog:
+/// en "ends in {} min", ru "через {} мин", uk "за {} хв", de "in {} Min.").
+/// Returns `None` at the formatter's idle boundary (<= 30 raw seconds to
+/// start); the card then shows the start time instead.
+fn up_next_countdown_text(
+    locale: &str,
+    now: DateTime<Utc>,
+    start: DateTime<Utc>,
+) -> Option<String> {
+    let (key, args) = gcalendar_native::pill::format_countdown(now, start);
+    if key != "pill.ends_in" {
+        return None;
+    }
+    let tpl = gcalendar_i18n::tr(locale, &key)?;
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    Some(gcalendar_i18n::fmt_msg(&tpl, &refs))
+}
+
+/// N25 day -> event-count map by local date (drives the mini-month dots).
+fn day_event_counts(
+    occ: &[(Event, DateTime<Utc>)],
+    tz: Option<&str>,
+) -> std::collections::HashMap<NaiveDate, usize> {
+    let mut m: std::collections::HashMap<NaiveDate, usize> = std::collections::HashMap::new();
+    for (_, st) in occ {
+        *m.entry(gcalendar_core::policy::local_date(tz, st)).or_default() += 1;
+    }
+    m
+}
+
+/// N25 grid layout for the month containing `first` (always the 1st):
+/// (base date = the Monday on/before the 1st, cell count padded to whole
+/// weeks). Same Monday-first rule as [`view_span`]'s Month branch.
+fn mini_month_layout(first: NaiveDate) -> (NaiveDate, i64) {
+    let lead = first.weekday().num_days_from_monday() as i64;
+    let cells = ((lead + days_in_month(first) as i64 + 6) / 7) * 7;
+    (first - chrono::Duration::days(lead), cells)
+}
+
+/// N24: the Up-Next card at the top of the sidebar — next event summary +
+/// start time + live countdown, amber emphasis when the start is < 15 min
+/// away, a "Join …" affordance when the event carries a conference, and a
+/// whole-card click that opens the event through the existing
+/// selected + editor path.
+fn draw_up_next_card(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, now: DateTime<Utc>) {
+    ui.label(strong(
+        gcalendar_i18n::tr(&app.locale, "sidebar.upnext").unwrap_or_default(),
+        12.0,
+        t.text,
+    ));
+    let tz = app.display_tz.clone();
+    let (from, to) = up_next_window(tz.as_deref(), now);
+    let occ = app.occurrences(from, to);
+    let Some((ev, start)) = pick_up_next(&occ, now) else {
+        ui.label(txt(
+            gcalendar_i18n::tr(&app.locale, "no_events").unwrap_or_default(),
+            11.0,
+            t.muted,
+        ));
+        ui.add_space(4.0);
+        return;
+    };
+    let preempt = is_up_next_preempt(now, start);
+    let (stroke, fill) = if preempt {
+        (
+            Stroke::new(1.0_f32, PREEMPT_AMBER),
+            PREEMPT_AMBER_FILL,
+        )
+    } else {
+        (Stroke::new(1.0_f32, t.border), t.surface)
+    };
+    let frame = Frame::NONE
+        .fill(fill)
+        .stroke(stroke)
+        .inner_margin(8.0)
+        .corner_radius(8.0);
+    let mut join_clicked = false;
+    let id = ui.scope_id().with("upnext_card");
+    let ir = frame.show(ui, |ui| {
+        // summary, truncated to the card width
+        ui.add(
+            egui::Label::new(txt(
+                ev.summary.clone(),
+                12.0,
+                if preempt { PREEMPT_AMBER } else { t.text },
+            ))
+            .truncate(),
+        );
+        // time + countdown row; the Join affordance sits right when the
+        // event carries a conference
+        let time_text = {
+            let d = gcalendar_core::policy::local_date(tz.as_deref(), &start);
+            let today = gcalendar_core::policy::local_date(tz.as_deref(), &now);
+            if d == today {
+                app.hm(&start)
+            } else {
+                // the window only ever spans today/tomorrow, so the weekday
+                // is unambiguous
+                format!("{} · {}", short_weekday(&app.locale, &d), app.hm(&start))
+            }
+        };
+        ui.horizontal(|ui| {
+            ui.label(txt(time_text, 11.0, t.muted));
+            if let Some(text) = up_next_countdown_text(&app.locale, now, start) {
+                let color = if preempt { PREEMPT_AMBER } else { t.accent };
+                ui.label(txt(text, 11.0, color));
+            }
+            // <= 30 s to start: the pill formatter's idle boundary — the
+            // start time above is the most useful "countdown" at that point.
+            if !ev.conferences.is_empty() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let c = &ev.conferences[0];
+                    let provider = gcalendar_core::providers::classify_meeting(
+                        &c.entry_point,
+                        (!c.name.trim().is_empty()).then_some(c.name.as_str()),
+                    );
+                    let base =
+                        gcalendar_i18n::tr(&app.locale, "sidebar.join").unwrap_or_default();
+                    let label = conference_join_label(provider, &base);
+                    if ui
+                        .small_button(txt(label, 10.5, t.accent))
+                        .on_hover_text(c.entry_point.clone())
+                        .clicked()
+                    {
+                        join_clicked = true;
+                        // the same HTTPS-only browser helper as the detail
+                        // panel (B5): remote conference data must never
+                        // launch javascript:/file:/data:; unsupported schemes
+                        // fall back to the status line.
+                        if !crate::open_https(&c.entry_point) {
+                            app.status_line = c.entry_point.clone();
+                        }
+                    }
+                });
+            }
+        });
+    });
+    // whole-card click; the Join button consumes its own clicks first
+    let resp = ui.interact(ir.response.rect, id, Sense::click());
+    if resp.clicked() && !join_clicked {
+        // the existing event-open path (agenda row / grid card / palette):
+        // select the event + open the editor
+        app.selected = Some(ev.id.clone());
+        app.editor_open = true;
+    }
+    ui.add_space(6.0);
+}
+
+/// N25: the mini-month card under the Up-Next card — a 7-column grid of the
+/// CURRENT month (numbers + today highlight + event dots); clicking a day
+/// jumps the main view through the existing month-view path
+/// (`anchor = day; view = Day`).
+fn draw_mini_month(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, now: DateTime<Utc>) {
+    let tz = app.display_tz.clone();
+    let today = gcalendar_core::policy::local_date(tz.as_deref(), &now);
+    let first = first_of_month(today);
+    let (base, cells) = mini_month_layout(first);
+    let (from, _) = gcalendar_core::policy::day_bounds(tz.as_deref(), base);
+    let (_, to) = gcalendar_core::policy::day_bounds(
+        tz.as_deref(),
+        base + chrono::Duration::days(cells),
+    );
+    let occ = app.occurrences(from, to);
+    let counts = day_event_counts(&occ, tz.as_deref());
+
+    ui.add_space(2.0);
+    // header: localized "Month YYYY" — the same helper as the month-view
+    // period title (no new i18n).
+    ui.label(strong(
+        gcalendar_i18n::format_month(&app.locale, today.year(), today.month()),
+        12.0,
+        t.text,
+    ));
+
+    // geometry: 7 columns that fit the panel, like the month view
+    let gap = 2.0;
+    let cell = (((ui.available_width() - gap * 6.0) / 7.0).floor()).max(18.0);
+    let cell_h = (cell * 0.8).floor().max(16.0);
+    let rows = (cells / 7) as usize;
+
+    // weekday header row (narrow, like the month view)
+    let (head_rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 13.0), Sense::hover());
+    for i in 0..7i64 {
+        let d = base + chrono::Duration::days(i);
+        let cx = head_rect.left() + i as f32 * (cell + gap) + cell / 2.0;
+        ui.painter().text(
+            Pos2::new(cx, head_rect.top()),
+            egui::Align2::CENTER_TOP,
+            short_weekday(&app.locale, &d),
+            FontId::proportional(9.0),
+            t.muted,
+        );
+    }
+
+    // cells: allocate the grid area, then interact + paint per cell
+    let grid_h = rows as f32 * (cell_h + gap) - gap;
+    let (grid_rect, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), grid_h),
+        Sense::hover(),
+    );
+    struct Cell {
+        rect: Rect,
+        day: NaiveDate,
+        in_month: bool,
+        is_today: bool,
+        events: usize,
+        hovered: bool,
+    }
+    let mut cell_list: Vec<Cell> = Vec::with_capacity(cells as usize);
+    let mut clicked: Option<NaiveDate> = None;
+    for i in 0..cells {
+        let row = (i / 7) as usize;
+        let col = (i % 7) as usize;
+        let d = base + chrono::Duration::days(i);
+        let rect = Rect::from_min_size(
+            Pos2::new(
+                grid_rect.left() + col as f32 * (cell + gap),
+                grid_rect.top() + row as f32 * (cell_h + gap),
+            ),
+            Vec2::new(cell, cell_h),
+        );
+        let id = ui.scope_id().with(("mini_month_day", i));
+        let resp = ui.interact(rect, id, Sense::click());
+        if resp.clicked() {
+            clicked = Some(d);
+        }
+        cell_list.push(Cell {
+            rect,
+            day: d,
+            in_month: d.month() == first.month(),
+            is_today: d == today,
+            events: counts.get(&d).copied().unwrap_or(0),
+            hovered: resp.hovered(),
+        });
+    }
+    for c in &cell_list {
+        let inner = c.rect.shrink(0.5);
+        let radius = (cell_h * 0.5).min(cell * 0.5);
+        if c.is_today {
+            // today: accent-container fill (the GM3 active pattern), accent
+            // numeral — same visual language as the month view's today cell
+            ui.painter().rect_filled(inner, radius, t.accent_container);
+        } else if c.hovered && c.in_month {
+            ui.painter().rect_filled(inner, radius, t.hover);
+        }
+        let color = if c.is_today {
+            t.accent
+        } else if c.in_month {
+            t.text
+        } else {
+            t.muted
+        };
+        let nudge = if c.in_month && c.events > 0 { 1.5 } else { 0.0 };
+        ui.painter().text(
+            c.rect.center() - Vec2::new(0.0, nudge),
+            egui::Align2::CENTER_CENTER,
+            c.day.day().to_string(),
+            FontId::monospace(if c.is_today { 10.5 } else { 9.5 }),
+            color,
+        );
+        if c.in_month && c.events > 0 {
+            // event dot at the cell bottom
+            ui.painter().circle_filled(
+                Pos2::new(c.rect.center().x, c.rect.bottom() - 2.5),
+                1.5,
+                t.text2,
+            );
+        }
+    }
+    if let Some(d) = clicked {
+        // the existing day-jump path (month-view cell click)
+        app.anchor = d;
+        app.view = ViewMode::Day;
+    }
+    ui.add_space(2.0);
+}
+
+#[cfg(test)]
+mod sidebar_tests {
+    use super::*;
+    use gcalendar_core::models::{EventStatus, Visibility};
+
+    fn dt(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
+    }
+
+    fn dt_s(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(y, mo, d, h, mi, s).unwrap()
+    }
+
+    fn ev(id: &str, start: DateTime<Utc>, end: DateTime<Utc>, all_day: bool) -> Event {
+        Event {
+            id: id.into(),
+            account_id: "acc".into(),
+            calendar_id: "cal".into(),
+            external_id: None,
+            source_key: None,
+            summary: format!("event {id}"),
+            description: None,
+            location: None,
+            start,
+            end,
+            all_day,
+            start_timezone: None,
+            end_timezone: None,
+            rrule: None,
+            exdates: vec![],
+            rdates: vec![],
+            recurring_event_id: None,
+            original_start_time: None,
+            reminders: vec![],
+            attendees: vec![],
+            organizer: None,
+            conferences: vec![],
+            status: EventStatus::Confirmed,
+            visibility: Visibility::Default,
+            color_id: None,
+            etag: None,
+            deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn up_next_preempt_is_strictly_under_15_min() {
+        let now = dt(2026, 12, 18, 10, 0);
+        assert!(is_up_next_preempt(now, now + chrono::Duration::seconds(1)));
+        assert!(is_up_next_preempt(
+            now,
+            now + chrono::Duration::seconds(14 * 60 + 59)
+        ));
+        // exactly 15 min: not preempt
+        assert!(!is_up_next_preempt(
+            now,
+            now + chrono::Duration::seconds(15 * 60)
+        ));
+        assert!(!is_up_next_preempt(now, now + chrono::Duration::hours(1)));
+        // started / in the past: not preempt (the card only shows start >= now)
+        assert!(!is_up_next_preempt(now, now));
+        assert!(!is_up_next_preempt(now, now - chrono::Duration::seconds(60)));
+    }
+
+    #[test]
+    fn up_next_window_spans_today_through_tomorrow() {
+        let now = dt(2026, 12, 18, 10, 0);
+        let (from, to) = up_next_window(None, now);
+        assert_eq!(from, now);
+        // UTC (tz = None): through the end of tomorrow, 2026-12-19
+        assert_eq!(to, dt_s(2026, 12, 19, 23, 59, 59));
+        // a zone shifts the window: Kyiv is UTC+2 in winter
+        let (_, to_kyiv) = up_next_window(Some("Europe/Kyiv"), now);
+        assert_eq!(to_kyiv, dt_s(2026, 12, 19, 21, 59, 59));
+    }
+
+    #[test]
+    fn pick_up_next_skips_all_day_past_and_ended() {
+        let now = dt(2026, 12, 18, 10, 0);
+        let past = ev("past", dt(2026, 12, 18, 8, 0), dt(2026, 12, 18, 9, 0), false);
+        let live = ev("live", dt(2026, 12, 18, 9, 30), dt(2026, 12, 18, 10, 30), false);
+        let all_day_today = ev(
+            "ad",
+            dt(2026, 12, 18, 0, 0),
+            dt(2026, 12, 19, 0, 0),
+            true,
+        );
+        let soon = ev("soon", dt(2026, 12, 18, 10, 30), dt(2026, 12, 18, 11, 0), false);
+        let later = ev("later", dt(2026, 12, 18, 14, 0), dt(2026, 12, 18, 15, 0), false);
+        let occ = vec![
+            (past.clone(), past.start),
+            (live.clone(), live.start),
+            (all_day_today.clone(), all_day_today.start),
+            (soon.clone(), soon.start),
+            (later.clone(), later.start),
+        ];
+        let (picked, st) = pick_up_next(&occ, now).unwrap();
+        assert_eq!(picked.id, "soon");
+        assert_eq!(st, soon.start);
+        // nothing upcoming -> None (the live + all-day rows do not qualify)
+        let only_live = vec![
+            (live.clone(), live.start),
+            (all_day_today.clone(), all_day_today.start),
+        ];
+        assert!(pick_up_next(&only_live, now).is_none());
+    }
+
+    #[test]
+    fn up_next_countdown_reuses_the_pill_phrasing() {
+        let now = dt(2026, 12, 18, 10, 0);
+        // 45 min away -> the pill "ends_in" phrasing in every catalog
+        let start = now + chrono::Duration::minutes(45);
+        assert_eq!(
+            up_next_countdown_text("en", now, start).as_deref(),
+            Some("ends in 45 min")
+        );
+        assert_eq!(
+            up_next_countdown_text("ru", now, start).as_deref(),
+            Some("через 45 мин")
+        );
+        assert_eq!(
+            up_next_countdown_text("uk", now, start).as_deref(),
+            Some("за 45 хв")
+        );
+        assert_eq!(
+            up_next_countdown_text("de", now, start).as_deref(),
+            Some("in 45 Min.")
+        );
+        // <= 30 s -> the formatter's idle boundary -> None (the card falls
+        // back to the start time)
+        let very_soon = now + chrono::Duration::seconds(25);
+        assert_eq!(up_next_countdown_text("en", now, very_soon), None);
+    }
+
+    #[test]
+    fn day_event_counts_groups_by_local_date() {
+        // two occurrences on the same UTC day + one the next day
+        let a = ev("a", dt(2026, 12, 18, 8, 0), dt(2026, 12, 18, 9, 0), false);
+        let b = ev("b", dt(2026, 12, 18, 18, 0), dt(2026, 12, 18, 19, 0), false);
+        let c = ev("c", dt(2026, 12, 19, 8, 0), dt(2026, 12, 19, 9, 0), false);
+        let occ = vec![
+            (a, dt(2026, 12, 18, 8, 0)),
+            (b, dt(2026, 12, 18, 18, 0)),
+            (c, dt(2026, 12, 19, 8, 0)),
+        ];
+        let counts = day_event_counts(&occ, None);
+        assert_eq!(
+            counts.get(&NaiveDate::from_ymd_opt(2026, 12, 18).unwrap()),
+            Some(&2)
+        );
+        assert_eq!(
+            counts.get(&NaiveDate::from_ymd_opt(2026, 12, 19).unwrap()),
+            Some(&1)
+        );
+        assert_eq!(counts.len(), 2);
+        // a zone shifts the grouping: Kyiv is UTC+2 in winter, so 22:30Z on
+        // the 18th is already the 19th locally
+        let late = ev("late", dt(2026, 12, 18, 22, 30), dt(2026, 12, 18, 23, 0), false);
+        let occ2 = vec![(late, dt(2026, 12, 18, 22, 30))];
+        let counts2 = day_event_counts(&occ2, Some("Europe/Kyiv"));
+        assert_eq!(
+            counts2.get(&NaiveDate::from_ymd_opt(2026, 12, 19).unwrap()),
+            Some(&1)
+        );
+    }
+
+    #[test]
+    fn mini_month_layout_pads_to_whole_monday_weeks() {
+        // Dec 2026: the 1st is a Tuesday -> lead 1, 31 days -> 35 cells (5 rows)
+        let (base, cells) = mini_month_layout(NaiveDate::from_ymd_opt(2026, 12, 1).unwrap());
+        assert_eq!(base, NaiveDate::from_ymd_opt(2026, 11, 30).unwrap()); // Monday
+        assert_eq!(cells, 35);
+        // Feb 2026: the 1st is a Sunday -> lead 6, 28 days -> 35 cells
+        let (base, cells) = mini_month_layout(NaiveDate::from_ymd_opt(2026, 2, 1).unwrap());
+        assert_eq!(base, NaiveDate::from_ymd_opt(2026, 1, 26).unwrap());
+        assert_eq!(cells, 35);
+        // Jan 2023: Sunday-start 31-day month -> 42 cells (6 rows)
+        let (_base, cells) = mini_month_layout(NaiveDate::from_ymd_opt(2023, 1, 1).unwrap());
+        assert_eq!(cells, 42);
+        // invariants for every month of 2026
+        for m in 1..=12u32 {
+            let first = NaiveDate::from_ymd_opt(2026, m, 1).unwrap();
+            let (b, c) = mini_month_layout(first);
+            assert_eq!(b.weekday().num_days_from_monday(), 0, "month {m} base");
+            assert_eq!(c % 7, 0, "month {m} whole weeks");
+            assert!(
+                first >= b && first < b + chrono::Duration::days(c),
+                "month {m} contains the 1st"
+            );
+            let lead = first.weekday().num_days_from_monday() as i64;
+            assert_eq!(
+                c,
+                ((lead + days_in_month(first) as i64 + 6) / 7) * 7,
+                "month {m} cell count"
+            );
+        }
+    }
+}
+
 fn sidebar(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
+    // N24: the Up-Next countdown is time-derived — request a 1 s repaint
+    // wakeup from the draw path while the sidebar is visible. No new timer
+    // thread: egui coalesces repaint requests, so in Week/Day views the D7
+    // cadence added in logic() simply re-arms the same deadline, and in
+    // Month/Agenda views this is the card's own refresh.
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_secs(1));
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.add_space(3.0);
+        // N24/N25: the Up-Next card + mini-month sit at the very top of the
+        // sidebar, above the account and calendar sections (design copy D5).
+        let now = Utc::now();
+        draw_up_next_card(ui, app, t, now);
+        draw_mini_month(ui, app, t, now);
+        ui.add_space(5.0);
         ui.label(strong(gcalendar_i18n::tr(&app.locale, "accounts").unwrap_or_default(), 12.0, t.text));
         if ui
             .selectable_label(app.selected_account.is_none(), gcalendar_i18n::tr(&app.locale, "all_accounts").unwrap_or_default())
