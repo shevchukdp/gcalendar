@@ -300,6 +300,11 @@ pub struct GCalendarApp {
     /// `density` = "compact" | "comfortable". Visual grid wiring (hour height)
     /// is deferred to the density-system item.
     density_compact: bool,
+    /// Month view overflow popover state (task D17): the date whose "+N more"
+    /// popover is currently open. `None` = no popover open. Clicking another
+    /// cell's "+N more" switches the popover; clicking the day number, the X,
+    /// outside, or changing the view closes it.
+    month_overflow: Option<NaiveDate>,
 }
 
 impl GCalendarApp {
@@ -455,6 +460,8 @@ impl GCalendarApp {
             header_title_editing: false,
             header_title_draft: String::new(),
             density_compact,
+            // task D17: month view overflow popover state
+            month_overflow: None,
         };
         ui::install(&cc.egui_ctx, app.dark);
         if let Some(d) = app.db.as_ref() {
@@ -932,6 +939,8 @@ impl GCalendarApp {
             if matches!(self.view, ViewMode::Week | ViewMode::Day) {
                 self.grid_scroll_pending = true;
             }
+            // Close month overflow popover on view or anchor change (task D17)
+            self.month_overflow = None;
         }
         if self.screenshot.is_none() && matches!(self.view, ViewMode::Week | ViewMode::Day) {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
@@ -1947,6 +1956,8 @@ impl GCalendarApp {
             // because the task's gate list names it explicitly, even though
             // it can never be true without `selected`.
             detail_open: self.selected.is_some() || self.editor_open,
+            // Month view overflow popover (task D17)
+            month_overflow: self.month_overflow.is_some(),
         }
     }
 
@@ -1973,6 +1984,7 @@ impl GCalendarApp {
             || self.grid_card_drag.is_some()
             || migration_modal
             || reminder_editor_modal
+            || self.month_overflow.is_some()
     }
 
     /// Close exactly the overlay the Esc cascade picked (task D21). Each arm
@@ -2010,6 +2022,9 @@ impl GCalendarApp {
             EscTarget::Detail => {
                 self.selected = None;
                 self.editor_open = false;
+            }
+            EscTarget::MonthOverflow => {
+                self.month_overflow = None;
             }
             EscTarget::None => {}
         }
@@ -2101,6 +2116,8 @@ pub enum EscTarget {
     StoragePrompt,
     /// Close the event detail panel (≈ editor + detail, merged in gcalendar).
     Detail,
+    /// Close the month view overflow popover (task D17).
+    MonthOverflow,
     /// Nothing is open — Esc is a no-op. The topbar menus, if any, are
     /// closed by egui itself; they are the cascade's lowest slot.
     None,
@@ -2120,6 +2137,7 @@ pub struct OverlaySnapshot {
     pub quickadd_open: bool,
     pub storage_prompt: bool,
     pub detail_open: bool,
+    pub month_overflow: bool,
 }
 
 /// The single overlay one Esc press closes: the first open surface in
@@ -2136,6 +2154,7 @@ pub fn next_esc_target(s: &OverlaySnapshot) -> EscTarget {
         (s.quickadd_open, EscTarget::QuickAdd),
         (s.storage_prompt, EscTarget::StoragePrompt),
         (s.detail_open, EscTarget::Detail),
+        (s.month_overflow, EscTarget::MonthOverflow),
     ] {
         if open {
             return target;
