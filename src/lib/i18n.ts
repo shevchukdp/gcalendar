@@ -309,6 +309,11 @@ export const EN: Cat = {
   "detail.edit": "Edit",
   "detail.delete": "Delete",
   "detail.close": "Close",
+  // undo toast (task D24): event mutations + inverse-chip action.
+  "detail.event_moved": "Event moved",
+  "detail.event_resized": "Event resized",
+  "detail.event_deleted": "Event deleted",
+  "detail.undo": "Undo",
 };
 
 export const RU: Cat = {
@@ -611,6 +616,10 @@ export const RU: Cat = {
   "detail.edit": "Изменить",
   "detail.delete": "Удалить",
   "detail.close": "Закрыть",
+  "detail.event_moved": "Событие перемещено",
+  "detail.event_resized": "Длительность события изменена",
+  "detail.event_deleted": "Событие удалено",
+  "detail.undo": "Отменить",
 };
 
 export const UK: Cat = {
@@ -913,6 +922,10 @@ export const UK: Cat = {
   "detail.edit": "Змінити",
   "detail.delete": "Видалити",
   "detail.close": "Закрити",
+  "detail.event_moved": "Подію переміщено",
+  "detail.event_resized": "Тривалість події змінено",
+  "detail.event_deleted": "Подію видалено",
+  "detail.undo": "Скасувати",
 };
 
 // `de` covers the full en key set (100%), mirroring the Rust `de` catalog;
@@ -1220,6 +1233,10 @@ export const DE: Cat = {
   "detail.edit": "Bearbeiten",
   "detail.delete": "Löschen",
   "detail.close": "Schließen",
+  "detail.event_moved": "Termin verschoben",
+  "detail.event_resized": "Dauer des Termins geändert",
+  "detail.event_deleted": "Termin gelöscht",
+  "detail.undo": "Rückgängig",
 };
 
 const TABLES: Record<string, Cat> = { en: EN, ru: RU, uk: UK, de: DE };
