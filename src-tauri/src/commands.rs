@@ -1512,6 +1512,14 @@ async fn fetch_userinfo(
 
 // ---------- tests (spec §6.1 IPC contract) ----------
 
+/// Hide the keep-alive popover window that invoked this command (header X,
+/// Esc on step 1). The window is hidden, never destroyed, so the tray item,
+/// deskband and global hotkey can show it again.
+#[tauri::command]
+pub fn popover_hide<R: tauri::Runtime>(window: tauri::WebviewWindow<R>) -> Result<(), String> {
+    window.hide().map_err(err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
