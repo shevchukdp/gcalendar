@@ -170,6 +170,10 @@ struct OAuthWizard {
     test_rx: Option<std::sync::mpsc::Receiver<String>>,
     /// Last test outcome message (rendered inside the window).
     test_msg: Option<String>,
+    /// Task D28: set once the loopback login this wizard started succeeds
+    /// (see `GCalendarApp::poll_login`); drives the Connect pill's
+    /// "connected" state. Reset only by reopening the wizard.
+    connected: bool,
 }
 
 pub struct GCalendarApp {
@@ -1064,6 +1068,11 @@ impl GCalendarApp {
                     self.reload_from_db();
                     self.refresh_has_tokens();
                     self.selected_account = id;
+                    // task D28: if the wizard that started this login is still
+                    // open, flip its Connect pill to the "connected" state.
+                    if let Some(wiz) = self.oauth_wizard.as_mut() {
+                        wiz.connected = true;
+                    }
                 }
                 self.status_line = msg;
             }
@@ -1085,6 +1094,7 @@ impl GCalendarApp {
             from_env: gcalendar_google::auth::env_client().is_some(),
             test_rx: None,
             test_msg: None,
+            connected: false,
         });
     }
 
@@ -2497,37 +2507,230 @@ fn client_creds() -> (String, String) {
     }
 }
 
-/// The in-app OAuth client-credentials wizard (task B7): two fields
-/// (client id, masked secret), Save → OS keyring + status line, a dry-run
-/// Test, and a masked preview of what is stored. Drawn from `update` while
-/// `oauth_wizard` is `Some`; every value shown comes from the snapshot
-/// taken at open time — the keyring is never touched per frame.
+/// The Google Cloud Console API library the wizard's step-1 "Open" button
+/// points at (task D28) — the same target the reference shell's wizard uses.
+const OAUTH_CONSOLE_URL: &str = "https://console.cloud.google.com/apis/library";
+
+/// Fixed inner width of the wizard window (task D28): the reference modal is
+/// `max-w-lg` (32rem = 512 px); egui has no rem, so the pixel value is pinned.
+const OAUTH_WIZARD_WIDTH: f32 = 512.0;
+
+/// Step-completion predicate for the 3-step OAuth wizard (task D28).
+///
+/// - Steps 1 and 2 are Google-Console instructions with no in-app input, so
+///   they count as complete as soon as the wizard is open.
+/// - Step 3 ("Enter Client ID & Secret") is complete once a client id is
+///   available: either in the draft fields or already stored (the keyring /
+///   env fallback folded into `has_saved`). The secret stays optional for a
+///   public desktop client (SECURITY.md) — an empty secret must not block the
+///   step, mirroring the save path, which only requires the id.
+///
+/// `step` is 1-based; any other value is never complete.
+fn oauth_step_complete(step: u8, client_id: &str, client_secret: &str, has_saved: bool) -> bool {
+    let _ = client_secret; // optional for a public client (see above)
+    match step {
+        1 | 2 => true,
+        3 => has_saved || !client_id.trim().is_empty(),
+        _ => false,
+    }
+}
+
+/// The first wizard step that is **not** yet complete (1..=3), or `0` when
+/// every step is satisfied (task D28). Steps 1-2 are console instructions
+/// (never the blocker), so this is 3 until a client id exists, then 0 — the
+/// single source for "is the Connect pill enabled" and which step header is
+/// still outstanding.
+fn oauth_first_incomplete_step(client_id: &str, client_secret: &str, has_saved: bool) -> u8 {
+    (1..=3u8)
+        .find(|s| !oauth_step_complete(*s, client_id, client_secret, has_saved))
+        .unwrap_or(0)
+}
+
+/// Saves the wizard's draft credentials to the OS keyring (task B7/D28).
+/// Returns `true` on success and updates the wizard's stored snapshot; on a
+/// missing id or a keyring error it sets the status line and returns `false`.
+/// Shared by the Save button and the Connect pill so both persist identically.
+fn save_oauth_draft(app: &mut GCalendarApp) -> bool {
+    let tr = |key: &str| gcalendar_i18n::tr(&app.locale, key).unwrap_or_default();
+    let id = app
+        .oauth_wizard
+        .as_ref()
+        .map(|w| w.id_draft.trim().to_string())
+        .unwrap_or_default();
+    if id.is_empty() {
+        app.status_line = tr("oauth.missing");
+        return false;
+    }
+    let secret = app
+        .oauth_wizard
+        .as_ref()
+        .map(|w| w.secret_draft.trim().to_string())
+        .unwrap_or_default();
+    let creds = gcalendar_native::OAuthClientCreds {
+        client_id: id,
+        client_secret: secret,
+    };
+    match write_oauth_client(&creds) {
+        Ok(()) => {
+            if let Some(w) = app.oauth_wizard.as_mut() {
+                w.stored = Some(creds);
+                w.test_msg = None;
+            }
+            app.status_line = tr("oauth.saved");
+            true
+        }
+        Err(e) => {
+            let tpl = tr("oauth.save_failed");
+            app.status_line = gcalendar_i18n::fmt_msg(&tpl, &[&e]);
+            false
+        }
+    }
+}
+
+/// One numbered step header (task D28): an accent circle with the step digit
+/// followed by the localized title. Steps 1-2 carry no in-app input; step 3
+/// introduces the client id / secret fields.
+fn oauth_step_header(ui: &mut egui::Ui, n: u8, title: &str, t: &ui::Tokens) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        // numbered badge: accent-filled circle + digit in the panel colour
+        // (the same on-colour the time-chip uses, so contrast holds in both
+        // themes without a dedicated on-accent token).
+        let d = 20.0;
+        let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(d), egui::Sense::hover());
+        let painter = ui.painter();
+        painter.circle_filled(rect.center(), d / 2.0, t.accent);
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            n.to_string(),
+            egui::FontId::proportional(11.0),
+            t.canvas,
+        );
+        ui.label(egui::RichText::new(title).strong().size(14.0).color(t.text));
+    });
+}
+
+/// The in-app OAuth client-credentials wizard (task B7, 3-step layout task
+/// D28): numbered step headers (1 Create Project & Enable APIs with an "Open
+/// Google Cloud Console" border pill · 2 Create OAuth Client (Desktop) · 3
+/// Enter Client ID & Secret), a saved-credentials notice when credentials are
+/// already stored, the client id / masked secret fields, Save → OS keyring +
+/// status line, a dry-run Test, and a primary Connect accent pill bound to the
+/// loopback login (`login_in_flight` / `login_rx` / wizard `connected` state).
+/// Drawn from `update` while `oauth_wizard` is `Some`; every value shown comes
+/// from the snapshot taken at open time — the keyring is never touched per frame.
 fn draw_oauth_wizard(ctx: &egui::Context, app: &mut GCalendarApp) {
     let locale = app.locale.clone();
     let tr = |key: &str| gcalendar_i18n::tr(&locale, key).unwrap_or_default();
+    let t = ui::tokens(app.dark);
+    // Read the login state before the window closure borrows `app`: the
+    // Connect pill's connecting/connected states (task D28).
+    let login_in_flight = app.login_in_flight;
     let mut open = true;
     let mut save = false;
     let mut test = false;
+    let mut connect = false;
     egui::Window::new(tr("oauth.title"))
         .default_pos([430.0, 150.0])
         .resizable(false)
         .collapsible(false)
         .open(&mut open)
         .show(ctx, |ui| {
-            ui.set_width(440.0);
+            ui.set_width(OAUTH_WIZARD_WIDTH);
             let Some(wiz) = app.oauth_wizard.as_mut() else { return };
-            // where credentials currently come from
-            if wiz.stored.is_none() {
-                let hint = if wiz.from_env { tr("oauth.from_env") } else { tr("oauth.missing") };
-                ui.label(hint);
+            // where credentials currently come from: a saved-credentials
+            // notice (+ masked preview) when the keyring already holds them,
+            // otherwise the env / missing hint (task D28)
+            if let Some(stored) = wiz.stored.as_ref() {
+                egui::Frame::NONE
+                    .fill(t.accent_container)
+                    .corner_radius(8.0)
+                    .inner_margin(8.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(tr("oauth.saved_credentials_notice"))
+                                    .color(t.on_accent_container)
+                                    .size(12.0),
+                            )
+                            .wrap(),
+                        );
+                    });
                 ui.add_space(4.0);
+                // masked preview of what is stored (client id shown, secret as
+                // dots + first/last 3 chars; empty secret → no second part)
+                let secret_part = if stored.client_secret.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", mask_secret(&stored.client_secret))
+                };
+                ui.monospace(format!("{}{secret_part}", stored.client_id));
+            } else {
+                let hint =
+                    if wiz.from_env { tr("oauth.from_env") } else { tr("oauth.missing") };
+                ui.add(
+                    egui::Label::new(egui::RichText::new(hint).color(t.muted).size(12.0))
+                        .wrap(),
+                );
             }
-            ui.label(tr("oauth.client_id"));
+            ui.add_space(8.0);
+            // step 1 — create project & enable APIs (+ console border pill)
+            oauth_step_header(ui, 1, &tr("oauth.step1_title"), &t);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_space(28.0); // align under the step-1 title text
+                let console = ui.add(
+                    egui::Button::new(
+                        egui::RichText::new(tr("oauth.open_console"))
+                            .color(t.accent)
+                            .size(12.0),
+                    )
+                    .fill(t.surface)
+                    .stroke(egui::Stroke::new(1.0, t.border))
+                    .corner_radius(999.0),
+                );
+                if console.clicked() {
+                    open_https(OAUTH_CONSOLE_URL);
+                }
+            });
+            ui.add_space(8.0);
+            // step 2 — create the OAuth client (desktop app)
+            oauth_step_header(ui, 2, &tr("oauth.step2_title"), &t);
+            ui.add_space(8.0);
+            // step 3 — enter client id & secret
+            oauth_step_header(ui, 3, &tr("oauth.step3_title"), &t);
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(tr("oauth.client_id")).color(t.text2).size(12.0));
             ui.add(egui::TextEdit::singleline(&mut wiz.id_draft));
             ui.add_space(4.0);
-            ui.label(tr("oauth.client_secret"));
+            ui.label(egui::RichText::new(tr("oauth.client_secret")).color(t.text2).size(12.0));
             ui.add(egui::TextEdit::singleline(&mut wiz.secret_draft).password(true));
-            ui.add_space(6.0);
+            if let Some(msg) = wiz.test_msg.as_ref() {
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(egui::RichText::new(msg.clone()).color(t.text2).size(12.0))
+                        .wrap(),
+                );
+            }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            // footer: Save + Test (left) … Connect accent pill (right, D28).
+            // The pill is enabled only when step 3 is complete and no login is
+            // running; its label tracks the connecting / connected states.
+            let has_saved = wiz.stored.is_some() || wiz.from_env;
+            let connect_ready =
+                oauth_first_incomplete_step(&wiz.id_draft, &wiz.secret_draft, has_saved) == 0;
+            let connected = wiz.connected;
+            let connect_label = if connected {
+                tr("oauth.connected")
+            } else if login_in_flight {
+                tr("oauth.connecting")
+            } else {
+                tr("oauth.start_connect")
+            };
+            let connect_enabled = connect_ready && !login_in_flight && !connected;
             ui.horizontal(|ui| {
                 if ui.button(tr("oauth.save")).clicked() {
                     save = true;
@@ -2535,66 +2738,56 @@ fn draw_oauth_wizard(ctx: &egui::Context, app: &mut GCalendarApp) {
                 if ui.button(tr("oauth.test")).clicked() {
                     test = true;
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let resp = ui.add_enabled(
+                        connect_enabled,
+                        egui::Button::new(
+                            egui::RichText::new(connect_label).color(t.canvas).strong(),
+                        )
+                        .fill(t.accent)
+                        .corner_radius(999.0),
+                    );
+                    if resp.clicked() {
+                        connect = true;
+                    }
+                });
             });
-            // masked preview of what is stored (client id shown, secret as
-            // dots + first/last 3 chars; empty secret → no second part)
-            if let Some(stored) = wiz.stored.as_ref() {
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(2.0);
-                ui.label(tr("oauth.preview"));
-                let secret_part = if stored.client_secret.is_empty() {
-                    String::new()
-                } else {
-                    format!(" · {}", mask_secret(&stored.client_secret))
-                };
-                ui.monospace(format!("{}{secret_part}", stored.client_id));
-            }
-            if let Some(msg) = wiz.test_msg.as_ref() {
-                ui.add_space(4.0);
-                ui.label(msg.clone());
-            }
         });
     if !open {
         app.oauth_wizard = None;
     }
     if save {
-        // Save → OS keyring + status line. The id is required; the secret
-        // may stay empty (public client, SECURITY.md).
-        let id = app
-            .oauth_wizard
-            .as_ref()
-            .map(|w| w.id_draft.trim().to_string())
-            .unwrap_or_default();
-        if id.is_empty() {
-            app.status_line = tr("oauth.missing");
-        } else {
-            let secret = app
-                .oauth_wizard
-                .as_ref()
-                .map(|w| w.secret_draft.trim().to_string())
-                .unwrap_or_default();
-            let creds = gcalendar_native::OAuthClientCreds {
-                client_id: id,
-                client_secret: secret,
-            };
-            match write_oauth_client(&creds) {
-                Ok(()) => {
-                    if let Some(w) = app.oauth_wizard.as_mut() {
-                        w.stored = Some(creds);
-                        w.test_msg = None;
-                    }
-                    app.status_line = tr("oauth.saved");
-                }
-                Err(e) => {
-                    let tpl = tr("oauth.save_failed");
-                    app.status_line = gcalendar_i18n::fmt_msg(&tpl, &[&e]);
-                }
-            }
-        }
+        // Save → OS keyring + status line. The id is required; the secret may
+        // stay empty (public client, SECURITY.md). Logic unchanged from task
+        // B7, now shared with the Connect pill via `save_oauth_draft`.
+        save_oauth_draft(app);
     }
     if test {
         app.start_oauth_test();
+    }
+    if connect {
+        // Connect (task D28): persist a typed draft first (if any), then start
+        // the loopback login. Stored / env credentials connect directly.
+        let has_draft = app
+            .oauth_wizard
+            .as_ref()
+            .map(|w| !w.id_draft.trim().is_empty())
+            .unwrap_or(false);
+        let has_creds = app
+            .oauth_wizard
+            .as_ref()
+            .map(|w| w.stored.is_some() || w.from_env)
+            .unwrap_or(false);
+        if has_draft {
+            if save_oauth_draft(app) {
+                app.start_login();
+            }
+        } else if has_creds {
+            app.start_login();
+        } else {
+            app.status_line =
+                gcalendar_i18n::tr(&app.locale, "oauth.missing").unwrap_or_default();
+        }
     }
 }
 
@@ -2818,9 +3011,9 @@ fn _domain_surface() {
 mod tests {
     use eframe::egui;
 
-    use super::mask_secret;
     use super::{
-        EscTarget, KeyAction, KeyGate, OverlaySnapshot, key_action, next_esc_target,
+        EscTarget, KeyAction, KeyGate, OverlaySnapshot, key_action, mask_secret, next_esc_target,
+        oauth_first_incomplete_step, oauth_step_complete,
     };
 
     // ---- task D21: the Esc cascade priority ----
@@ -3006,5 +3199,53 @@ mod tests {
         // unicode is counted by chars, not bytes: "привет-мир-123456" is
         // 17 chars → head "при", six dots, tail "456"
         assert_eq!(mask_secret("привет-мир-123456"), "при••••••456");
+    }
+
+    // task D28: the wizard's pure step helpers (no egui, no app)
+
+    #[test]
+    fn oauth_step_complete_gates_only_step_three_on_a_client_id() {
+        // steps 1-2 are Google-Console instructions: always complete
+        assert!(oauth_step_complete(1, "", "", false));
+        assert!(oauth_step_complete(2, "", "", false));
+        // step 3 needs a client id (draft or stored); whitespace-only ≠ present
+        assert!(!oauth_step_complete(3, "", "", false));
+        assert!(!oauth_step_complete(3, "   ", "", false));
+        assert!(oauth_step_complete(3, "1234.apps.googleusercontent.com", "", false));
+        // an empty secret must NOT block step 3 (public desktop client, and the
+        // save path only requires the id)
+        assert!(oauth_step_complete(3, "cid", "", false));
+        assert!(oauth_step_complete(3, "cid", "secret", false));
+        // stored credentials (keyring / env, folded into has_saved) complete it
+        assert!(oauth_step_complete(3, "", "", true));
+        // out-of-range steps are never complete
+        assert!(!oauth_step_complete(0, "cid", "", true));
+        assert!(!oauth_step_complete(4, "cid", "", true));
+    }
+
+    #[test]
+    fn oauth_first_incomplete_step_is_zero_only_when_the_wizard_is_ready() {
+        // nothing entered and nothing stored → step 3 outstanding
+        assert_eq!(oauth_first_incomplete_step("", "", false), 3);
+        // a secret alone never completes it (the id is the gate)
+        assert_eq!(oauth_first_incomplete_step("", "secret", false), 3);
+        // a typed client id completes the wizard → 0 (Connect pill enabled)
+        assert_eq!(oauth_first_incomplete_step("cid", "", false), 0);
+        // stored credentials complete it too
+        assert_eq!(oauth_first_incomplete_step("", "", true), 0);
+        // the two helpers agree: first-incomplete == 0 ⇔ step 3 complete
+        for (id, secret, has) in [
+            ("", "", false),
+            ("  ", "s", false),
+            ("cid", "", false),
+            ("", "", true),
+            ("cid", "secret", true),
+        ] {
+            assert_eq!(
+                oauth_first_incomplete_step(id, secret, has) == 0,
+                oauth_step_complete(3, id, secret, has),
+                "helpers disagree for ({id:?}, {secret:?}, {has})",
+            );
+        }
     }
 }

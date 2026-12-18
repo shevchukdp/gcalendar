@@ -286,6 +286,15 @@ fn en() -> HashMap<&'static str, &'static str> {
         "oauth.test_failed" => "Google rejected these credentials: {}",
         "oauth.missing" => "No client credentials stored yet. Enter the OAuth client ID and secret from the Google Cloud Console (APIs & Services → Credentials); they stay in the OS keyring, never in the database.",
         "oauth.save_failed" => "Could not store the credentials in the OS keyring: {}",
+        // OAuth wizard 3-step layout (task D28)
+        "oauth.step1_title" => "Create Project & Enable APIs",
+        "oauth.step2_title" => "Create OAuth Client (Desktop App)",
+        "oauth.step3_title" => "Enter Client ID & Secret",
+        "oauth.open_console" => "Open Google Cloud Console",
+        "oauth.saved_credentials_notice" => "Client credentials are already stored in the OS keyring — you can connect directly or replace them.",
+        "oauth.start_connect" => "Connect",
+        "oauth.connecting" => "Waiting for Google approval in the browser…",
+        "oauth.connected" => "Connected!",
         // iCal (.ics) export/import
         "ics.export" => "Export .ics",
         "ics.export_range" => "Export current range (.ics)",
@@ -591,6 +600,15 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "oauth.test_failed" => "Google отклонил эти данные: {}",
         "oauth.missing" => "Данные клиента ещё не сохранены. Введите идентификатор и секрет OAuth-клиента из консоли Google Cloud (API и сервисы → Учётные данные); они хранятся в хранилище ключей ОС, а не в базе данных.",
         "oauth.save_failed" => "Не удалось сохранить данные клиента в хранилище ключей: {}",
+        // OAuth wizard 3-step layout (task D28)
+        "oauth.step1_title" => "Создайте проект и включите API",
+        "oauth.step2_title" => "Создайте OAuth-клиент (приложение для рабочего стола)",
+        "oauth.step3_title" => "Введите идентификатор и секрет клиента",
+        "oauth.open_console" => "Открыть консоль Google Cloud",
+        "oauth.saved_credentials_notice" => "Данные клиента уже сохранены в хранилище ключей ОС — вы можете подключиться напрямую или заменить их.",
+        "oauth.start_connect" => "Подключить",
+        "oauth.connecting" => "Ожидание подтверждения Google в браузере…",
+        "oauth.connected" => "Подключено!",
         // iCal (.ics) экспорт/импорт
         "ics.export" => "Экспорт .ics",
         "ics.export_range" => "Экспорт текущего диапазона (.ics)",
@@ -891,6 +909,15 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "oauth.test_failed" => "Google відхилив ці дані: {}",
         "oauth.missing" => "Дані клієнта ще не збережено. Введіть ідентифікатор і секрет OAuth-клієнта з консолі Google Cloud (API та сервіси → Облікові дані); вони зберігаються у сховищі ключів ОС, а не в базі даних.",
         "oauth.save_failed" => "Не вдалося зберегти дані клієнта у сховищі ключів: {}",
+        // OAuth wizard 3-step layout (task D28)
+        "oauth.step1_title" => "Створіть проєкт і ввімкніть API",
+        "oauth.step2_title" => "Створіть OAuth-клієнт (додаток для робочого столу)",
+        "oauth.step3_title" => "Введіть ідентифікатор і секрет клієнта",
+        "oauth.open_console" => "Відкрити консоль Google Cloud",
+        "oauth.saved_credentials_notice" => "Дані клієнта вже збережено у сховищі ключів ОС — ви можете під'єднатися безпосередньо або замінити їх.",
+        "oauth.start_connect" => "Під'єднати",
+        "oauth.connecting" => "Очікування підтвердження Google в браузері…",
+        "oauth.connected" => "Під'єднано!",
         // iCal (.ics) експорт/імпорт
         "ics.export" => "Експорт .ics",
         "ics.export_range" => "Експорт поточного діапазону (.ics)",
@@ -1274,6 +1301,15 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "oauth.test_failed" => "Google hat diese Zugangsdaten abgelehnt: {}",
         "oauth.missing" => "Noch keine Client-Zugangsdaten gespeichert. Geben Sie die OAuth-Client-ID und das Client-Secret aus der Google Cloud Console ein (APIs & Dienste → Anmeldedaten); sie bleiben im OS-Schlüsselbund, nie in der Datenbank.",
         "oauth.save_failed" => "Die Zugangsdaten konnten nicht im Schlüsselbund gespeichert werden: {}",
+        // OAuth wizard 3-step layout (task D28)
+        "oauth.step1_title" => "Projekt erstellen und APIs aktivieren",
+        "oauth.step2_title" => "OAuth-Client erstellen (Desktop-App)",
+        "oauth.step3_title" => "Client-ID und Secret eingeben",
+        "oauth.open_console" => "Google Cloud Console öffnen",
+        "oauth.saved_credentials_notice" => "Die Client-Zugangsdaten sind bereits im Schlüsselbund gespeichert — Sie können sich direkt verbinden oder sie ersetzen.",
+        "oauth.start_connect" => "Verbinden",
+        "oauth.connecting" => "Warten auf die Google-Bestätigung im Browser…",
+        "oauth.connected" => "Verbunden!",
         // iCal (.ics) Export/Import
         "ics.export" => ".ics exportieren",
         "ics.export_range" => "Aktuellen Zeitraum (.ics) exportieren",
