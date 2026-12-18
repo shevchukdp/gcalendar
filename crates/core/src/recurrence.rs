@@ -301,14 +301,16 @@ mod tests {
 // [`rrule_from_builder`] output through the expander's own parser.
 
 /// The frequencies the builder supports. Mirrors [`crate::nlp::RecurrenceHint`]
-/// (`Daily`/`Weekly`) and adds `Monthly`; kept a separate enum because
-/// `nlp.rs` is the quick-add feature's file and its enum must not grow under
-/// it. Compatibility with the hint prefill is pinned by a test.
+/// (`Daily`/`Weekly`) and adds `Monthly`/`Yearly` (task D31: full parity with
+/// the RRULE-builder reference layout, which offers all four); kept a separate
+/// enum because `nlp.rs` is the quick-add feature's file and its enum must not
+/// grow under it. Compatibility with the hint prefill is pinned by a test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecurrenceFreq {
     Daily,
     Weekly,
     Monthly,
+    Yearly,
 }
 
 /// Structured, locale-free view of an RRULE string — the pure half of the
@@ -322,13 +324,14 @@ pub enum RecurrenceFreq {
 /// the original text.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RecurrenceParts {
-    /// `FREQ` when it is `DAILY`/`WEEKLY`/`MONTHLY`; `None` when absent or
-    /// unsupported — the raw `FREQ=…` token then lives in `extras`.
+    /// `FREQ` when it is one of the four builder frequencies; `None` when
+    /// absent or unsupported — the raw `FREQ=…` token then lives in `extras`.
     pub freq: Option<RecurrenceFreq>,
     /// `INTERVAL=n` (n ≥ 1); `None` = absent or 1.
     pub interval: Option<u32>,
     /// `BYDAY` bare weekdays as ISO numbers (1 = Mon … 7 = Sun), sorted and
-    /// deduped. An ordinal value (`1MO`) sends the whole token to `extras`.
+    /// deduped. An ordinal value (`1MO`) goes to [`Self::byday_nth`] (monthly
+    /// rules) or to `extras` (anything else).
     pub byday: Vec<u32>,
     /// `BYMONTHDAY` when it is a single day in `-31..=31` (negative counts
     /// from the end); lists, zero and out-of-range values go to `extras`.
@@ -338,6 +341,11 @@ pub struct RecurrenceParts {
     /// `UNTIL` as a calendar date — the time part (when present) is ignored
     /// for description purposes; an unparseable value goes to `extras`.
     pub until: Option<chrono::NaiveDate>,
+    /// Monthly "on the Nth <weekday>": `(pos, ISO weekday)` parsed from a
+    /// single ordinal `BYDAY` entry (`3FR`, `-1SU`) on a `FREQ=MONTHLY` rule —
+    /// `pos` is `1..=4` or `-1` (last). Mixed, multiple or non-monthly ordinal
+    /// entries send their whole `BYDAY` token to `extras` (task D31).
+    pub byday_nth: Option<(i64, u32)>,
     /// Every token outside the builder grammar, verbatim, in source order.
     pub extras: Vec<String>,
 }
@@ -353,6 +361,7 @@ impl RecurrenceParts {
             && self.bymonthday.is_none()
             && self.count.is_none()
             && self.until.is_none()
+            && self.byday_nth.is_none()
             && self.extras.is_empty()
     }
 
@@ -370,6 +379,24 @@ impl RecurrenceParts {
 /// the rule says — known fragments plus every unknown token verbatim.
 pub fn parse_rrule(rrule: &str) -> RecurrenceParts {
     let mut parts = RecurrenceParts::default();
+    // An ordinal `BYDAY` entry (`3FR`, `-1SU`) is the builder's "monthly on
+    // the Nth <weekday>" shape only when the rule is monthly; pre-scanning
+    // the frequency lets `extras` keep exact source order either way.
+    let mut scan_freq: Option<RecurrenceFreq> = None;
+    for token in rrule.split(';') {
+        let Some((k, v)) = token.trim().split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("FREQ") {
+            scan_freq = match v.trim().to_ascii_uppercase().as_str() {
+                "DAILY" => Some(RecurrenceFreq::Daily),
+                "WEEKLY" => Some(RecurrenceFreq::Weekly),
+                "MONTHLY" => Some(RecurrenceFreq::Monthly),
+                "YEARLY" => Some(RecurrenceFreq::Yearly),
+                _ => None,
+            };
+        }
+    }
     for token in rrule.split(';') {
         let token = token.trim();
         if token.is_empty() {
@@ -386,6 +413,7 @@ pub fn parse_rrule(rrule: &str) -> RecurrenceParts {
                 "DAILY" => parts.freq = Some(RecurrenceFreq::Daily),
                 "WEEKLY" => parts.freq = Some(RecurrenceFreq::Weekly),
                 "MONTHLY" => parts.freq = Some(RecurrenceFreq::Monthly),
+                "YEARLY" => parts.freq = Some(RecurrenceFreq::Yearly),
                 _ => parts.extras.push(token.to_string()),
             },
             "INTERVAL" => match value.parse::<u32>() {
@@ -393,25 +421,51 @@ pub fn parse_rrule(rrule: &str) -> RecurrenceParts {
                 _ => parts.extras.push(token.to_string()),
             },
             "BYDAY" => {
-                // Bare weekdays only; any ordinal (`1MO`, `-1SU`) or junk
-                // sends the whole token to extras verbatim — never half-drop.
+                // Bare weekdays and (monthly, single) ordinal entries are
+                // structured; junk or an unusable mix sends the whole token
+                // to extras verbatim — never half-drop.
                 let mut days: Vec<u32> = Vec::new();
+                let mut ord: Option<(i64, u32)> = None;
                 let mut ok = true;
                 for d in value.split(',') {
-                    match iso_from_byday(d.trim()) {
-                        Some(n) if !days.contains(&n) => days.push(n),
-                        Some(_) => {}
+                    let d = d.trim();
+                    if let Some((pos, iso)) = byday_nth_from_token(d) {
+                        // ordinal entry (1MO, -1SU): only alone
+                        if ord.is_none() && days.is_empty() {
+                            ord = Some((pos, iso));
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                        continue;
+                    }
+                    match iso_from_byday(d) {
+                        Some(n) => {
+                            if ord.is_some() {
+                                ok = false;
+                                break;
+                            }
+                            if !days.contains(&n) {
+                                days.push(n);
+                            }
+                        }
                         None => {
                             ok = false;
                             break;
                         }
                     }
                 }
-                if ok && !days.is_empty() {
+                if !ok || (days.is_empty() && ord.is_none()) {
+                    parts.extras.push(token.to_string());
+                } else if let Some((pos, iso)) = ord {
+                    if scan_freq == Some(RecurrenceFreq::Monthly) {
+                        parts.byday_nth = Some((pos, iso));
+                    } else {
+                        parts.extras.push(token.to_string());
+                    }
+                } else {
                     days.sort_unstable();
                     parts.byday = days;
-                } else {
-                    parts.extras.push(token.to_string());
                 }
             }
             "BYMONTHDAY" => {
@@ -458,6 +512,21 @@ fn byday_token(iso: u32) -> &'static str {
     DAYS.get(iso.saturating_sub(1) as usize).copied().unwrap_or("MO")
 }
 
+/// One ordinal `BYDAY` entry - `(pos, ISO weekday)` for `3FR` / `-1SU` /
+/// `1MO`; `None` for a bare weekday or junk. `pos` is `1..=4` or `-1`
+/// (the builder's "monthly on the Nth <weekday>" grammar, task D31).
+fn byday_nth_from_token(s: &str) -> Option<(i64, u32)> {
+    let s = s.trim();
+    let i = s.find(|c: char| c.is_ascii_alphabetic())?;
+    let pos = s[..i].parse::<i64>().ok()?;
+    let iso = iso_from_byday(&s[i..])?;
+    if (1..=4).contains(&pos) || pos == -1 {
+        Some((pos, iso))
+    } else {
+        None
+    }
+}
+
 /// `UNTIL` value → calendar date. Accepts the forms the app produces or
 /// consumes: `YYYYMMDD` and `YYYYMMDDTHHMMSS` with an optional trailing `Z`
 /// (the time part is irrelevant for a one-line description).
@@ -494,6 +563,10 @@ pub struct RecurrenceConfig {
     /// Monthly: day of month `1..=31` (or `-31..=-1`); `None` = the event's
     /// own day (RFC 5545 default). Out-of-range values are dropped.
     pub bymonthday: Option<i64>,
+    /// Monthly: "on the Nth <weekday>" — `(pos, ISO weekday)` with `pos` in
+    /// `1..=4` or `-1` (last weekday of the month) → `BYDAY=<pos><DAY>`.
+    /// Takes precedence over `bymonthday`; out-of-range values are dropped.
+    pub byday_nth: Option<(i64, u32)>,
     /// `COUNT=n`; `None` or `0` = open-ended (omitted).
     pub count: Option<u32>,
     /// Inclusive end date → `UNTIL=<date>T235959Z` (UTC end of the chosen
@@ -503,8 +576,9 @@ pub struct RecurrenceConfig {
 
 /// Render a [`RecurrenceConfig`] as a canonical RRULE string.
 ///
-/// Output order: `FREQ` → `INTERVAL` (only when > 1) → `BYDAY` (weekly) →
-/// `BYMONTHDAY` (monthly) → `COUNT` → `UNTIL`. For the shapes
+/// Output order: `FREQ` → `INTERVAL` (only when > 1) → `BYDAY` (weekly
+/// weekdays, or monthly "Nth weekday") → `BYMONTHDAY` (monthly, when no
+/// `byday_nth`) → `COUNT` → `UNTIL`. For the shapes
 /// [`crate::nlp::RecurrenceHint::to_rrule`] covers (daily, weekly, weekly
 /// with one byday, optional count) the output is byte-identical — pinned by
 /// `builder_output_matches_nlp_hint_shape`. Every output round-trips through
@@ -514,6 +588,7 @@ pub fn rrule_from_builder(cfg: RecurrenceConfig) -> String {
         RecurrenceFreq::Daily => "FREQ=DAILY".to_string(),
         RecurrenceFreq::Weekly => "FREQ=WEEKLY".to_string(),
         RecurrenceFreq::Monthly => "FREQ=MONTHLY".to_string(),
+        RecurrenceFreq::Yearly => "FREQ=YEARLY".to_string(),
     };
     if cfg.interval > 1 {
         s.push_str(";INTERVAL=");
@@ -535,7 +610,14 @@ pub fn rrule_from_builder(cfg: RecurrenceConfig) -> String {
         }
     }
     if cfg.freq == RecurrenceFreq::Monthly {
-        if let Some(n) = cfg.bymonthday.filter(|n| *n != 0 && (-31..=31).contains(n)) {
+        let nth = cfg
+            .byday_nth
+            .filter(|(p, d)| (*p == -1 || (1..=4).contains(p)) && (1..=7).contains(d));
+        if let Some((pos, iso)) = nth {
+            s.push_str(";BYDAY=");
+            s.push_str(&pos.to_string());
+            s.push_str(byday_token(iso));
+        } else if let Some(n) = cfg.bymonthday.filter(|n| *n != 0 && (-31..=31).contains(n)) {
             s.push_str(";BYMONTHDAY=");
             s.push_str(&n.to_string());
         }
@@ -558,6 +640,7 @@ pub const PRESET_DAILY: RecurrenceConfig = RecurrenceConfig {
     interval: 1,
     byday: Vec::new(),
     bymonthday: None,
+    byday_nth: None,
     count: None,
     until: None,
 };
@@ -568,6 +651,7 @@ pub const PRESET_WEEKLY: RecurrenceConfig = RecurrenceConfig {
     interval: 1,
     byday: Vec::new(),
     bymonthday: None,
+    byday_nth: None,
     count: None,
     until: None,
 };
@@ -578,6 +662,18 @@ pub const PRESET_MONTHLY: RecurrenceConfig = RecurrenceConfig {
     interval: 1,
     byday: Vec::new(),
     bymonthday: None,
+    byday_nth: None,
+    count: None,
+    until: None,
+};
+
+/// Preset: “every year” — `FREQ=YEARLY` (the event's own date).
+pub const PRESET_YEARLY: RecurrenceConfig = RecurrenceConfig {
+    freq: RecurrenceFreq::Yearly,
+    interval: 1,
+    byday: Vec::new(),
+    bymonthday: None,
+    byday_nth: None,
     count: None,
     until: None,
 };
@@ -589,6 +685,7 @@ pub fn preset_weekdays() -> RecurrenceConfig {
         interval: 1,
         byday: vec![1, 2, 3, 4, 5],
         bymonthday: None,
+        byday_nth: None,
         count: None,
         until: None,
     }
@@ -602,6 +699,22 @@ pub fn preset_monthly_day(day: i64) -> RecurrenceConfig {
         interval: 1,
         byday: Vec::new(),
         bymonthday: Some(day),
+        byday_nth: None,
+        count: None,
+        until: None,
+    }
+}
+
+/// Preset: “monthly on the Nth <weekday>” — `FREQ=MONTHLY;BYDAY=<pos><DAY>`
+/// (`pos` 1..=4 or -1 = last). The editor's dropdown feeds the event's own
+/// weekday as the initial anchor.
+pub fn preset_monthly_nth(pos: i64, weekday: u32) -> RecurrenceConfig {
+    RecurrenceConfig {
+        freq: RecurrenceFreq::Monthly,
+        interval: 1,
+        byday: Vec::new(),
+        bymonthday: None,
+        byday_nth: Some((pos, weekday)),
         count: None,
         until: None,
     }
@@ -672,10 +785,14 @@ mod builder_tests {
             vec!["WKST=SU".to_string(), "BYSETPOS=1".to_string(), "BYDAY=1MO".to_string(), "JUNK".to_string()]
         );
         assert!(p.has_unsupported());
-        // unsupported FREQ value → the whole token is verbatim
+        // FREQ=YEARLY is a builder frequency now (task D31)
         let p = parse_rrule("FREQ=YEARLY");
+        assert_eq!(p.freq, Some(RecurrenceFreq::Yearly));
+        assert!(p.extras.is_empty());
+        // an unsupported FREQ value → the whole token is verbatim
+        let p = parse_rrule("FREQ=HOURLY");
         assert_eq!(p.freq, None);
-        assert_eq!(p.extras, vec!["FREQ=YEARLY".to_string()]);
+        assert_eq!(p.extras, vec!["FREQ=HOURLY".to_string()]);
         // unparseable values → verbatim
         let p = parse_rrule("FREQ=WEEKLY;INTERVAL=x;COUNT=;UNTIL=not-a-date");
         assert_eq!(p.freq, Some(RecurrenceFreq::Weekly));
@@ -721,6 +838,7 @@ mod builder_tests {
             interval: 1,
             byday,
             bymonthday: None,
+            byday_nth: None,
             count,
             until: None,
         };
@@ -754,14 +872,40 @@ mod builder_tests {
     #[test]
     fn builder_presets_and_full_config_strings() {
         assert_eq!(rrule_from_builder(PRESET_MONTHLY), "FREQ=MONTHLY");
+        assert_eq!(rrule_from_builder(PRESET_YEARLY), "FREQ=YEARLY");
         assert_eq!(rrule_from_builder(preset_weekdays()), "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR");
         assert_eq!(rrule_from_builder(preset_monthly_day(15)), "FREQ=MONTHLY;BYMONTHDAY=15");
+        // task D31: monthly on the Nth <weekday> (and last = -1)
+        assert_eq!(rrule_from_builder(preset_monthly_nth(1, 5)), "FREQ=MONTHLY;BYDAY=1FR");
+        assert_eq!(rrule_from_builder(preset_monthly_nth(3, 7)), "FREQ=MONTHLY;BYDAY=3SU");
+        assert_eq!(rrule_from_builder(preset_monthly_nth(-1, 1)), "FREQ=MONTHLY;BYDAY=-1MO");
+        // out-of-range ordinal / weekday are dropped (no BYDAY emitted)
+        assert_eq!(rrule_from_builder(preset_monthly_nth(5, 1)), "FREQ=MONTHLY");
+        assert_eq!(rrule_from_builder(preset_monthly_nth(0, 1)), "FREQ=MONTHLY");
+        assert_eq!(rrule_from_builder(preset_monthly_nth(1, 8)), "FREQ=MONTHLY");
+        // byday_nth wins over bymonthday on a monthly config; yearly ignores both
+        assert_eq!(
+            rrule_from_builder(RecurrenceConfig {
+                byday_nth: Some((2, 3)),
+                bymonthday: Some(15),
+                ..preset_monthly_nth(2, 3)
+            }),
+            "FREQ=MONTHLY;BYDAY=2WE"
+        );
+        assert_eq!(
+            rrule_from_builder(RecurrenceConfig {
+                byday_nth: Some((2, 3)),
+                ..PRESET_YEARLY
+            }),
+            "FREQ=YEARLY"
+        );
         // interval omitted at 1, emitted above it; byday sorted + deduped
         let cfg = RecurrenceConfig {
             freq: RecurrenceFreq::Weekly,
             interval: 2,
             byday: vec![3, 1, 3],
             bymonthday: None,
+            byday_nth: None,
             count: None,
             until: Some(date(2026, 12, 12)),
         };
@@ -772,6 +916,7 @@ mod builder_tests {
             interval: 1,
             byday: vec![],
             bymonthday: Some(99),
+            byday_nth: None,
             count: Some(0),
             until: None,
         };
@@ -782,6 +927,7 @@ mod builder_tests {
             interval: 1,
             byday: vec![1, 5],
             bymonthday: None,
+            byday_nth: None,
             count: None,
             until: None,
         };
@@ -812,6 +958,7 @@ mod builder_tests {
                     interval: 2,
                     byday: vec![1, 3],
                     bymonthday: None,
+                    byday_nth: None,
                     count: Some(5),
                     until: Some(date(2026, 12, 12)),
                 }),
@@ -828,6 +975,7 @@ mod builder_tests {
                     interval: 1,
                     byday: vec![],
                     bymonthday: None,
+                    byday_nth: None,
                     count: Some(10),
                     until: None,
                 }),
@@ -864,11 +1012,15 @@ mod builder_tests {
             PRESET_MONTHLY,
             preset_weekdays(),
             preset_monthly_day(29),
+            PRESET_YEARLY,
+            preset_monthly_nth(2, 5),
+            preset_monthly_nth(-1, 7),
             RecurrenceConfig {
                 freq: RecurrenceFreq::Weekly,
                 interval: 4,
                 byday: vec![6, 7],
                 bymonthday: None,
+                byday_nth: None,
                 count: Some(12),
                 until: Some(date(2027, 1, 3)),
             },
@@ -877,6 +1029,7 @@ mod builder_tests {
                 interval: 3,
                 byday: vec![],
                 bymonthday: Some(-1),
+                byday_nth: None,
                 count: None,
                 until: None,
             },
@@ -901,12 +1054,61 @@ mod builder_tests {
             );
             assert_eq!(
                 p.bymonthday,
-                if cfg.freq == RecurrenceFreq::Monthly { cfg.bymonthday } else { None },
+                if cfg.freq == RecurrenceFreq::Monthly && cfg.byday_nth.is_none() {
+                    cfg.bymonthday
+                } else {
+                    None
+                },
+                "{s}"
+            );
+            assert_eq!(
+                p.byday_nth,
+                if cfg.freq == RecurrenceFreq::Monthly { cfg.byday_nth } else { None },
                 "{s}"
             );
             assert_eq!(p.count, cfg.count.filter(|n| *n > 0), "{s}");
             assert_eq!(p.until, cfg.until, "{s}");
         }
+    }
+
+    #[test]
+    fn parse_byday_nth_monthly_only() {
+        // task D31: a single ordinal entry on FREQ=MONTHLY is structured
+        let p = parse_rrule("FREQ=MONTHLY;BYDAY=3FR");
+        assert_eq!(p.byday_nth, Some((3, 5)));
+        assert!(p.byday.is_empty());
+        assert!(p.extras.is_empty());
+        assert!(!p.has_unsupported());
+        assert_eq!(parse_rrule("FREQ=MONTHLY;BYDAY=-1SU").byday_nth, Some((-1, 7)));
+        assert_eq!(parse_rrule("FREQ=MONTHLY;INTERVAL=2;BYDAY=1MO").byday_nth, Some((1, 1)));
+        // anything else sends the whole BYDAY token to extras, in source order
+        for (bad, token) in [
+            ("FREQ=MONTHLY;BYDAY=1MO,1TU", "BYDAY=1MO,1TU"),
+            ("FREQ=MONTHLY;BYDAY=MO,1TU", "BYDAY=MO,1TU"),
+            ("FREQ=MONTHLY;BYDAY=1MO,FR", "BYDAY=1MO,FR"),
+            ("FREQ=MONTHLY;BYDAY=5MO", "BYDAY=5MO"),
+            ("FREQ=MONTHLY;BYDAY=0MO", "BYDAY=0MO"),
+            ("FREQ=MONTHLY;BYDAY=1XX", "BYDAY=1XX"),
+            ("FREQ=WEEKLY;BYDAY=1MO", "BYDAY=1MO"),
+            ("FREQ=DAILY;BYDAY=-1SU", "BYDAY=-1SU"),
+            ("FREQ=YEARLY;BYDAY=2WE", "BYDAY=2WE"),
+        ] {
+            let p = parse_rrule(bad);
+            assert_eq!(p.byday_nth, None, "{bad}");
+            assert!(p.byday.is_empty(), "{bad}");
+            assert_eq!(p.extras, vec![token.to_string()], "{bad}");
+            assert!(p.has_unsupported(), "{bad}");
+        }
+        // extras keep their exact source position around an ordinal token
+        let p = parse_rrule("FREQ=WEEKLY;WKST=SU;BYDAY=1MO;JUNK");
+        assert_eq!(
+            p.extras,
+            vec!["WKST=SU".to_string(), "BYDAY=1MO".to_string(), "JUNK".to_string()]
+        );
+        // monthly ordinal + an unrelated extra
+        let p = parse_rrule("FREQ=MONTHLY;WKST=SU;BYDAY=2WE");
+        assert_eq!(p.byday_nth, Some((2, 3)));
+        assert_eq!(p.extras, vec!["WKST=SU".to_string()]);
     }
 
     #[test]
@@ -938,6 +1140,7 @@ mod builder_tests {
             interval: 1,
             byday: vec![],
             bymonthday: None,
+            byday_nth: None,
             count: None,
             until: Some(date(2026, 12, 16)),
         });
