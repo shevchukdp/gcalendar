@@ -342,6 +342,22 @@ pub struct GCalendarApp {
     /// `agenda_scope` settings row at startup; written on change by
     /// `ui::set_agenda_scope`.
     agenda_scope: AgendaScope,
+
+    // ----- task D8: settings drawer (460 px right slide-over) -----
+    /// The settings drawer is open. Pure UI state — nothing persists; the
+    /// drawer's own controls write the settings table directly (live-apply,
+    /// no Save). Opened by the palette's Settings action (the header gear is
+    /// owned by another slice); closed by the X, a scrim click, or the Esc
+    /// cascade (`main.rs` owns that wiring).
+    settings_open: bool,
+    /// When the drawer's slide-in animation started (gm3-drawer-right,
+    /// 240 ms — `Tokens::drawer_ms`). `None` = no animation running; the
+    /// drawer renders at full width. Reset by every open.
+    settings_anim_at: Option<std::time::Instant>,
+    /// When the drawer's "Test toast" button last fired — drives the 2.5 s
+    /// "sent" check-mark (Tempora SettingsDrawer.svelte:60-67). `None` =
+    /// never fired / the mark has expired.
+    test_toast_at: Option<std::time::Instant>,
 }
 
 impl GCalendarApp {
@@ -507,6 +523,10 @@ impl GCalendarApp {
             // task D17: month view overflow popover state
             month_overflow: None,
             agenda_scope,
+            // task D8: settings drawer state (pure UI; see the field docs)
+            settings_open: false,
+            settings_anim_at: None,
+            test_toast_at: None,
         };
         ui::install(&cc.egui_ctx, app.dark);
         if let Some(d) = app.db.as_ref() {
