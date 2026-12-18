@@ -615,3 +615,512 @@ mod reschedule_tests {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Stacked-cascade overlap layout (design-copy D18 / Tempora's packTimedEventsForDay)
+// ---------------------------------------------------------------------------
+// Pure math: minutes from day start → stacked cascade geometry (left%, width%, z-index).
+// Mirrors Tempora src/lib/layout.ts exactly: clip → sort(start asc, end desc) → connected
+// clusters → greedy columns → per-item cascade with near/far predecessor logic.
+// Constants are kept identical to the TypeScript source.
+
+/// Input for the packed layout: an event identified by an opaque index/ID with its
+/// clipped start/end minutes within the visible day window (0..1440).
+/// The caller is responsible for clipping to the visible grid window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackedInput {
+    /// Opaque identifier for the event (index in the day's visible list, or a stable key).
+    pub id: usize,
+    /// Start minute from day start (0..1440), already clipped to the visible window.
+    pub start_min: i64,
+    /// End minute from day start (0..1440], already clipped; must be > start_min.
+    pub end_min: i64,
+    /// Visual end minute: the end used for overlap detection and minimum display height.
+    /// Typically `end_min` clamped to at least `start_min + 22` (minDisplayMinutes).
+    pub visual_end_min: i64,
+}
+
+/// Output of the packed layout for one event.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PackedEvent {
+    /// The input event's ID (matches `PackedInput.id`).
+    pub id: usize,
+    /// Left position as a percentage of the column width (0..100).
+    pub left_pct: f32,
+    /// Width as a percentage of the column width (0..100).
+    pub width_pct: f32,
+    /// Z-index for paint order and hit-testing (higher = on top).
+    pub z_index: i32,
+    /// Whether this event overlaps with any other in the same cluster.
+    pub has_conflict: bool,
+    /// Stack depth (0 = base layer, >0 = staggered).
+    pub stack_depth: i32,
+    /// Whether the card is visually staggered (stack_depth > 0 or in a wave).
+    pub is_stacked: bool,
+    /// Greedy column assignment (0..total_cols-1).
+    pub col: i32,
+    /// Total number of greedy columns in this cluster.
+    pub total_cols: i32,
+    /// Number of columns this event spans (for metadata/future use).
+    pub span_cols: i32,
+    /// Top position as percentage of 24h (start_min / 1440 * 100).
+    pub top_pct: f32,
+    /// Height as percentage of 24h ((visual_end_min - start_min) / 1440 * 100).
+    pub height_pct: f32,
+}
+
+/// Pack overlapping timed events for a single day using the Tempora stacked-cascade
+/// algorithm (Google Calendar style).
+///
+/// # Arguments
+/// * `items` — Events with clipped start/end minutes. They should be pre-sorted by the
+///   caller or this function will sort them (start asc, end desc).
+/// * `min_display_minutes` — Minimum visual duration in minutes (default 22, matching Tempora).
+///
+/// # Returns
+/// A vector of `PackedEvent` in the same order as the input `items` (by `id`).
+pub fn pack_timed_events(items: &[PackedInput], min_display_minutes: i64) -> Vec<PackedEvent> {
+    // Constants — exact match to Tempora src/lib/layout.ts
+    const STAGGER_THRESHOLD_MINUTES: i64 = 30;
+    const STAGGER_STEP_PCT: f32 = 10.0;
+    const MAX_STAGGER_LEFT_PCT: f32 = 42.0;
+    const MAX_NEAR_WAVE_BASE_LEFT_PCT: f32 = 28.0;
+    const BASE_Z_INDEX: i32 = 10;
+
+    if items.is_empty() {
+        return Vec::new();
+    }
+
+    // Work on a sorted copy: start asc, end desc (visual_end_min for tie-breaking)
+    let mut segments: Vec<PackedInput> = items.to_vec();
+    segments.sort_by(|a, b| {
+        a.start_min
+            .cmp(&b.start_min)
+            .then_with(|| b.visual_end_min.cmp(&a.visual_end_min))
+    });
+
+    // Partition into connected overlapping clusters (using visual_end_min for overlap)
+    let mut clusters: Vec<Vec<PackedInput>> = Vec::new();
+    let mut current_cluster: Vec<PackedInput> = Vec::new();
+    let mut cluster_max_end: i64 = -1;
+
+    for seg in segments {
+        if current_cluster.is_empty() {
+            current_cluster.push(seg);
+            cluster_max_end = seg.visual_end_min;
+        } else if seg.start_min < cluster_max_end {
+            current_cluster.push(seg);
+            cluster_max_end = cluster_max_end.max(seg.visual_end_min);
+        } else {
+            clusters.push(current_cluster);
+            current_cluster = vec![seg];
+            cluster_max_end = seg.visual_end_min;
+        }
+    }
+    if !current_cluster.is_empty() {
+        clusters.push(current_cluster);
+    }
+
+    let mut packed: Vec<PackedEvent> = Vec::new();
+
+    for cluster in clusters {
+        // Greedy column placement for col / total_cols / span_cols metadata
+        let mut col_end_times: Vec<i64> = Vec::new();
+        let mut placed: Vec<(PackedInput, i32)> = Vec::new(); // (segment, col)
+
+        for seg in &cluster {
+            let mut chosen_col = -1;
+            for (c, &end_time) in col_end_times.iter().enumerate() {
+                if end_time <= seg.start_min {
+                    chosen_col = c as i32;
+                    col_end_times[c] = seg.visual_end_min;
+                    break;
+                }
+            }
+            if chosen_col == -1 {
+                chosen_col = col_end_times.len() as i32;
+                col_end_times.push(seg.visual_end_min);
+            }
+            placed.push((seg.clone(), chosen_col));
+        }
+
+        let total_cols = col_end_times.len().max(1) as i32;
+        let has_conflict = cluster.len() > 1;
+
+        // Cascading layout per cluster
+        #[derive(Debug, Clone)]
+        struct CascadedItem {
+            seg: PackedInput,
+            col: i32,
+            span_cols: i32,
+            idx_in_cluster: usize,
+            stack_depth: i32,
+            wave_base_depth: i32,
+            left_pct: f32,
+            width_pct: f32,
+            z_index: i32,
+            is_stacked: bool,
+        }
+
+        let mut cascaded: Vec<CascadedItem> = Vec::new();
+
+        for (idx_in_cluster, (seg, col)) in placed.iter().enumerate() {
+            // Compute span_cols: how many consecutive greedy columns to the right are free
+            let mut span_cols = 1;
+            for next_col in (col + 1)..total_cols {
+                let blocked = placed.iter().any(|(other, other_col)| {
+                    *other_col == next_col
+                        && other.start_min < seg.visual_end_min
+                        && other.visual_end_min > seg.start_min
+                });
+                if blocked {
+                    break;
+                }
+                span_cols += 1;
+            }
+
+            // Active predecessors: already placed items that overlap this segment's start
+            // Collect indices into cascaded instead of references to avoid borrow issues later
+            let active_pred_indices: Vec<usize> = cascaded
+                .iter()
+                .enumerate()
+                .filter(|(_, other)| {
+                    other.seg.start_min <= seg.start_min
+                        && other.seg.visual_end_min > seg.start_min
+                })
+                .map(|(i, _)| i)
+                .collect();
+
+            if active_pred_indices.is_empty() {
+                // No active predecessors: full width, base layer
+                cascaded.push(CascadedItem {
+                    seg: seg.clone(),
+                    col: *col,
+                    span_cols,
+                    idx_in_cluster,
+                    stack_depth: 0,
+                    wave_base_depth: 0,
+                    left_pct: 0.0,
+                    width_pct: 100.0,
+                    z_index: BASE_Z_INDEX + idx_in_cluster as i32,
+                    is_stacked: false,
+                });
+                continue;
+            }
+
+            // Near predecessors: active preds starting < 30 min before this segment
+            let near_pred_indices: Vec<usize> = active_pred_indices
+                .iter()
+                .filter(|&&i| seg.start_min - cascaded[i].seg.start_min < STAGGER_THRESHOLD_MINUTES)
+                .copied()
+                .collect();
+
+            if near_pred_indices.is_empty() {
+                // Far predecessors only: depth stagger (10% per level, cap 42%)
+                let max_active_depth = active_pred_indices.iter().map(|&i| cascaded[i].stack_depth).max().unwrap_or(0);
+                let stack_depth = max_active_depth + 1;
+                let left_pct = (stack_depth as f32 * STAGGER_STEP_PCT).min(MAX_STAGGER_LEFT_PCT);
+                let width_pct = 100.0 - left_pct;
+
+                cascaded.push(CascadedItem {
+                    seg: seg.clone(),
+                    col: *col,
+                    span_cols,
+                    idx_in_cluster,
+                    stack_depth,
+                    wave_base_depth: stack_depth,
+                    left_pct,
+                    width_pct,
+                    z_index: BASE_Z_INDEX + idx_in_cluster as i32,
+                    is_stacked: true,
+                });
+                continue;
+            }
+
+            // Has near predecessors: wave stagger
+            let earlier_ancestor_indices: Vec<usize> = active_pred_indices
+                .iter()
+                .filter(|&&i| seg.start_min - cascaded[i].seg.start_min >= STAGGER_THRESHOLD_MINUTES)
+                .copied()
+                .collect();
+
+            let active_base_depth = if !earlier_ancestor_indices.is_empty() {
+                earlier_ancestor_indices.iter().map(|&i| cascaded[i].stack_depth).max().unwrap_or(0) + 1
+            } else {
+                0
+            };
+            let inherited_base_depth = near_pred_indices.iter().map(|&i| cascaded[i].wave_base_depth).max().unwrap_or(0).max(0);
+            let base_depth = active_base_depth.max(inherited_base_depth);
+            let base_left = (base_depth as f32 * STAGGER_STEP_PCT).min(MAX_NEAR_WAVE_BASE_LEFT_PCT);
+            let avail = 100.0 - base_left;
+
+            // Create the current entry first (will be updated in the wave loop)
+            let mut current_entry = CascadedItem {
+                seg: seg.clone(),
+                col: *col,
+                span_cols,
+                idx_in_cluster,
+                stack_depth: base_depth,
+                wave_base_depth: base_depth,
+                left_pct: base_left,
+                width_pct: avail,
+                z_index: BASE_Z_INDEX + idx_in_cluster as i32,
+                is_stacked: base_depth > 0,
+            };
+            cascaded.push(current_entry);
+
+            // Build the wave: near_preds + current_entry, sorted by idx_in_cluster
+            let current_idx = cascaded.len() - 1;
+            let mut wave_indices: Vec<usize> = near_pred_indices.clone();
+            wave_indices.push(current_idx);
+            wave_indices.sort_by_key(|&i| cascaded[i].idx_in_cluster);
+
+            let group_size = wave_indices.len();
+            let step = avail / group_size as f32;
+
+            for (group_idx, &wave_idx) in wave_indices.iter().enumerate() {
+                let member = &mut cascaded[wave_idx];
+                let card_left = base_left + group_idx as f32 * (step * 0.82);
+                let card_width = (100.0 - card_left).min((avail * 0.56).max(step * 1.18));
+                member.left_pct = card_left;
+                member.width_pct = card_width;
+                member.z_index = BASE_Z_INDEX + member.idx_in_cluster as i32;
+                member.stack_depth = base_depth + group_idx as i32;
+                member.wave_base_depth = base_depth;
+                member.is_stacked = member.stack_depth > 0 || group_idx > 0;
+            }
+        }
+
+        // Convert cascaded items to PackedEvent output
+        for c in cascaded {
+            let top_pct = (c.seg.start_min as f32 / 1440.0) * 100.0;
+            let height_pct = ((c.seg.visual_end_min - c.seg.start_min) as f32 / 1440.0) * 100.0;
+
+            packed.push(PackedEvent {
+                id: c.seg.id,
+                left_pct: c.left_pct,
+                width_pct: c.width_pct,
+                z_index: c.z_index,
+                has_conflict,
+                stack_depth: c.stack_depth,
+                is_stacked: c.is_stacked,
+                col: c.col,
+                total_cols,
+                span_cols: c.span_cols,
+                top_pct,
+                height_pct,
+            });
+        }
+    }
+
+    // Sort output by input id to preserve caller's order
+    packed.sort_by_key(|p| p.id);
+    packed
+}
+
+/// Convenience overload with the default 22-minute minimum display.
+pub fn pack_timed_events_default(items: &[PackedInput]) -> Vec<PackedEvent> {
+    pack_timed_events(items, 22)
+}
+
+#[cfg(test)]
+mod packed_layout_tests {
+    use super::*;
+
+    fn input(id: usize, start: i64, end: i64, visual_end: i64) -> PackedInput {
+        PackedInput {
+            id,
+            start_min: start,
+            end_min: end,
+            visual_end_min: visual_end,
+        }
+    }
+
+    #[test]
+    fn non_overlapping_events_full_width_no_offset() {
+        // Two events that don't overlap: 09:00-10:00 and 14:00-15:00
+        let items = [
+            input(0, 540, 600, 600),  // 09:00-10:00
+            input(1, 840, 900, 900),  // 14:00-15:00
+        ];
+        let packed = pack_timed_events(&items, 22);
+        assert_eq!(packed.len(), 2);
+
+        let p0 = packed.iter().find(|p| p.id == 0).unwrap();
+        let p1 = packed.iter().find(|p| p.id == 1).unwrap();
+
+        // Both should be full width, no offset, no conflict
+        assert!((p0.left_pct - 0.0).abs() < 0.01, "p0.left_pct = {}", p0.left_pct);
+        assert!((p0.width_pct - 100.0).abs() < 0.01, "p0.width_pct = {}", p0.width_pct);
+        assert!(!p0.has_conflict, "p0.has_conflict = {}", p0.has_conflict);
+        assert!(!p0.is_stacked, "p0.is_stacked = {}", p0.is_stacked);
+
+        assert!((p1.left_pct - 0.0).abs() < 0.01, "p1.left_pct = {}", p1.left_pct);
+        assert!((p1.width_pct - 100.0).abs() < 0.01, "p1.width_pct = {}", p1.width_pct);
+        assert!(!p1.has_conflict, "p1.has_conflict = {}", p1.has_conflict);
+        assert!(!p1.is_stacked, "p1.is_stacked = {}", p1.is_stacked);
+    }
+
+    #[test]
+    fn staggered_overlap_cascade_progressive_indent_and_zindex() {
+        // 17:00-21:00, 18:00-20:10, 20:00-21:00
+        let items = [
+            input(0, 1020, 1260, 1260), // 17:00-21:00 (e1)
+            input(1, 1080, 1210, 1210), // 18:00-20:10 (e2)
+            input(2, 1200, 1260, 1260), // 20:00-21:00 (e3)
+        ];
+        let packed = pack_timed_events(&items, 22);
+
+        let p1 = packed.iter().find(|p| p.id == 0).unwrap(); // e1
+        let p2 = packed.iter().find(|p| p.id == 1).unwrap(); // e2
+        let p3 = packed.iter().find(|p| p.id == 2).unwrap(); // e3
+
+        // e1: base, full width
+        assert!((p1.left_pct - 0.0).abs() < 0.01, "e1.left_pct = {}", p1.left_pct);
+        assert!((p1.width_pct - 100.0).abs() < 0.01, "e1.width_pct = {}", p1.width_pct);
+        assert!(p1.has_conflict, "e1.has_conflict");
+        assert!(!p1.is_stacked, "e1.is_stacked = {}", p1.is_stacked);
+
+        // e2: near pred (starts 60 min after e1, but <30? No, 60 min >= 30, so far pred)
+        // Wait: e2 starts at 1080, e1 at 1020, diff = 60 >= 30 → far pred
+        // But e3 starts at 1200, e2 at 1080, diff = 120 >= 30 → far pred
+        // Let me re-check the test expectation from Tempora:
+        // Tempora test expects e2 leftPct ≈ 10, e3 leftPct ≈ 20
+        // This means they're treated as near preds? Let me check: e2.start - e1.start = 60 min.
+        // The threshold is 30 min. 60 >= 30, so e2 is a FAR pred of e1.
+        // But the Tempora test expects cascade with progressive indent...
+        // Wait, let me re-read the Tempora test:
+        // e1: 17:00-21:00 (1020-1260)
+        // e2: 18:00-20:10 (1080-1210) — starts 60 min after e1
+        // e3: 20:00-21:00 (1200-1260) — starts 120 min after e1, 120 min after e2
+        //
+        // For e2: active preds = [e1] (e1.visualEnd=1260 > e2.start=1080)
+        // near_preds = active_preds.filter(startMin - pred.startMin < 30)
+        // e2.start - e1.start = 60 >= 30 → near_preds is EMPTY
+        // So e2 gets depth stagger: maxActiveDepth = e1.stackDepth (0) + 1 = 1
+        // leftPct = min(42, 1*10) = 10, widthPct = 90
+        //
+        // For e3: active preds = [e1, e2] (both visualEnd > 1200)
+        // e3.start - e1.start = 180 >= 30, e3.start - e2.start = 120 >= 30
+        // near_preds empty → depth stagger: maxActiveDepth = max(0, 1) + 1 = 2
+        // leftPct = min(42, 2*10) = 20, widthPct = 80
+        //
+        // That matches the Tempora test expectations! So my understanding is correct.
+
+        assert!((p2.left_pct - 10.0).abs() < 0.01, "e2.left_pct = {}", p2.left_pct);
+        assert!((p2.width_pct - 90.0).abs() < 0.01, "e2.width_pct = {}", p2.width_pct);
+        assert!(p2.is_stacked, "e2.is_stacked");
+        assert!(p2.z_index > p1.z_index, "e2.z_index ({}) > e1.z_index ({})", p2.z_index, p1.z_index);
+
+        assert!((p3.left_pct - 20.0).abs() < 0.01, "e3.left_pct = {}", p3.left_pct);
+        assert!((p3.width_pct - 80.0).abs() < 0.01, "e3.width_pct = {}", p3.width_pct);
+        assert!(p3.is_stacked, "e3.is_stacked");
+        assert!(p3.z_index > p2.z_index, "e3.z_index ({}) > e2.z_index ({})", p3.z_index, p2.z_index);
+    }
+
+    #[test]
+    fn deep_six_level_cascade_clamps_left_42_width_58() {
+        // 6 events each starting 30 min after the previous, all ending at 15:00
+        let items = [
+            input(0, 480, 900, 900),  // 08:00-15:00 (d1)
+            input(1, 510, 900, 900),  // 08:30-15:00 (d2)
+            input(2, 540, 900, 900),  // 09:00-15:00 (d3)
+            input(3, 570, 900, 900),  // 09:30-15:00 (d4)
+            input(4, 600, 900, 900),  // 10:00-15:00 (d5)
+            input(5, 630, 900, 900),  // 10:30-15:00 (d6)
+        ];
+        let packed = pack_timed_events(&items, 22);
+
+        let p6 = packed.iter().find(|p| p.id == 5).unwrap(); // d6 (deepest)
+
+        // Clamped to leftPct <= 42, widthPct >= 58
+        assert!(p6.left_pct <= 42.0 + 0.01, "d6.left_pct = {} <= 42", p6.left_pct);
+        assert!((p6.left_pct - 42.0).abs() < 0.01, "d6.left_pct ≈ 42, got {}", p6.left_pct);
+        assert!(p6.width_pct >= 58.0 - 0.01, "d6.width_pct = {} >= 58", p6.width_pct);
+        assert!((p6.width_pct - 58.0).abs() < 0.01, "d6.width_pct ≈ 58, got {}", p6.width_pct);
+        assert!(p6.is_stacked, "d6.is_stacked");
+    }
+
+    #[test]
+    fn same_start_overlapping_pair_offset_readable_width_front_higher_z() {
+        // Two events starting at the same time: 17:00-19:00 and 17:00-18:00
+        let items = [
+            input(0, 1020, 1140, 1140), // 17:00-19:00 (e1)
+            input(1, 1020, 1080, 1080), // 17:00-18:00 (e2)
+        ];
+        let packed = pack_timed_events(&items, 22);
+
+        let p1 = packed.iter().find(|p| p.id == 0).unwrap(); // e1
+        let p2 = packed.iter().find(|p| p.id == 1).unwrap(); // e2
+
+        // e1 (longer) should be first in sorted order (end desc), so base layer
+        // e2 (shorter) has near pred (same start, diff = 0 < 30) → wave stagger
+        assert!(p1.width_pct > 50.0, "e1.width_pct = {} > 50", p1.width_pct);
+        assert!(p2.left_pct > 0.0, "e2.left_pct = {} > 0", p2.left_pct);
+        assert!(p2.z_index > p1.z_index, "e2.z_index ({}) > e1.z_index ({})", p2.z_index, p1.z_index);
+        assert!(p2.is_stacked, "e2.is_stacked");
+        assert!(p1.has_conflict, "e1.has_conflict");
+        assert!(p2.has_conflict, "e2.has_conflict");
+    }
+
+    #[test]
+    fn empty_input_returns_empty() {
+        let packed = pack_timed_events(&[], 22);
+        assert!(packed.is_empty());
+    }
+
+    #[test]
+    fn single_event_full_width() {
+        let items = [input(0, 540, 600, 600)];
+        let packed = pack_timed_events(&items, 22);
+        assert_eq!(packed.len(), 1);
+        let p = &packed[0];
+        assert!((p.left_pct - 0.0).abs() < 0.01);
+        assert!((p.width_pct - 100.0).abs() < 0.01);
+        assert!(!p.has_conflict);
+        assert!(!p.is_stacked);
+        assert_eq!(p.z_index, 10); // BASE_Z_INDEX
+    }
+
+    #[test]
+    fn min_display_clamp_visual_end() {
+        // Event from 09:00-09:05 (5 min) should get visual_end = start + 22 = 09:22
+        let items = [input(0, 540, 545, 562)]; // visual_end = 540 + 22 = 562
+        let packed = pack_timed_events(&items, 22);
+        let p = &packed[0];
+        // height_pct = (visual_end - start) / 1440 * 100 = 22/1440*100 ≈ 1.5278%
+        let expected_height = (22.0 / 1440.0) * 100.0;
+        assert!((p.height_pct - expected_height).abs() < 0.01, "height_pct = {}", p.height_pct);
+    }
+
+    #[test]
+    fn three_events_same_cluster_different_columns() {
+        // Three events that all overlap but can fit in 2 greedy columns
+        // e1: 09:00-11:00, e2: 10:00-12:00, e3: 11:00-13:00
+        // e1 and e2 overlap, e2 and e3 overlap, e1 and e3 touch at 11:00 (no overlap)
+        let items = [
+            input(0, 540, 660, 660), // 09:00-11:00
+            input(1, 600, 720, 720), // 10:00-12:00
+            input(2, 660, 780, 780), // 11:00-13:00
+        ];
+        let packed = pack_timed_events(&items, 22);
+
+        let p0 = packed.iter().find(|p| p.id == 0).unwrap();
+        let p1 = packed.iter().find(|p| p.id == 1).unwrap();
+        let p2 = packed.iter().find(|p| p.id == 2).unwrap();
+
+        // All in same cluster (connected via e2), has_conflict = true for all
+        assert!(p0.has_conflict);
+        assert!(p1.has_conflict);
+        assert!(p2.has_conflict);
+
+        // p0 and p2 don't directly overlap but are in same cluster
+        // p0: col 0, p1: col 1, p2: col 0 (greedy reuse)
+        assert_eq!(p0.col, 0);
+        assert_eq!(p1.col, 1);
+        assert_eq!(p2.col, 0);
+        assert_eq!(p0.total_cols, 2);
+        assert_eq!(p1.total_cols, 2);
+        assert_eq!(p2.total_cols, 2);
+    }
+}

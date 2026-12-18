@@ -4,10 +4,10 @@
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc};
 use eframe::egui::{self, Color32, FontId, Frame, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
-use gcalendar_core::grid::{DragKind, Window, naive_to_utc};
+use gcalendar_core::grid::{DragKind, Window, naive_to_utc, PackedInput, pack_timed_events_default};
 use gcalendar_core::models::{AccountStatus, Attendee, Event, EventStatus, Reminder, ReminderUnit, Task, TaskStatus};
 use gcalendar_core::palette;
-use gcalendar_core::policy::{detect_overlap, snooze_new_due, task_due_state, DueState};
+use gcalendar_core::policy::{snooze_new_due, task_due_state, DueState};
 use gcalendar_core::Clock;
 use gcalendar_core::recurrence::{
     parse_rrule, preset_monthly_day, preset_weekdays, rrule_from_builder, RecurrenceConfig,
@@ -2788,6 +2788,7 @@ fn clip_text(s: &str, max_chars: usize) -> String {
 /// One painted event card in the grid: geometry + the occurrence it shows.
 /// Computed before painting so the drag-to-create press can tell an empty
 /// slot from a card (a press on a card belongs to the card, not the grid).
+#[derive(Clone)]
 struct CardGeom {
     /// Day column index (keeps the card interaction id stable).
     day_idx: usize,
@@ -2801,6 +2802,9 @@ struct CardGeom {
     /// (task B11).
     start_min: f32,
     end_min: f32,
+    /// Z-index from the packed layout (higher = on top). Used for hit-testing
+    /// (topmost card wins) and paint order (sort by z_index ascending).
+    z_index: i32,
 }
 
 /// Screen y → minutes from local midnight inside the visible grid window
@@ -3133,29 +3137,57 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
                 Some((ev.clone(), *st, sm.max(start_min as f32), en.min(end_min as f32)))
             })
             .collect();
-        let lane_input: Vec<(Event, DateTime<Utc>)> =
-            visible.iter().map(|(ev, st, _, _)| (ev.clone(), *st)).collect();
-        let lanes = assign_lanes(&lane_input);
-        let lane_count = lanes.iter().copied().max().map(|m| m + 1).unwrap_or(1).max(1);
-        for (idx, (ev, st, sm, en)) in visible.into_iter().enumerate() {
+
+        // Prepare input for the packed layout algorithm (Tempora's stacked-cascade).
+        // Uses minutes from day start (0..1440), clipped to the visible window.
+        // The algorithm expects visual_end_min >= start_min + 22 (min display).
+        // We use the clamped sm/en as start_min/end_min, and ensure visual_end_min
+        // is at least start_min + 22.
+        let packed_inputs: Vec<PackedInput> = visible
+            .iter()
+            .enumerate()
+            .map(|(idx, (_, _, sm, en))| {
+                let start_min = sm.round() as i64;
+                let end_min = en.round() as i64;
+                let visual_end_min = end_min.max(start_min + 22);
+                PackedInput {
+                    id: idx,
+                    start_min,
+                    end_min,
+                    visual_end_min,
+                }
+            })
+            .collect();
+
+        // Run the packed layout algorithm (pure function from core crate).
+        let packed = pack_timed_events_default(&packed_inputs);
+
+        // Convert packed layout to card geometries.
+        // left_pct/width_pct are percentages of the column width (minus 4px padding).
+        // Paint order: sort by z_index ascending so higher z paints on top.
+        // Min display height: 22 minutes = 22 * HOUR_PX / 60 pixels.
+        let min_display_h = 22.0 / 60.0 * HOUR_PX;
+        let col_content_w = (col_w - 4.0).max(24.0);
+
+        // Build CardGeom entries with packed layout geometry
+        for (vis_idx, (ev, st, sm, en)) in visible.into_iter().enumerate() {
+            // Find the packed result for this event (by index)
+            let packed_ev = packed.iter().find(|p| p.id == vis_idx).unwrap();
             let y0 = top + (sm - start_min as f32) / 60.0 * HOUR_PX;
             let y1 = top + (en - start_min as f32) / 60.0 * HOUR_PX;
-            let lane_w = (col_w - 4.0) / lane_count as f32;
-            let card = Rect::from_min_size(
-                Pos2::new(x0 + lanes[idx] as f32 * lane_w, y0),
-                Vec2::new(
-                    (lane_w - 2.0).max(24.0),
-                    (y1 - y0).clamp(14.0, (grid.bottom() - y0).max(14.0)),
-                ),
-            );
+            let card_h = (y1 - y0).max(min_display_h).min(grid.bottom() - y0);
+            let left = x0 + packed_ev.left_pct / 100.0 * col_content_w;
+            let width = (packed_ev.width_pct / 100.0 * col_content_w).max(24.0);
+            let card = Rect::from_min_size(Pos2::new(left, y0), Vec2::new(width, card_h));
             cards.push(CardGeom {
                 day_idx: i,
-                idx,
+                idx: vis_idx,
                 rect: card,
                 ev,
                 start: st,
                 start_min: sm,
                 end_min: en,
+                z_index: packed_ev.z_index, // store z_index for hit-testing and paint order
             });
         }
     }
@@ -3249,10 +3281,15 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
             }
         } else if pos.y > grid.bottom() {
             // the allocation's bottom padding is not grid
-        } else if let Some(card) = cards.iter().find(|c| c.rect.contains(pos)) {
+        } else if let Some(card) = cards
+            .iter()
+            .filter(|c| c.rect.contains(pos))
+            .max_by_key(|c| c.z_index)
+        {
             // A press on an event card reschedules/resizes it (task B11);
             // recurring cards are refused at drag-latch time (the struct's
             // doc comment pins why), a plain click still opens the editor.
+            // Hit-test selects the TOPMOST (highest z_index) card containing the point.
             app.grid_card_drag = Some(GridCardDragState {
                 view: app.view,
                 anchor: app.anchor,
@@ -3383,7 +3420,11 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
         resp.on_hover_text(hint);
     }
 
-    for c in &cards {
+    // Paint order: sort by z_index ascending so higher z-index paints on top
+    // (matching the packed layout's zIndex semantics).
+    let mut sorted_cards = cards.clone();
+    sorted_cards.sort_by_key(|c| c.z_index);
+    for c in &sorted_cards {
         let id = ui.scope_id().with(("card", c.day_idx, c.idx, c.ev.id.as_str()));
         draw_card(ui, app, t, c.rect, &c.ev, &c.start, id);
     }
@@ -4238,19 +4279,6 @@ fn draw_card(
         app.selected = Some(ev.id.clone());
         app.editor_open = true;
     }
-}
-
-/// Side-by-side lanes for overlapping cards (the stacked/cascading layout).
-fn assign_lanes(items: &[(Event, DateTime<Utc>)]) -> Vec<usize> {
-    let intervals: Vec<(DateTime<Utc>, DateTime<Utc>)> =
-        items.iter().map(|(e, st)| (*st, e.end.max(*st))).collect();
-    let mut lanes = vec![0usize; items.len()];
-    for (i, j) in detect_overlap(&intervals) {
-        if i < lanes.len() && j < lanes.len() && lanes[i] == lanes[j] {
-            lanes[j] = lanes[i] + 1;
-        }
-    }
-    lanes
 }
 
 fn short_weekday(tag: &str, d: &NaiveDate) -> String {
