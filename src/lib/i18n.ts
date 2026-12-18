@@ -292,6 +292,23 @@ export const EN: Cat = {
   "tray.tooltip_countdown": "Next: {} in {}",
   // common (task D17)
   "common.more_count": "+{} more",
+  // detail drawer upgrade (task D10): header actions, join CTA, read-only
+  // hint, reminder inheritance notes, attendee RSVP chips, footer editor.
+  "detail.view_full_details": "View full details",
+  "detail.copy_link": "Copy link",
+  "detail.copied": "Copied",
+  "detail.read_only_hint": "Read-only calendar — you can't edit this event here.",
+  "detail.using_calendar_default": "Using calendar default",
+  "detail.no_reminders": "No reminders",
+  "detail.rsvp_accepted": "Accepted",
+  "detail.rsvp_declined": "Declined",
+  "detail.rsvp_tentative": "Tentative",
+  "detail.rsvp_needs_action": "Needs action",
+  "detail.self_suffix": "(you)",
+  "detail.organizer": "Organizer",
+  "detail.edit": "Edit",
+  "detail.delete": "Delete",
+  "detail.close": "Close",
 };
 
 export const RU: Cat = {
@@ -578,6 +595,22 @@ export const RU: Cat = {
   "tray.tooltip_countdown": "Далее: {} через {}",
   // common (task D17)
   "common.more_count": "+{} ещё",
+  // detail drawer upgrade (task D10)
+  "detail.view_full_details": "Показать полные сведения",
+  "detail.copy_link": "Копировать ссылку",
+  "detail.copied": "Скопировано",
+  "detail.read_only_hint": "Календарь только для чтения — здесь нельзя изменить событие.",
+  "detail.using_calendar_default": "Используются значения календаря по умолчанию",
+  "detail.no_reminders": "Нет напоминаний",
+  "detail.rsvp_accepted": "Принято",
+  "detail.rsvp_declined": "Отклонено",
+  "detail.rsvp_tentative": "Возможно",
+  "detail.rsvp_needs_action": "Нужен ответ",
+  "detail.self_suffix": "(вы)",
+  "detail.organizer": "Организатор",
+  "detail.edit": "Изменить",
+  "detail.delete": "Удалить",
+  "detail.close": "Закрыть",
 };
 
 export const UK: Cat = {
@@ -864,6 +897,22 @@ export const UK: Cat = {
   "tray.tooltip_countdown": "Далі: {} через {}",
   // common (task D17)
   "common.more_count": "+{} ще",
+  // detail drawer upgrade (task D10)
+  "detail.view_full_details": "Переглянути повні відомості",
+  "detail.copy_link": "Копіювати посилання",
+  "detail.copied": "Скопійовано",
+  "detail.read_only_hint": "Календар лише для читання — тут не можна змінити подію.",
+  "detail.using_calendar_default": "Використовуються значення календаря за замовчуванням",
+  "detail.no_reminders": "Немає нагадувань",
+  "detail.rsvp_accepted": "Прийнято",
+  "detail.rsvp_declined": "Відхилено",
+  "detail.rsvp_tentative": "Можливо",
+  "detail.rsvp_needs_action": "Потрібна відповідь",
+  "detail.self_suffix": "(ви)",
+  "detail.organizer": "Організатор",
+  "detail.edit": "Змінити",
+  "detail.delete": "Видалити",
+  "detail.close": "Закрити",
 };
 
 // `de` covers the full en key set (100%), mirroring the Rust `de` catalog;
@@ -1155,6 +1204,22 @@ export const DE: Cat = {
   "tray.tooltip_countdown": "Nächstes: {} in {}",
   // common (task D17)
   "common.more_count": "+{} weitere",
+  // detail drawer upgrade (task D10) — German values override the ...EN spread
+  "detail.view_full_details": "Volle Details anzeigen",
+  "detail.copy_link": "Link kopieren",
+  "detail.copied": "Kopiert",
+  "detail.read_only_hint": "Schreibgeschützter Kalender — dieser Termin kann hier nicht geändert werden.",
+  "detail.using_calendar_default": "Standardwerte des Kalenders werden verwendet",
+  "detail.no_reminders": "Keine Erinnerungen",
+  "detail.rsvp_accepted": "Angenommen",
+  "detail.rsvp_declined": "Abgelehnt",
+  "detail.rsvp_tentative": "Vielleicht",
+  "detail.rsvp_needs_action": "Antwort nötig",
+  "detail.self_suffix": "(du)",
+  "detail.organizer": "Organisator",
+  "detail.edit": "Bearbeiten",
+  "detail.delete": "Löschen",
+  "detail.close": "Schließen",
 };
 
 const TABLES: Record<string, Cat> = { en: EN, ru: RU, uk: UK, de: DE };
