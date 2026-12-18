@@ -877,19 +877,33 @@ impl GCalendarApp {
         }
     }
 
-    /// Task D6/N29 (full 24 h grid): the week/day grid scrolls to
-    /// `now − 2 h` whenever the view or the anchor day changes (any path —
-    /// palette, keys, header chevrons, mini-month). Mirroring `view`/`anchor`
-    /// here keeps every change path covered; the `None` initial mirrors make
-    /// the very first pass request the boot scroll. The one-shot
-    /// `grid_scroll_pending` flag is consumed by the next `time_grid` frame.
-    fn track_grid_scroll(&mut self, _ctx: &egui::Context) {
+    /// Task D6/N29 (full 24 h grid + now-line): two jobs, both scoped to the
+    /// week/day views.
+    ///
+    /// 1. **Scroll-to-now on view open**: the view or the anchor day changing
+    ///    (any path — palette, keys, header chevrons, mini-month) sets
+    ///    `grid_scroll_pending`, consumed once by the next `time_grid` frame
+    ///    (which turns it into the `now − 2 h` scroll offset). Mirroring
+    ///    `view`/`anchor` here keeps every change path covered; the `None`
+    ///    initial mirrors make the very first pass request the boot scroll.
+    /// 2. **Now-line repaint cadence**: the existing refreshes are far too
+    ///    coarse for a clock line (sync poll 180 s, reminder tick 30 s), so
+    ///    while a week/day view is on screen the UI wakes once per second —
+    ///    the only consumer is the now-line/label. Month and agenda views
+    ///    never repaint for it. Screenshot mode skips the repaint wake-up
+    ///    (its capture loop already repaints every frame); the scroll-to-now
+    ///    itself applies in every mode, captures included — the now-line is
+    ///    clock-driven there anyway.
+    fn track_grid_scroll(&mut self, ctx: &egui::Context) {
         if self.seen_view != Some(self.view) || self.seen_anchor != Some(self.anchor) {
             self.seen_view = Some(self.view);
             self.seen_anchor = Some(self.anchor);
             if matches!(self.view, ViewMode::Week | ViewMode::Day) {
                 self.grid_scroll_pending = true;
             }
+        }
+        if self.screenshot.is_none() && matches!(self.view, ViewMode::Week | ViewMode::Day) {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
     }
 

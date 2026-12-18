@@ -1730,6 +1730,22 @@ fn grid_day_at(rect_left: f32, gutter: f32, col_w: f32, n: usize, x: f32) -> usi
 // Pure helpers shared by the paint and the one-shot scroll-to-now; the egui
 // wiring around them is checked by hand, the math is unit-tested below.
 
+/// Grid-relative y (px from the grid top) of the now-line for `now_min`
+/// minutes past local midnight, inside the `FIRST_HOUR..=LAST_HOUR` window
+/// and clamped to it (task D6/N29).
+fn now_line_y(now_min: f32) -> f32 {
+    let start = FIRST_HOUR as f32 * 60.0;
+    let span = (LAST_HOUR + 1 - FIRST_HOUR) as f32; // hours
+    ((now_min - start) / 60.0 * HOUR_PX).clamp(0.0, span * HOUR_PX)
+}
+
+/// Screen y of the now-line: the grid's painted top (which already carries
+/// the scroll offset — `top` is derived from the allocated rect) plus the
+/// now position inside the window.
+fn now_line_screen_y(grid_top: f32, now_min: f32) -> f32 {
+    grid_top + now_line_y(now_min)
+}
+
 /// One-shot scroll offset (px) for the week/day grid: puts `now − 2 h` at the
 /// top edge, clamped to `[0, content_h − viewport_h]` (task D6/N29 — Tempora's
 /// `clamp(hours − 2, 0, 16) * hourHeight`, generalised to the 42 px hour and
@@ -1985,14 +2001,6 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
     for i in 0..=n {
         let x = rect.left() + gutter + i as f32 * col_w;
         p.line(vec![Pos2::new(x, top), Pos2::new(x, grid.bottom())], Stroke::new(1.0_f32, t.grid));
-    }
-
-    // "Now" line in the display zone.
-    let now_local = gcalendar_core::policy::local_naive(tz_ref, &now);
-    let mins = now_local.hour() * 60 + now_local.minute();
-    if (start_min..=end_min).contains(&mins) {
-        let y = top + (mins - start_min) as f32 / 60.0 * HOUR_PX;
-        p.line(vec![Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], Stroke::new(1.5_f32, t.now));
     }
 
     // Card geometry for every column, computed up front: the drag-to-create
@@ -2275,6 +2283,43 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
     for c in &cards {
         let id = ui.scope_id().with(("card", c.day_idx, c.idx, c.ev.id.as_str()));
         draw_card(ui, app, t, c.rect, &c.ev, &c.start, id);
+    }
+
+    // "Now" line (task D6/N29): a 2 px line in the now token across the
+    // gutter + all columns, a 12 px dot overhanging the gutter/column
+    // boundary by 6 px (Tempora's `-ml-1.5` dot) and a small time chip in
+    // the gutter. Painted after the cards so it sits above them (the design
+    // copy's "z above cards"); only when one of the painted days is today
+    // (Tempora's `isTodayDay` gate — a week without today has no now-line).
+    if days.iter().any(|d| *d == today) {
+        let now_local = gcalendar_core::policy::local_naive(tz_ref, &now);
+        let mins = now_local.hour() as f32 * 60.0
+            + now_local.minute() as f32
+            + now_local.second() as f32 / 60.0;
+        let y = now_line_screen_y(top, mins);
+        p.line(
+            vec![Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+            Stroke::new(2.0_f32, t.now),
+        );
+        p.circle_filled(Pos2::new(rect.left() + gutter, y), 6.0, t.now);
+        // The time label ("14:37" / "2:37 PM" — the grid's own format via
+        // `app.hm`; a formatted time, no translation key): a chip in the now
+        // colour with the canvas colour as text, width-clamped so the 12-hour
+        // form never spills past the grid's left edge.
+        let label = app.hm(&now);
+        let w = ((label.chars().count() as f32) * 5.8 + 8.0).min(gutter - 6.0);
+        let chip = Rect::from_min_size(
+            Pos2::new(rect.left() + gutter - 4.0 - w, y - 7.0),
+            Vec2::new(w, 14.0),
+        );
+        p.rect_filled(chip, 3.0, t.now);
+        p.text(
+            Pos2::new(chip.center().x, y),
+            egui::Align2::CENTER_CENTER,
+            label.as_str(),
+            FontId::monospace(9.5),
+            t.canvas,
+        );
     }
 
     // Drag-to-create ghost: a translucent accent block over the grid (no
@@ -4173,6 +4218,27 @@ mod tests {
         assert_eq!(grid_min_at(0.0, 0.0, HOUR_PX), 60.0); // one hour row down
         assert_eq!(grid_min_at(0.0, 0.0, 10_000.0), 1440.0); // below 24:00
         assert_eq!(grid_min_at(0.0, 0.0, 23.0 * HOUR_PX), 1380.0); // 23:00 row
+    }
+
+    #[test]
+    fn now_line_y_spans_the_24h_window() {
+        assert_eq!(now_line_y(0.0), 0.0);
+        assert_eq!(now_line_y(720.0), 12.0 * HOUR_PX); // noon = mid-grid
+        assert_eq!(now_line_y(1440.0), 24.0 * HOUR_PX); // 24:00 = grid bottom
+        // clamped both ways
+        assert_eq!(now_line_y(-30.0), 0.0);
+        assert_eq!(now_line_y(1500.0), 24.0 * HOUR_PX);
+        // 14:37 → 14 h 37 m down the grid
+        let y = now_line_y(14.0 * 60.0 + 37.0);
+        assert!((y - (14.0 + 37.0 / 60.0) * HOUR_PX).abs() < 1e-3);
+    }
+
+    #[test]
+    fn now_line_screen_y_adds_the_grid_top() {
+        // the grid top already carries the scroll offset (allocated rect)
+        assert_eq!(now_line_screen_y(100.0, 735.0), 100.0 + now_line_y(735.0));
+        // a scrolled-past grid top can be negative; the line follows it
+        assert_eq!(now_line_screen_y(-40.0, 60.0), -40.0 + HOUR_PX);
     }
 
     #[test]
