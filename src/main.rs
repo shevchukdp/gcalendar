@@ -271,6 +271,18 @@ pub struct GCalendarApp {
     last_poll: std::time::Instant,
     /// When any sync last started (manual or automatic), for the 15 s throttle.
     last_sync_start: Option<std::time::Instant>,
+
+    /// One-shot scroll request for the week/day grid (task D6/N29: full 24 h
+    /// grid + scroll-to-now): set when the view or the anchor day changes (or
+    /// at boot), consumed by the next `time_grid` frame, which applies
+    /// `scroll_target_px` once as a `vertical_scroll_offset`.
+    grid_scroll_pending: bool,
+    /// The view/anchor seen by the last `logic` pass — the change detector
+    /// that feeds `grid_scroll_pending` from every change path (palette,
+    /// keys, header buttons, mini-month). `None` = not seen yet, so the very
+    /// first pass always requests the initial scroll.
+    seen_view: Option<ViewMode>,
+    seen_anchor: Option<NaiveDate>,
 }
 
 impl GCalendarApp {
@@ -407,6 +419,11 @@ impl GCalendarApp {
             has_tokens: false,
             last_poll: std::time::Instant::now(),
             last_sync_start: None,
+            // task D6/N29: `None` mirrors → the first `logic` pass detects the
+            // initial view/anchor as a change and requests the scroll-to-now.
+            grid_scroll_pending: false,
+            seen_view: None,
+            seen_anchor: None,
         };
         ui::install(&cc.egui_ctx, app.dark);
         if let Some(d) = app.db.as_ref() {
@@ -857,6 +874,22 @@ impl GCalendarApp {
             }
         } else {
             ctx.request_repaint_after(interval - elapsed);
+        }
+    }
+
+    /// Task D6/N29 (full 24 h grid): the week/day grid scrolls to
+    /// `now − 2 h` whenever the view or the anchor day changes (any path —
+    /// palette, keys, header chevrons, mini-month). Mirroring `view`/`anchor`
+    /// here keeps every change path covered; the `None` initial mirrors make
+    /// the very first pass request the boot scroll. The one-shot
+    /// `grid_scroll_pending` flag is consumed by the next `time_grid` frame.
+    fn track_grid_scroll(&mut self, _ctx: &egui::Context) {
+        if self.seen_view != Some(self.view) || self.seen_anchor != Some(self.anchor) {
+            self.seen_view = Some(self.view);
+            self.seen_anchor = Some(self.anchor);
+            if matches!(self.view, ViewMode::Week | ViewMode::Day) {
+                self.grid_scroll_pending = true;
+            }
         }
     }
 
@@ -2243,6 +2276,9 @@ impl eframe::App for GCalendarApp {
         self.tick_reminders();
         self.handle_shortcuts(ctx);
         self.maybe_auto_sync(ctx);
+        // task D6/N29: after the shortcuts, so a key-driven view/anchor switch
+        // is detected in the same pass and scrolls on this frame's `ui`.
+        self.track_grid_scroll(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

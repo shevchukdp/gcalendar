@@ -1726,6 +1726,20 @@ fn grid_day_at(rect_left: f32, gutter: f32, col_w: f32, n: usize, x: f32) -> usi
 }
 
 // ------------------------------------------------- 24 h grid geometry (D6/N29)
+//
+// Pure helpers shared by the paint and the one-shot scroll-to-now; the egui
+// wiring around them is checked by hand, the math is unit-tested below.
+
+/// One-shot scroll offset (px) for the week/day grid: puts `now − 2 h` at the
+/// top edge, clamped to `[0, content_h − viewport_h]` (task D6/N29 — Tempora's
+/// `clamp(hours − 2, 0, 16) * hourHeight`, generalised to the 42 px hour and
+/// the real viewport). `content_h` mirrors `time_grid`'s allocation exactly.
+fn scroll_target_px(now_min: f32, strip_h: f32, viewport_h: f32) -> f32 {
+    let content_h =
+        GRID_HEADER_H + strip_h + (LAST_HOUR + 1 - FIRST_HOUR) as f32 * HOUR_PX + GRID_PAD_H;
+    let desired = GRID_HEADER_H + strip_h + (now_min - 120.0) / 60.0 * HOUR_PX;
+    desired.clamp(0.0, (content_h - viewport_h).max(0.0))
+}
 
 /// One day's all-day rollup for the strip: the first event (the painted chip
 /// and the B11 reschedule target) plus how many the day carries (the "+N"
@@ -1768,11 +1782,33 @@ fn all_day_cells(
 
 /// The week/day time grid inside its vertical scroll area (the same area the
 /// 06:00–22:00 grid already used — the full 24 h content simply scrolls in
-/// it, no new window).
+/// it, no new window). A pending scroll request (view/anchor change or boot —
+/// `GCalendarApp::grid_scroll_pending`, set in `logic`) is applied once as a
+/// `vertical_scroll_offset` of `scroll_target_px`; egui clamps it to the real
+/// scroll range, and the one-shot form never fights later user scrolling.
 fn week_day_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[NaiveDate]) {
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| time_grid(ui, app, t, days));
+    let mut sa = egui::ScrollArea::vertical().auto_shrink([false, false]);
+    if app.grid_scroll_pending {
+        app.grid_scroll_pending = false;
+        let tz_ref = app.display_tz.as_deref();
+        let now = Utc::now();
+        let nl = gcalendar_core::policy::local_naive(tz_ref, &now);
+        let now_min = nl.hour() as f32 * 60.0 + nl.minute() as f32 + nl.second() as f32 / 60.0;
+        // The strip height is data-dependent; only this rare frame pays for
+        // the extra occurrence pass (shared `all_day_cells` rollup).
+        let (from, to) = range(app);
+        let strip_h = if all_day_cells(&app.occurrences(from, to), days, tz_ref)
+            .iter()
+            .any(|c| c.first.is_some())
+        {
+            ALL_DAY_H
+        } else {
+            0.0
+        };
+        let target = scroll_target_px(now_min, strip_h, ui.available_size().y);
+        sa = sa.vertical_scroll_offset(target);
+    }
+    sa.show(ui, |ui| time_grid(ui, app, t, days));
 }
 
 /// Week/day time grid: the full 00:00–24:00 window with hour rows, lane
@@ -4137,6 +4173,25 @@ mod tests {
         assert_eq!(grid_min_at(0.0, 0.0, HOUR_PX), 60.0); // one hour row down
         assert_eq!(grid_min_at(0.0, 0.0, 10_000.0), 1440.0); // below 24:00
         assert_eq!(grid_min_at(0.0, 0.0, 23.0 * HOUR_PX), 1380.0); // 23:00 row
+    }
+
+    #[test]
+    fn scroll_target_px_puts_now_minus_2h_at_the_top() {
+        // viewport 500 px → content = 20 + 0 + 24×42 + 6 = 1034, max 534
+        let vp = 500.0;
+        // 12:00 → 10:00 at the top: header 20 + 10 h × 42 = 440 (≤ max)
+        assert_eq!(scroll_target_px(12.0 * 60.0, 0.0, vp), 440.0);
+        // the all-day strip shifts the target by its row height
+        assert_eq!(scroll_target_px(12.0 * 60.0, ALL_DAY_H, vp), 460.0);
+        // 14:37 → desired 20 + 757/60 × 42 ≈ 549.9 > max → clamped to 534
+        let want = (20.0 + 757.0 / 60.0 * HOUR_PX).min(534.0);
+        assert!((scroll_target_px(14.0 * 60.0 + 37.0, 0.0, vp) - want).abs() < 1e-3);
+        // before 02:00 → now − 2 h is above midnight → top of the grid
+        assert_eq!(scroll_target_px(60.0, 0.0, vp), 0.0);
+        // late at night the target sits at the bottom clamp
+        assert_eq!(scroll_target_px(23.0 * 60.0 + 59.0, 0.0, vp), 534.0);
+        // a viewport taller than the content never scrolls
+        assert_eq!(scroll_target_px(14.0 * 60.0 + 37.0, 0.0, 1200.0), 0.0);
     }
 
     #[test]
