@@ -5,7 +5,7 @@ use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc};
 use eframe::egui::{self, Color32, FontId, Frame, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
 use gcalendar_core::grid::{DragKind, Window};
-use gcalendar_core::models::{AccountStatus, Event, ReminderUnit, Task, TaskStatus};
+use gcalendar_core::models::{AccountStatus, Event, EventStatus, ReminderUnit, Task, TaskStatus};
 use gcalendar_core::palette;
 use gcalendar_core::policy::{detect_overlap, snooze_new_due, task_due_state, DueState};
 use gcalendar_core::Clock;
@@ -3053,14 +3053,25 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
                 Pos2::new(x0, strip_top + 3.0),
                 Vec2::new((col_w - 6.0).max(20.0), 14.0),
             );
-            p.rect_filled(chip, 3.0, t.accent_container);
+            // D2: all-day chips are solid cards — the solid pair of the
+            // event colour (solidBg + its AA foreground), never the old
+            // accent container fill.
+            let fill = all_day_first
+                .get(i)
+                .and_then(|e| e.as_ref())
+                .map(|ev| palette_color(ev.color_id, t))
+                .unwrap_or(t.accent);
+            let colors = card_colors(&color32_to_hex(fill), app.dark, CardStyle::Solid);
+            let chip_bg = hex_color(&colors.bg, t.accent_container);
+            let chip_fg = hex_color(&colors.fg, t.on_accent_container);
+            p.rect_filled(chip, 3.0, chip_bg);
             let max_chars = ((chip.width() - 6.0) / 5.4).max(3.0) as usize;
             p.text(
                 Pos2::new(chip.left() + 3.0, chip.center().y),
                 egui::Align2::LEFT_CENTER,
                 clip_text(text, max_chars),
                 FontId::proportional(10.0),
-                t.on_accent_container,
+                chip_fg,
             );
         }
     }
@@ -3737,6 +3748,280 @@ fn commit_card_drag(app: &mut GCalendarApp, d: &GridCardDragState, f: &CardDragF
     .unwrap_or_default();
 }
 
+// ------------------------------------------------- event-card model (D2)
+//
+// Tempora `DayWeekGrid.svelte:744-861` card block, expressed as pure helpers
+// first (unit-tested below) and painted by `draw_card`:
+//
+// * surface: soft tint + dark text by default, solid fill + solid text when
+//   the occurrence is live (`now ∈ [start, end)`); all-day cards are solid;
+// * 8 px colour dot at the left of the title row;
+// * LIVE chip (9 px uppercase on `rgba(0,0,0,.22)`) when live; SOON chip
+//   when the occurrence starts in strictly under 15 minutes; conflict ⚠ chip
+//   when `app.conflicts` holds a `"event:<id>"` record (same signal `detail`
+//   uses — there is no per-occurrence overlap flag on `Event`);
+// * tentative = dashed border (`EventStatus::Tentative`);
+// * declined = 56 % opacity + struck-through title (the `Event` model has
+//   no self-RSVP column: the account's own attendee row in `ev.attendees`
+//   is matched by the account e-mail and its Google `responseStatus` read);
+// * adaptive rows: time row at card height >= 35 px, location row
+//   (map-pin glyph + location) at >= 75 px, 2-line title clamp on tall cards.
+
+/// Card surface mode (Tempora `isLive ? solid : soft`; all-day cards are
+/// solid per the design copy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardStyle {
+    Soft,
+    Solid,
+}
+
+/// Timed cards render soft unless the occurrence is live; all-day cards
+/// (time-grid strip) always render solid.
+fn card_style(is_all_day: bool, is_live: bool) -> CardStyle {
+    if is_all_day || is_live {
+        CardStyle::Solid
+    } else {
+        CardStyle::Soft
+    }
+}
+
+/// SOON lead time: strictly under 15 minutes before the start (Tempora
+/// `sMs - nowMs < 15 * 60_000`, start still in the future).
+const CARD_SOON_MINUTES: i64 = 15;
+/// Time row threshold, px of card height (Tempora `durMinutes >= 35`).
+const CARD_TIME_ROW_MIN_H: f32 = 35.0;
+/// Location row threshold, px of card height (Tempora `isTall`, 75 min of
+/// duration at the 42 px hour token = 52.5 px; the design copy's ≥ 75 min is
+/// expressed against the card height so both thresholds share one ruler).
+const CARD_LOCATION_ROW_MIN_H: f32 = 75.0;
+/// Declined card opacity (Tempora `opacity: 0.56`).
+const CARD_DECLINED_OPACITY: f32 = 0.56;
+/// The 8 px colour dot at the start of the title row (Tempora `h-2 w-2`).
+const CARD_DOT_PX: f32 = 8.0;
+/// LIVE chip background: Tempora `rgba(0,0,0,0.22)` → alpha 56/255.
+const CARD_LIVE_CHIP: Color32 = Color32::from_rgba_unmultiplied_const(0, 0, 0, 56);
+/// Card inner padding + title line advance (px, at the 10 px mono title).
+const CARD_PAD_X: f32 = 4.0;
+const CARD_TITLE_LINE_H: f32 = 12.0;
+const CARD_META_LINE_H: f32 = 11.0;
+
+/// `(live, soon)` for one occurrence.
+///
+/// * live: `start <= now < end` (half-open, like Tempora `isLive`);
+/// * soon: `0 < start - now < 15 min` (strict both ends — at exactly 15:00
+///   the chip is gone, at `start == now` the event is live instead).
+fn card_badges(
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> (bool, bool) {
+    let live = now >= start && now < end;
+    let soon = start > now && (start - now) < chrono::Duration::minutes(CARD_SOON_MINUTES);
+    (live, soon)
+}
+
+/// Adaptive rows by card height: `(show_time_row, show_location_row)` —
+/// time row at >= 35 px, location row at >= 75 px.
+fn card_rows(card_h: f32) -> (bool, bool) {
+    (
+        card_h >= CARD_TIME_ROW_MIN_H,
+        card_h >= CARD_LOCATION_ROW_MIN_H,
+    )
+}
+
+/// Title line budget: 2 lines on tall cards (location-row height), else 1.
+fn card_title_lines(card_h: f32) -> usize {
+    if card_h >= CARD_LOCATION_ROW_MIN_H {
+        2
+    } else {
+        1
+    }
+}
+
+/// Tentative occurrences draw a dashed border instead of the solid stroke
+/// (Tempora `isTentative` → `border-style: dashed`). Driven by the event's
+/// own `EventStatus::Tentative`; Confirmed (and Cancelled, which the grid
+/// does not paint) stay solid.
+fn card_tentative(status: EventStatus) -> bool {
+    status == EventStatus::Tentative
+}
+
+/// Declined occurrences render at 56 % opacity with a struck-through title
+/// (Tempora `selfRsvp === 'declined'`). Input is the self attendee's Google
+/// `responseStatus` (`"declined"`, case-insensitive; `None`/other = not
+/// declined).
+fn card_declined(response_status: Option<&str>) -> bool {
+    response_status.is_some_and(|s| s.trim().eq_ignore_ascii_case("declined"))
+}
+
+/// The account's own attendee row in `ev.attendees`: matched by the account
+/// e-mail (case-insensitive, trimmed — the `Attendee` model has no `self`
+/// flag and `Event` has no self-RSVP column). Returns its `response_status`.
+fn self_response_status<'a>(ev: &'a Event, account_email: Option<&str>) -> Option<&'a str> {
+    let email = account_email?.trim();
+    if email.is_empty() {
+        return None;
+    }
+    ev.attendees
+        .iter()
+        .find(|a| a.email.trim().eq_ignore_ascii_case(email))
+        .and_then(|a| a.response_status.as_deref())
+}
+
+/// True when `conflicts` holds an unresolved sync conflict for this event —
+/// `ConflictRecord.entity` is `"event:<id>"` (the lookup `detail()` uses).
+fn event_has_conflict(
+    conflicts: &[gcalendar_core::policy::ConflictRecord],
+    event_id: &str,
+) -> bool {
+    let entity = format!("event:{event_id}");
+    conflicts.iter().any(|c| c.entity == entity)
+}
+
+/// Resolved colours for one card/ chip, as `#RRGGBB` hex strings straight
+/// from [`palette::derive_pair`] (D3):
+///
+/// * `Soft` — `soft-light|dark`: `bg` tinted surface, `fg` ≥ 7.0 contrast,
+///   `border` decorative border, `accent` = the event colour anchor
+///   (`solidBg`, Tempora's dot / tentative-border colour on soft cards);
+/// * `Solid` — `solid-light|dark`: `bg` solid fill, `fg` its ≥ 4.6
+///   foreground, `border` decorative border, `accent` = the solid fill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CardColors {
+    bg: String,
+    fg: String,
+    border: String,
+    accent: String,
+}
+
+fn card_colors(base_hex: &str, dark: bool, style: CardStyle) -> CardColors {
+    let mode = if dark { "dark" } else { "light" };
+    match style {
+        CardStyle::Soft => {
+            let p = palette::derive_pair(base_hex, &format!("soft-{mode}"));
+            CardColors { bg: p.bg, fg: p.text, border: p.border, accent: p.solid }
+        }
+        CardStyle::Solid => {
+            let p = palette::derive_pair(base_hex, &format!("solid-{mode}"));
+            let accent = p.bg.clone();
+            CardColors { bg: p.bg, fg: p.text, border: p.border, accent }
+        }
+    }
+}
+
+/// Stroke colour hex for the card outline. Tentative cards dash in the
+/// event's solid colour on soft cards (Tempora `border-color: pal.solidBg`)
+/// and in the card text colour on solid cards, where the solid fill would
+/// equal the background and vanish. Non-tentative cards use `border`.
+fn card_border_color(colors: &CardColors, style: CardStyle, tentative: bool) -> &str {
+    if tentative {
+        match style {
+            CardStyle::Soft => &colors.accent,
+            CardStyle::Solid => &colors.fg,
+        }
+    } else {
+        &colors.border
+    }
+}
+
+/// Card-level opacity (declined = 0.56) applied to a colour by scaling its
+/// alpha channel; opaque palette colours keep their RGB.
+fn apply_opacity(c: Color32, opacity: f32) -> Color32 {
+    let factor = opacity.clamp(0.0, 1.0);
+    let a = ((c.a() as f32) * factor).round() as u8;
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+/// Badge labels render uppercase like Tempora's `uppercase` class.
+fn badge_upper(label: &str) -> String {
+    label.trim().to_uppercase()
+}
+
+/// Deterministic title clamp for painted text: at most `max_lines` lines of
+/// at most `max_chars` chars each. Single-line cards keep the old
+/// `clip_text` behaviour; multi-line cards break at the last space inside
+/// the window (falling back to a hard char break) and ellipsize the last
+/// visible line when the title still overflows.
+fn clamp_title_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    let max_chars = max_chars.max(1);
+    let max_lines = max_lines.max(1);
+    let mut out: Vec<String> = Vec::with_capacity(max_lines);
+    let mut rest = text.trim().to_string();
+    if rest.is_empty() {
+        return vec![String::new()];
+    }
+    for line_idx in 0..max_lines {
+        if rest.is_empty() {
+            break;
+        }
+        if rest.chars().count() <= max_chars {
+            out.push(rest.clone());
+            break;
+        }
+        if line_idx + 1 == max_lines {
+            out.push(clip_text(&rest, max_chars));
+            break;
+        }
+        let window: String = rest.chars().take(max_chars).collect();
+        let break_at = window
+            .rfind(' ')
+            .map(|b| window[..b].chars().count())
+            .filter(|&n| n > 0)
+            .unwrap_or(max_chars);
+        let head: String = rest.chars().take(break_at).collect();
+        out.push(head.trim_end().to_string());
+        rest = rest
+            .chars()
+            .skip(break_at)
+            .collect::<String>()
+            .trim_start()
+            .to_string();
+    }
+    out
+}
+
+/// Paints a dashed rectangle outline (tentative border, D2): four dashed
+/// edges inset so the stroke stays inside `rect` (Tempora `border-style:
+/// dashed`; egui has no per-side border style).
+fn paint_dashed_rect(
+    p: &egui::Painter,
+    rect: Rect,
+    stroke_w: f32,
+    color: Color32,
+    dash: f32,
+    gap: f32,
+) {
+    let stroke = Stroke::new(stroke_w, color);
+    let corners = [
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+    ];
+    for i in 0..4 {
+        let (a, b) = (corners[i], corners[(i + 1) % 4]);
+        p.extend(egui::Shape::dashed_line(&[a, b], stroke, dash, gap));
+    }
+}
+
+/// 8 px map-pin glyph for the location row (Tempora `MapPin` icon): a round
+/// head, a pointed tail and a hole in the card fill (`hole`). Painted as
+/// shapes so it does not depend on an emoji font being bundled.
+fn paint_map_pin(p: &egui::Painter, center: Pos2, color: Color32, hole: Color32) {
+    let head = Pos2::new(center.x, center.y - 1.4);
+    p.circle_filled(head, 2.6, color);
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(center.x - 2.1, center.y - 0.1),
+            Pos2::new(center.x + 2.1, center.y - 0.1),
+            Pos2::new(center.x, center.y + 4.2),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+    p.circle_filled(head, 1.0, hole);
+}
+
 fn draw_card(
     ui: &mut egui::Ui,
     app: &mut GCalendarApp,
@@ -3746,38 +4031,183 @@ fn draw_card(
     st: &DateTime<Utc>,
     id: egui::Id,
 ) -> () {
-    // Narrow columns (week view at the minimum window width) drop the time
-    // prefix so the title stays readable instead of collapsing to "9:00 S…".
-    let label = if card.width() < 74.0 {
-        ev.summary.clone()
-    } else {
-        format!("{} {}", app.hm(st), ev.summary)
-    };
-    let max_chars = ((card.width() - 8.0) / 5.3).max(4.0) as usize;
-    let p = ui.painter();
+    let now = app.clock.now();
+    // Occurrence end: recurring instances keep the master's duration.
+    let occ_end = *st + ev.end.signed_duration_since(ev.start);
+    let (is_live, is_soon) = card_badges(*st, occ_end, now);
+    let style = card_style(ev.all_day, is_live);
     let fill = palette_color(ev.color_id, t);
-    // D2/D3 card model (Tempora DayWeekGrid soft card): bg = base tinted 16%
-    // over white (light) / 24% over #1E1F20 (dark), text ≥7.0 contrast,
-    // border = the palette's decorative border token — derived by
-    // core::palette instead of the old linear_multiply + luma heuristics.
-    // Display-only: the stored color_id is untouched.
-    let pair = palette::derive_pair(
-        &color32_to_hex(fill),
-        if app.dark { "soft-dark" } else { "soft-light" },
+    let colors = card_colors(&color32_to_hex(fill), app.dark, style);
+    let account_email = app
+        .accounts
+        .iter()
+        .find(|a| a.id == ev.account_id)
+        .map(|a| a.account_email.as_str());
+    let declined = card_declined(self_response_status(ev, account_email));
+    let tentative = card_tentative(ev.status);
+    let conflict = event_has_conflict(&app.conflicts, &ev.id);
+
+    // Declined cards render the whole card at 56 % opacity (D2).
+    let opacity = if declined { CARD_DECLINED_OPACITY } else { 1.0 };
+    let bg = apply_opacity(hex_color(&colors.bg, t.surface), opacity);
+    let fg = apply_opacity(hex_color(&colors.fg, t.text), opacity);
+    let meta = apply_opacity(hex_color(&colors.fg, t.text), opacity * 0.9);
+    // Dot = the event colour anchor on soft cards, the solid text colour on
+    // solid cards (Tempora `isLive ? pal.solidText : pal.solidBg`).
+    let dot_c = apply_opacity(
+        match style {
+            CardStyle::Soft => hex_color(&colors.accent, fill),
+            CardStyle::Solid => hex_color(&colors.fg, t.text),
+        },
+        opacity,
     );
-    let soft = hex_color(&pair.bg, t.surface);
-    p.rect_filled(card, 4.0, soft);
-    p.rect_stroke(card, 4.0, Stroke::new(1.0_f32, hex_color(&pair.border, t.border)), egui::StrokeKind::Inside);
-    let fg = hex_color(&pair.text, t.text);
-    p.text(
-        Pos2::new(card.left() + 4.0, card.top() + 3.0),
-        egui::Align2::LEFT_TOP,
-        clip_text(&label, max_chars),
-        // Monospace: the software rasterizer samples the proportional atlas
-        // unreliably, and tabular figures suit a time grid anyway.
-        FontId::monospace(10.0),
-        fg,
+    let border_c = apply_opacity(
+        hex_color(card_border_color(&colors, style, tentative), t.border),
+        opacity,
     );
+
+    let pad_y = if card.height() < 20.0 { 1.0 } else { 3.0 };
+    let title_y = card.top() + pad_y;
+    let title_x = card.left() + CARD_PAD_X + CARD_DOT_PX + 3.0;
+    // Monospace title: the software rasterizer samples the proportional atlas
+    // unreliably, and tabular figures suit a time grid anyway.
+    let title_font = FontId::monospace(10.0);
+
+    let p = ui.painter();
+    p.rect_filled(card, 4.0, bg);
+    if tentative {
+        // Inset by half the stroke so the dashed outline stays inside `card`
+        // (same footprint as the solid `StrokeKind::Inside` stroke).
+        paint_dashed_rect(p, card.shrink(0.5), 1.0, border_c, 4.0, 2.5);
+    } else {
+        p.rect_stroke(
+            card,
+            4.0,
+            Stroke::new(1.0_f32, border_c),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    // ---- title-row chips, right-aligned: [⚠ conflict][LIVE | SOON] --------
+    // LIVE: uppercase `card.live` on rgba(0,0,0,.22), text inherits the card
+    // foreground (solid text). SOON: uppercase `card.soon` on the warning
+    // triad. Conflict: ⚠ on the warning triad.
+    let mut specs: Vec<(String, Color32, Color32)> = Vec::new();
+    if is_live {
+        let label = gcalendar_i18n::tr(&app.locale, "card.live").unwrap_or_default();
+        specs.push((
+            badge_upper(&label),
+            apply_opacity(CARD_LIVE_CHIP, opacity),
+            fg,
+        ));
+    } else if is_soon {
+        let label = gcalendar_i18n::tr(&app.locale, "card.soon").unwrap_or_default();
+        specs.push((
+            badge_upper(&label),
+            apply_opacity(t.warning_bg, opacity),
+            apply_opacity(t.warning, opacity),
+        ));
+    }
+    if conflict {
+        specs.push((
+            "⚠".to_string(),
+            apply_opacity(t.warning_bg, opacity),
+            apply_opacity(t.warning, opacity),
+        ));
+    }
+    let chip_pad = 2.0;
+    let chip_gap = 2.0;
+    let chip_font = FontId::proportional(9.0);
+    let chip_drop_px = CARD_DOT_PX + 6.0;
+    let mut cursor = card.right() - CARD_PAD_X;
+    let mut chips: Vec<(Rect, std::sync::Arc<egui::Galley>, Color32, Color32)> = Vec::new();
+    for (text, chip_bg, chip_fg) in specs {
+        let g = p.layout_no_wrap(text, chip_font.clone(), chip_fg);
+        let w = (g.size().x + chip_pad * 2.0).ceil();
+        let h = g.size().y.max(11.0);
+        if cursor - w < card.left() + chip_drop_px {
+            break; // no room left: drop the chip instead of painting over the title
+        }
+        let y = title_y + (CARD_TITLE_LINE_H - h) / 2.0;
+        let r = Rect::from_min_size(Pos2::new(cursor - w, y), Vec2::new(w, h));
+        chips.push((r, g, chip_bg, chip_fg));
+        cursor -= w + chip_gap;
+    }
+    for (r, g, chip_bg, chip_fg) in &chips {
+        p.rect_filled(*r, 2.0, *chip_bg);
+        p.galley(Pos2::new(r.left() + chip_pad, r.top()), g.clone(), *chip_fg);
+    }
+
+    // ---- 8 px colour dot + title (1 line, or 2 clamped lines when tall) ---
+    p.circle_filled(
+        Pos2::new(
+            card.left() + CARD_PAD_X + CARD_DOT_PX / 2.0,
+            title_y + CARD_TITLE_LINE_H / 2.0,
+        ),
+        CARD_DOT_PX / 2.0,
+        dot_c,
+    );
+    let reserved: f32 = chips.iter().map(|(r, ..)| r.width() + chip_gap).sum();
+    let avail_w = (card.right() - CARD_PAD_X - reserved - title_x).max(6.0);
+    let max_chars = ((avail_w / 6.0).floor().max(1.0)) as usize;
+    let lines = card_title_lines(card.height());
+    let title_lines = clamp_title_lines(&ev.summary, max_chars, lines);
+    let mut row_y = title_y;
+    for line in &title_lines {
+        let rect = p.text(
+            Pos2::new(title_x, row_y),
+            egui::Align2::LEFT_TOP,
+            line.as_str(),
+            title_font.clone(),
+            fg,
+        );
+        if declined {
+            // Declined: line-through across the painted title galley.
+            let sy = rect.center().y;
+            p.line(
+                vec![Pos2::new(rect.left(), sy), Pos2::new(rect.right(), sy)],
+                Stroke::new(1.0_f32, fg),
+            );
+        }
+        row_y += CARD_TITLE_LINE_H;
+    }
+
+    // ---- adaptive meta rows: time >= 35 px, location >= 75 px -------------
+    let (show_time, show_location) = card_rows(card.height());
+    if show_time {
+        let range = format!("{} – {}", app.hm(st), app.hm(&occ_end));
+        let avail = (card.width() - 2.0 * CARD_PAD_X).max(0.0);
+        let max_meta_chars = ((avail / 5.7).floor().max(3.0)) as usize;
+        p.text(
+            Pos2::new(card.left() + CARD_PAD_X, row_y),
+            egui::Align2::LEFT_TOP,
+            clip_text(&range, max_meta_chars),
+            FontId::monospace(9.5),
+            meta,
+        );
+        row_y += CARD_META_LINE_H;
+    }
+    if show_location {
+        if let Some(loc) = ev.location.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let pin_w = 7.0;
+            let avail = (card.width() - 2.0 * CARD_PAD_X - pin_w - 2.0).max(0.0);
+            let max_loc_chars = ((avail / 5.5).floor().max(3.0)) as usize;
+            paint_map_pin(
+                p,
+                Pos2::new(card.left() + CARD_PAD_X + 3.5, row_y + 5.0),
+                meta,
+                bg,
+            );
+            p.text(
+                Pos2::new(card.left() + CARD_PAD_X + pin_w + 2.0, row_y),
+                egui::Align2::LEFT_TOP,
+                clip_text(loc, max_loc_chars),
+                FontId::proportional(9.5),
+                meta,
+            );
+        }
+    }
+
     let resp = ui.interact(card, id, Sense::click());
     // Bottom-edge hover hint (task B11): the `grid::RESIZE_EDGE_PX` band
     // resizes the end. Recurring cards refuse the drag, so they never promise
@@ -5575,5 +6005,322 @@ mod tests {
         assert_eq!(sync_visual(false, 0), SyncVisual::Idle);
         assert_eq!(sync_visual(false, 2), SyncVisual::Pending);
         assert_eq!(sync_visual(true, 2), SyncVisual::Busy);
+    }
+}
+
+// ---- task D2: event-card rendering model (soft/solid + badges) pure helpers ----
+#[cfg(test)]
+mod card_tests {
+    use super::*;
+    use gcalendar_core::models::{Attendee, Visibility};
+    use gcalendar_core::policy::ConflictRecord;
+
+    fn dt(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
+    }
+
+    fn card_ev(summary: &str) -> Event {
+        Event {
+            id: "e1".into(),
+            account_id: "acc".into(),
+            calendar_id: "cal".into(),
+            external_id: None,
+            source_key: None,
+            summary: summary.into(),
+            description: None,
+            location: None,
+            start: dt(2026, 12, 18, 9, 0),
+            end: dt(2026, 12, 18, 10, 0),
+            all_day: false,
+            start_timezone: None,
+            end_timezone: None,
+            rrule: None,
+            exdates: vec![],
+            rdates: vec![],
+            recurring_event_id: None,
+            original_start_time: None,
+            reminders: vec![],
+            attendees: vec![],
+            organizer: None,
+            conferences: vec![],
+            status: EventStatus::Confirmed,
+            visibility: Visibility::Default,
+            color_id: None,
+            etag: None,
+            deleted_at: None,
+        }
+    }
+
+    fn attendee(email: &str, response: Option<&str>) -> Attendee {
+        Attendee {
+            email: email.into(),
+            display_name: None,
+            response_status: response.map(str::to_string),
+            optional: false,
+        }
+    }
+
+    fn conflict(entity: &str) -> ConflictRecord {
+        let now = dt(2026, 12, 18, 10, 0);
+        ConflictRecord {
+            id: "c1".into(),
+            account_id: "acc".into(),
+            entity: entity.into(),
+            reason: "both".into(),
+            local_json: "{}".into(),
+            remote_json: "{}".into(),
+            created_at: now,
+            expires_at: now + chrono::Duration::days(30),
+        }
+    }
+
+    #[test]
+    fn card_style_is_soft_by_default_and_solid_when_all_day_or_live() {
+        assert_eq!(card_style(false, false), CardStyle::Soft);
+        assert_eq!(card_style(true, false), CardStyle::Solid);
+        assert_eq!(card_style(false, true), CardStyle::Solid);
+        assert_eq!(card_style(true, true), CardStyle::Solid);
+    }
+
+    #[test]
+    fn card_badges_live_is_half_open_and_soon_is_strictly_under_15_min() {
+        let now = dt(2026, 12, 18, 10, 0);
+        let sec = |n: i64| chrono::Duration::seconds(n);
+        // now inside [start, end) -> live, never soon
+        assert_eq!(
+            card_badges(now - sec(3600), now + sec(3600), now),
+            (true, false)
+        );
+        // now == start: live starts (inclusive), soon is false (0 is not > 0)
+        assert_eq!(
+            card_badges(now, now + sec(600), now),
+            (true, false)
+        );
+        // now == end: live ends (exclusive), not soon either
+        assert_eq!(
+            card_badges(now - sec(600), now, now),
+            (false, false)
+        );
+        // ended before now -> neither
+        assert_eq!(
+            card_badges(now - sec(7200), now - sec(1), now),
+            (false, false)
+        );
+        // starts in 1 s / 14:59 -> soon; exactly 15:00 -> no chip
+        assert_eq!(
+            card_badges(now + sec(1), now + sec(3601), now),
+            (false, true)
+        );
+        assert_eq!(
+            card_badges(now + sec(14 * 60 + 59), now + sec(3600), now),
+            (false, true)
+        );
+        assert_eq!(
+            card_badges(now + sec(15 * 60), now + sec(3600), now),
+            (false, false)
+        );
+        // longer lead -> no chip
+        assert_eq!(
+            card_badges(now + sec(3600), now + sec(7200), now),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn card_rows_thresholds_at_35_and_75_px_of_card_height() {
+        assert_eq!(card_rows(14.0), (false, false)); // 15-min min card
+        assert_eq!(card_rows(21.0), (false, false)); // 30 min at HOUR_PX 42
+        assert_eq!(card_rows(34.99), (false, false));
+        assert_eq!(card_rows(35.0), (true, false)); // 50 min == 35 px
+        assert_eq!(card_rows(42.0), (true, false)); // 1 h
+        assert_eq!(card_rows(74.99), (true, false));
+        assert_eq!(card_rows(75.0), (true, true)); // threshold inclusive
+        assert_eq!(card_rows(2.0 * HOUR_PX), (true, true)); // 2 h = 84 px
+        // 2-line clamp rides the tall (location-row) threshold
+        assert_eq!(card_title_lines(42.0), 1);
+        assert_eq!(card_title_lines(74.99), 1);
+        assert_eq!(card_title_lines(75.0), 2);
+        assert_eq!(card_title_lines(126.0), 2);
+    }
+
+    #[test]
+    fn card_colors_match_the_palette_pairs() {
+        // Golden vector from core::palette::tests (#4986E7, light).
+        let soft = card_colors("#4986E7", false, CardStyle::Soft);
+        assert_eq!(soft.bg, "#E2ECFB");
+        assert_eq!(soft.fg, "#264678");
+        assert_eq!(soft.border, "#A0C0F3");
+        assert_eq!(soft.accent, "#4986E7"); // solidBg anchor
+        let solid = card_colors("#4986E7", false, CardStyle::Solid);
+        assert_eq!(solid.bg, "#4986E7");
+        assert_eq!(solid.fg, palette::derive_pair("#4986E7", "solid-light").text);
+        assert_eq!(solid.border, soft.border);
+        assert_eq!(solid.accent, solid.bg);
+        // Soft and solid surfaces never coincide; solid bg == the soft accent.
+        assert_ne!(soft.bg, solid.bg);
+        assert_eq!(solid.bg, soft.accent);
+        // Dark mode golden vector (#4986E7).
+        let soft_d = card_colors("#4986E7", true, CardStyle::Soft);
+        assert_eq!(soft_d.bg, "#283850");
+        assert_eq!(soft_d.fg, "#BFD5F7");
+        assert_eq!(soft_d.border, "#6699EB");
+        let solid_d = card_colors("#4986E7", true, CardStyle::Solid);
+        assert_eq!(solid_d.bg, "#4986E7");
+        assert_eq!(solid_d.fg, palette::derive_pair("#4986E7", "solid-dark").text);
+        // Unparsable input falls back to the palette default, never panics.
+        assert_eq!(
+            card_colors("nope", false, CardStyle::Soft),
+            card_colors(palette::DEFAULT_BASE, false, CardStyle::Soft)
+        );
+    }
+
+    #[test]
+    fn card_border_is_solid_by_default_and_tentative_dashes_contrast() {
+        let soft = card_colors("#4986E7", false, CardStyle::Soft);
+        let solid = card_colors("#4986E7", false, CardStyle::Solid);
+        assert_eq!(card_border_color(&soft, CardStyle::Soft, false), soft.border);
+        assert_eq!(card_border_color(&solid, CardStyle::Solid, false), solid.border);
+        // Tentative: dashed in the event solid colour on soft cards; on solid
+        // cards the solidBg would vanish into the fill, so the fg is used.
+        assert_eq!(card_border_color(&soft, CardStyle::Soft, true), soft.accent);
+        assert_eq!(card_border_color(&solid, CardStyle::Solid, true), solid.fg);
+        assert_ne!(soft.accent, soft.bg);
+    }
+
+    #[test]
+    fn card_tentative_only_for_tentative_status() {
+        assert!(!card_tentative(EventStatus::Confirmed));
+        assert!(card_tentative(EventStatus::Tentative));
+        assert!(!card_tentative(EventStatus::Cancelled));
+    }
+
+    #[test]
+    fn card_declined_matches_declined_response_status_only() {
+        assert!(!card_declined(None));
+        assert!(card_declined(Some("declined")));
+        assert!(card_declined(Some(" Declined ")));
+        assert!(!card_declined(Some("accepted")));
+        assert!(!card_declined(Some("tentative")));
+        assert!(!card_declined(Some("needsAction")));
+        assert!(!card_declined(Some("")));
+    }
+
+    #[test]
+    fn self_response_status_matches_the_account_attendee_by_email() {
+        let mut ev = card_ev("Sync");
+        ev.attendees = vec![
+            attendee("other@example.com", Some("accepted")),
+            attendee("Me@Example.com", Some("declined")),
+        ];
+        assert_eq!(self_response_status(&ev, Some("me@example.com")), Some("declined"));
+        assert_eq!(self_response_status(&ev, Some("  ME@EXAMPLE.COM  ")), Some("declined"));
+        assert_eq!(self_response_status(&ev, Some("other@example.com")), Some("accepted"));
+        // no match / no e-mail / empty e-mail -> no self status -> not declined
+        assert_eq!(self_response_status(&ev, Some("nobody@example.com")), None);
+        assert_eq!(self_response_status(&ev, None), None);
+        assert_eq!(self_response_status(&ev, Some("   ")), None);
+        assert!(!card_declined(self_response_status(&ev, Some("nobody@example.com"))));
+        assert!(card_declined(self_response_status(&ev, Some("me@example.com"))));
+        // attendee row without a response status stays undecided
+        let ev2 = Event {
+            attendees: vec![attendee("me@example.com", None)],
+            ..card_ev("No RSVP")
+        };
+        assert_eq!(self_response_status(&ev2, Some("me@example.com")), None);
+        // declined on someone else's row never dims my card
+        let ev3 = Event {
+            attendees: vec![attendee("boss@example.com", Some("declined"))],
+            ..card_ev("Team review")
+        };
+        assert!(!card_declined(self_response_status(&ev3, Some("me@example.com"))));
+    }
+
+    #[test]
+    fn event_has_conflict_matches_event_entity_ids_only() {
+        let list = vec![conflict("event:e1"), conflict("task:t1")];
+        assert!(event_has_conflict(&list, "e1"));
+        assert!(!event_has_conflict(&list, "e2"));
+        assert!(!event_has_conflict(&list, "t1")); // task conflicts are not card conflicts
+        assert!(!event_has_conflict(&[], "e1"));
+        // account-scoped duplicates still count as one signal
+        assert!(event_has_conflict(&[conflict("event:e1"), conflict("event:e1")], "e1"));
+    }
+
+    #[test]
+    fn apply_opacity_scales_alpha_and_clamps() {
+        let c = Color32::from_rgb(0x49, 0x86, 0xE7);
+        assert_eq!(apply_opacity(c, 1.0), c);
+        assert_eq!(apply_opacity(c, 2.0), c); // clamped to 1.0
+        assert_eq!(apply_opacity(c, 0.0).a(), 0);
+        // 0.56 * 255 = 142.8 -> 143 (Tempora opacity: 0.56)
+        assert_eq!(apply_opacity(c, CARD_DECLINED_OPACITY).a(), 143);
+        // translucent chip: 56 * 0.56 = 31.36 -> 31
+        assert_eq!(CARD_LIVE_CHIP.a(), 56);
+        assert_eq!(apply_opacity(CARD_LIVE_CHIP, CARD_DECLINED_OPACITY).a(), 31);
+    }
+
+    #[test]
+    fn badge_upper_uppercases_and_trims_labels() {
+        assert_eq!(badge_upper("Live"), "LIVE");
+        assert_eq!(badge_upper(" Soon "), "SOON");
+        assert_eq!(badge_upper("Идёт"), "ИДЁТ");
+        assert_eq!(badge_upper("Триває"), "ТРИВАЄ");
+        assert_eq!(badge_upper("Gleich"), "GLEICH");
+    }
+
+    #[test]
+    fn clamp_title_lines_single_and_two_line_clamps() {
+        // fits on one line -> untouched
+        assert_eq!(clamp_title_lines("Standup", 10, 1), vec!["Standup"]);
+        assert_eq!(clamp_title_lines("Standup", 10, 2), vec!["Standup"]);
+        assert_eq!(clamp_title_lines("  padded  ", 10, 1), vec!["padded"]);
+        // single line overflows -> clip_text ellipsis
+        assert_eq!(clamp_title_lines("Weekly sync with team", 10, 1), vec!["Weekly sy…"]);
+        // two-line clamp: break at the last space in the window, ellipsize tail
+        assert_eq!(
+            clamp_title_lines("Weekly sync with team", 10, 2),
+            vec!["Weekly", "sync with…"]
+        );
+        assert_eq!(
+            clamp_title_lines("Weekly standup", 10, 2),
+            vec!["Weekly", "standup"]
+        );
+        assert_eq!(
+            clamp_title_lines("Project kickoff meeting", 10, 2),
+            vec!["Project", "kickoff m…"]
+        );
+        // no space in the window -> hard char break
+        assert_eq!(
+            clamp_title_lines("abcdefghijklmnop", 10, 2),
+            vec!["abcdefghij", "klmnop"]
+        );
+        // degenerate widths / empty titles never panic
+        assert_eq!(clamp_title_lines("abc", 1, 2), vec!["a", "…"]);
+        assert_eq!(clamp_title_lines("", 10, 2), vec![""]);
+        assert_eq!(clamp_title_lines("Hello", 0, 1), vec!["…"]);
+        assert_eq!(clamp_title_lines("Hello", 10, 0), vec!["Hello"]);
+        // every produced line respects the char budget
+        for line in clamp_title_lines("A very long event title that keeps going", 8, 2) {
+            assert!(line.chars().count() <= 8, "{line}");
+        }
+    }
+
+    #[test]
+    fn card_badge_keys_exist_in_every_catalog() {
+        for loc in ["en", "ru", "uk", "de"] {
+            let live = gcalendar_i18n::tr(loc, "card.live").expect("card.live");
+            let soon = gcalendar_i18n::tr(loc, "card.soon").expect("card.soon");
+            assert!(!badge_upper(&live).is_empty(), "{loc}: empty card.live");
+            assert!(!badge_upper(&soon).is_empty(), "{loc}: empty card.soon");
+            assert_ne!(live, "card.live", "{loc}: card.live fell back to the key");
+            assert_ne!(soon, "card.soon", "{loc}: card.soon fell back to the key");
+        }
+        // the badge labels render uppercase on the card
+        assert_eq!(badge_upper(&gcalendar_i18n::tr("en", "card.live").unwrap()), "LIVE");
+        assert_eq!(badge_upper(&gcalendar_i18n::tr("en", "card.soon").unwrap()), "SOON");
+        assert_eq!(badge_upper(&gcalendar_i18n::tr("ru", "card.live").unwrap()), "ИДЁТ");
+        assert_eq!(badge_upper(&gcalendar_i18n::tr("uk", "card.live").unwrap()), "ТРИВАЄ");
+        assert_eq!(badge_upper(&gcalendar_i18n::tr("de", "card.live").unwrap()), "JETZT");
+        assert_eq!(badge_upper(&gcalendar_i18n::tr("de", "card.soon").unwrap()), "GLEICH");
     }
 }
