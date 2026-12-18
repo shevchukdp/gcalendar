@@ -6,6 +6,7 @@ mod deep_link;
 mod scheduler_host;
 mod taskbar_widget;
 mod toast_winrt;
+mod tray_logic;
 
 use std::sync::Mutex;
 
@@ -111,14 +112,34 @@ fn main() {
                     .visible(false)
                     .build();
             }
-            // B4 — keep-alive tray popover (380×520), created once then hidden.
+            // B4 — keep-alive tray popover (380×540 per D7), created once then hidden.
             // We use a separate label so it doesn't conflict with the original §5.3 popover.
-            let _ = tauri::WebviewWindowBuilder::new(app, "pill-popover", tauri::WebviewUrl::App("popover.html".into()))
+            // Window background from Windows theme (no white flash).
+            let pill_popover = tauri::WebviewWindowBuilder::new(app, "pill-popover", tauri::WebviewUrl::App("popover.html".into()))
                 .title("gcalendar")
                 .inner_size(380.0, 540.0)
                 .always_on_top(true)
-                .visible(false)
-                .build();
+                .visible(false);
+            #[cfg(target_os = "windows")]
+            let pill_popover = {
+                let is_dark = is_windows_dark_mode();
+                pill_popover.theme(if is_dark { Some(tauri::Theme::Dark) } else { Some(tauri::Theme::Light) })
+            };
+            #[cfg(not(target_os = "windows"))]
+            let pill_popover = pill_popover;
+            let _ = pill_popover.build();
+
+            // Listen for system theme changes on the pill-popover window
+            if let Some(w) = app.get_webview_window("pill-popover") {
+                let app_handle = app.handle().clone();
+                w.on_window_event(move |event| {
+                    use tauri::WindowEvent;
+                    if let WindowEvent::ThemeChanged(theme) = event {
+                        propagate_theme_to_popover(&app_handle, matches!(theme, tauri::Theme::Dark));
+                    }
+                });
+            }
+
             // Global hotkey for the keep-alive popover (B4): persisted
             // `shortcut:global` binding (written by `shortcuts_set`, which
             // live-reapplies it), default Ctrl+Alt+Space.
@@ -257,32 +278,71 @@ pub fn reapply_global_shortcut<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     }
 }
 
-/// Tray menu strings come from the same i18n catalog as the UI (spec §5.7).
+use tray_logic::{
+    clamp_popover_position, quick_add_label, toggle_decision, tooltip_text, ToggleState,
+    BLUR_HIDE_GRACE_MS, PREWARM_DELAY_MS,
+};
+
+/// Tray menu order: Open · Quick-Add ({shortcut}) · Sync Now · separator · Quit.
+/// Left-click toggles popover; right-click shows menu.
 fn build_tray(app: &mut tauri::App) -> tauri::Result<()> {
-    use tauri::menu::{Menu, MenuItem};
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+    use tauri::tray::{TrayIconEvent, MouseButton, MouseButtonState};
+    use tauri::Manager;
+
+    let app_handle = app.handle().clone();
     let locale = {
         let st = app.state::<Mutex<AppState>>();
         let st = st.lock().unwrap();
         st.locale()
     };
+    let shortcut = {
+        let st = app.state::<Mutex<AppState>>();
+        commands::settings_get(st, "shortcut:global".into())
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "Ctrl+Alt+Space".to_string())
+    };
+
+    // Build menu items with interpolated shortcut for Quick-Add
     let t = |k: &str| gcalendar_i18n::tr(&locale, k).unwrap_or_else(|| k.to_string());
+    let quick_add_label = quick_add_label(&locale, &shortcut);
+
     let menu = Menu::with_items(
         app,
         &[
-            &MenuItem::with_id(app, "sync", t("sync_now"), true, None::<&str>)?,
-            &MenuItem::with_id(app, "quickadd", t("quickadd"), true, None::<&str>)?,
-            &MenuItem::with_id(app, "settings", t("settings"), true, None::<&str>)?,
-            &MenuItem::with_id(app, "pill-popover", t("popover.open_app"), true, None::<&str>)?,
-            &MenuItem::with_id(app, "quit", t("quit"), true, None::<&str>)?,
+            &MenuItem::with_id(app, "open", t("tray.open"), true, None::<&str>)?,
+            &MenuItem::with_id(app, "quickadd", quick_add_label, true, None::<&str>)?,
+            &MenuItem::with_id(app, "sync", t("tray.sync_now"), true, None::<&str>)?,
+            &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(app, "quit", t("tray.quit"), true, None::<&str>)?,
         ],
     )?;
-    let _tray = tauri::tray::TrayIconBuilder::with_id("gcalendar-tray")
+
+    // Initial tooltip (app name fallback)
+    let initial_tooltip = tooltip_text(&locale, None, None, chrono::Utc::now());
+
+    let tray = tauri::tray::TrayIconBuilder::with_id("gcalendar-tray")
         .menu(&menu)
-        .on_menu_event(|app, e| match e.id.as_ref() {
-            "sync" => {
-                let st = app.state::<Mutex<AppState>>();
-                let mut st = st.lock().unwrap();
-                st.sync_now_blocking();
+        .show_menu_on_left_click(false) // left-click handled manually
+        .tooltip(&initial_tooltip)
+        .on_tray_icon_event(move |tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                // Toggle pill-popover on left-click
+                toggle_pill_popover(tray.app_handle());
+            }
+        })
+        .on_menu_event(move |app, e| match e.id.as_ref() {
+            "open" => {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
             }
             "quickadd" => {
                 if let Some(w) = app.get_webview_window("quickadd") {
@@ -290,21 +350,240 @@ fn build_tray(app: &mut tauri::App) -> tauri::Result<()> {
                     let _ = w.set_focus();
                 }
             }
-            "settings" => {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.show();
-                    let _ = w.set_focus();
-                    let _ = w.eval("window.dispatchEvent(new CustomEvent('gcalendar:settings'))");
-                }
+            "sync" => {
+                let st = app.state::<Mutex<AppState>>();
+                let mut st = st.lock().unwrap();
+                st.sync_now_blocking();
             }
             "quit" => app.exit(0),
-            "pill-popover" => {
-                show_pill_popover(app);
-            }
             _ => {}
         })
         .build(app)?;
+
+    // Start tooltip update thread
+    start_tooltip_updater(app_handle.clone(), locale);
+
+    // Start pre-warm for pill-popover
+    start_prewarm(app_handle.clone());
+
+    // Set up window event handler for blur-hide with grace period
+    setup_popover_blur_handler(app_handle);
+
     Ok(())
+}
+
+/// Toggle the pill-popover with debounce and blur-reopen guard.
+fn toggle_pill_popover<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    use std::sync::Mutex as StdMutex;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    // Static state for toggle debounce / blur guard
+    static TOGGLE_STATE: StdMutex<ToggleState> = StdMutex::new(ToggleState {
+        visible: false,
+        last_toggle_ms: 0,
+        last_hide_ms: 0,
+    });
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+
+    let mut state = TOGGLE_STATE.lock().unwrap();
+    let (action, new_state) = toggle_decision(now_ms, *state);
+    *state = new_state;
+
+    match action {
+        tray_logic::ToggleAction::Show => show_pill_popover_positioned(&app),
+        tray_logic::ToggleAction::Hide => {
+            if let Some(w) = app.get_webview_window("pill-popover") {
+                let _ = w.hide();
+            }
+        }
+        tray_logic::ToggleAction::Ignore => {}
+    }
+}
+
+/// Show the pill-popover positioned near the tray / clamped to work area.
+fn show_pill_popover_positioned<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    use tauri::{PhysicalPosition, Position};
+
+    if let Some(w) = app.get_webview_window("pill-popover") {
+        // Get current monitor and work area
+        let monitor = w.current_monitor().ok().flatten();
+        let (anchor_x, anchor_y) = if let Some(ref m) = monitor {
+            let pos = m.position();
+            let size = m.size();
+            // Anchor near tray: bottom-right of monitor work area minus popover size
+            // (tray is typically at bottom-right on Windows)
+            let popover_size = w.outer_size().unwrap_or_default();
+            let x = (pos.x + size.width as i32 - popover_size.width as i32).max(pos.x);
+            let y = (pos.y + size.height as i32 - popover_size.height as i32).max(pos.y);
+            (x, y)
+        } else {
+            // Fallback: center of primary monitor
+            (0, 0)
+        };
+
+        // Clamp to work area
+        if let Some(ref m) = monitor {
+            let pos = m.position();
+            let size = m.size();
+            let popover_size = w.outer_size().unwrap_or_default();
+            let (clamped_x, clamped_y) = clamp_popover_position(
+                anchor_x,
+                anchor_y,
+                popover_size.width as i32,
+                popover_size.height as i32,
+                pos.x,
+                pos.y,
+                size.width as i32,
+                size.height as i32,
+            );
+            let _ = w.set_position(Position::Physical(PhysicalPosition::new(clamped_x, clamped_y)));
+        }
+
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+/// Start the tooltip update thread (updates every ~30s + on sync).
+fn start_tooltip_updater<R: tauri::Runtime>(app: tauri::AppHandle<R>, locale: String) {
+    std::thread::spawn(move || {
+        let mut interval = std::time::Duration::from_secs(30);
+        loop {
+            std::thread::sleep(interval);
+            let now = chrono::Utc::now();
+
+            // Get next event from db (lightweight query)
+            let (next_title, next_start) = {
+                let st = app.state::<Mutex<AppState>>();
+                let Ok(guard) = st.lock() else { continue };
+                get_next_event_for_tooltip(&guard.db, now)
+            };
+
+            let tooltip = tooltip_text(&locale, next_title.as_deref(), next_start, now);
+
+            if let Some(tray) = app.tray_by_id("gcalendar-tray") {
+                let _ = tray.set_tooltip(Some(tooltip));
+            }
+        }
+    });
+}
+
+/// Lightweight next-event lookup for tooltip (doesn't block async runtime).
+fn get_next_event_for_tooltip(db: &gcalendar_db::Db, now: chrono::DateTime<chrono::Utc>) -> (Option<String>, Option<chrono::DateTime<chrono::Utc>>) {
+    use gcalendar_core::expand_occurrences;
+
+    let from = now;
+    let to = now + chrono::Duration::days(7);
+
+    let events = match db.list_events(None, from, to) {
+        Ok(e) => e,
+        Err(_) => return (None, None),
+    };
+
+    let mut next_event = None;
+    let mut next_start = None;
+
+    for ev in &events {
+        let starts = expand_occurrences(ev, from, to);
+        for s in starts {
+            if s > now {
+                if next_start.is_none_or(|ns| s < ns) {
+                    next_start = Some(s);
+                    next_event = Some(ev.summary.clone());
+                }
+            }
+        }
+    }
+
+    (next_event, next_start)
+}
+
+/// Pre-warm the pill-popover ~300ms after boot.
+fn start_prewarm<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(PREWARM_DELAY_MS));
+        let app_clone = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            // Window already created in setup (hidden), just ensure it exists
+            if app_clone.get_webview_window("pill-popover").is_none() {
+                // Should not happen - window is created in setup
+                eprintln!("gcalendar: pill-popover not found during prewarm");
+            }
+        });
+    });
+}
+
+/// Set up blur-hide handler for pill-popover with grace period.
+fn setup_popover_blur_handler<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
+    if let Some(w) = app.get_webview_window("pill-popover") {
+        let app_handle = app.clone();
+        w.on_window_event(move |event| {
+            use tauri::WindowEvent;
+            if let WindowEvent::Focused(focused) = event {
+                if !focused {
+                    // Blur: schedule hide after grace period
+                    let app_clone = app_handle.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(BLUR_HIDE_GRACE_MS));
+                        let app_inner = app_clone.clone();
+                        let _ = app_clone.run_on_main_thread(move || {
+                            // Check if still not focused
+                            if let Some(w) = app_inner.get_webview_window("pill-popover") {
+                                if !w.is_focused().unwrap_or(true) {
+                                    let _ = w.hide();
+                                }
+                            }
+                        });
+                    });
+                }
+            }
+        });
+    }
+}
+
+/// Check if Windows is in dark mode (reads registry).
+#[cfg(target_os = "windows")]
+fn is_windows_dark_mode() -> bool {
+    use windows::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
+    };
+    use windows::core::PCWSTR;
+    use std::ptr;
+
+    let sub_key = windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let value_name = windows::core::w!("AppsUseLightTheme");
+    let mut value: u32 = 1;
+    let mut size = std::mem::size_of::<u32>() as u32;
+
+    unsafe {
+        let result = RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub_key.as_ptr()),
+            PCWSTR(value_name.as_ptr()),
+            RRF_RT_REG_DWORD,
+            Some(ptr::null_mut()),
+            Some(&mut value as *mut _ as *mut _),
+            Some(&mut size),
+        );
+        result.is_ok() && value == 0
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_windows_dark_mode() -> bool {
+    false // no-op on non-Windows
+}
+
+/// Propagate theme changes to the pill-popover window.
+fn propagate_theme_to_popover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, dark: bool) {
+    if let Some(w) = app.get_webview_window("pill-popover") {
+        let _ = w.set_theme(Some(if dark { tauri::Theme::Dark } else { tauri::Theme::Light }));
+        // background_color is set via theme in Tauri 2.13
+    }
 }
 
 /// Small helper so `Db` open is one call in main.

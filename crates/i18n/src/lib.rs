@@ -437,6 +437,12 @@ fn en() -> HashMap<&'static str, &'static str> {
         // event-card badges (task D2)
         "card.live" => "Live",
         "card.soon" => "Soon",
+        // Tray menu (D14)
+        "tray.open" => "Open",
+        "tray.quick_add" => "Quick-Add ({})",
+        "tray.sync_now" => "Sync Now",
+        "tray.quit" => "Quit",
+        "tray.tooltip_countdown" => "Next: {} in {}",
     }
 }
 
@@ -777,6 +783,12 @@ fn ru() -> HashMap<&'static str, &'static str> {
         // event-card badges (task D2)
         "card.live" => "Идёт",
         "card.soon" => "Скоро",
+        // Tray menu (D14)
+        "tray.open" => "Открыть",
+        "tray.quick_add" => "Быстрое добавление ({})",
+        "tray.sync_now" => "Синхронизировать",
+        "tray.quit" => "Выход",
+        "tray.tooltip_countdown" => "Далее: {} через {}",
     }
 }
 
@@ -1117,6 +1129,12 @@ fn uk() -> HashMap<&'static str, &'static str> {
         // event-card badges (task D2)
         "card.live" => "Триває",
         "card.soon" => "Скоро",
+        // Tray menu (D14)
+        "tray.open" => "Відкрити",
+        "tray.quick_add" => "Швидке додавання ({})",
+        "tray.sync_now" => "Синхронізувати",
+        "tray.quit" => "Вихід",
+        "tray.tooltip_countdown" => "Далі: {} через {}",
     }
 }
 
@@ -1543,6 +1561,12 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         // event-card badges (task D2)
         "card.live" => "Jetzt",
         "card.soon" => "Gleich",
+        // Tray menu (D14)
+        "tray.open" => "Öffnen",
+        "tray.quick_add" => "Schnell hinzufügen ({})",
+        "tray.sync_now" => "Jetzt synchronisieren",
+        "tray.quit" => "Beenden",
+        "tray.tooltip_countdown" => "Nächstes: {} in {}",
     }
 }
 

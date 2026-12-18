@@ -284,6 +284,12 @@ export const EN: Cat = {
   // event-card badges (task D2)
   "card.live": "Live",
   "card.soon": "Soon",
+  // Tray menu (D14)
+  "tray.open": "Open",
+  "tray.quick_add": "Quick-Add ({})",
+  "tray.sync_now": "Sync Now",
+  "tray.quit": "Quit",
+  "tray.tooltip_countdown": "Next: {} in {}",
 };
 
 export const RU: Cat = {
@@ -562,6 +568,12 @@ export const RU: Cat = {
   // event-card badges (task D2)
   "card.live": "Идёт",
   "card.soon": "Скоро",
+  // Tray menu (D14)
+  "tray.open": "Открыть",
+  "tray.quick_add": "Быстрое добавление ({})",
+  "tray.sync_now": "Синхронизировать",
+  "tray.quit": "Выход",
+  "tray.tooltip_countdown": "Далее: {} через {}",
 };
 
 export const UK: Cat = {
@@ -840,6 +852,12 @@ export const UK: Cat = {
   // event-card badges (task D2)
   "card.live": "Триває",
   "card.soon": "Скоро",
+  // Tray menu (D14)
+  "tray.open": "Відкрити",
+  "tray.quick_add": "Швидке додавання ({})",
+  "tray.sync_now": "Синхронізувати",
+  "tray.quit": "Вихід",
+  "tray.tooltip_countdown": "Далі: {} через {}",
 };
 
 // `de` covers the full en key set (100%), mirroring the Rust `de` catalog;
@@ -1123,6 +1141,12 @@ export const DE: Cat = {
   // event-card badges (task D2)
   "card.live": "Jetzt",
   "card.soon": "Gleich",
+  // Tray menu (D14)
+  "tray.open": "Öffnen",
+  "tray.quick_add": "Schnell hinzufügen ({})",
+  "tray.sync_now": "Jetzt synchronisieren",
+  "tray.quit": "Beenden",
+  "tray.tooltip_countdown": "Nächstes: {} in {}",
 };
 
 const TABLES: Record<string, Cat> = { en: EN, ru: RU, uk: UK, de: DE };
