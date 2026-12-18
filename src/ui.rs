@@ -494,7 +494,7 @@ fn undo_toast(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
     let action_fg = t.accent_container.gamma_multiply(alpha);
     let shadow = t.shadow_lg.gamma_multiply(alpha);
     let message = gcalendar_i18n::tr(&app.locale, message_key).unwrap_or_default();
-    let undo_label = gcalendar_i18n::tr(&app.locale, "detail.undo").unwrap_or_default();
+    let undo_label = gcalendar_i18n::tr(&app.locale, "common.undo").unwrap_or_default();
 
     let mut do_undo = false;
     let mut dismiss = false;

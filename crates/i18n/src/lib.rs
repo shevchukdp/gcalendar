@@ -466,7 +466,7 @@ fn en() -> HashMap<&'static str, &'static str> {
         "detail.event_moved" => "Event moved",
         "detail.event_resized" => "Event resized",
         "detail.event_deleted" => "Event deleted",
-        "detail.undo" => "Undo",
+        "common.undo" => "Undo",
     }
 }
 
@@ -834,7 +834,7 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "detail.event_moved" => "Событие перемещено",
         "detail.event_resized" => "Длительность события изменена",
         "detail.event_deleted" => "Событие удалено",
-        "detail.undo" => "Отменить",
+        "common.undo" => "Отменить",
     }
 }
 
@@ -1202,7 +1202,7 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "detail.event_moved" => "Подію переміщено",
         "detail.event_resized" => "Тривалість події змінено",
         "detail.event_deleted" => "Подію видалено",
-        "detail.undo" => "Скасувати",
+        "common.undo" => "Скасувати",
     }
 }
 
@@ -1656,7 +1656,7 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "detail.event_moved" => "Termin verschoben",
         "detail.event_resized" => "Dauer des Termins geändert",
         "detail.event_deleted" => "Termin gelöscht",
-        "detail.undo" => "Rückgängig",
+        "common.undo" => "Rückgängig",
     }
 }
 
@@ -2078,6 +2078,26 @@ mod tests {
         assert!(!is_supported("id"));
         assert_eq!(resolve_locale(Some("id")), "en");
         assert_eq!(resolve_locale(Some("id-ID")), "en");
+    }
+
+    #[test]
+    fn d24_undo_toast_keys_resolve_in_every_locale() {
+        // design-copy D24: `detail.event_moved|resized|deleted` + `common.undo`,
+        // present with real (non-key, non-empty) values in all four catalogs.
+        for tag in SUPPORTED_LOCALES {
+            for key in [
+                "detail.event_moved",
+                "detail.event_resized",
+                "detail.event_deleted",
+                "common.undo",
+            ] {
+                let v = tr(tag, key).unwrap_or_else(|| panic!("{tag} missing {key}"));
+                assert!(!v.trim().is_empty(), "{tag} empty value for {key}");
+                assert_ne!(v, key, "{tag} fell back to the raw key {key}");
+            }
+        }
+        // de carries its own undo label, not the English one
+        assert_eq!(tr("de", "common.undo").as_deref(), Some("Rückgängig"));
     }
 
     #[test]

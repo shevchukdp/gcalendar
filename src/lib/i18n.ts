@@ -313,7 +313,7 @@ export const EN: Cat = {
   "detail.event_moved": "Event moved",
   "detail.event_resized": "Event resized",
   "detail.event_deleted": "Event deleted",
-  "detail.undo": "Undo",
+  "common.undo": "Undo",
 };
 
 export const RU: Cat = {
@@ -619,7 +619,7 @@ export const RU: Cat = {
   "detail.event_moved": "Событие перемещено",
   "detail.event_resized": "Длительность события изменена",
   "detail.event_deleted": "Событие удалено",
-  "detail.undo": "Отменить",
+  "common.undo": "Отменить",
 };
 
 export const UK: Cat = {
@@ -925,7 +925,7 @@ export const UK: Cat = {
   "detail.event_moved": "Подію переміщено",
   "detail.event_resized": "Тривалість події змінено",
   "detail.event_deleted": "Подію видалено",
-  "detail.undo": "Скасувати",
+  "common.undo": "Скасувати",
 };
 
 // `de` covers the full en key set (100%), mirroring the Rust `de` catalog;
@@ -1236,7 +1236,7 @@ export const DE: Cat = {
   "detail.event_moved": "Termin verschoben",
   "detail.event_resized": "Dauer des Termins geändert",
   "detail.event_deleted": "Termin gelöscht",
-  "detail.undo": "Rückgängig",
+  "common.undo": "Rückgängig",
 };
 
 const TABLES: Record<string, Cat> = { en: EN, ru: RU, uk: UK, de: DE };
