@@ -5059,6 +5059,41 @@ fn quick_add(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                 t.muted,
             ));
         });
+    // Task D21: the mode tabs are a plain set of selectable labels, so the
+    // segmented-control keys are wired here: ←/→ cycle the modes, Home/End
+    // jump to the first/last — but only while Quick Add is the TOPMOST
+    // overlay (the same priority model as the Esc cascade; egui windows
+    // expose no "is focused" query, hence this gate instead of a
+    // window-focus check) and no editable has focus (then the arrows belong
+    // to the text caret). The global ←/→ (period step) is suppressed while
+    // any overlay is open, so the two never fight over the same press.
+    if !ctx.text_edit_focused()
+        && crate::next_esc_target(&app.overlay_snapshot(ctx)) == crate::EscTarget::QuickAdd
+    {
+        const MODES: [QuickAddMode; 3] = [
+            QuickAddMode::TimeRange,
+            QuickAddMode::AllDay,
+            QuickAddMode::Task,
+        ];
+        let current = MODES
+            .iter()
+            .position(|m| *m == app.quickadd_mode)
+            .unwrap_or(0);
+        let next = if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+            (current + MODES.len() - 1) % MODES.len()
+        } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+            (current + 1) % MODES.len()
+        } else if ctx.input(|i| i.key_pressed(egui::Key::Home)) {
+            0
+        } else if ctx.input(|i| i.key_pressed(egui::Key::End)) {
+            MODES.len() - 1
+        } else {
+            current
+        };
+        if next != current {
+            app.quickadd_mode = MODES[next];
+        }
+    }
 }
 
 fn submit_quick_add(app: &mut GCalendarApp) {
