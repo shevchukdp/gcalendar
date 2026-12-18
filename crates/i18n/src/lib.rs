@@ -443,6 +443,8 @@ fn en() -> HashMap<&'static str, &'static str> {
         "tray.sync_now" => "Sync Now",
         "tray.quit" => "Quit",
         "tray.tooltip_countdown" => "Next: {} in {}",
+        // common (task D17)
+        "common.more_count" => "+{} more",
     }
 }
 
@@ -789,6 +791,8 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "tray.sync_now" => "Синхронизировать",
         "tray.quit" => "Выход",
         "tray.tooltip_countdown" => "Далее: {} через {}",
+        // common (task D17)
+        "common.more_count" => "+{} ещё",
     }
 }
 
@@ -1135,6 +1139,8 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "tray.sync_now" => "Синхронізувати",
         "tray.quit" => "Вихід",
         "tray.tooltip_countdown" => "Далі: {} через {}",
+        // common (task D17)
+        "common.more_count" => "+{} ще",
     }
 }
 
@@ -1567,6 +1573,8 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "tray.sync_now" => "Jetzt synchronisieren",
         "tray.quit" => "Beenden",
         "tray.tooltip_countdown" => "Nächstes: {} in {}",
+        // common (task D17)
+        "common.more_count" => "+{} weitere",
     }
 }
 
