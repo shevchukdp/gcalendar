@@ -1392,6 +1392,59 @@ fn reminder_editor_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
     ctx.data_mut(|d| d.insert_persisted(id, modal));
 }
 
+// ------------------------------------------------- task D21: Esc cascade
+
+/// The two modal overlays whose state lives in egui's persisted data (not on
+/// `GCalendarApp`): the Esc cascade in `main.rs` reads and closes them
+/// through these helpers because the modal structs' fields are private to
+/// this module. Returns `(migration_modal_open, reminder_editor_modal_open)`
+/// for the current frame.
+pub fn persisted_modals_open(ctx: &egui::Context) -> (bool, bool) {
+    let migration = ctx
+        .data_mut(|d| d.get_persisted::<MigrationModal>(migration_modal_id()))
+        .is_some_and(|m| m.open);
+    let reminders = ctx
+        .data_mut(|d| d.get_persisted::<ReminderEditorModal>(reminder_editor_modal_id()))
+        .is_some_and(|m| m.open);
+    (migration, reminders)
+}
+
+/// Esc on the demo-migration modal ≈ its "Later" button: dismiss without
+/// acting on the demo rows and stop auto-presenting (`dismissed`). Mirrors
+/// the defer branch of `migration_modal` exactly.
+pub fn close_migration_modal(ctx: &egui::Context) {
+    let id = migration_modal_id();
+    if let Some(mut modal) = ctx
+        .data_mut(|d| d.get_persisted::<MigrationModal>(id))
+        .filter(|m| m.open)
+    {
+        modal.open = false;
+        modal.dismissed = true;
+        modal.confirm = None;
+        modal.error = None;
+        ctx.data_mut(|d| d.insert_persisted(id, modal));
+    }
+}
+
+/// Esc on the calendar default-reminders modal ≈ its Cancel button: close
+/// and drop the draft. Mirrors the cancel branch of `reminder_editor_modal`
+/// exactly.
+pub fn close_reminder_editor_modal(ctx: &egui::Context) {
+    let id = reminder_editor_modal_id();
+    if let Some(mut modal) = ctx
+        .data_mut(|d| d.get_persisted::<ReminderEditorModal>(id))
+        .filter(|m| m.open)
+    {
+        modal.open = false;
+        modal.calendar_id = None;
+        modal.calendar_name.clear();
+        modal.timed_reminders.clear();
+        modal.all_day_reminders.clear();
+        modal.error = None;
+        ctx.data_mut(|d| d.insert_persisted(id, modal));
+    }
+}
+
 // ------------------------------------------------------------------ header
 
 /// Task D4: keyboard shortcut hint shown next to each view in the view
@@ -5006,6 +5059,41 @@ fn quick_add(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                 t.muted,
             ));
         });
+    // Task D21: the mode tabs are a plain set of selectable labels, so the
+    // segmented-control keys are wired here: ←/→ cycle the modes, Home/End
+    // jump to the first/last — but only while Quick Add is the TOPMOST
+    // overlay (the same priority model as the Esc cascade; egui windows
+    // expose no "is focused" query, hence this gate instead of a
+    // window-focus check) and no editable has focus (then the arrows belong
+    // to the text caret). The global ←/→ (period step) is suppressed while
+    // any overlay is open, so the two never fight over the same press.
+    if !ctx.text_edit_focused()
+        && crate::next_esc_target(&app.overlay_snapshot(ctx)) == crate::EscTarget::QuickAdd
+    {
+        const MODES: [QuickAddMode; 3] = [
+            QuickAddMode::TimeRange,
+            QuickAddMode::AllDay,
+            QuickAddMode::Task,
+        ];
+        let current = MODES
+            .iter()
+            .position(|m| *m == app.quickadd_mode)
+            .unwrap_or(0);
+        let next = if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+            (current + MODES.len() - 1) % MODES.len()
+        } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+            (current + 1) % MODES.len()
+        } else if ctx.input(|i| i.key_pressed(egui::Key::Home)) {
+            0
+        } else if ctx.input(|i| i.key_pressed(egui::Key::End)) {
+            MODES.len() - 1
+        } else {
+            current
+        };
+        if next != current {
+            app.quickadd_mode = MODES[next];
+        }
+    }
 }
 
 fn submit_quick_add(app: &mut GCalendarApp) {
@@ -5175,7 +5263,10 @@ fn submit_quick_add(app: &mut GCalendarApp) {
 /// of a native file dialog — this stack ships no `rfd`/dialog crate and new
 /// deps are off the table, so it mirrors the first-run `storage_chooser`
 /// pattern (a plain egui window over a text field). Enter or the button
-/// submits; Esc closes.
+/// submits; Esc closes it through the app-level cascade in `main.rs`
+/// (task D21: one Esc press closes exactly one overlay, so the window no
+/// longer checks Escape locally — a higher-priority overlay must not be
+/// closed by the same press).
 fn ics_import_window(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
     egui::Window::new(gcalendar_i18n::tr(&app.locale, "ics.import").unwrap_or_default())
         .default_pos([380.0, 140.0])
@@ -5200,9 +5291,6 @@ fn ics_import_window(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                 11.0,
                 t.muted,
             ));
-            if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
-                app.ics_import_open = false;
-            }
         });
 }
 

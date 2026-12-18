@@ -1847,66 +1847,405 @@ impl GCalendarApp {
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let k = |key: egui::Key| ctx.input(|i| i.key_pressed(key));
-        let plain = |key: egui::Key| {
-            ctx.input(|i| {
-                i.key_pressed(key) && !i.modifiers.ctrl && !i.modifiers.alt
-            })
-        };
-        // Escape always dismisses transient surfaces, even while typing.
+        // Escape: the cascade (task D21) — one press closes exactly ONE
+        // overlay, the topmost open surface in `next_esc_target`'s priority
+        // order, never two at once. Escape fires even while an editable has
+        // focus (pre-existing behaviour: transient surfaces must always be
+        // dismissable). With nothing open it is a no-op.
         if k(egui::Key::Escape) {
-            self.palette_open = false;
-            self.quickadd_open = false;
-            // A dismissed Quick Add must not keep a stale grid prefill, and
-            // Escape also cancels an in-progress drag-to-create (pinned in
+            let target = next_esc_target(&self.overlay_snapshot(ctx));
+            if target != EscTarget::None {
+                self.apply_esc_target(ctx, target);
+                // Consume the press so no lower-priority layer sees the same
+                // Esc: egui popups/menus close on `key_pressed(Escape)`
+                // internally, and without this one press could close the
+                // topmost overlay AND an egui menu behind it. When nothing
+                // is open the key is NOT consumed — that is how the topbar
+                // menus (the cascade's lowest slot) still close on Esc.
+                let mods = ctx.input(|i| i.modifiers);
+                ctx.input_mut(|i| {
+                    i.consume_key(mods, egui::Key::Escape);
+                });
+            }
+            return;
+        }
+        // Suppression gate (task D21): single-press keys and ←/→ never fire
+        // while a widget has keyboard focus (the pre-existing
+        // `egui_wants_keyboard_input` check) NOR while any overlay window or
+        // grid gesture is open (the new "any overlay open" check — the exact
+        // list lives in `any_overlay_open`). Combos (Ctrl+K, Ctrl+Alt+N, F5)
+        // stay live while an overlay is open — pre-existing behaviour: they
+        // were only ever gated by the text-focus check.
+        let gate = if ctx.egui_wants_keyboard_input() {
+            KeyGate::Typing
+        } else if self.any_overlay_open(ctx) {
+            KeyGate::Overlay
+        } else {
+            KeyGate::Idle
+        };
+        if gate == KeyGate::Typing {
+            return;
+        }
+        let (mods, pressed) = ctx.input(|i| {
+            let mut pressed = Vec::new();
+            for event in &i.events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    ..
+                } = event
+                {
+                    pressed.push(*key);
+                }
+            }
+            (i.modifiers, pressed)
+        });
+        // One action per frame, in the historical priority order of the old
+        // if-else chain (combos first, then the letters, then the new arrows,
+        // F5 last) — the pure per-key mapping is `key_action`.
+        for key in SHORTCUT_KEYS {
+            if !pressed.contains(&key) {
+                continue;
+            }
+            if let Some(action) = key_action(key, mods.ctrl, mods.alt, gate) {
+                self.apply_key_action(action);
+                break;
+            }
+        }
+    }
+
+    /// Snapshot of every overlay surface gcalendar can show, for
+    /// [`next_esc_target`] and [`GCalendarApp::any_overlay_open`] (task D21).
+    /// The migration + reminder-editor modals keep their state in egui's
+    /// persisted data (ui.rs), so they are read back through
+    /// `ui::persisted_modals_open`.
+    pub fn overlay_snapshot(&self, ctx: &egui::Context) -> OverlaySnapshot {
+        let (migration_modal, reminder_editor_modal) = ui::persisted_modals_open(ctx);
+        OverlaySnapshot {
+            grid_card_drag: self.grid_card_drag.is_some(),
+            grid_drag: self.grid_drag.is_some(),
+            oauth_wizard: self.oauth_wizard.is_some(),
+            migration_modal,
+            reminder_editor_modal,
+            ics_import_open: self.ics_import_open,
+            palette_open: self.palette_open,
+            quickadd_open: self.quickadd_open,
+            storage_prompt: self.storage_prompt,
+            // The detail panel is the "editor" in gcalendar terms: it opens
+            // with `selected` + `editor_open` set together (card click,
+            // agenda row, palette hit). `editor_open` stays in the check
+            // because the task's gate list names it explicitly, even though
+            // it can never be true without `selected`.
+            detail_open: self.selected.is_some() || self.editor_open,
+        }
+    }
+
+    /// The task D21 suppression gate: true while ANY overlay window or
+    /// in-progress grid gesture is open. Exact list (documented in the task
+    /// report): `palette_open`, `quickadd_open`, `editor_open || selected`
+    /// (the detail panel), `ics_import_open`, `storage_prompt`,
+    /// `oauth_wizard`, the migration modal, the reminder-editor modal (both
+    /// egui-persisted), `grid_drag`, `grid_card_drag`.
+    ///
+    /// Deliberately NOT included: reminder toasts — they are passive,
+    /// non-modal cards with explicit dismiss/snooze buttons, and a stray
+    /// keypress must not be able to dismiss a due reminder.
+    fn any_overlay_open(&self, ctx: &egui::Context) -> bool {
+        let (migration_modal, reminder_editor_modal) = ui::persisted_modals_open(ctx);
+        self.palette_open
+            || self.quickadd_open
+            || self.editor_open
+            || self.selected.is_some()
+            || self.ics_import_open
+            || self.storage_prompt
+            || self.oauth_wizard.is_some()
+            || self.grid_drag.is_some()
+            || self.grid_card_drag.is_some()
+            || migration_modal
+            || reminder_editor_modal
+    }
+
+    /// Close exactly the overlay the Esc cascade picked (task D21). Each arm
+    /// mirrors the surface's own dismiss affordance (Cancel/Later/Close
+    /// button or the window's X), so Esc never does something a button
+    /// could not.
+    fn apply_esc_target(&mut self, ctx: &egui::Context, target: EscTarget) {
+        match target {
+            // Escape cancels an in-progress drag-to-reschedule (pinned in
             // the time-grid interaction contract).
-            self.quickadd_prefill = None;
-            self.grid_drag = None;
-            // Escape also cancels an in-progress card drag-to-reschedule
-            // (pinned in the time-grid interaction contract).
-            self.grid_card_drag = None;
-            self.editor_open = false;
-            self.selected = None;
-            return;
-        }
-        // Single-letter shortcuts must never fire while a text field has focus.
-        if ctx.egui_wants_keyboard_input() {
-            return;
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::K) && i.modifiers.ctrl) {
-            self.palette_open = !self.palette_open;
-        } else if ctx.input(|i| {
-            i.key_pressed(egui::Key::N) && i.modifiers.ctrl && i.modifiers.alt
-        }) {
-            self.quickadd_open = !self.quickadd_open;
-            if !self.quickadd_open {
-                // closing the dialog drops a stale grid prefill with it
+            EscTarget::GridCardDrag => self.grid_card_drag = None,
+            // Escape cancels an in-progress drag-to-create (pinned in
+            // the time-grid interaction contract).
+            EscTarget::GridDrag => self.grid_drag = None,
+            EscTarget::OauthWizard => self.oauth_wizard = None,
+            EscTarget::MigrationModal => ui::close_migration_modal(ctx),
+            EscTarget::ReminderEditor => ui::close_reminder_editor_modal(ctx),
+            EscTarget::IcsImport => self.ics_import_open = false,
+            EscTarget::Palette => self.palette_open = false,
+            EscTarget::QuickAdd => {
+                self.quickadd_open = false;
+                // A dismissed Quick Add must not keep a stale grid prefill
+                // (pre-existing behaviour, kept).
                 self.quickadd_prefill = None;
             }
-        } else if plain(egui::Key::T) {
-            self.anchor = gcalendar_core::policy::local_date(
-                self.display_tz.as_deref(),
-                &self.clock.now(),
-            );
-        } else if plain(egui::Key::D) {
-            self.view = ViewMode::Day;
-        } else if plain(egui::Key::W) {
-            self.view = ViewMode::Week;
-        } else if plain(egui::Key::M) {
-            self.view = ViewMode::Month;
-        } else if plain(egui::Key::A) {
-            self.view = ViewMode::Agenda;
-        } else if plain(egui::Key::S) {
-            self.sidebar_open = !self.sidebar_open;
-        } else if plain(egui::Key::R) {
-            // `R` is documented as "Sync now" (gcalendar_native::default_shortcuts).
-            self.start_sync();
-        } else if plain(egui::Key::C) {
-            self.quickadd_open = true;
-        } else if k(egui::Key::F5) {
-            self.start_sync();
+            EscTarget::StoragePrompt => {
+                // Mirrors the chooser's Cancel button: only dismissable while
+                // no store location was ever chosen (the first-run flow); in
+                // the "Change…" flow the choice must be confirmed.
+                if self.data_dir.is_none() {
+                    self.storage_prompt = false;
+                    self.status_line = self.build_status_line();
+                }
+            }
+            EscTarget::Detail => {
+                self.selected = None;
+                self.editor_open = false;
+            }
+            EscTarget::None => {}
+        }
+    }
+
+    /// Apply one mapped key action (task D21: the pure half of the mapping
+    /// is [`key_action`]; this is the effect half).
+    fn apply_key_action(&mut self, action: KeyAction) {
+        match action {
+            KeyAction::Palette => self.palette_open = !self.palette_open,
+            KeyAction::QuickAddToggle => {
+                self.quickadd_open = !self.quickadd_open;
+                if !self.quickadd_open {
+                    // closing the dialog drops a stale grid prefill with it
+                    self.quickadd_prefill = None;
+                }
+            }
+            // `R` / F5 are documented as "Sync now"
+            // (gcalendar_native::default_shortcuts).
+            KeyAction::Sync => self.start_sync(),
+            KeyAction::Today => {
+                self.anchor = gcalendar_core::policy::local_date(
+                    self.display_tz.as_deref(),
+                    &self.clock.now(),
+                );
+            }
+            KeyAction::Day => self.view = ViewMode::Day,
+            KeyAction::Week => self.view = ViewMode::Week,
+            KeyAction::Month => self.view = ViewMode::Month,
+            KeyAction::Agenda => self.view = ViewMode::Agenda,
+            // `S` toggles the left sidebar — NOT settings (design copy D21).
+            KeyAction::Sidebar => self.sidebar_open = !self.sidebar_open,
+            KeyAction::Create => self.quickadd_open = true,
+            KeyAction::PrevPeriod => self.shift(-1),
+            KeyAction::NextPeriod => self.shift(1),
         }
     }
 }
+
+// ---------------------------------------------------------------- task D21
+// Keyboard model completion. The Esc cascade and the key→action mapping are
+// pure functions over plain snapshots, so the priority order and the mapping
+// are unit-testable without an egui context (see `mod tests` below).
+
+/// The overlay surfaces Esc can dismiss, in cascade priority order (topmost
+/// first). Adapted from the design copy's Tempora cascade
+/// (cal-menu → event-menu → delete-dialog → cal-form → pending-delete →
+/// pending-reschedule → oauth → cal-reminders → editor → quick-create →
+/// settings → detail → preview → topbar menus) to the overlays gcalendar
+/// actually has:
+///
+/// | design-copy slot                         | gcalendar surface                          |
+/// |------------------------------------------|--------------------------------------------|
+/// | cal-menu / event-menu                    | — (no context menus; D20 will add cal-menu)|
+/// | delete-dialog / cal-form / pending-delete| — (no such dialogs)                        |
+/// | pending-reschedule                       | `grid_card_drag` (drag-to-reschedule)      |
+/// | oauth                                    | `oauth_wizard` (client-credentials wizard) |
+/// | cal-reminders                            | reminder-editor modal (egui-persisted)     |
+/// | editor / detail                          | the detail panel (`selected` + `editor_open`) — gcalendar edits events inline |
+/// | quick-create                             | `quickadd_open`                            |
+/// | settings                                 | first-run storage chooser (`storage_prompt`) |
+/// | preview                                  | — (no preview surface)                     |
+/// | topbar menus                             | egui closes its own popups/menus on Esc internally (lowest slot) |
+///
+/// gcalendar-only surfaces with no Tempora slot: the command palette
+/// (`palette_open`, the Ctrl+K search window), the .ics import window and
+/// the demo-migration modal — placed by modality: blocking dialogs first,
+/// then transient search, then the quick-create form, then the panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscTarget {
+    /// Cancel the in-progress drag-to-reschedule gesture (≈ pending-reschedule).
+    GridCardDrag,
+    /// Cancel the in-progress drag-to-create gesture.
+    GridDrag,
+    /// Close the OAuth client-credentials wizard (≈ oauth).
+    OauthWizard,
+    /// Dismiss the demo-data migration modal (gcalendar-only).
+    MigrationModal,
+    /// Close the calendar default-reminders editor modal (≈ cal-reminders).
+    ReminderEditor,
+    /// Close the .ics import window (gcalendar-only).
+    IcsImport,
+    /// Close the command palette / search window (Ctrl+K surface).
+    Palette,
+    /// Close Quick Add (≈ quick-create); also drops a stale grid prefill.
+    QuickAdd,
+    /// Dismiss the first-run storage chooser (≈ settings slot; only while no
+    /// store location was ever chosen — mirrors its Cancel button).
+    StoragePrompt,
+    /// Close the event detail panel (≈ editor + detail, merged in gcalendar).
+    Detail,
+    /// Nothing is open — Esc is a no-op. The topbar menus, if any, are
+    /// closed by egui itself; they are the cascade's lowest slot.
+    None,
+}
+
+/// One boolean per overlay surface — the input to [`next_esc_target`]. Built
+/// by [`GCalendarApp::overlay_snapshot`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OverlaySnapshot {
+    pub grid_card_drag: bool,
+    pub grid_drag: bool,
+    pub oauth_wizard: bool,
+    pub migration_modal: bool,
+    pub reminder_editor_modal: bool,
+    pub ics_import_open: bool,
+    pub palette_open: bool,
+    pub quickadd_open: bool,
+    pub storage_prompt: bool,
+    pub detail_open: bool,
+}
+
+/// The single overlay one Esc press closes: the first open surface in
+/// [`EscTarget`]'s documented priority order. Pure — unit-tested below.
+pub fn next_esc_target(s: &OverlaySnapshot) -> EscTarget {
+    for (open, target) in [
+        (s.grid_card_drag, EscTarget::GridCardDrag),
+        (s.grid_drag, EscTarget::GridDrag),
+        (s.oauth_wizard, EscTarget::OauthWizard),
+        (s.migration_modal, EscTarget::MigrationModal),
+        (s.reminder_editor_modal, EscTarget::ReminderEditor),
+        (s.ics_import_open, EscTarget::IcsImport),
+        (s.palette_open, EscTarget::Palette),
+        (s.quickadd_open, EscTarget::QuickAdd),
+        (s.storage_prompt, EscTarget::StoragePrompt),
+        (s.detail_open, EscTarget::Detail),
+    ] {
+        if open {
+            return target;
+        }
+    }
+    EscTarget::None
+}
+
+/// What a single-frame key press means (task D21): the pure half of
+/// `handle_shortcuts`, unit-testable without an egui context. Escape is
+/// deliberately absent — the cascade owns it (before any gate). Enter/Space
+/// are deliberately absent too: gcalendar's event cards (time-grid cards,
+/// agenda rows) are painted rects with pointer-only click senses — there is
+/// no keyboard focus model for them, and egui itself does not activate
+/// widgets on Enter/Space — so "activate focused card" is a documented
+/// no-op, not something to fake (task D21 deliverable 3: a real
+/// implementation needs a focus-traversal state + a focus ring painted in
+/// the view renderers, which are outside this task's file scope).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAction {
+    /// Ctrl+K — toggle the command palette.
+    Palette,
+    /// Ctrl+Alt+N — toggle Quick Add.
+    QuickAddToggle,
+    /// F5 / R — sync now.
+    Sync,
+    /// T — jump to today.
+    Today,
+    /// D / W / M / A — switch view.
+    Day,
+    Week,
+    Month,
+    Agenda,
+    /// S — toggle the left sidebar (NOT settings — design copy D21).
+    Sidebar,
+    /// C — open Quick Add (create).
+    Create,
+    /// ← / → — step the period back / forward.
+    PrevPeriod,
+    NextPeriod,
+}
+
+/// The suppression state of the frame (task D21 deliverable 5):
+/// - [`KeyGate::Typing`]: a widget has keyboard focus
+///   (`egui_wants_keyboard_input`) — nothing fires (pre-existing gate).
+/// - [`KeyGate::Overlay`]: no widget is focused but an overlay window or
+///   grid gesture is open — combos (Ctrl+K, Ctrl+Alt+N, F5) stay live, the
+///   single-press keys and ←/→ are suppressed (the design copy's "single-
+///   press keys suppressed while any modal/editable focused"). The exact
+///   overlay list is [`GCalendarApp::any_overlay_open`].
+/// - [`KeyGate::Idle`]: plain canvas — everything fires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyGate {
+    Idle,
+    Overlay,
+    Typing,
+}
+
+/// The key→action mapping for one pressed key. `ctrl`/`alt` are the frame's
+/// modifier state, `gate` the suppression state. Returns `None` for keys
+/// that are not shortcuts, and for single-press keys while
+/// `gate == KeyGate::Overlay` or `gate == KeyGate::Typing`. Combos keep the
+/// pre-existing modifier semantics: Ctrl+K ignores alt (as before),
+/// Ctrl+Alt+N needs both, single-press keys need neither (shift is allowed,
+/// matching the old `plain` helper). Pure — unit-tested below.
+pub fn key_action(key: egui::Key, ctrl: bool, alt: bool, gate: KeyGate) -> Option<KeyAction> {
+    if gate == KeyGate::Typing {
+        return None;
+    }
+    // Combos stay live while an overlay is open (pre-existing behaviour).
+    if key == egui::Key::K && ctrl {
+        return Some(KeyAction::Palette);
+    }
+    if key == egui::Key::N && ctrl && alt {
+        return Some(KeyAction::QuickAddToggle);
+    }
+    if key == egui::Key::F5 {
+        return Some(KeyAction::Sync);
+    }
+    // Single-press keys + ←/→: suppressed while any overlay is open.
+    if gate == KeyGate::Overlay {
+        return None;
+    }
+    if ctrl || alt {
+        return None;
+    }
+    match key {
+        egui::Key::T => Some(KeyAction::Today),
+        egui::Key::D => Some(KeyAction::Day),
+        egui::Key::W => Some(KeyAction::Week),
+        egui::Key::M => Some(KeyAction::Month),
+        egui::Key::A => Some(KeyAction::Agenda),
+        egui::Key::S => Some(KeyAction::Sidebar),
+        egui::Key::R => Some(KeyAction::Sync),
+        egui::Key::C => Some(KeyAction::Create),
+        egui::Key::ArrowLeft => Some(KeyAction::PrevPeriod),
+        egui::Key::ArrowRight => Some(KeyAction::NextPeriod),
+        _ => None,
+    }
+}
+
+/// The keys `handle_shortcuts` maps, in the historical priority order of the
+/// old if-else chain (combos first, then the letters, then the new arrows,
+/// F5 last). Only one action fires per frame: the first pressed key in this
+/// order that maps to an action wins.
+const SHORTCUT_KEYS: [egui::Key; 13] = [
+    egui::Key::K,
+    egui::Key::N,
+    egui::Key::T,
+    egui::Key::D,
+    egui::Key::W,
+    egui::Key::M,
+    egui::Key::A,
+    egui::Key::S,
+    egui::Key::R,
+    egui::Key::C,
+    egui::Key::ArrowLeft,
+    egui::Key::ArrowRight,
+    egui::Key::F5,
+];
 
 /// Any date in the current ISO week with the given weekday (1 = Monday …
 /// 7 = Sunday) — used to render a recurrence hint's weekday name through
@@ -2477,7 +2816,172 @@ fn _domain_surface() {
 
 #[cfg(test)]
 mod tests {
+    use eframe::egui;
+
     use super::mask_secret;
+    use super::{
+        EscTarget, KeyAction, KeyGate, OverlaySnapshot, key_action, next_esc_target,
+    };
+
+    // ---- task D21: the Esc cascade priority ----
+
+    #[test]
+    fn esc_cascade_nothing_open_is_a_no_op() {
+        assert_eq!(next_esc_target(&OverlaySnapshot::default()), EscTarget::None);
+    }
+
+    #[test]
+    fn esc_cascade_each_overlay_maps_to_its_target() {
+        // One field open at a time → the matching target, for every surface
+        // in the cascade (the full overlay list the app can show).
+        let fields: [(&str, fn(&mut OverlaySnapshot), EscTarget); 10] = [
+            ("grid_card_drag", |s| s.grid_card_drag = true, EscTarget::GridCardDrag),
+            ("grid_drag", |s| s.grid_drag = true, EscTarget::GridDrag),
+            ("oauth_wizard", |s| s.oauth_wizard = true, EscTarget::OauthWizard),
+            ("migration_modal", |s| s.migration_modal = true, EscTarget::MigrationModal),
+            ("reminder_editor_modal", |s| s.reminder_editor_modal = true, EscTarget::ReminderEditor),
+            ("ics_import_open", |s| s.ics_import_open = true, EscTarget::IcsImport),
+            ("palette_open", |s| s.palette_open = true, EscTarget::Palette),
+            ("quickadd_open", |s| s.quickadd_open = true, EscTarget::QuickAdd),
+            ("storage_prompt", |s| s.storage_prompt = true, EscTarget::StoragePrompt),
+            ("detail_open", |s| s.detail_open = true, EscTarget::Detail),
+        ];
+        for (name, set, expected) in fields {
+            let mut s = OverlaySnapshot::default();
+            set(&mut s);
+            assert_eq!(next_esc_target(&s), expected, "{name} open alone");
+        }
+    }
+
+    #[test]
+    fn esc_cascade_two_overlays_open_topmost_wins() {
+        // The contract: one press closes exactly one overlay — the topmost.
+        let mut s = OverlaySnapshot::default();
+        s.detail_open = true;
+        s.quickadd_open = true;
+        assert_eq!(next_esc_target(&s), EscTarget::QuickAdd);
+        s.palette_open = true;
+        assert_eq!(next_esc_target(&s), EscTarget::Palette);
+    }
+
+    #[test]
+    fn esc_cascade_peels_off_in_documented_order() {
+        // Set the fields in reverse priority order (detail first, the card
+        // drag last); after each addition the topmost open surface must win.
+        // Pins the whole documented order in one test.
+        let steps: [(fn(&mut OverlaySnapshot), EscTarget); 10] = [
+            (|s| s.detail_open = true, EscTarget::Detail),
+            (|s| s.storage_prompt = true, EscTarget::StoragePrompt),
+            (|s| s.quickadd_open = true, EscTarget::QuickAdd),
+            (|s| s.palette_open = true, EscTarget::Palette),
+            (|s| s.ics_import_open = true, EscTarget::IcsImport),
+            (|s| s.reminder_editor_modal = true, EscTarget::ReminderEditor),
+            (|s| s.migration_modal = true, EscTarget::MigrationModal),
+            (|s| s.oauth_wizard = true, EscTarget::OauthWizard),
+            (|s| s.grid_drag = true, EscTarget::GridDrag),
+            (|s| s.grid_card_drag = true, EscTarget::GridCardDrag),
+        ];
+        let mut s = OverlaySnapshot::default();
+        for (set, expected) in steps {
+            set(&mut s);
+            assert_eq!(next_esc_target(&s), expected);
+        }
+    }
+
+    // ---- task D21: the key → action mapping ----
+
+    #[test]
+    fn key_mapping_single_press_keys_when_idle() {
+        // The design copy's letter set + the new ←/→ period step.
+        let cases = [
+            (egui::Key::T, KeyAction::Today),
+            (egui::Key::D, KeyAction::Day),
+            (egui::Key::W, KeyAction::Week),
+            (egui::Key::M, KeyAction::Month),
+            (egui::Key::A, KeyAction::Agenda),
+            (egui::Key::S, KeyAction::Sidebar),
+            (egui::Key::R, KeyAction::Sync),
+            (egui::Key::C, KeyAction::Create),
+            (egui::Key::ArrowLeft, KeyAction::PrevPeriod),
+            (egui::Key::ArrowRight, KeyAction::NextPeriod),
+        ];
+        for (key, expected) in cases {
+            assert_eq!(
+                key_action(key, false, false, KeyGate::Idle),
+                Some(expected),
+                "{key:?} idle"
+            );
+        }
+    }
+
+    #[test]
+    fn key_mapping_combos_ignore_the_overlay_gate() {
+        // Ctrl+K / Ctrl+Alt+N / F5 stay live while an overlay is open
+        // (pre-existing behaviour: they were only gated by text focus).
+        for gate in [KeyGate::Idle, KeyGate::Overlay] {
+            assert_eq!(
+                key_action(egui::Key::K, true, false, gate),
+                Some(KeyAction::Palette)
+            );
+            assert_eq!(
+                key_action(egui::Key::N, true, true, gate),
+                Some(KeyAction::QuickAddToggle)
+            );
+            assert_eq!(key_action(egui::Key::F5, false, false, gate), Some(KeyAction::Sync));
+        }
+        // … but nothing fires while typing (the pre-existing gate).
+        assert_eq!(key_action(egui::Key::K, true, false, KeyGate::Typing), None);
+        assert_eq!(key_action(egui::Key::N, true, true, KeyGate::Typing), None);
+        assert_eq!(key_action(egui::Key::F5, false, false, KeyGate::Typing), None);
+    }
+
+    #[test]
+    fn key_mapping_single_press_keys_are_suppressed_by_typing_and_overlays() {
+        // The deliverable-5 gate: neither an editable focus (Typing) nor an
+        // open overlay (Overlay) lets a single-press key or ←/→ through.
+        let keys = [
+            egui::Key::T,
+            egui::Key::D,
+            egui::Key::W,
+            egui::Key::M,
+            egui::Key::A,
+            egui::Key::S,
+            egui::Key::R,
+            egui::Key::C,
+            egui::Key::ArrowLeft,
+            egui::Key::ArrowRight,
+        ];
+        for gate in [KeyGate::Typing, KeyGate::Overlay] {
+            for &key in &keys {
+                assert_eq!(key_action(key, false, false, gate), None, "{key:?} {gate:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn key_mapping_combos_need_their_modifiers_and_singles_reject_them() {
+        // Ctrl+K without ctrl is not the palette; Ctrl+T / Alt+D are not the
+        // view shortcuts (the old `plain` semantics: ctrl/alt excluded,
+        // shift allowed — shift is not part of this signature).
+        assert_eq!(key_action(egui::Key::K, false, false, KeyGate::Idle), None);
+        assert_eq!(key_action(egui::Key::N, true, false, KeyGate::Idle), None);
+        assert_eq!(key_action(egui::Key::N, false, true, KeyGate::Idle), None);
+        assert_eq!(key_action(egui::Key::T, true, false, KeyGate::Idle), None);
+        assert_eq!(key_action(egui::Key::D, false, true, KeyGate::Idle), None);
+    }
+
+    #[test]
+    fn key_mapping_unknown_and_activation_keys_map_to_nothing() {
+        // Escape belongs to the cascade (never reaches this mapping);
+        // Enter/Space are the documented card-activation no-op (deliverable
+        // 3 — gcalendar has no keyboard focus model for cards).
+        assert_eq!(key_action(egui::Key::Escape, false, false, KeyGate::Idle), None);
+        assert_eq!(key_action(egui::Key::Enter, false, false, KeyGate::Idle), None);
+        assert_eq!(key_action(egui::Key::Space, false, false, KeyGate::Idle), None);
+        assert_eq!(key_action(egui::Key::J, false, false, KeyGate::Idle), None);
+        assert_eq!(key_action(egui::Key::Home, false, false, KeyGate::Idle), None);
+        assert_eq!(key_action(egui::Key::End, false, false, KeyGate::Idle), None);
+    }
 
     #[test]
     fn mask_secret_keeps_only_the_ends_of_long_secrets() {
