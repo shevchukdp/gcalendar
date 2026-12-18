@@ -6,6 +6,7 @@ use eframe::egui::{self, Color32, FontId, Frame, Pos2, Rect, RichText, Sense, St
 
 use gcalendar_core::grid::{DragKind, Window};
 use gcalendar_core::models::{AccountStatus, Event, ReminderUnit, Task, TaskStatus};
+use gcalendar_core::palette;
 use gcalendar_core::policy::{detect_overlap, snooze_new_due, task_due_state, DueState};
 use gcalendar_core::Clock;
 use gcalendar_core::recurrence::{
@@ -44,19 +45,84 @@ const D_ACCENT_C: Color32 = Color32::from_rgb(0x00, 0x4A, 0x77);
 const D_ON_ACCENT_C: Color32 = Color32::from_rgb(0xD3, 0xE3, 0xFD);
 const D_NOW: Color32 = Color32::from_rgb(0xF2, 0x8B, 0x82);
 
-/// The Google Calendar 11-colour event palette, slots 1..=11.
+// ----- GM3 semantic status + surface extras, light -----
+// Tempora app.css:16-51 (design-copy item D1). Alpha consts mirror the CSS
+// rgba() values: alpha byte = round(a * 255), premultiplied by egui exactly
+// like CSS compositing. Shadow consts carry layer-1 colour+alpha only (egui
+// paints flat; offsets/blur live in src/app.css).
+const L_DANGER: Color32 = c32("#B3261E");
+const L_DANGER_BG: Color32 = c32("#FCE8E6");
+const L_DANGER_BORDER: Color32 = c32("#F2B8B5");
+const L_WARNING: Color32 = c32("#9A5B00");
+const L_WARNING_BG: Color32 = c32("#FEF7E0");
+const L_WARNING_BORDER: Color32 = c32("#F6C96C");
+const L_SUCCESS: Color32 = c32("#137333");
+const L_SUCCESS_BG: Color32 = c32("#E6F4EA");
+const L_SUCCESS_BORDER: Color32 = c32("#A8DAB5");
+const L_SCRIM: Color32 = Color32::from_rgba_unmultiplied_const(15, 23, 42, 92); // rgba(15,23,42,.36)
+const L_DROPDOWN: Color32 = c32("#FFFFFF");
+const L_DROPDOWN_HOVER: Color32 = Color32::from_rgba_unmultiplied_const(15, 23, 42, 15); // rgba(15,23,42,.06)
+const L_DROPDOWN_BORDER: Color32 = c32("#DADCE0");
+const L_SHADOW_SM: Color32 = Color32::from_rgba_unmultiplied_const(60, 64, 67, 36); // rgba(60,64,67,.14)
+const L_SHADOW_MD: Color32 = Color32::from_rgba_unmultiplied_const(60, 64, 67, 36); // rgba(60,64,67,.14)
+const L_SHADOW_LG: Color32 = Color32::from_rgba_unmultiplied_const(60, 64, 67, 51); // rgba(60,64,67,.2)
+const L_SCROLLBAR: Color32 = Color32::from_rgba_unmultiplied_const(95, 99, 104, 82); // rgba(95,99,104,.32)
+const L_SCROLLBAR_HOVER: Color32 = Color32::from_rgba_unmultiplied_const(95, 99, 104, 140); // rgba(95,99,104,.55)
+
+// ----- GM3 semantic status + surface extras, dark -----
+// Tempora app.css:74-110. Status fills/borders are translucent in dark mode.
+const D_DANGER: Color32 = c32("#F2B8B5");
+const D_DANGER_BG: Color32 = Color32::from_rgba_unmultiplied_const(179, 38, 30, 61); // rgba(179,38,30,.24)
+const D_DANGER_BORDER: Color32 = Color32::from_rgba_unmultiplied_const(242, 184, 181, 102); // rgba(242,184,181,.4)
+const D_WARNING: Color32 = c32("#FDD663");
+const D_WARNING_BG: Color32 = Color32::from_rgba_unmultiplied_const(249, 171, 0, 41); // rgba(249,171,0,.16)
+const D_WARNING_BORDER: Color32 = Color32::from_rgba_unmultiplied_const(253, 214, 99, 89); // rgba(253,214,99,.35)
+const D_SUCCESS: Color32 = c32("#81C995");
+const D_SUCCESS_BG: Color32 = Color32::from_rgba_unmultiplied_const(19, 115, 51, 61); // rgba(19,115,51,.24)
+const D_SUCCESS_BORDER: Color32 = Color32::from_rgba_unmultiplied_const(129, 201, 149, 97); // rgba(129,201,149,.38)
+const D_SCRIM: Color32 = Color32::from_rgba_unmultiplied_const(0, 0, 0, 148); // rgba(0,0,0,.58)
+const D_DROPDOWN: Color32 = c32("#18181A");
+const D_DROPDOWN_HOVER: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 23); // rgba(255,255,255,.09)
+const D_DROPDOWN_BORDER: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 28); // rgba(255,255,255,.11)
+const D_SHADOW_SM: Color32 = Color32::from_rgba_unmultiplied_const(0, 0, 0, 89); // rgba(0,0,0,.35)
+const D_SHADOW_MD: Color32 = Color32::from_rgba_unmultiplied_const(0, 0, 0, 115); // rgba(0,0,0,.45)
+const D_SHADOW_LG: Color32 = Color32::from_rgba_unmultiplied_const(0, 0, 0, 143); // rgba(0,0,0,.56)
+const D_SCROLLBAR: Color32 = Color32::from_rgba_unmultiplied_const(154, 160, 166, 71); // rgba(154,160,166,.28)
+const D_SCROLLBAR_HOVER: Color32 = Color32::from_rgba_unmultiplied_const(154, 160, 166, 128); // rgba(154,160,166,.5)
+
+// ----- 6-duration motion set (full tier) -----
+// Tempora app.css:61-66 (--dur-press/popover/modal/drawer/view/check), ms.
+// Theme-independent; the minimal/off tiers are a settings-layer concern
+// (implemented in src/app.css via data-motion; design-copy item D12 wires
+// the setting later).
+const MOTION_PRESS_MS: u32 = 140;
+const MOTION_POPOVER_MS: u32 = 180;
+const MOTION_MODAL_MS: u32 = 200;
+const MOTION_DRAWER_MS: u32 = 240;
+const MOTION_VIEW_MS: u32 = 160;
+const MOTION_CHECK_MS: u32 = 160;
+
+/// `#RRGGBB` const → [`Color32`] (compile-time checked by
+/// [`palette::rgb_from_hex`]; malformed literals fail the build).
+const fn c32(hex: &str) -> Color32 {
+    let [r, g, b] = palette::rgb_from_hex(hex);
+    Color32::from_rgb(r, g, b)
+}
+
+/// The Google Calendar 11-colour event palette, slots 1..=11 — derived from
+/// the canonical [`palette::EVENT_HEXES`] table (single source, D2/D3).
 pub const GOOGLE_PALETTE: [Color32; 11] = [
-    Color32::from_rgb(0xD5, 0x00, 0x00), // 1 Tomato
-    Color32::from_rgb(0xE6, 0x7C, 0x73), // 2 Flamingo
-    Color32::from_rgb(0xF4, 0x51, 0x1E), // 3 Tangerine
-    Color32::from_rgb(0xF6, 0xBF, 0x26), // 4 Banana
-    Color32::from_rgb(0x33, 0xB6, 0x79), // 5 Sage
-    Color32::from_rgb(0x0B, 0x80, 0x43), // 6 Basil
-    Color32::from_rgb(0x03, 0x9B, 0xE5), // 7 Peacock
-    Color32::from_rgb(0x3F, 0x51, 0xB5), // 8 Blueberry
-    Color32::from_rgb(0x79, 0x86, 0xCB), // 9 Lavender
-    Color32::from_rgb(0x8E, 0x24, 0xAA), // 10 Grape
-    Color32::from_rgb(0x61, 0x61, 0x61), // 11 Graphite
+    c32(palette::EVENT_HEXES[0]),  // 1 Tomato
+    c32(palette::EVENT_HEXES[1]),  // 2 Flamingo
+    c32(palette::EVENT_HEXES[2]),  // 3 Tangerine
+    c32(palette::EVENT_HEXES[3]),  // 4 Banana
+    c32(palette::EVENT_HEXES[4]),  // 5 Sage
+    c32(palette::EVENT_HEXES[5]),  // 6 Basil
+    c32(palette::EVENT_HEXES[6]),  // 7 Peacock
+    c32(palette::EVENT_HEXES[7]),  // 8 Blueberry
+    c32(palette::EVENT_HEXES[8]),  // 9 Lavender
+    c32(palette::EVENT_HEXES[9]),  // 10 Grape
+    c32(palette::EVENT_HEXES[10]), // 11 Graphite
 ];
 
 /// The week/day time grid spans the full day (task D6/N29: 00:00–24:00, was
@@ -85,6 +151,38 @@ pub struct Tokens {
     pub accent_container: Color32,
     pub on_accent_container: Color32,
     pub now: Color32,
+    // ----- D1 semantic status triads (Tempora app.css:36-44 light / 95-103 dark)
+    pub danger: Color32,
+    pub danger_bg: Color32,
+    pub danger_border: Color32,
+    pub warning: Color32,
+    pub warning_bg: Color32,
+    pub warning_border: Color32,
+    pub success: Color32,
+    pub success_bg: Color32,
+    pub success_border: Color32,
+    // ----- D1 surface extras
+    /// Modal/dialog dimmer (`--bg-scrim`).
+    pub scrim: Color32,
+    /// Dropdown surface + hover + border (`--bg-dropdown*`, `--border-dropdown`).
+    pub dropdown: Color32,
+    pub dropdown_hover: Color32,
+    pub dropdown_border: Color32,
+    /// Shadow scale, layer-1 colour+alpha (`--shadow-sm|md|lg`; egui paints
+    /// flat — offsets/blur are CSS-only, see src/app.css).
+    pub shadow_sm: Color32,
+    pub shadow_md: Color32,
+    pub shadow_lg: Color32,
+    /// Scrollbar thumb colours (`--scrollbar-thumb(-hover)`).
+    pub scrollbar_thumb: Color32,
+    pub scrollbar_thumb_hover: Color32,
+    // ----- 6-duration motion set, full tier, ms (`--dur-*`, app.css:61-66)
+    pub press_ms: u32,
+    pub popover_ms: u32,
+    pub modal_ms: u32,
+    pub drawer_ms: u32,
+    pub view_ms: u32,
+    pub check_ms: u32,
 }
 
 pub fn tokens(dark: bool) -> Tokens {
@@ -102,6 +200,30 @@ pub fn tokens(dark: bool) -> Tokens {
             accent_container: D_ACCENT_C,
             on_accent_container: D_ON_ACCENT_C,
             now: D_NOW,
+            danger: D_DANGER,
+            danger_bg: D_DANGER_BG,
+            danger_border: D_DANGER_BORDER,
+            warning: D_WARNING,
+            warning_bg: D_WARNING_BG,
+            warning_border: D_WARNING_BORDER,
+            success: D_SUCCESS,
+            success_bg: D_SUCCESS_BG,
+            success_border: D_SUCCESS_BORDER,
+            scrim: D_SCRIM,
+            dropdown: D_DROPDOWN,
+            dropdown_hover: D_DROPDOWN_HOVER,
+            dropdown_border: D_DROPDOWN_BORDER,
+            shadow_sm: D_SHADOW_SM,
+            shadow_md: D_SHADOW_MD,
+            shadow_lg: D_SHADOW_LG,
+            scrollbar_thumb: D_SCROLLBAR,
+            scrollbar_thumb_hover: D_SCROLLBAR_HOVER,
+            press_ms: MOTION_PRESS_MS,
+            popover_ms: MOTION_POPOVER_MS,
+            modal_ms: MOTION_MODAL_MS,
+            drawer_ms: MOTION_DRAWER_MS,
+            view_ms: MOTION_VIEW_MS,
+            check_ms: MOTION_CHECK_MS,
         }
     } else {
         Tokens {
@@ -117,6 +239,30 @@ pub fn tokens(dark: bool) -> Tokens {
             accent_container: L_ACCENT_C,
             on_accent_container: L_ON_ACCENT_C,
             now: L_NOW,
+            danger: L_DANGER,
+            danger_bg: L_DANGER_BG,
+            danger_border: L_DANGER_BORDER,
+            warning: L_WARNING,
+            warning_bg: L_WARNING_BG,
+            warning_border: L_WARNING_BORDER,
+            success: L_SUCCESS,
+            success_bg: L_SUCCESS_BG,
+            success_border: L_SUCCESS_BORDER,
+            scrim: L_SCRIM,
+            dropdown: L_DROPDOWN,
+            dropdown_hover: L_DROPDOWN_HOVER,
+            dropdown_border: L_DROPDOWN_BORDER,
+            shadow_sm: L_SHADOW_SM,
+            shadow_md: L_SHADOW_MD,
+            shadow_lg: L_SHADOW_LG,
+            scrollbar_thumb: L_SCROLLBAR,
+            scrollbar_thumb_hover: L_SCROLLBAR_HOVER,
+            press_ms: MOTION_PRESS_MS,
+            popover_ms: MOTION_POPOVER_MS,
+            modal_ms: MOTION_MODAL_MS,
+            drawer_ms: MOTION_DRAWER_MS,
+            view_ms: MOTION_VIEW_MS,
+            check_ms: MOTION_CHECK_MS,
         }
     }
 }
@@ -3557,15 +3703,19 @@ fn draw_card(
     let max_chars = ((card.width() - 8.0) / 5.3).max(4.0) as usize;
     let p = ui.painter();
     let fill = palette_color(ev.color_id, t);
-    let soft = if app.dark { fill.linear_multiply(0.35) } else { fill.linear_multiply(0.92) };
+    // D2/D3 card model (Tempora DayWeekGrid soft card): bg = base tinted 16%
+    // over white (light) / 24% over #1E1F20 (dark), text ≥7.0 contrast,
+    // border = the palette's decorative border token — derived by
+    // core::palette instead of the old linear_multiply + luma heuristics.
+    // Display-only: the stored color_id is untouched.
+    let pair = palette::derive_pair(
+        &color32_to_hex(fill),
+        if app.dark { "soft-dark" } else { "soft-light" },
+    );
+    let soft = hex_color(&pair.bg, t.surface);
     p.rect_filled(card, 4.0, soft);
-    p.rect_stroke(card, 4.0, Stroke::new(1.0_f32, fill), egui::StrokeKind::Inside);
-    // Readable on every palette colour: dark text on light fills, white on dark.
-    let fg = if app.dark {
-        t.text
-    } else {
-        on_palette(fill, t)
-    };
+    p.rect_stroke(card, 4.0, Stroke::new(1.0_f32, hex_color(&pair.border, t.border)), egui::StrokeKind::Inside);
+    let fg = hex_color(&pair.text, t.text);
     p.text(
         Pos2::new(card.left() + 4.0, card.top() + 3.0),
         egui::Align2::LEFT_TOP,
@@ -4632,15 +4782,15 @@ fn color_name(locale: &str, n: u8) -> String {
         .unwrap_or_else(|| n.to_string())
 }
 
-/// Text colour that stays readable on a saturated Google palette fill: dark
-/// text on the light colours, white on the dark ones.
-fn on_palette(fill: Color32, _t: &Tokens) -> Color32 {
-    let lum = 0.299 * fill.r() as f32 + 0.587 * fill.g() as f32 + 0.114 * fill.b() as f32;
-    if lum > 150.0 {
-        Color32::from_rgb(0x1F, 0x1F, 0x1F)
-    } else {
-        Color32::from_rgb(0xFF, 0xFF, 0xFF)
-    }
+/// [`Color32`] → `#RRGGBB` uppercase (the representation core::palette speaks).
+fn color32_to_hex(c: Color32) -> String {
+    format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b())
+}
+
+/// `#RRGGBB` → [`Color32`], with a token fallback for unparsable input
+/// (palette outputs are always valid; the fallback is defensive only).
+fn hex_color(hex: &str, fallback: Color32) -> Color32 {
+    Color32::from_hex(hex).unwrap_or(fallback)
 }
 
 /// Conflict reason → localized text. The engine stores a human-readable
