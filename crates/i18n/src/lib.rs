@@ -387,6 +387,13 @@ fn en() -> HashMap<&'static str, &'static str> {
         // sidebar Up-Next card + mini-month (N24/N25)
         "sidebar.upnext" => "Up next",
         "sidebar.join" => "Join",
+        // topbar chrome (task D4)
+        "topbar.edit_title" => "Click to edit title",
+        "topbar.views" => "Switch view",
+        "topbar.density" => "Toggle density",
+        "topbar.tasks" => "Toggle tasks",
+        "topbar.settings" => "Settings",
+        "topbar.conflicts" => "Conflicts",
     }
 }
 
@@ -677,6 +684,13 @@ fn ru() -> HashMap<&'static str, &'static str> {
         // sidebar Up-Next card + mini-month (N24/N25)
         "sidebar.upnext" => "Далее",
         "sidebar.join" => "Подключиться",
+        // topbar chrome (task D4)
+        "topbar.edit_title" => "Нажмите, чтобы изменить заголовок",
+        "topbar.views" => "Сменить вид",
+        "topbar.density" => "Плотность",
+        "topbar.tasks" => "Показать или скрыть задачи",
+        "topbar.settings" => "Настройки",
+        "topbar.conflicts" => "Конфликты",
     }
 }
 
@@ -967,6 +981,13 @@ fn uk() -> HashMap<&'static str, &'static str> {
         // sidebar Up-Next card + mini-month (N24/N25)
         "sidebar.upnext" => "Далі",
         "sidebar.join" => "Приєднатися",
+        // topbar chrome (task D4)
+        "topbar.edit_title" => "Натисніть, щоб змінити заголовок",
+        "topbar.views" => "Змінити вигляд",
+        "topbar.density" => "Щільність",
+        "topbar.tasks" => "Показати або сховати завдання",
+        "topbar.settings" => "Налаштування",
+        "topbar.conflicts" => "Конфлікти",
     }
 }
 
@@ -1343,6 +1364,13 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         // sidebar Up-Next card + mini-month (N24/N25)
         "sidebar.upnext" => "Als Nächstes",
         "sidebar.join" => "Beitreten",
+        // topbar chrome (task D4)
+        "topbar.edit_title" => "Zum Bearbeiten des Titels klicken",
+        "topbar.views" => "Ansicht wechseln",
+        "topbar.density" => "Dichteschema umschalten",
+        "topbar.tasks" => "Aufgaben umschalten",
+        "topbar.settings" => "Einstellungen",
+        "topbar.conflicts" => "Konflikte",
     }
 }
 

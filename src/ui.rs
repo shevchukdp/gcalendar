@@ -196,7 +196,8 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
     let t = tokens(app.dark);
     // The windows (palette, dialogs, toasts) are ctx-shown, as before.
     let ctx = ui.ctx().clone();
-    egui::Panel::top("header").exact_size(44.0).show(ui, |ui| header(ui, app, &t));
+    // Task D4: 68 px topbar (brand chip, editable title, search pill, state cluster).
+    egui::Panel::top("header").exact_size(68.0).show(ui, |ui| header(ui, app, &t));
     if app.sidebar_open {
         egui::Panel::left("sidebar").exact_size(230.0).show(ui, |ui| sidebar(ui, app, &t));
     }
@@ -1247,87 +1248,434 @@ fn reminder_editor_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
 
 // ------------------------------------------------------------------ header
 
+/// Task D4: keyboard shortcut hint shown next to each view in the view
+/// dropdown (mirrors the D/W/M/A single-key shortcuts).
+fn view_hint(mode: ViewMode) -> &'static str {
+    match mode {
+        ViewMode::Day => "D",
+        ViewMode::Week => "W",
+        ViewMode::Month => "M",
+        ViewMode::Agenda => "A",
+    }
+}
+
+/// i18n key of a view's display name (same keys the old selectable labels used).
+fn view_i18n_key(mode: ViewMode) -> &'static str {
+    match mode {
+        ViewMode::Day => "view.day",
+        ViewMode::Week => "view.week",
+        ViewMode::Month => "view.month",
+        ViewMode::Agenda => "view.agenda",
+    }
+}
+
+/// Task D4: dropdown trigger / menu label: localized view name + shortcut hint,
+/// e.g. `"Week (W)"`.
+fn view_trigger_label(mode: ViewMode, locale: &str) -> String {
+    let name = gcalendar_i18n::tr(locale, view_i18n_key(mode)).unwrap_or_default();
+    format!("{name} ({})", view_hint(mode))
+}
+
+/// Task D4: visible header title — the stored `header_title` setting when set,
+/// else the i18n `app.title` fallback.
+fn header_title_text(stored: &str, locale: &str) -> String {
+    let s = stored.trim();
+    if s.is_empty() {
+        gcalendar_i18n::tr(locale, "app.title").unwrap_or_else(|| "gcalendar".into())
+    } else {
+        s.to_string()
+    }
+}
+
+/// Task D4: normalize the inline title editor's draft before persisting:
+/// trimmed and capped at 32 characters (`""` clears the setting).
+fn normalize_header_title(input: &str) -> String {
+    input.trim().chars().take(32).collect()
+}
+
+/// Task D4: visual state of the topbar sync button.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SyncVisual {
+    /// A sync is running (accent + spinning-ish glyph).
+    Busy,
+    /// Idle but outbox rows await sync (warning-ish + count).
+    Pending,
+    /// Idle with an empty outbox (muted check).
+    Idle,
+}
+
+fn sync_visual(in_flight: bool, pending: i64) -> SyncVisual {
+    if in_flight {
+        SyncVisual::Busy
+    } else if pending > 0 {
+        SyncVisual::Pending
+    } else {
+        SyncVisual::Idle
+    }
+}
+
+/// Task D4: sync button label: `⟳` while in flight, `⟳ {n}` when the outbox has
+/// pending/failed rows, `✓` when everything is synced.
+fn sync_button_label(in_flight: bool, pending: i64) -> String {
+    match sync_visual(in_flight, pending) {
+        SyncVisual::Busy => "⟳".into(),
+        SyncVisual::Pending => format!("⟳ {pending}"),
+        SyncVisual::Idle => "✓".into(),
+    }
+}
+
+/// Task D4: sync button colour per state (no dedicated warning token yet, so
+/// pending borrows the existing `now` warm tone until D1 lands).
+fn sync_button_color(state: SyncVisual, t: &Tokens) -> Color32 {
+    match state {
+        SyncVisual::Busy => t.accent,
+        SyncVisual::Pending => t.now,
+        SyncVisual::Idle => t.muted,
+    }
+}
+
+/// Task D4: 68 px topbar. Three clusters: left (brand chip, click-to-edit app
+/// title, Today pill, ‹ ›, period title), middle (search pill with magnifier,
+/// `Ctrl+K` kbd hint, X clear), right (conflicts badge, state-colored sync
+/// button with pending chip, view dropdown with D/W/M/A hints, density toggle,
+/// tasks toggle, gear menu, sidebar toggle).
+///
+/// The pending-sync count comes from `gcalendar_db::Db::pending_sync_count()`
+/// only when a real store is open (`app.db` is `Some` and not screenshot mode);
+/// the count is a tiny indexed `COUNT(*)` so it is read per frame.
+///
+/// Density: the toggle + persisted `density` setting land here; threading an
+/// hour height through the grid's pure helpers is deferred to the density
+/// system item, so the grid stays at the existing 42 px hour row for now.
 fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
-    ui.horizontal(|ui| {
-        ui.label(strong(gcalendar_i18n::tr(&app.locale, "app.title").unwrap_or_default(), 16.0, t.accent));
-        ui.separator();
-        for (mode, key) in [
-            (ViewMode::Day, "view.day"),
-            (ViewMode::Week, "view.week"),
-            (ViewMode::Month, "view.month"),
-            (ViewMode::Agenda, "view.agenda"),
-        ] {
-            let name = gcalendar_i18n::tr(&app.locale, key).unwrap_or_default();
-            if ui.selectable_label(app.view == mode, name).clicked() {
-                app.view = mode;
+    let ctx = ui.ctx().clone();
+    let locale = app.locale.clone();
+    let title_text = header_title_text(&app.header_title, &locale);
+    let view_label = view_trigger_label(app.view, &locale);
+    let pending = if app.db.is_some() && app.screenshot.is_none() {
+        app.db
+            .as_ref()
+            .and_then(|d| d.pending_sync_count().ok())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let sync_label = sync_button_label(app.sync_in_flight, pending);
+    let sync_color = sync_button_color(sync_visual(app.sync_in_flight, pending), t);
+    let conflicts = app.conflicts.len();
+    let has_migration = has_demo_rows(&migration_inventory(app));
+    // "Reminders…" in the gear menu targets the selected account's first
+    // calendar, same scope the sidebar lists.
+    let reminder_cal = app
+        .calendars
+        .iter()
+        .find(|c| app.selected_account.as_ref().map_or(true, |a| &c.account_id == a))
+        .or_else(|| app.calendars.first())
+        .map(|c| (c.id.clone(), c.summary.clone()));
+
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+
+        // ---- left cluster ------------------------------------------------
+        let (chip_rect, _) = ui.allocate_exact_size(Vec2::new(32.0, 32.0), Sense::hover());
+        ui.painter().rect_filled(chip_rect, 8.0, t.accent_container);
+        ui.painter().text(
+            chip_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "▦",
+            FontId::proportional(16.0),
+            t.on_accent_container,
+        );
+        ui.label(strong("gCal", 12.0, t.muted));
+        ui.add_space(2.0);
+
+        // Click-to-edit app title (Tempora headerTitle): label → inline
+        // TextEdit (32-char cap), Enter/blur commits to db setting
+        // `header_title`, Esc reverts.
+        if app.header_title_editing {
+            let edit_id = egui::Id::unique("topbar-header-title-edit");
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut app.header_title_draft)
+                    .id(edit_id)
+                    .char_limit(32)
+                    .font(FontId::proportional(15.0))
+                    .desired_width(150.0),
+            );
+            if !resp.has_focus() && !resp.lost_focus() {
+                resp.request_focus();
+            }
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if esc {
+                app.header_title_editing = false;
+                app.header_title_draft.clear();
+            } else if enter || resp.lost_focus() {
+                let clean = normalize_header_title(&app.header_title_draft);
+                app.header_title = clean.clone();
+                if let Some(d) = app.db.as_ref() {
+                    // Empty string clears the override: `header_title_text`
+                    // then falls back to the i18n `app.title`.
+                    let _ = d.set_setting("header_title", &clean);
+                }
+                app.header_title_draft = clean;
+                app.header_title_editing = false;
+            }
+        } else {
+            let title_resp = ui
+                .add(egui::Label::new(strong(title_text, 15.0, t.text)).sense(Sense::click()))
+                .on_hover_text(
+                    gcalendar_i18n::tr(&locale, "topbar.edit_title").unwrap_or_default(),
+                );
+            if title_resp.clicked() {
+                app.header_title_editing = true;
+                app.header_title_draft = header_title_text(&app.header_title, &locale);
+                ui.memory_mut(|m| m.request_focus(egui::Id::unique("topbar-header-title-edit")));
             }
         }
-        ui.separator();
-        if ui.button(txt(gcalendar_i18n::tr(&app.locale, "today").unwrap_or_default(), 12.0, t.accent)).clicked() {
+
+        if ui
+            .add(
+                egui::Button::new(txt(
+                    gcalendar_i18n::tr(&locale, "today").unwrap_or_default(),
+                    12.0,
+                    t.accent,
+                ))
+                .corner_radius(14.0),
+            )
+            .clicked()
+        {
             // Today in the display timezone, same rule as the `T` shortcut.
             app.anchor =
                 gcalendar_core::policy::local_date(app.display_tz.as_deref(), &Utc::now());
         }
         if ui
             .button("‹")
-            .on_hover_text(gcalendar_i18n::tr(&app.locale, "nav.prev").unwrap_or_default())
+            .on_hover_text(gcalendar_i18n::tr(&locale, "nav.prev").unwrap_or_default())
             .clicked()
         {
             app.shift(-1);
         }
         if ui
             .button("›")
-            .on_hover_text(gcalendar_i18n::tr(&app.locale, "nav.next").unwrap_or_default())
+            .on_hover_text(gcalendar_i18n::tr(&locale, "nav.next").unwrap_or_default())
             .clicked()
         {
             app.shift(1);
         }
-        ui.add(
-            egui::Label::new(txt(period_title(app), 12.0, t.text2)).truncate(),
-        );
-        ui.separator();
-        // Narrow windows shrink the search box instead of clipping the buttons.
-        let search_w = (ui.available_width() * 0.22).clamp(90.0, 170.0);
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut app.palette_query)
-                .hint_text(gcalendar_i18n::tr(&app.locale, "search").unwrap_or_default())
-                .desired_width(search_w),
-        );
-        if resp.lost_focus() && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter)) {
-            app.palette_open = true;
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button(txt(gcalendar_i18n::tr(&app.locale, "sync_now").unwrap_or_default(), 11.0, t.accent)).clicked() {
-                app.start_sync();
-            }
-            // .ics import/export share one "more" menu: there is no native
-            // file dialog in this stack, so import is a path-typing window
-            // (same pattern as the first-run storage chooser). egui 0.38 moved
-            // the dropdown from the `egui::menu` module to a `Ui` method
-            // (backed by `Popup::menu`).
-            ui.menu_button(txt("⋯", 11.0, t.text), |ui| {
-                if ui.button(gcalendar_i18n::tr(&app.locale, "ics.export_range").unwrap_or_default()).clicked() {
-                    app.export_ics_range();
-                }
-                if ui.button(gcalendar_i18n::tr(&app.locale, "ics.import").unwrap_or_default()).clicked() {
-                    app.ics_import_path.clear();
-                    app.ics_import_open = true;
-                }
+        ui.add(egui::Label::new(txt(period_title(app), 14.0, t.text2)).truncate());
+
+        // ---- center: search pill ------------------------------------------
+        // Narrow windows shrink the search box instead of clipping buttons.
+        let search_w = (ui.available_width() * 0.26).clamp(88.0, 240.0);
+        let search_id = egui::Id::unique("topbar-search");
+        let focused = ui.memory(|m| m.has_focus(search_id));
+        let search_stroke = if focused {
+            Stroke::new(1.0, t.accent)
+        } else {
+            Stroke::new(1.0, t.border)
+        };
+        Frame::NONE
+            .fill(t.surface)
+            .stroke(search_stroke)
+            .corner_radius(18.0)
+            .inner_margin(egui::Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if ui
+                        .add(egui::Label::new(txt("⌕", 13.0, t.muted)).sense(Sense::click()))
+                        .on_hover_text(
+                            gcalendar_i18n::tr(&locale, "search").unwrap_or_default(),
+                        )
+                        .clicked()
+                    {
+                        app.palette_open = true;
+                    }
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut app.palette_query)
+                            .id(search_id)
+                            .frame(Frame::NONE)
+                            .font(FontId::proportional(12.5))
+                            .hint_text(
+                                gcalendar_i18n::tr(&locale, "search").unwrap_or_default(),
+                            )
+                            .desired_width(search_w),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        app.palette_open = true;
+                    }
+                    if !app.palette_query.is_empty()
+                        && ui
+                            .add(
+                                egui::Button::new(txt("✕", 10.0, t.muted))
+                                    .frame(false)
+                                    .corner_radius(10.0),
+                            )
+                            .on_hover_text(
+                                gcalendar_i18n::tr(&locale, "search").unwrap_or_default(),
+                            )
+                            .clicked()
+                    {
+                        app.palette_query.clear();
+                    }
+                    if ui
+                        .add(
+                            egui::Label::new(txt("Ctrl+K", 10.0, t.muted))
+                                .sense(Sense::click()),
+                        )
+                        .on_hover_text(
+                            gcalendar_i18n::tr(&locale, "search").unwrap_or_default(),
+                        )
+                        .clicked()
+                    {
+                        app.palette_open = true;
+                    }
+                });
             });
+
+        // ---- right cluster (right-to-left insertion order) ----------------
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // Sidebar toggle stays a visible button.
             if ui
-                .small_button(if app.dark { "◐" } else { "◑" })
-                .on_hover_text(gcalendar_i18n::tr(&app.locale, "panel.theme").unwrap_or_default())
-                .clicked()
-            {
-                app.dark = !app.dark;
-                install(&ui.ctx().clone(), app.dark);
-            }
-            if ui
-                .small_button("☰")
-                .on_hover_text(gcalendar_i18n::tr(&app.locale, "panel.sidebar").unwrap_or_default())
+                .button("☰")
+                .on_hover_text(gcalendar_i18n::tr(&locale, "panel.sidebar").unwrap_or_default())
                 .clicked()
             {
                 app.sidebar_open = !app.sidebar_open;
+            }
+            // Gear: theme toggle, .ics export/import, Reminders…, Migration.
+            ui.menu_button(txt("⚙", 14.0, t.text), |ui| {
+                let theme_glyph = if app.dark { "◐" } else { "◑" };
+                if ui
+                    .button(format!(
+                        "{theme_glyph}  {}",
+                        gcalendar_i18n::tr(&locale, "panel.theme").unwrap_or_default()
+                    ))
+                    .clicked()
+                {
+                    app.dark = !app.dark;
+                    install(&ctx, app.dark);
+                }
+                ui.separator();
+                if ui
+                    .button(
+                        gcalendar_i18n::tr(&locale, "ics.export_range").unwrap_or_default(),
+                    )
+                    .clicked()
+                {
+                    app.export_ics_range();
+                }
+                if ui
+                    .button(gcalendar_i18n::tr(&locale, "ics.import").unwrap_or_default())
+                    .clicked()
+                {
+                    app.ics_import_path.clear();
+                    app.ics_import_open = true;
+                }
+                if let Some((cal_id, cal_name)) = &reminder_cal
+                    && ui
+                        .button(
+                            gcalendar_i18n::tr(&locale, "reminder_editor.open")
+                                .unwrap_or_default(),
+                        )
+                        .clicked()
+                {
+                    open_reminder_editor_modal(&ctx, cal_id.clone(), cal_name.clone());
+                }
+                if has_migration
+                    && ui
+                        .button(
+                            gcalendar_i18n::tr(&locale, "migration.open").unwrap_or_default(),
+                        )
+                        .clicked()
+                {
+                    open_migration_modal(&ctx);
+                }
+            })
+            .response
+            .on_hover_text(gcalendar_i18n::tr(&locale, "topbar.settings").unwrap_or_default());
+
+            // Tasks toggle: accent when the sidebar tasks section is shown.
+            if ui
+                .selectable_label(
+                    app.tasks_open,
+                    txt(
+                        "☑",
+                        14.0,
+                        if app.tasks_open { t.accent } else { t.text2 },
+                    ),
+                )
+                .on_hover_text(gcalendar_i18n::tr(&locale, "topbar.tasks").unwrap_or_default())
+                .clicked()
+            {
+                app.tasks_open = !app.tasks_open;
+            }
+
+            // Density toggle (state persisted as `density` = compact|comfortable).
+            let density_glyph = if app.density_compact { "▦" } else { "▤" };
+            if ui
+                .selectable_label(
+                    app.density_compact,
+                    txt(
+                        density_glyph,
+                        14.0,
+                        if app.density_compact { t.accent } else { t.text2 },
+                    ),
+                )
+                .on_hover_text(gcalendar_i18n::tr(&locale, "topbar.density").unwrap_or_default())
+                .clicked()
+            {
+                app.density_compact = !app.density_compact;
+                if let Some(d) = app.db.as_ref() {
+                    let value = if app.density_compact { "compact" } else { "comfortable" };
+                    let _ = d.set_setting("density", value);
+                }
+            }
+
+            // View dropdown (replaces the four selectable view labels) with
+            // D/W/M/A shortcut hints in the 176 px menu.
+            ui.menu_button(txt(view_label, 12.0, t.text), |ui| {
+                ui.set_min_width(176.0);
+                for mode in [
+                    ViewMode::Day,
+                    ViewMode::Week,
+                    ViewMode::Month,
+                    ViewMode::Agenda,
+                ] {
+                    let label = view_trigger_label(mode, &locale);
+                    if ui
+                        .add(egui::Button::selectable(app.view == mode, label))
+                        .clicked()
+                    {
+                        app.view = mode;
+                    }
+                }
+            })
+            .response
+            .on_hover_text(gcalendar_i18n::tr(&locale, "topbar.views").unwrap_or_default());
+
+            // State-colored sync button: busy / pending count / idle.
+            if ui
+                .add(
+                    egui::Button::new(txt(sync_label.clone(), 12.0, sync_color))
+                        .corner_radius(14.0),
+                )
+                .on_hover_text(gcalendar_i18n::tr(&locale, "sync_now").unwrap_or_default())
+                .clicked()
+            {
+                app.start_sync();
+            }
+
+            // Conflicts badge (informational for now — the conflicts panel is
+            // a follow-up; hover carries the tooltip).
+            if conflicts > 0 {
+                ui.add(
+                    egui::Label::new(txt(format!("⚠ {conflicts}"), 12.0, t.now))
+                        .sense(Sense::hover()),
+                )
+                .on_hover_text(
+                    gcalendar_i18n::tr(&locale, "topbar.conflicts").unwrap_or_default(),
+                );
             }
         });
     });
@@ -4946,5 +5294,48 @@ mod tests {
         assert_eq!(parse_builder_date("12.12.2026"), None);
         assert_eq!(parse_builder_date(""), None);
         assert_eq!(parse_builder_date("2026-13-01"), None);
+    }
+
+    // ---- task D4: topbar (68 px) pure helpers ----
+
+    #[test]
+    fn view_hint_maps_each_mode_to_its_shortcut() {
+        assert_eq!(view_hint(ViewMode::Day), "D");
+        assert_eq!(view_hint(ViewMode::Week), "W");
+        assert_eq!(view_hint(ViewMode::Month), "M");
+        assert_eq!(view_hint(ViewMode::Agenda), "A");
+        assert_eq!(view_trigger_label(ViewMode::Week, "en"), "Week (W)");
+    }
+
+    #[test]
+    fn header_title_text_falls_back_to_i18n_when_setting_empty() {
+        assert_eq!(header_title_text("", "en"), "gcalendar");
+        assert_eq!(header_title_text("   ", "en"), "gcalendar");
+        assert_eq!(header_title_text("  My Cal  ", "en"), "My Cal");
+        assert_eq!(
+            header_title_text("", "ru"),
+            gcalendar_i18n::tr("ru", "app.title").unwrap()
+        );
+    }
+
+    #[test]
+    fn normalize_header_title_trims_and_caps_at_32_chars() {
+        assert_eq!(normalize_header_title("  Team Calendar  "), "Team Calendar");
+        let long = "x".repeat(40);
+        let capped = normalize_header_title(&long);
+        assert_eq!(capped.chars().count(), 32);
+        assert_eq!(capped, "x".repeat(32));
+        assert_eq!(normalize_header_title("   "), "");
+    }
+
+    #[test]
+    fn sync_button_label_formats_pending_count() {
+        assert_eq!(sync_button_label(true, 0), "⟳");
+        assert_eq!(sync_button_label(true, 7), "⟳");
+        assert_eq!(sync_button_label(false, 3), "⟳ 3");
+        assert_eq!(sync_button_label(false, 0), "✓");
+        assert_eq!(sync_visual(false, 0), SyncVisual::Idle);
+        assert_eq!(sync_visual(false, 2), SyncVisual::Pending);
+        assert_eq!(sync_visual(true, 2), SyncVisual::Busy);
     }
 }
