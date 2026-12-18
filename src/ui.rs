@@ -421,6 +421,128 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
     if !app.notifications.is_empty() {
         reminder_toasts(&ctx, app, &t);
     }
+    undo_toast(&ctx, app, &t);
+}
+
+/// Task D24 undo toast state: one slot at a time. `message_key` names the
+/// mutation (`detail.event_moved|resized|deleted`), `revert` restores the
+/// pre-change event fields through the existing persistence path.
+pub struct UndoToast {
+    pub message_key: &'static str,
+    pub shown_at: std::time::Instant,
+    pub revert: Box<dyn FnOnce(&mut GCalendarApp)>,
+}
+
+/// 5.5 s toast lifetime (design-copy D24).
+const UNDO_TOAST_MS: u64 = 5_500;
+/// 180 ms slide-up enter (`--dur-popover`); egui approximates translateY with
+/// a Y-offset + alpha ramp.
+const UNDO_TOAST_ENTER_MS: f32 = MOTION_POPOVER_MS as f32;
+/// Approximate full toast height for the translateY(100%) start offset.
+const UNDO_TOAST_SLIDE_PX: f32 = 56.0;
+
+/// Replaces the single undo-toast slot with a fresh message + revert closure.
+fn push_undo_toast(
+    app: &mut GCalendarApp,
+    message_key: &'static str,
+    revert: impl FnOnce(&mut GCalendarApp) + 'static,
+) {
+    app.undo_toast = Some(UndoToast {
+        message_key,
+        shown_at: std::time::Instant::now(),
+        revert: Box::new(revert),
+    });
+}
+
+/// Restores an event's pre-drag start/end and re-persists it.
+fn restore_event_range(app: &mut GCalendarApp, prev: &Event) {
+    if let Some(idx) = app.events.iter().position(|e| e.id == prev.id) {
+        app.events[idx].start = prev.start;
+        app.events[idx].end = prev.end;
+        let updated = app.events[idx].clone();
+        app.persist_event_update(&updated);
+    }
+}
+
+/// Bottom-center fixed undo toast with inverse colors (`bg` = text-primary,
+/// text = bg-canvas), rounded-xl, shadow-lg; content = message + "Undo"
+/// (accent-container ink) + X close. Slides up on entry (alpha + Y ramp).
+fn undo_toast(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
+    let Some(toast) = app.undo_toast.as_ref() else {
+        return;
+    };
+    let message_key = toast.message_key;
+    let elapsed = toast.shown_at.elapsed();
+    let lifetime = std::time::Duration::from_millis(UNDO_TOAST_MS);
+    if elapsed >= lifetime {
+        app.undo_toast = None;
+        return;
+    }
+    let p = (elapsed.as_secs_f32() * 1000.0 / UNDO_TOAST_ENTER_MS).clamp(0.0, 1.0);
+    let eased = 1.0 - (1.0 - p).powi(3); // ease-out cubic
+    let alpha = eased;
+    let slide_y = (1.0 - eased) * UNDO_TOAST_SLIDE_PX;
+
+    if p < 1.0 {
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    } else {
+        ctx.request_repaint_after(lifetime - elapsed);
+    }
+
+    let bg = t.text.gamma_multiply(alpha);
+    let fg = t.canvas.gamma_multiply(alpha);
+    let action_fg = t.accent_container.gamma_multiply(alpha);
+    let shadow = t.shadow_lg.gamma_multiply(alpha);
+    let message = gcalendar_i18n::tr(&app.locale, message_key).unwrap_or_default();
+    let undo_label = gcalendar_i18n::tr(&app.locale, "detail.undo").unwrap_or_default();
+
+    let mut do_undo = false;
+    let mut dismiss = false;
+    egui::Area::new(egui::Id::unique("undo_toast"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -16.0 + slide_y])
+        .interactable(true)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(bg)
+                .corner_radius(12.0)
+                .inner_margin(egui::Margin::symmetric(16, 10))
+                .shadow(egui::epaint::Shadow {
+                    color: shadow,
+                    offset: [0, 12],
+                    blur: 32,
+                    spread: 0,
+                })
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        ui.label(txt(message.clone(), 13.0, fg));
+                        if ui
+                            .add(
+                                egui::Button::new(strong(undo_label.clone(), 13.0, action_fg))
+                                    .frame(false),
+                            )
+                            .clicked()
+                        {
+                            do_undo = true;
+                        }
+                        if ui
+                            .add(egui::Button::new(txt("✕", 12.0, fg)).frame(false))
+                            .clicked()
+                        {
+                            dismiss = true;
+                        }
+                    });
+                });
+        });
+
+    if do_undo {
+        if let Some(toast) = app.undo_toast.take() {
+            (toast.revert)(app);
+        }
+    } else if dismiss {
+        app.undo_toast = None;
+    }
 }
 
 /// In-app reminder notifications (FR-9): one card per due reminder with
@@ -3772,10 +3894,14 @@ fn commit_card_drag(app: &mut GCalendarApp, d: &GridCardDragState, f: &CardDragF
         else {
             return; // the day did not change: no-op
         };
+        let prev = app.events[idx].clone();
         app.events[idx].start = start;
         app.events[idx].end = end;
         let updated = app.events[idx].clone();
         app.persist_event_update(&updated);
+        push_undo_toast(app, "detail.event_moved", move |app| {
+            restore_event_range(app, &prev);
+        });
         app.status_line =
             gcalendar_i18n::tr(&app.locale, "grid.moved").unwrap_or_default();
         return;
@@ -3784,17 +3910,26 @@ fn commit_card_drag(app: &mut GCalendarApp, d: &GridCardDragState, f: &CardDragF
     let Some((start, end)) = timed_drag(&ev, d, f).range else {
         return; // snapped == original: no-op (a plain click opens the editor)
     };
+    let prev = app.events[idx].clone();
     app.events[idx].start = start;
     app.events[idx].end = end;
     let updated = app.events[idx].clone();
     app.persist_event_update(&updated);
+    let moved = d.kind == DragKind::Body;
+    push_undo_toast(
+        app,
+        if moved {
+            "detail.event_moved"
+        } else {
+            "detail.event_resized"
+        },
+        move |app| {
+            restore_event_range(app, &prev);
+        },
+    );
     app.status_line = gcalendar_i18n::tr(
         &app.locale,
-        if d.kind == DragKind::Body {
-            "grid.moved"
-        } else {
-            "grid.resized"
-        },
+        if moved { "grid.moved" } else { "grid.resized" },
     )
     .unwrap_or_default();
 }
@@ -5459,6 +5594,7 @@ fn detail_chip(
 /// without an op — nothing to push. The row leaves `app.events` immediately
 /// so the panel closes; `list_events` filters tombstones on the next reload.
 fn delete_event_from_detail(app: &mut GCalendarApp, ev: &Event) {
+    let restore = ev.clone();
     let mut tomb = ev.clone();
     tomb.deleted_at = Some(Utc::now());
     if let Some(db) = app.db.as_ref()
@@ -5488,6 +5624,17 @@ fn delete_event_from_detail(app: &mut GCalendarApp, ev: &Event) {
     app.selected = None;
     app.editor_open = false;
     app.status_line = app.build_status_line();
+    push_undo_toast(app, "detail.event_deleted", move |app| {
+        let mut restored = restore;
+        restored.deleted_at = None;
+        if let Some(idx) = app.events.iter().position(|e| e.id == restored.id) {
+            app.events[idx] = restored.clone();
+        } else {
+            app.events.push(restored.clone());
+        }
+        app.persist_event_update(&restored);
+        app.status_line = app.build_status_line();
+    });
 }
 
 /// The reminders the Bell row displays: the calendar defaults when the useDefault
