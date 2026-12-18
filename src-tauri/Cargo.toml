@@ -32,12 +32,16 @@ tauri-plugin-single-instance = "2"
 # Theme A1 (0.2): WinRT toast display + `gcal://` HKCR registration.
 # Target-specific: non-Windows builds get no-op stubs instead of paying for
 # the WinRT/Win32 codegen (see `src/toast_winrt.rs`, `src/deep_link.rs`).
+# Theme C1 (0.2): Windows 11 taskbar widget (deskband) via `deskband11lib`.
+# OS version detection via `winver` (uses `windows` crate internally).
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Data_Xml_Dom",
     "UI_Notifications",
     "Win32_System_Registry",
 ] }
+deskband11lib = "1.6"
+winver = "1.0"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

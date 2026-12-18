@@ -4,6 +4,7 @@
 mod commands;
 mod deep_link;
 mod scheduler_host;
+mod taskbar_widget;
 mod toast_winrt;
 
 use std::sync::Mutex;
@@ -12,6 +13,16 @@ use tauri::Manager;
 use gcalendar_db::Db;
 
 use crate::commands::AppState;
+use crate::taskbar_widget::DeskbandHost;
+
+// Thread-local to hold the deskband host for the app lifetime (main thread only).
+// DeskbandHost is not Send/Sync (contains HWND and Rc-based TaskbarContentHost),
+// so we use thread_local! which doesn't require Sync. The Drop impl runs when
+// the main thread exits.
+#[cfg(target_os = "windows")]
+thread_local! {
+    static DESKBAND_HOST: std::cell::RefCell<Option<DeskbandHost>> = const { std::cell::RefCell::new(None) };
+}
 
 fn main() {
     let db = Db::open_in_memory_or_file();
@@ -138,6 +149,57 @@ fn main() {
                      reminders stay manual until restart"
                 ),
             }
+
+            // Theme C1 (0.2): Windows 11 taskbar widget (deskband) registration.
+            // Runs on the Tauri main thread (which has a Win32 message loop),
+            // same as tray/global-shortcut. The DeskbandHost is NOT Send/Sync
+            // (contains HWND and Rc-based TaskbarContentHost), so we store it
+            // in a thread_local RefCell — the Drop impl runs when the main
+            // thread exits and cleans up the deskband.
+            #[cfg(target_os = "windows")]
+            {
+                let app_handle = app.handle().clone();
+                let st = app.state::<Mutex<AppState>>();
+                // Db doesn't implement Clone; just borrow the setting values.
+                let (taskbar_enabled, spike_ok) = {
+                    let db = &st.lock().unwrap().db;
+                    let taskbar_enabled = db
+                        .setting("taskbar_enabled")
+                        .ok()
+                        .flatten()
+                        .map(|v| v == "1")
+                        .unwrap_or(false);
+                    let spike_ok = db
+                        .setting("taskbar_spike_ok")
+                        .ok()
+                        .flatten()
+                        .map(|v| v == "1")
+                        .unwrap_or(false);
+                    (taskbar_enabled, spike_ok)
+                };
+
+                if crate::taskbar_widget::should_attempt_registration(taskbar_enabled, spike_ok) {
+                    match DeskbandHost::register(app_handle.clone()) {
+                        Ok(host) => {
+                            // Store in thread_local for app lifetime.
+                            DESKBAND_HOST.with(|cell| *cell.borrow_mut() = Some(host));
+                            eprintln!("gcalendar: deskband host registered");
+                        }
+                        Err(e) => {
+                            eprintln!("gcalendar: deskband registration failed: {e}");
+                            // Do NOT write taskbar_spike_ok on failure — tray stays fallback.
+                        }
+                    }
+                } else {
+                    eprintln!(
+                        "gcalendar: deskband not attempted (enabled={}, win11={}, spike_ok={})",
+                        taskbar_enabled,
+                        crate::taskbar_widget::is_windows_11(),
+                        spike_ok
+                    );
+                }
+            }
+
             Ok(())
         })
         .build(tauri::generate_context!())
