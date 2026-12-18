@@ -1124,3 +1124,253 @@ mod packed_layout_tests {
         assert_eq!(p2.total_cols, 2);
     }
 }
+
+// ---------------------------------------------------------------------------
+// All-day span lanes (design-copy D19 / Tempora's packAllDaySpans)
+// ---------------------------------------------------------------------------
+// Pure math: multi-day all-day events → rows using first-free-row algorithm.
+// Each event gets a row, left/width % by column span, continuesLeft/Right flags.
+// Timed events ≥ 24h are also packed into the all-day strip (Google rule).
+
+/// Input for all-day span packing: an all-day or multi-day timed event.
+/// The caller is responsible for filtering and clipping to the visible date range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllDaySpanInput {
+    /// Opaque identifier for the event.
+    pub id: usize,
+    /// Start day index (0-based, relative to the visible range start).
+    pub start_day: i32,
+    /// End day index (inclusive, 0-based).
+    pub end_day: i32,
+    /// Whether this is a timed event ≥ 24h (renders in strip per Google rule).
+    pub is_long_timed: bool,
+    /// Event color ID for the chip.
+    pub color_id: Option<String>,
+}
+
+/// Output of the all-day span packing for one event.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AllDaySpanOutput {
+    /// The input event's ID (matches `AllDaySpanInput.id`).
+    pub id: usize,
+    /// Row index (0-based) in the all-day strip.
+    pub row: i32,
+    /// Left position as percentage of the column width (0..100).
+    pub left_pct: f32,
+    /// Width as percentage of the column width (0..100).
+    pub width_pct: f32,
+    /// Whether the span continues from the previous day (start_day > 0 of visible range).
+    pub continues_left: bool,
+    /// Whether the span continues to the next day (end_day < last day of visible range).
+    pub continues_right: bool,
+    /// Total number of rows needed for the strip.
+    pub total_rows: i32,
+    /// Whether this is a timed event ≥ 24h.
+    pub is_long_timed: bool,
+    /// Event color ID for the chip.
+    pub color_id: Option<String>,
+    /// Start day index.
+    pub start_day: i32,
+    /// End day index.
+    pub end_day: i32,
+}
+
+/// Pack all-day spans (multi-day all-day events + timed events ≥ 24h) into rows
+/// using the first-free-row algorithm (Tempora's `packAllDaySpans`).
+///
+/// # Arguments
+/// * `spans` — Events with start/end day indices. They should be pre-sorted by
+///   the caller (start_day asc, then end_day desc for tie-breaking).
+/// * `num_days` — Number of days in the visible range (e.g., 7 for week, 1 for day).
+///
+/// # Returns
+/// A vector of `AllDaySpanOutput` in the same order as the input `spans` (by `id`).
+pub fn pack_all_day_spans(spans: &[AllDaySpanInput], num_days: i32) -> Vec<AllDaySpanOutput> {
+    if spans.is_empty() || num_days <= 0 {
+        return Vec::new();
+    }
+
+    // Sort by start_day asc, then end_day asc (shorter spans first for same start)
+    // This ensures shorter spans get placed in lower rows first, leaving room for longer spans.
+    let mut sorted: Vec<AllDaySpanInput> = spans.to_vec();
+    sorted.sort_by(|a, b| {
+        a.start_day
+            .cmp(&b.start_day)
+            .then_with(|| a.end_day.cmp(&b.end_day))
+    });
+
+    // Track the end day of the last event in each row
+    let mut row_end_days: Vec<i32> = Vec::new();
+
+    let mut outputs: Vec<AllDaySpanOutput> = Vec::new();
+
+    for span in &sorted {
+        // Find first row where the span fits (no overlap with existing events in that row)
+        let mut chosen_row = -1;
+        let mut row_idx = 0;
+        while row_idx < row_end_days.len() {
+            // A span fits in this row if its start_day is after the row's last event's end_day
+            if span.start_day > row_end_days[row_idx] {
+                chosen_row = row_idx as i32;
+                row_end_days[row_idx] = span.end_day;
+                break;
+            }
+            row_idx += 1;
+        }
+
+        // If no existing row fits, create a new row
+        if chosen_row == -1 {
+            chosen_row = row_end_days.len() as i32;
+            row_end_days.push(span.end_day);
+        }
+
+        let span_days = span.end_day - span.start_day + 1;
+        let left_pct = (span.start_day as f32 / num_days as f32) * 100.0;
+        let width_pct = (span_days as f32 / num_days as f32) * 100.0;
+
+        // Continues left if the event starts before the visible range start
+        // (i.e., start_day < 0 would mean it started earlier, but our indices are 0-based
+        // within the visible range, so we check if the original event started before day 0)
+        // The caller should set this based on the actual event start vs visible range start.
+        // For now, we compute it from the indices: if start_day > 0, it doesn't continue from
+        // before the visible range; but actually continues_left means "this chip is a continuation
+        // from a previous day outside the visible range". We'll let the caller determine this.
+        // For the packing algorithm, we just compute geometry.
+        let continues_left = span.start_day > 0; // Will be overridden by caller with actual logic
+        let continues_right = span.end_day < num_days - 1; // Will be overridden by caller
+
+        outputs.push(AllDaySpanOutput {
+            id: span.id,
+            row: chosen_row,
+            left_pct,
+            width_pct,
+            continues_left,
+            continues_right,
+            total_rows: 0, // Will be set to final total after loop
+            is_long_timed: span.is_long_timed,
+            color_id: span.color_id.clone(),
+            start_day: span.start_day,
+            end_day: span.end_day,
+        });
+    }
+
+    // Set total_rows to the final number of rows for all outputs
+    let final_total_rows = row_end_days.len().max(1) as i32;
+    for output in &mut outputs {
+        output.total_rows = final_total_rows;
+    }
+
+    // Sort output by input id to preserve caller's order
+    outputs.sort_by_key(|o| o.id);
+    outputs
+}
+
+#[cfg(test)]
+mod all_day_span_tests {
+    use super::*;
+
+    fn span(id: usize, start: i32, end: i32, long: bool) -> AllDaySpanInput {
+        AllDaySpanInput {
+            id,
+            start_day: start,
+            end_day: end,
+            is_long_timed: long,
+            color_id: Some("1".to_string()),
+        }
+    }
+
+    #[test]
+    fn single_span_one_row() {
+        let spans = [span(0, 0, 2, false)]; // 3-day span starting day 0
+        let packed = pack_all_day_spans(&spans, 7);
+        assert_eq!(packed.len(), 1);
+        assert_eq!(packed[0].row, 0);
+        assert_eq!(packed[0].total_rows, 1);
+        // Left at day 0 = 0%, width 3/7 ≈ 42.86%
+        assert!((packed[0].left_pct - 0.0).abs() < 0.01);
+        assert!((packed[0].width_pct - (3.0 / 7.0 * 100.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn two_non_overlapping_spans_same_row() {
+        let spans = [
+            span(0, 0, 1, false), // Days 0-1
+            span(1, 3, 4, false), // Days 3-4 (gap at day 2)
+        ];
+        let packed = pack_all_day_spans(&spans, 7);
+        assert_eq!(packed.len(), 2);
+        // Both should fit in row 0 since they don't overlap
+        assert_eq!(packed[0].row, 0);
+        assert_eq!(packed[1].row, 0);
+        assert_eq!(packed[0].total_rows, 1);
+    }
+
+    #[test]
+    fn overlapping_spans_different_rows() {
+        let spans = [
+            span(0, 0, 3, false), // Days 0-3
+            span(1, 2, 5, false), // Days 2-5 (overlaps with first)
+        ];
+        let packed = pack_all_day_spans(&spans, 7);
+        assert_eq!(packed.len(), 2);
+        // First gets row 0, second gets row 1
+        assert_eq!(packed[0].row, 0);
+        assert_eq!(packed[1].row, 1);
+        assert_eq!(packed[0].total_rows, 2);
+        assert_eq!(packed[1].total_rows, 2);
+    }
+
+    #[test]
+    fn three_spans_first_free_row() {
+        // First two overlap, third fits in row 0 after first ends
+        let spans = [
+            span(0, 0, 2, false), // Days 0-2 (row 0)
+            span(1, 1, 3, false), // Days 1-3 (overlaps, row 1)
+            span(2, 3, 4, false), // Days 3-4 (fits in row 0 after span 0 ends at 2)
+        ];
+        let packed = pack_all_day_spans(&spans, 7);
+        assert_eq!(packed.len(), 3);
+        let p0 = packed.iter().find(|p| p.id == 0).unwrap();
+        let p1 = packed.iter().find(|p| p.id == 1).unwrap();
+        let p2 = packed.iter().find(|p| p.id == 2).unwrap();
+        assert_eq!(p0.row, 0);
+        assert_eq!(p1.row, 1);
+        assert_eq!(p2.row, 0); // First free row after span 0
+        assert_eq!(p0.total_rows, 2);
+    }
+
+    #[test]
+    fn long_timed_event_packed_in_strip() {
+        // A timed event ≥ 24h should be packed like an all-day span
+        let spans = [
+            span(0, 0, 1, false), // All-day event
+            span(1, 0, 2, true),  // Timed event 24h+ (treated as span)
+        ];
+        let packed = pack_all_day_spans(&spans, 7);
+        assert_eq!(packed.len(), 2);
+        let p0 = packed.iter().find(|p| p.id == 0).unwrap();
+        let p1 = packed.iter().find(|p| p.id == 1).unwrap();
+        // Both start at day 0, so they overlap → different rows
+        assert_eq!(p0.row, 0);
+        assert_eq!(p1.row, 1);
+        assert!(p1.is_long_timed);
+        assert!(!p0.is_long_timed);
+    }
+
+    #[test]
+    fn empty_input_returns_empty() {
+        let packed = pack_all_day_spans(&[], 7);
+        assert!(packed.is_empty());
+    }
+
+    #[test]
+    fn single_day_span() {
+        let spans = [span(0, 2, 2, false)]; // Single day at index 2
+        let packed = pack_all_day_spans(&spans, 7);
+        assert_eq!(packed.len(), 1);
+        assert_eq!(packed[0].row, 0);
+        // Left at day 2 = 2/7 ≈ 28.57%, width 1/7 ≈ 14.29%
+        assert!((packed[0].left_pct - (2.0 / 7.0 * 100.0)).abs() < 0.01);
+        assert!((packed[0].width_pct - (1.0 / 7.0 * 100.0)).abs() < 0.01);
+    }
+}
