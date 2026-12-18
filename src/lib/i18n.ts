@@ -309,6 +309,16 @@ export const EN: Cat = {
   "detail.edit": "Edit",
   "detail.delete": "Delete",
   "detail.close": "Close",
+  // N27 agenda scope / count / today-jump / empty card + N35 tasks empty
+  "agenda.scope_21d": "21 days",
+  "agenda.scope_all": "All (±5 years)",
+  "agenda.count": "{} events",
+  "agenda.today_jump": "Today",
+  "agenda.empty_21d": "No events in the next 21 days",
+  "agenda.empty_all": "No events in the next 5 years",
+  "agenda.empty_hint": "Add an event with Quick Add, or widen the scope.",
+  "agenda.open_quick_add": "Open Quick Add",
+  "tasks.empty": "No tasks",
 };
 
 export const RU: Cat = {
@@ -611,6 +621,16 @@ export const RU: Cat = {
   "detail.edit": "Изменить",
   "detail.delete": "Удалить",
   "detail.close": "Закрыть",
+  // N27 agenda scope / count / today-jump / empty card + N35 tasks empty
+  "agenda.scope_21d": "21 день",
+  "agenda.scope_all": "Всё (±5 лет)",
+  "agenda.count": "{} событий",
+  "agenda.today_jump": "Сегодня",
+  "agenda.empty_21d": "Нет событий в ближайшие 21 день",
+  "agenda.empty_all": "Нет событий в ближайшие 5 лет",
+  "agenda.empty_hint": "Добавьте событие через быстрое добавление или расширьте диапазон.",
+  "agenda.open_quick_add": "Открыть быстрое добавление",
+  "tasks.empty": "Нет задач",
 };
 
 export const UK: Cat = {
@@ -913,6 +933,16 @@ export const UK: Cat = {
   "detail.edit": "Змінити",
   "detail.delete": "Видалити",
   "detail.close": "Закрити",
+  // N27 agenda scope / count / today-jump / empty card + N35 tasks empty
+  "agenda.scope_21d": "21 день",
+  "agenda.scope_all": "Усі (±5 років)",
+  "agenda.count": "{} подій",
+  "agenda.today_jump": "Сьогодні",
+  "agenda.empty_21d": "Немає подій в наступні 21 день",
+  "agenda.empty_all": "Немає подій в наступні 5 років",
+  "agenda.empty_hint": "Додайте подію через швидке додавання або розширте діапазон.",
+  "agenda.open_quick_add": "Відкрити швидке додавання",
+  "tasks.empty": "Немає завдань",
 };
 
 // `de` covers the full en key set (100%), mirroring the Rust `de` catalog;
@@ -1220,6 +1250,16 @@ export const DE: Cat = {
   "detail.edit": "Bearbeiten",
   "detail.delete": "Löschen",
   "detail.close": "Schließen",
+  // N27 agenda scope / count / today-jump / empty card + N35 tasks empty
+  "agenda.scope_21d": "21 Tage",
+  "agenda.scope_all": "Alle (±5 Jahre)",
+  "agenda.count": "Termine: {}",
+  "agenda.today_jump": "Heute",
+  "agenda.empty_21d": "Keine Termine in den nächsten 21 Tagen",
+  "agenda.empty_all": "Keine Termine in den nächsten 5 Jahren",
+  "agenda.empty_hint": "Einen Termin per Quick Add anlegen oder den Bereich vergrößern.",
+  "agenda.open_quick_add": "Quick Add öffnen",
+  "tasks.empty": "Keine Aufgaben",
 };
 
 const TABLES: Record<string, Cat> = { en: EN, ru: RU, uk: UK, de: DE };
