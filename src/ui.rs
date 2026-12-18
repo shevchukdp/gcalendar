@@ -8528,6 +8528,8 @@ mod card_tests {
         let occ: Vec<(Event, DateTime<Utc>)> =
             vec![(evs[0].clone(), DateTime::<Utc>::MIN_UTC)];
         assert!(!agenda_has_no_events(&occ));
+    }
+
     #[test]
     fn settings_drawer_keys_exist_in_every_catalog() {
         for loc in ["en", "ru", "uk", "de"] {
