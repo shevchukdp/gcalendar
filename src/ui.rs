@@ -353,7 +353,9 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
     // Task D4: 68 px topbar (brand chip, editable title, search pill, state cluster).
     egui::Panel::top("header").exact_size(68.0).show(ui, |ui| header(ui, app, &t));
     if app.sidebar_open {
-        egui::Panel::left("sidebar").exact_size(230.0).show(ui, |ui| sidebar(ui, app, &t));
+        egui::Panel::left("sidebar")
+            .exact_size(SIDEBAR_WIDTH)
+            .show(ui, |ui| sidebar(ui, app, &t));
     }
     let detail_id = app.selected.clone();
     egui::Panel::bottom("status").exact_size(20.0).show(ui, |ui| {
@@ -1965,6 +1967,20 @@ pub fn range(app: &GCalendarApp) -> (DateTime<Utc>, DateTime<Utc>) {
 
 // ----------------------------------------------------------------- sidebar
 
+/// Task D5: Tempora LeftSidebar is a 224 px rail (`max-w-[224px]` in the
+/// design copy); the egui panel had grown to 230 px.
+const SIDEBAR_WIDTH: f32 = 224.0;
+
+/// D5 FAB: the keyboard hint shown on the Create pill. Pinned to the
+/// `create` entry of the shared shortcut map by
+/// `fab_hint_matches_the_create_shortcut`, so the hint can never drift from
+/// the actual shortcut.
+const FAB_HINT: &str = "C";
+/// D5 sidebar geometry (design-copy D5 / Tempora LeftSidebar.svelte):
+/// h-11 rounded-2xl FAB pill.
+const SIDEBAR_FAB_H: f32 = 44.0;
+const SIDEBAR_FAB_RADIUS: f32 = 16.0;
+
 /// N24 preempt emphasis: amber — the same value as the staged-reminder dot
 /// painted further down this sidebar. D12's semantic danger/warning tokens
 /// have not landed in [`Tokens`] yet, so this stays a local constant (per
@@ -2047,6 +2063,59 @@ fn mini_month_layout(first: NaiveDate) -> (NaiveDate, i64) {
     let lead = first.weekday().num_days_from_monday() as i64;
     let cells = ((lead + days_in_month(first) as i64 + 6) / 7) * 7;
     (first - chrono::Duration::days(lead), cells)
+}
+
+/// D5: Create FAB pill at the very top of the sidebar — 44 px tall, 16 px
+/// rounded pill, accent-coloured plus glyph, localized "Create" label and
+/// the "C" keyboard hint. Clicking it opens the existing Quick Add dialog
+/// (the same effect as the `C` shortcut).
+fn draw_create_fab(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, SIDEBAR_FAB_H), Sense::hover());
+    let id = ui.scope_id().with("sidebar_create_fab");
+    let resp = ui.interact(rect, id, Sense::click());
+    let fill = if resp.hovered() { t.hover } else { t.accent_container };
+    ui.painter()
+        .rect_filled(rect, SIDEBAR_FAB_RADIUS, fill);
+    ui.painter().rect_stroke(
+        rect,
+        SIDEBAR_FAB_RADIUS,
+        Stroke::new(1.0_f32, t.accent),
+        egui::StrokeKind::Inside,
+    );
+    // Plus glyph in the accent colour on the left.
+    ui.painter().text(
+        Pos2::new(rect.left() + 18.0, rect.center().y),
+        egui::Align2::CENTER_CENTER,
+        "+",
+        FontId::proportional(18.0),
+        t.accent,
+    );
+    // Localized Create label in the middle of the pill (key from the D5
+    // catalog; never a hard-coded English word).
+    let label = gcalendar_i18n::tr(&app.locale, "sidebar.create").unwrap_or_default();
+    ui.painter().text(
+        Pos2::new(rect.center().x, rect.center().y),
+        egui::Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(13.0),
+        t.on_accent_container,
+    );
+    // Keyboard hint on the right edge, muted.
+    ui.painter().text(
+        Pos2::new(rect.right() - 14.0, rect.center().y),
+        egui::Align2::CENTER_CENTER,
+        FAB_HINT,
+        FontId::proportional(10.0),
+        t.muted,
+    );
+    let resp = resp.on_hover_text(
+        gcalendar_i18n::tr(&app.locale, "sidebar.create").unwrap_or_default(),
+    );
+    if resp.clicked() {
+        app.quickadd_open = true;
+    }
+    ui.add_space(6.0);
 }
 
 /// N24: the Up-Next card at the top of the sidebar — next event summary +
@@ -2293,6 +2362,23 @@ mod sidebar_tests {
     use super::*;
     use gcalendar_core::models::{EventStatus, Visibility};
 
+    #[test]
+    fn fab_hint_matches_the_create_shortcut() {
+        let entry = gcalendar_native::default_shortcuts()
+            .into_iter()
+            .find(|(_, what)| *what == "create")
+            .expect("create shortcut is part of the shared map");
+        assert_eq!(entry.0, FAB_HINT);
+        assert_eq!(FAB_HINT, "C");
+    }
+
+    #[test]
+    fn sidebar_width_and_fab_geometry_match_d5() {
+        assert_eq!(SIDEBAR_WIDTH, 224.0);
+        assert_eq!(SIDEBAR_FAB_H, 44.0);
+        assert_eq!(SIDEBAR_FAB_RADIUS, 16.0);
+    }
+
     fn dt(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
     }
@@ -2497,11 +2583,14 @@ fn sidebar(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
         .request_repaint_after(std::time::Duration::from_secs(1));
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.add_space(3.0);
-        // N24/N25: the Up-Next card + mini-month sit at the very top of the
-        // sidebar, above the account and calendar sections (design copy D5).
+        // D5 section order (top -> bottom): Create FAB pill, mini-month,
+        // Up-Next card, account rows, My Calendars rows.
+        draw_create_fab(ui, app, t);
+        ui.add_space(2.0);
         let now = Utc::now();
-        draw_up_next_card(ui, app, t, now);
         draw_mini_month(ui, app, t, now);
+        ui.add_space(2.0);
+        draw_up_next_card(ui, app, t, now);
         ui.add_space(5.0);
         ui.label(strong(gcalendar_i18n::tr(&app.locale, "accounts").unwrap_or_default(), 12.0, t.text));
         if ui
