@@ -950,6 +950,76 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
         rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// D34: atomic calendar delete — every event row in the calendar, the
+    /// calendar row itself, their outbox ops (event + calendar entities),
+    /// the fired/snoozed reminder rows of the removed events and the staged
+    /// default-reminders marker, then the FTS rebuild. Explicit cascade in
+    /// the spirit of `remove_account` (spec §5.5): no orphan rows survive.
+    /// A missing calendar is a no-op (`Ok(())`), so a double confirm or a
+    /// racing pull never errors the dialog.
+    pub fn remove_calendar(&self, calendar_id: &str) -> Result<()> {
+        let account_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT account_id FROM calendars WHERE id=?1",
+                params![calendar_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(account_id) = account_id else {
+            return Ok(());
+        };
+        // Reminder dedupe keys open with `<account>|<calendar>|` (see
+        // `gcalendar_core::reminder_key`); the anchored substr match never
+        // touches another calendar's rows even when an id prefixes another.
+        let key_prefix = format!("{account_id}|{calendar_id}");
+        self.conn.execute(
+            "DELETE FROM snoozed_reminders WHERE substr(dedupe_key, 1, length(?1) + 1) = ?1 || '|'",
+            params![key_prefix],
+        )?;
+        self.conn.execute(
+            "DELETE FROM fired_reminders WHERE substr(dedupe_key, 1, length(?1) + 1) = ?1 || '|'",
+            params![key_prefix],
+        )?;
+        // staged (not yet pushed) default-reminders marker for this calendar
+        self.conn.execute(
+            "DELETE FROM settings WHERE key=?1",
+            params![format!("{STAGED_CALENDAR_DEFAULTS_PREFIX}{calendar_id}")],
+        )?;
+        // outbox: ops for the calendar's events (rows still present here)
+        // and for the calendar itself, so a deleted push op can never run.
+        self.conn.execute(
+            "DELETE FROM sync_queue WHERE entity='event' AND entity_id IN (SELECT id FROM events WHERE calendar_id=?1)",
+            params![calendar_id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM sync_queue WHERE entity='calendar' AND entity_id=?1",
+            params![calendar_id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM events WHERE calendar_id=?1",
+            params![calendar_id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM calendars WHERE id=?1",
+            params![calendar_id],
+        )?;
+        self.rebuild_fts()
+    }
+
+    /// D34 pending-events guard input: ids with at least one queued op
+    /// (`entity='event'`, any live state — `pending`/`in_flight`/`failed`;
+    /// `blocked` is dead) for one account, distinct. Same "queued = not
+    /// blocked" convention as [`Db::has_pending_op`].
+    pub fn pending_event_ids(&self, account_id: &str) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare(
+            "SELECT DISTINCT entity_id FROM sync_queue
+             WHERE account_id=?1 AND entity='event' AND state != 'blocked'",
+        )?;
+        let rows = st.query_map(params![account_id], |r| r.get(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     // ---------- events ----------
 
     pub fn upsert_event(&self, e: &Event) -> Result<()> {
@@ -2001,6 +2071,60 @@ mod tests {
         db.upsert_event(&Event { id: "eB".into(), ..ev("eB", "c2", "a2") }).unwrap();
         let all = db.list_events(None, dt(0, 0), dt(23, 59)).unwrap();
         assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn remove_calendar_cascades_and_spares_neighbors() {
+        let db = open();
+        db.upsert_calendar(&cal()).unwrap();
+        let mut other = cal();
+        other.id = "c2".into();
+        other.external_id = Some("ext2".into());
+        other.is_primary = false;
+        db.upsert_calendar(&other).unwrap();
+        db.upsert_event(&ev("e1", "c1", "a1")).unwrap();
+        db.upsert_event(&ev("e2", "c2", "a1")).unwrap();
+        // outbox: an op per event, a calendar op for c1, an unrelated task op
+        db.enqueue("a1", "event", "e1", "insert", "k1", None, None, 0).unwrap();
+        db.enqueue("a1", "event", "e2", "update", "k2", None, None, 0).unwrap();
+        db.enqueue("a1", "calendar", "c1", "delete", "k3", None, None, 0).unwrap();
+        db.enqueue("a1", "task", "t1", "update", "k4", None, None, 0).unwrap();
+        // fired + snoozed rows under each calendar's reminder-key prefix
+        let key1 = gcalendar_core::policy::reminder_key("a1", "c1", "e1", dt(9, 0), 0);
+        let key2 = gcalendar_core::policy::reminder_key("a1", "c2", "e2", dt(9, 0), 0);
+        db.mark_reminder_fired(&key1).unwrap();
+        db.set_snooze(&key1, dt(23, 59)).unwrap();
+        db.mark_reminder_fired(&key2).unwrap();
+        let empty: Vec<Reminder> = vec![];
+        db.stage_calendar_default_reminders("c1", &empty, &empty).unwrap();
+        db.stage_calendar_default_reminders("c2", &empty, &empty).unwrap();
+
+        db.remove_calendar("c1").unwrap();
+
+        // the calendar and its events are gone; the neighbor stays
+        let cals = db.list_calendars(None).unwrap();
+        assert!(cals.iter().all(|c| c.id != "c1"));
+        assert!(cals.iter().any(|c| c.id == "c2"));
+        let events = db.list_events(None, dt(0, 0), dt(23, 59)).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, "e2");
+        // c1's queued ops (event + calendar) left with it; the others stay
+        assert!(!db.has_pending_op("a1", "event", "e1").unwrap());
+        assert!(!db.has_pending_op("a1", "calendar", "c1").unwrap());
+        assert!(db.has_pending_op("a1", "event", "e2").unwrap());
+        assert!(db.has_pending_op("a1", "task", "t1").unwrap());
+        // reminder rows: the c1 prefix is purged, the c2 prefix is intact
+        assert!(!db.is_reminder_fired(&key1).unwrap());
+        assert!(db.snooze_until(&key1).unwrap().is_none());
+        assert!(db.is_reminder_fired(&key2).unwrap());
+        // staged default-reminders marker purged for c1 only
+        let staged = db.staged_calendar_default_reminders().unwrap();
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].0, "c2");
+        // the D34 guard input follows the surviving queue
+        assert_eq!(db.pending_event_ids("a1").unwrap(), vec!["e2".to_string()]);
+        // a missing calendar is a no-op, not an error
+        db.remove_calendar("nope").unwrap();
     }
 
     #[test]
