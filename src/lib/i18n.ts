@@ -241,6 +241,9 @@ export const EN: Cat = {
   "topbar.tasks": "Toggle tasks",
   "topbar.settings": "Settings",
   "topbar.conflicts": "Conflicts",
+  // event-card badges (task D2)
+  "card.live": "Live",
+  "card.soon": "Soon",
 };
 
 export const RU: Cat = {
@@ -476,6 +479,9 @@ export const RU: Cat = {
   "topbar.tasks": "Показать или скрыть задачи",
   "topbar.settings": "Настройки",
   "topbar.conflicts": "Конфликты",
+  // event-card badges (task D2)
+  "card.live": "Идёт",
+  "card.soon": "Скоро",
 };
 
 export const UK: Cat = {
@@ -711,6 +717,9 @@ export const UK: Cat = {
   "topbar.tasks": "Показати або сховати завдання",
   "topbar.settings": "Налаштування",
   "topbar.conflicts": "Конфлікти",
+  // event-card badges (task D2)
+  "card.live": "Триває",
+  "card.soon": "Скоро",
 };
 
 // `de` covers the full en key set (100%), mirroring the Rust `de` catalog;
@@ -951,6 +960,9 @@ export const DE: Cat = {
   "topbar.tasks": "Aufgaben umschalten",
   "topbar.settings": "Einstellungen",
   "topbar.conflicts": "Konflikte",
+  // event-card badges (task D2)
+  "card.live": "Jetzt",
+  "card.soon": "Gleich",
 };
 
 const TABLES: Record<string, Cat> = { en: EN, ru: RU, uk: UK, de: DE };
