@@ -3315,6 +3315,8 @@ mod tests {
                 "helpers disagree for ({id:?}, {secret:?}, {has})",
             );
         }
+    }
+
     #[test]
     fn agenda_scope_key_round_trips_through_from_stored() {
         // N27: each scope's stored key resolves back to itself.

@@ -7517,6 +7517,8 @@ mod card_tests {
         assert_eq!(badge_upper(&gcalendar_i18n::tr("uk", "card.live").unwrap()), "ТРИВАЄ");
         assert_eq!(badge_upper(&gcalendar_i18n::tr("de", "card.live").unwrap()), "JETZT");
         assert_eq!(badge_upper(&gcalendar_i18n::tr("de", "card.soon").unwrap()), "GLEICH");
+    }
+
     // ---- N27 agenda scope: the pure window + empty-detection helpers ----
 
     #[test]
