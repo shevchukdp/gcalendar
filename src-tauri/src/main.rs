@@ -3,6 +3,7 @@
 
 mod commands;
 mod deep_link;
+mod scheduler_host;
 mod toast_winrt;
 
 use std::sync::Mutex;
@@ -118,6 +119,24 @@ fn main() {
                 if let Some(url) = crate::deep_link::gcal_url_arg(&arg) {
                     crate::deep_link::route(app.handle(), &url);
                 }
+            }
+            // Theme A2 (0.2): the reminder scheduler host — one async task
+            // on the Tauri runtime (boot/wake catch-up + 15 s phase-aligned
+            // ticks over the pure `gcalendar_native::scheduler` model).
+            // Spawn failure is logged, never fatal: the tray and the manual
+            // `native_show_toast` command keep working without it. The task
+            // lives until process exit (Tauri's runtime drops it); no
+            // manual stop API — `scheduler_host::request_shutdown` exists
+            // for embedders.
+            match tokio::runtime::Handle::try_current() {
+                Ok(_) => {
+                    let handle = app.handle().clone();
+                    tokio::spawn(async move { crate::scheduler_host::run(handle).await });
+                }
+                Err(e) => eprintln!(
+                    "gcalendar: scheduler host not spawned ({e}); \
+                     reminders stay manual until restart"
+                ),
             }
             Ok(())
         })
