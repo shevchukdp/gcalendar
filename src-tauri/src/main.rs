@@ -81,7 +81,8 @@ fn main() {
             commands::shortcuts_set,
             commands::quick_add,
             commands::export_ics,
-            commands::import_ics
+            commands::import_ics,
+            commands::popover_hide
         ])
         .setup(|app| {
             build_tray(app)?;
@@ -114,7 +115,7 @@ fn main() {
             // We use a separate label so it doesn't conflict with the original §5.3 popover.
             let _ = tauri::WebviewWindowBuilder::new(app, "pill-popover", tauri::WebviewUrl::App("popover.html".into()))
                 .title("gcalendar")
-                .inner_size(380.0, 520.0)
+                .inner_size(380.0, 540.0)
                 .always_on_top(true)
                 .visible(false)
                 .build();
