@@ -1847,11 +1847,6 @@ impl GCalendarApp {
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let k = |key: egui::Key| ctx.input(|i| i.key_pressed(key));
-        let plain = |key: egui::Key| {
-            ctx.input(|i| {
-                i.key_pressed(key) && !i.modifiers.ctrl && !i.modifiers.alt
-            })
-        };
         // Escape: the cascade (task D21) — one press closes exactly ONE
         // overlay, the topmost open surface in `next_esc_target`'s priority
         // order, never two at once. Escape fires even while an editable has
@@ -1874,42 +1869,48 @@ impl GCalendarApp {
             }
             return;
         }
-        // Single-letter shortcuts must never fire while a text field has focus.
-        if ctx.egui_wants_keyboard_input() {
+        // Suppression gate (task D21): single-press keys and ←/→ never fire
+        // while a widget has keyboard focus (the pre-existing
+        // `egui_wants_keyboard_input` check) NOR while any overlay window or
+        // grid gesture is open (the new "any overlay open" check — the exact
+        // list lives in `any_overlay_open`). Combos (Ctrl+K, Ctrl+Alt+N, F5)
+        // stay live while an overlay is open — pre-existing behaviour: they
+        // were only ever gated by the text-focus check.
+        let gate = if ctx.egui_wants_keyboard_input() {
+            KeyGate::Typing
+        } else if self.any_overlay_open(ctx) {
+            KeyGate::Overlay
+        } else {
+            KeyGate::Idle
+        };
+        if gate == KeyGate::Typing {
             return;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::K) && i.modifiers.ctrl) {
-            self.palette_open = !self.palette_open;
-        } else if ctx.input(|i| {
-            i.key_pressed(egui::Key::N) && i.modifiers.ctrl && i.modifiers.alt
-        }) {
-            self.quickadd_open = !self.quickadd_open;
-            if !self.quickadd_open {
-                // closing the dialog drops a stale grid prefill with it
-                self.quickadd_prefill = None;
+        let (mods, pressed) = ctx.input(|i| {
+            let mut pressed = Vec::new();
+            for event in &i.events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    ..
+                } = event
+                {
+                    pressed.push(*key);
+                }
             }
-        } else if plain(egui::Key::T) {
-            self.anchor = gcalendar_core::policy::local_date(
-                self.display_tz.as_deref(),
-                &self.clock.now(),
-            );
-        } else if plain(egui::Key::D) {
-            self.view = ViewMode::Day;
-        } else if plain(egui::Key::W) {
-            self.view = ViewMode::Week;
-        } else if plain(egui::Key::M) {
-            self.view = ViewMode::Month;
-        } else if plain(egui::Key::A) {
-            self.view = ViewMode::Agenda;
-        } else if plain(egui::Key::S) {
-            self.sidebar_open = !self.sidebar_open;
-        } else if plain(egui::Key::R) {
-            // `R` is documented as "Sync now" (gcalendar_native::default_shortcuts).
-            self.start_sync();
-        } else if plain(egui::Key::C) {
-            self.quickadd_open = true;
-        } else if k(egui::Key::F5) {
-            self.start_sync();
+            (i.modifiers, pressed)
+        });
+        // One action per frame, in the historical priority order of the old
+        // if-else chain (combos first, then the letters, then the new arrows,
+        // F5 last) — the pure per-key mapping is `key_action`.
+        for key in SHORTCUT_KEYS {
+            if !pressed.contains(&key) {
+                continue;
+            }
+            if let Some(action) = key_action(key, mods.ctrl, mods.alt, gate) {
+                self.apply_key_action(action);
+                break;
+            }
         }
     }
 
@@ -2001,6 +2002,39 @@ impl GCalendarApp {
                 self.editor_open = false;
             }
             EscTarget::None => {}
+        }
+    }
+
+    /// Apply one mapped key action (task D21: the pure half of the mapping
+    /// is [`key_action`]; this is the effect half).
+    fn apply_key_action(&mut self, action: KeyAction) {
+        match action {
+            KeyAction::Palette => self.palette_open = !self.palette_open,
+            KeyAction::QuickAddToggle => {
+                self.quickadd_open = !self.quickadd_open;
+                if !self.quickadd_open {
+                    // closing the dialog drops a stale grid prefill with it
+                    self.quickadd_prefill = None;
+                }
+            }
+            // `R` / F5 are documented as "Sync now"
+            // (gcalendar_native::default_shortcuts).
+            KeyAction::Sync => self.start_sync(),
+            KeyAction::Today => {
+                self.anchor = gcalendar_core::policy::local_date(
+                    self.display_tz.as_deref(),
+                    &self.clock.now(),
+                );
+            }
+            KeyAction::Day => self.view = ViewMode::Day,
+            KeyAction::Week => self.view = ViewMode::Week,
+            KeyAction::Month => self.view = ViewMode::Month,
+            KeyAction::Agenda => self.view = ViewMode::Agenda,
+            // `S` toggles the left sidebar — NOT settings (design copy D21).
+            KeyAction::Sidebar => self.sidebar_open = !self.sidebar_open,
+            KeyAction::Create => self.quickadd_open = true,
+            KeyAction::PrevPeriod => self.shift(-1),
+            KeyAction::NextPeriod => self.shift(1),
         }
     }
 }
@@ -2099,6 +2133,119 @@ pub fn next_esc_target(s: &OverlaySnapshot) -> EscTarget {
     }
     EscTarget::None
 }
+
+/// What a single-frame key press means (task D21): the pure half of
+/// `handle_shortcuts`, unit-testable without an egui context. Escape is
+/// deliberately absent — the cascade owns it (before any gate). Enter/Space
+/// are deliberately absent too: gcalendar's event cards (time-grid cards,
+/// agenda rows) are painted rects with pointer-only click senses — there is
+/// no keyboard focus model for them, and egui itself does not activate
+/// widgets on Enter/Space — so "activate focused card" is a documented
+/// no-op, not something to fake (task D21 deliverable 3: a real
+/// implementation needs a focus-traversal state + a focus ring painted in
+/// the view renderers, which are outside this task's file scope).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAction {
+    /// Ctrl+K — toggle the command palette.
+    Palette,
+    /// Ctrl+Alt+N — toggle Quick Add.
+    QuickAddToggle,
+    /// F5 / R — sync now.
+    Sync,
+    /// T — jump to today.
+    Today,
+    /// D / W / M / A — switch view.
+    Day,
+    Week,
+    Month,
+    Agenda,
+    /// S — toggle the left sidebar (NOT settings — design copy D21).
+    Sidebar,
+    /// C — open Quick Add (create).
+    Create,
+    /// ← / → — step the period back / forward.
+    PrevPeriod,
+    NextPeriod,
+}
+
+/// The suppression state of the frame (task D21 deliverable 5):
+/// - [`KeyGate::Typing`]: a widget has keyboard focus
+///   (`egui_wants_keyboard_input`) — nothing fires (pre-existing gate).
+/// - [`KeyGate::Overlay`]: no widget is focused but an overlay window or
+///   grid gesture is open — combos (Ctrl+K, Ctrl+Alt+N, F5) stay live, the
+///   single-press keys and ←/→ are suppressed (the design copy's "single-
+///   press keys suppressed while any modal/editable focused"). The exact
+///   overlay list is [`GCalendarApp::any_overlay_open`].
+/// - [`KeyGate::Idle`]: plain canvas — everything fires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyGate {
+    Idle,
+    Overlay,
+    Typing,
+}
+
+/// The key→action mapping for one pressed key. `ctrl`/`alt` are the frame's
+/// modifier state, `gate` the suppression state. Returns `None` for keys
+/// that are not shortcuts, and for single-press keys while
+/// `gate == KeyGate::Overlay` or `gate == KeyGate::Typing`. Combos keep the
+/// pre-existing modifier semantics: Ctrl+K ignores alt (as before),
+/// Ctrl+Alt+N needs both, single-press keys need neither (shift is allowed,
+/// matching the old `plain` helper). Pure — unit-tested below.
+pub fn key_action(key: egui::Key, ctrl: bool, alt: bool, gate: KeyGate) -> Option<KeyAction> {
+    if gate == KeyGate::Typing {
+        return None;
+    }
+    // Combos stay live while an overlay is open (pre-existing behaviour).
+    if key == egui::Key::K && ctrl {
+        return Some(KeyAction::Palette);
+    }
+    if key == egui::Key::N && ctrl && alt {
+        return Some(KeyAction::QuickAddToggle);
+    }
+    if key == egui::Key::F5 {
+        return Some(KeyAction::Sync);
+    }
+    // Single-press keys + ←/→: suppressed while any overlay is open.
+    if gate == KeyGate::Overlay {
+        return None;
+    }
+    if ctrl || alt {
+        return None;
+    }
+    match key {
+        egui::Key::T => Some(KeyAction::Today),
+        egui::Key::D => Some(KeyAction::Day),
+        egui::Key::W => Some(KeyAction::Week),
+        egui::Key::M => Some(KeyAction::Month),
+        egui::Key::A => Some(KeyAction::Agenda),
+        egui::Key::S => Some(KeyAction::Sidebar),
+        egui::Key::R => Some(KeyAction::Sync),
+        egui::Key::C => Some(KeyAction::Create),
+        egui::Key::ArrowLeft => Some(KeyAction::PrevPeriod),
+        egui::Key::ArrowRight => Some(KeyAction::NextPeriod),
+        _ => None,
+    }
+}
+
+/// The keys `handle_shortcuts` maps, in the historical priority order of the
+/// old if-else chain (combos first, then the letters, then the new arrows,
+/// F5 last). Only one action fires per frame: the first pressed key in this
+/// order that maps to an action wins.
+const SHORTCUT_KEYS: [egui::Key; 13] = [
+    egui::Key::K,
+    egui::Key::N,
+    egui::Key::T,
+    egui::Key::D,
+    egui::Key::W,
+    egui::Key::M,
+    egui::Key::A,
+    egui::Key::S,
+    egui::Key::R,
+    egui::Key::C,
+    egui::Key::ArrowLeft,
+    egui::Key::ArrowRight,
+    egui::Key::F5,
+];
 
 /// Any date in the current ISO week with the given weekday (1 = Monday …
 /// 7 = Sunday) — used to render a recurrence hint's weekday name through
@@ -2669,8 +2816,12 @@ fn _domain_surface() {
 
 #[cfg(test)]
 mod tests {
+    use eframe::egui;
+
     use super::mask_secret;
-    use super::{EscTarget, OverlaySnapshot, next_esc_target};
+    use super::{
+        EscTarget, KeyAction, KeyGate, OverlaySnapshot, key_action, next_esc_target,
+    };
 
     // ---- task D21: the Esc cascade priority ----
 
@@ -2735,6 +2886,101 @@ mod tests {
             set(&mut s);
             assert_eq!(next_esc_target(&s), expected);
         }
+    }
+
+    // ---- task D21: the key → action mapping ----
+
+    #[test]
+    fn key_mapping_single_press_keys_when_idle() {
+        // The design copy's letter set + the new ←/→ period step.
+        let cases = [
+            (egui::Key::T, KeyAction::Today),
+            (egui::Key::D, KeyAction::Day),
+            (egui::Key::W, KeyAction::Week),
+            (egui::Key::M, KeyAction::Month),
+            (egui::Key::A, KeyAction::Agenda),
+            (egui::Key::S, KeyAction::Sidebar),
+            (egui::Key::R, KeyAction::Sync),
+            (egui::Key::C, KeyAction::Create),
+            (egui::Key::ArrowLeft, KeyAction::PrevPeriod),
+            (egui::Key::ArrowRight, KeyAction::NextPeriod),
+        ];
+        for (key, expected) in cases {
+            assert_eq!(
+                key_action(key, false, false, KeyGate::Idle),
+                Some(expected),
+                "{key:?} idle"
+            );
+        }
+    }
+
+    #[test]
+    fn key_mapping_combos_ignore_the_overlay_gate() {
+        // Ctrl+K / Ctrl+Alt+N / F5 stay live while an overlay is open
+        // (pre-existing behaviour: they were only gated by text focus).
+        for gate in [KeyGate::Idle, KeyGate::Overlay] {
+            assert_eq!(
+                key_action(egui::Key::K, true, false, gate),
+                Some(KeyAction::Palette)
+            );
+            assert_eq!(
+                key_action(egui::Key::N, true, true, gate),
+                Some(KeyAction::QuickAddToggle)
+            );
+            assert_eq!(key_action(egui::Key::F5, false, false, gate), Some(KeyAction::Sync));
+        }
+        // … but nothing fires while typing (the pre-existing gate).
+        assert_eq!(key_action(egui::Key::K, true, false, KeyGate::Typing), None);
+        assert_eq!(key_action(egui::Key::N, true, true, KeyGate::Typing), None);
+        assert_eq!(key_action(egui::Key::F5, false, false, KeyGate::Typing), None);
+    }
+
+    #[test]
+    fn key_mapping_single_press_keys_are_suppressed_by_typing_and_overlays() {
+        // The deliverable-5 gate: neither an editable focus (Typing) nor an
+        // open overlay (Overlay) lets a single-press key or ←/→ through.
+        let keys = [
+            egui::Key::T,
+            egui::Key::D,
+            egui::Key::W,
+            egui::Key::M,
+            egui::Key::A,
+            egui::Key::S,
+            egui::Key::R,
+            egui::Key::C,
+            egui::Key::ArrowLeft,
+            egui::Key::ArrowRight,
+        ];
+        for gate in [KeyGate::Typing, KeyGate::Overlay] {
+            for &key in &keys {
+                assert_eq!(key_action(key, false, false, gate), None, "{key:?} {gate:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn key_mapping_combos_need_their_modifiers_and_singles_reject_them() {
+        // Ctrl+K without ctrl is not the palette; Ctrl+T / Alt+D are not the
+        // view shortcuts (the old `plain` semantics: ctrl/alt excluded,
+        // shift allowed — shift is not part of this signature).
+        assert_eq!(key_action(egui::Key::K, false, false, KeyGate::Idle), None);
+        assert_eq!(key_action(egui::Key::N, true, false, KeyGate::Idle), None);
+        assert_eq!(key_action(egui::Key::N, false, true, KeyGate::Idle), None);
+        assert_eq!(key_action(egui::Key::T, true, false, KeyGate::Idle), None);
+        assert_eq!(key_action(egui::Key::D, false, true, KeyGate::Idle), None);
+    }
+
+    #[test]
+    fn key_mapping_unknown_and_activation_keys_map_to_nothing() {
+        // Escape belongs to the cascade (never reaches this mapping);
+        // Enter/Space are the documented card-activation no-op (deliverable
+        // 3 — gcalendar has no keyboard focus model for cards).
+        assert_eq!(key_action(egui::Key::Escape, false, false, KeyGate::Idle), None);
+        assert_eq!(key_action(egui::Key::Enter, false, false, KeyGate::Idle), None);
+        assert_eq!(key_action(egui::Key::Space, false, false, KeyGate::Idle), None);
+        assert_eq!(key_action(egui::Key::J, false, false, KeyGate::Idle), None);
+        assert_eq!(key_action(egui::Key::Home, false, false, KeyGate::Idle), None);
+        assert_eq!(key_action(egui::Key::End, false, false, KeyGate::Idle), None);
     }
 
     #[test]
