@@ -1977,9 +1977,13 @@ const SIDEBAR_WIDTH: f32 = 224.0;
 /// the actual shortcut.
 const FAB_HINT: &str = "C";
 /// D5 sidebar geometry (design-copy D5 / Tempora LeftSidebar.svelte):
-/// h-11 rounded-2xl FAB pill.
+/// h-11 rounded-2xl FAB pill, 7×28 px circular mini-month cells with h-7
+/// nav buttons, 16 px swatch checkbox rows.
 const SIDEBAR_FAB_H: f32 = 44.0;
 const SIDEBAR_FAB_RADIUS: f32 = 16.0;
+const MINI_CELL: f32 = 28.0;
+const MINI_GAP: f32 = 2.0;
+const MINI_NAV: f32 = 28.0;
 
 /// N24 preempt emphasis: amber — the same value as the staged-reminder dot
 /// painted further down this sidebar. D12's semantic danger/warning tokens
@@ -2227,15 +2231,42 @@ fn draw_up_next_card(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, now:
     ui.add_space(6.0);
 }
 
-/// N25: the mini-month card under the Up-Next card — a 7-column grid of the
-/// CURRENT month (numbers + today highlight + event dots); clicking a day
+/// D5 mini-month month state: `stored` (the ‹ › buttons / day click) wins;
+/// `None` follows today's month (the default).
+fn mini_month_shown_first(today: NaiveDate, stored: Option<NaiveDate>) -> NaiveDate {
+    stored.map(first_of_month).unwrap_or_else(|| first_of_month(today))
+}
+
+/// D5 ‹ › step: move the displayed month first-of-month by `dir` months
+/// without leaving the first day of the target month.
+fn mini_month_step(first: NaiveDate, dir: i64) -> NaiveDate {
+    let month_index = first.year() as i64 * 12 + (first.month() as i64 - 1) + dir;
+    let year = month_index.div_euclid(12) as i32;
+    let month = (month_index.rem_euclid(12) + 1) as u32;
+    NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(first)
+}
+
+/// D5 selected-day predicate: only a cell in the displayed month matching the
+/// calendar anchor is selected (`accent-container` fill).
+fn mini_month_is_selected(anchor: NaiveDate, day: NaiveDate, shown_first: NaiveDate) -> bool {
+    anchor == day && anchor.month() == shown_first.month() && anchor.year() == shown_first.year()
+}
+
+/// Out-of-month mini-month cells paint at 50 % opacity (design-copy D5).
+fn sidebar_half_opacity(color: Color32) -> Color32 {
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), color.a() / 2)
+}
+
+/// D5: the mini-month card — a 7×28 px Grid of circular selectable day cells
+/// (today = accent fill, selected = accent-container, out-month = 50 %
+/// opacity), narrow weekday headers and ‹ › month buttons. Clicking a day
 /// jumps the main view through the existing month-view path
 /// (`anchor = day; view = Day`).
 fn draw_mini_month(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, now: DateTime<Utc>) {
     let tz = app.display_tz.clone();
     let today = gcalendar_core::policy::local_date(tz.as_deref(), &now);
-    let first = first_of_month(today);
-    let (base, cells) = mini_month_layout(first);
+    let shown_first = mini_month_shown_first(today, app.mini_month_first);
+    let (base, cells) = mini_month_layout(shown_first);
     let (from, _) = gcalendar_core::policy::day_bounds(tz.as_deref(), base);
     let (_, to) = gcalendar_core::policy::day_bounds(
         tz.as_deref(),
@@ -2245,112 +2276,155 @@ fn draw_mini_month(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, now: D
     let counts = day_event_counts(&occ, tz.as_deref());
 
     ui.add_space(2.0);
-    // header: localized "Month YYYY" — the same helper as the month-view
-    // period title (no new i18n).
-    ui.label(strong(
-        gcalendar_i18n::format_month(&app.locale, today.year(), today.month()),
-        12.0,
-        t.text,
-    ));
-
-    // geometry: 7 columns that fit the panel, like the month view
-    let gap = 2.0;
-    let cell = (((ui.available_width() - gap * 6.0) / 7.0).floor()).max(18.0);
-    let cell_h = (cell * 0.8).floor().max(16.0);
-    let rows = (cells / 7) as usize;
-
-    // weekday header row (narrow, like the month view)
-    let (head_rect, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 13.0), Sense::hover());
-    for i in 0..7i64 {
-        let d = base + chrono::Duration::days(i);
-        let cx = head_rect.left() + i as f32 * (cell + gap) + cell / 2.0;
-        ui.painter().text(
-            Pos2::new(cx, head_rect.top()),
-            egui::Align2::CENTER_TOP,
-            short_weekday(&app.locale, &d),
-            FontId::proportional(9.0),
-            t.muted,
+    // Header row: ‹ › nav pills (h-7 = 28 px) around the localized
+    // "Month YYYY" title (the same helper as the month-view period title).
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        // ‹ previous month
+        let (prev_rect, prev_resp) =
+            ui.allocate_exact_size(Vec2::new(MINI_NAV, MINI_NAV), Sense::click());
+        ui.painter().rect_filled(prev_rect, 12.0, t.surface);
+        ui.painter().rect_stroke(
+            prev_rect,
+            12.0,
+            Stroke::new(1.0_f32, t.border),
+            egui::StrokeKind::Inside,
         );
-    }
-
-    // cells: allocate the grid area, then interact + paint per cell
-    let grid_h = rows as f32 * (cell_h + gap) - gap;
-    let (grid_rect, _) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), grid_h),
-        Sense::hover(),
-    );
-    struct Cell {
-        rect: Rect,
-        day: NaiveDate,
-        in_month: bool,
-        is_today: bool,
-        events: usize,
-        hovered: bool,
-    }
-    let mut cell_list: Vec<Cell> = Vec::with_capacity(cells as usize);
-    let mut clicked: Option<NaiveDate> = None;
-    for i in 0..cells {
-        let row = (i / 7) as usize;
-        let col = (i % 7) as usize;
-        let d = base + chrono::Duration::days(i);
-        let rect = Rect::from_min_size(
-            Pos2::new(
-                grid_rect.left() + col as f32 * (cell + gap),
-                grid_rect.top() + row as f32 * (cell_h + gap),
-            ),
-            Vec2::new(cell, cell_h),
-        );
-        let id = ui.scope_id().with(("mini_month_day", i));
-        let resp = ui.interact(rect, id, Sense::click());
-        if resp.clicked() {
-            clicked = Some(d);
-        }
-        cell_list.push(Cell {
-            rect,
-            day: d,
-            in_month: d.month() == first.month(),
-            is_today: d == today,
-            events: counts.get(&d).copied().unwrap_or(0),
-            hovered: resp.hovered(),
-        });
-    }
-    for c in &cell_list {
-        let inner = c.rect.shrink(0.5);
-        let radius = (cell_h * 0.5).min(cell * 0.5);
-        if c.is_today {
-            // today: accent-container fill (the GM3 active pattern), accent
-            // numeral — same visual language as the month view's today cell
-            ui.painter().rect_filled(inner, radius, t.accent_container);
-        } else if c.hovered && c.in_month {
-            ui.painter().rect_filled(inner, radius, t.hover);
-        }
-        let color = if c.is_today {
-            t.accent
-        } else if c.in_month {
-            t.text
-        } else {
-            t.muted
-        };
-        let nudge = if c.in_month && c.events > 0 { 1.5 } else { 0.0 };
         ui.painter().text(
-            c.rect.center() - Vec2::new(0.0, nudge),
+            prev_rect.center(),
             egui::Align2::CENTER_CENTER,
-            c.day.day().to_string(),
-            FontId::monospace(if c.is_today { 10.5 } else { 9.5 }),
-            color,
+            "‹",
+            FontId::proportional(15.0),
+            t.text2,
         );
-        if c.in_month && c.events > 0 {
-            // event dot at the cell bottom
-            ui.painter().circle_filled(
-                Pos2::new(c.rect.center().x, c.rect.bottom() - 2.5),
-                1.5,
-                t.text2,
-            );
+        if prev_resp
+            .on_hover_text(gcalendar_i18n::tr(&app.locale, "nav.prev").unwrap_or_default())
+            .clicked()
+        {
+            app.mini_month_first = Some(mini_month_step(shown_first, -1));
         }
-    }
+
+        ui.label(strong(
+            gcalendar_i18n::format_month(&app.locale, shown_first.year(), shown_first.month()),
+            12.0,
+            t.text,
+        ));
+
+        // › next month
+        let (next_rect, next_resp) =
+            ui.allocate_exact_size(Vec2::new(MINI_NAV, MINI_NAV), Sense::click());
+        ui.painter().rect_filled(next_rect, 12.0, t.surface);
+        ui.painter().rect_stroke(
+            next_rect,
+            12.0,
+            Stroke::new(1.0_f32, t.border),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            next_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "›",
+            FontId::proportional(15.0),
+            t.text2,
+        );
+        if next_resp
+            .on_hover_text(gcalendar_i18n::tr(&app.locale, "nav.next").unwrap_or_default())
+            .clicked()
+        {
+            app.mini_month_first = Some(mini_month_step(shown_first, 1));
+        }
+    });
+
+    // 7-column Grid of 28 px circular day cells with 2 px gaps.
+    let mut clicked: Option<NaiveDate> = None;
+    egui::Grid::new("sidebar_mini_month")
+        .num_columns(7)
+        .spacing(Vec2::new(MINI_GAP, MINI_GAP))
+        .min_col_width(MINI_CELL)
+        .max_col_width(MINI_CELL)
+        .show(ui, |ui| {
+            // Narrow weekday header row (one 28 px column each).
+            for i in 0..7i64 {
+                let d = base + chrono::Duration::days(i);
+                let (rect, _) =
+                    ui.allocate_exact_size(Vec2::new(MINI_CELL, 12.0), Sense::hover());
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    short_weekday(&app.locale, &d),
+                    FontId::proportional(8.5),
+                    t.muted,
+                );
+            }
+            ui.end_row();
+
+            for i in 0..cells {
+                let d = base + chrono::Duration::days(i);
+                let in_month =
+                    d.month() == shown_first.month() && d.year() == shown_first.year();
+                let is_today = d == today;
+                let is_selected = mini_month_is_selected(app.anchor, d, shown_first);
+                let events = counts.get(&d).copied().unwrap_or(0);
+                let (rect, resp) = ui
+                    .allocate_exact_size(Vec2::new(MINI_CELL, MINI_CELL), Sense::click());
+                if resp.clicked() {
+                    clicked = Some(d);
+                }
+
+                // Circular background: today = accent fill; selected =
+                // accent-container; hover on in-month days = hover tint.
+                let mut fill = if is_today {
+                    t.accent
+                } else if is_selected {
+                    t.accent_container
+                } else if resp.hovered() && in_month {
+                    t.hover
+                } else {
+                    Color32::TRANSPARENT
+                };
+                if !in_month {
+                    fill = sidebar_half_opacity(fill);
+                }
+                if fill != Color32::TRANSPARENT {
+                    ui.painter().circle_filled(rect.center(), MINI_CELL / 2.0, fill);
+                }
+
+                let mut color = if is_today || is_selected {
+                    t.on_accent_container
+                } else if in_month {
+                    t.text
+                } else {
+                    t.muted
+                };
+                if !in_month {
+                    color = sidebar_half_opacity(color);
+                }
+                let nudge = if in_month && events > 0 { 1.5 } else { 0.0 };
+                ui.painter().text(
+                    rect.center() - Vec2::new(0.0, nudge),
+                    egui::Align2::CENTER_CENTER,
+                    d.day().to_string(),
+                    FontId::monospace(10.0),
+                    color,
+                );
+                if in_month && events > 0 {
+                    // event dot at the cell bottom
+                    ui.painter().circle_filled(
+                        Pos2::new(rect.center().x, rect.bottom() - 3.0),
+                        1.5,
+                        sidebar_half_opacity(t.text2),
+                    );
+                }
+                if (i + 1) % 7 == 0 {
+                    ui.end_row();
+                }
+            }
+        });
+
     if let Some(d) = clicked {
-        // the existing day-jump path (month-view cell click)
+        // Snaps the mini-month to the clicked day's month + the existing
+        // day-jump path (month-view cell click: anchor = day, view = Day).
+        app.mini_month_first = Some(first_of_month(d));
         app.anchor = d;
         app.view = ViewMode::Day;
     }
@@ -2570,6 +2644,54 @@ mod sidebar_tests {
                 "month {m} cell count"
             );
         }
+    }
+
+    #[test]
+    fn mini_month_nav_steps_across_year_boundaries() {
+        let jan = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let dec_prev = NaiveDate::from_ymd_opt(2025, 12, 1).unwrap();
+        let dec = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let jan_next = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        assert_eq!(mini_month_step(jan, -1), dec_prev);
+        assert_eq!(mini_month_step(dec, 1), jan_next);
+        assert_eq!(mini_month_step(jan, 1), NaiveDate::from_ymd_opt(2026, 2, 1).unwrap());
+    }
+
+    #[test]
+    fn mini_month_defaults_to_today_and_follows_stored_month() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        assert_eq!(
+            mini_month_shown_first(today, None),
+            NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()
+        );
+        assert_eq!(
+            mini_month_shown_first(
+                today,
+                Some(NaiveDate::from_ymd_opt(2026, 10, 17).unwrap())
+            ),
+            NaiveDate::from_ymd_opt(2026, 10, 1).unwrap()
+        );
+    }
+
+    #[test]
+    fn mini_month_selected_only_in_the_displayed_month() {
+        let dec = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let dec_day = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        let nov_day = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        assert!(mini_month_is_selected(dec_day, dec_day, dec));
+        assert!(!mini_month_is_selected(dec_day, nov_day, dec));
+        assert!(!mini_month_is_selected(
+            NaiveDate::from_ymd_opt(2026, 11, 30).unwrap(),
+            nov_day,
+            dec
+        ));
+    }
+
+    #[test]
+    fn mini_month_geometry_is_7x28_circular() {
+        assert_eq!(MINI_CELL, 28.0);
+        assert_eq!(MINI_GAP, 2.0);
+        assert_eq!(MINI_NAV, 28.0);
     }
 }
 
