@@ -384,6 +384,9 @@ fn en() -> HashMap<&'static str, &'static str> {
         "join.toast.snooze" => "Snooze",
         "join.toast.open" => "Open event",
         "join.toast.goto" => "Go to calendar",
+        // sidebar Up-Next card + mini-month (N24/N25)
+        "sidebar.upnext" => "Up next",
+        "sidebar.join" => "Join",
     }
 }
 
@@ -671,6 +674,9 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "join.toast.snooze" => "Отложить",
         "join.toast.open" => "Открыть событие",
         "join.toast.goto" => "В календарь",
+        // sidebar Up-Next card + mini-month (N24/N25)
+        "sidebar.upnext" => "Далее",
+        "sidebar.join" => "Подключиться",
     }
 }
 
@@ -958,6 +964,9 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "join.toast.snooze" => "Відкласти",
         "join.toast.open" => "Відкрити подію",
         "join.toast.goto" => "До календаря",
+        // sidebar Up-Next card + mini-month (N24/N25)
+        "sidebar.upnext" => "Далі",
+        "sidebar.join" => "Приєднатися",
     }
 }
 
@@ -1331,6 +1340,9 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "join.toast.snooze" => "Schieben",
         "join.toast.open" => "Termin öffnen",
         "join.toast.goto" => "Zum Kalender",
+        // sidebar Up-Next card + mini-month (N24/N25)
+        "sidebar.upnext" => "Als Nächstes",
+        "sidebar.join" => "Beitreten",
     }
 }
 
