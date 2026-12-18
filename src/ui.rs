@@ -15,7 +15,9 @@ use gcalendar_core::recurrence::{
 };
 
 use crate::data;
-use crate::{GridCardDragState, GridDragState, QuickAddMode, GCalendarApp, ViewMode};
+use crate::{
+    AgendaScope, GridCardDragState, GridDragState, QuickAddMode, GCalendarApp, ViewMode,
+};
 
 // ----- GM3 tokens, light -----
 const L_CANVAS: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
@@ -1954,10 +1956,7 @@ fn view_span(app: &GCalendarApp) -> (NaiveDate, NaiveDate) {
             let base = first - chrono::Duration::days(lead);
             (base, base + chrono::Duration::days(cells - 1))
         }
-        ViewMode::Agenda => (
-            app.anchor,
-            app.anchor + chrono::Duration::days((app.agenda_days - 1).max(0)),
-        ),
+        ViewMode::Agenda => agenda_scope_span(app.anchor, app.agenda_days, app.agenda_scope),
     }
 }
 
@@ -2606,6 +2605,19 @@ fn sidebar(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                 .filter(|l| app.selected_account.as_ref().map_or(true, |a| &l.account_id == a))
                 .map(|l| (l.id.clone(), l.title.clone()))
                 .collect();
+            if lists.is_empty() {
+                // N35: the tasks list renders empty (no task lists in this
+                // account scope) — the same centered card, kept minimal
+                // (title + CTA, no hint).
+                empty_state_card(
+                    ui,
+                    app,
+                    t,
+                    gcalendar_i18n::tr(&app.locale, "tasks.empty").unwrap_or_default(),
+                    None,
+                    true,
+                );
+            }
             for (lid, title) in lists {
                 ui.label(txt(title, 11.0, t.muted));
                 let items: Vec<_> = app.tasks.iter().filter(|x| x.task_list_id == lid).cloned().collect();
@@ -4869,37 +4881,182 @@ fn days_in_month(d: NaiveDate) -> u32 {
 
 // ------------------------------------------------------------------ agenda
 
+/// N27: switch the agenda scope (21-day window / All ±5y), persisting the
+/// choice to the `agenda_scope` settings row (the `setting`/`set_setting`
+/// pattern, like `shortcut:global`/`sync_policy`). The write is read back at
+/// the next startup (`GCalendarApp::new`); the in-memory change is instant.
+pub fn set_agenda_scope(app: &mut GCalendarApp, scope: AgendaScope) {
+    app.agenda_scope = scope;
+    if let Some(d) = app.db.as_ref() {
+        let _ = d.set_setting("agenda_scope", scope.key());
+    }
+}
+
+/// N27: the agenda date window for a scope, as inclusive `(first, last)`
+/// calendar days. `TwentyOneDays` = the existing `agenda_days` window
+/// (anchor .. anchor + days − 1); `All` = anchor ± 5 years (the design copy
+/// pins ±5y, keeping the anchor's month/day and falling back to the anchor
+/// itself when the date is not valid in the shifted year, e.g. Feb 29). Pure
+/// so the window math is unit-testable.
+pub fn agenda_scope_span(
+    anchor: NaiveDate,
+    days: i64,
+    scope: AgendaScope,
+) -> (NaiveDate, NaiveDate) {
+    match scope {
+        AgendaScope::TwentyOneDays => (
+            anchor,
+            anchor + chrono::Duration::days((days - 1).max(0)),
+        ),
+        AgendaScope::All => {
+            let first =
+                NaiveDate::from_ymd_opt(anchor.year() - 5, anchor.month(), anchor.day())
+                    .unwrap_or(anchor);
+            let last =
+                NaiveDate::from_ymd_opt(anchor.year() + 5, anchor.month(), anchor.day())
+                    .unwrap_or(anchor);
+            (first, last)
+        }
+    }
+}
+
+/// N27/N35: the agenda renders its empty-state card when the active scope
+/// window holds no event occurrences. Pure predicate so the empty detection
+/// is unit-testable.
+pub fn agenda_has_no_events(occurrences: &[(Event, DateTime<Utc>)]) -> bool {
+    occurrences.is_empty()
+}
+
+/// N35: the centered empty-state card (text + CTA): a rounded surface card,
+/// centered, with a localized title, an optional one-line hint and an
+/// optional "Open Quick Add" CTA (the existing `quickadd_open` trigger).
+/// Used by the agenda (events empty under the active scope) and the tasks
+/// list (kept minimal: title + CTA, no hint).
+fn empty_state_card(
+    ui: &mut egui::Ui,
+    app: &mut GCalendarApp,
+    t: &Tokens,
+    title: String,
+    hint: Option<String>,
+    with_cta: bool,
+) {
+    let cta_label = gcalendar_i18n::tr(&app.locale, "agenda.open_quick_add").unwrap_or_default();
+    ui.add_space(10.0);
+    let frame = egui::Frame::default()
+        .fill(t.surface)
+        .stroke(egui::Stroke::new(1.0, t.border))
+        .corner_radius(12.0)
+        .inner_margin(20.0);
+    // Outer `vertical_centered` centers the card in the view; the inner one
+    // (inside the frame) centers the content in the card.
+    ui.vertical_centered(|ui| {
+        frame.show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.label(strong(title, 15.0, t.text));
+                if let Some(h) = hint {
+                    ui.label(txt(h, 12.0, t.muted));
+                }
+                if with_cta {
+                    let btn = egui::Button::new(txt(cta_label, 12.0, t.on_accent_container))
+                        .fill(t.accent_container)
+                        .min_size(egui::vec2(0.0, 32.0));
+                    if ui.add(btn).clicked() {
+                        app.quickadd_open = true;
+                    }
+                }
+            });
+        });
+    });
+    ui.add_space(10.0);
+}
+
 fn agenda_view(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
     let (from, to) = range(app);
     let occ = app.occurrences(from, to);
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        // ---- N27 strip: scope switcher + count chip + today-jump ----
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            // Scope switcher: selectable button pair (21d default / All ±5y).
+            for (scope, key) in [
+                (AgendaScope::TwentyOneDays, "agenda.scope_21d"),
+                (AgendaScope::All, "agenda.scope_all"),
+            ] {
+                if ui
+                    .selectable_label(
+                        app.agenda_scope == scope,
+                        gcalendar_i18n::tr(&app.locale, key).unwrap_or_default(),
+                    )
+                    .clicked()
+                    && app.agenda_scope != scope
+                {
+                    set_agenda_scope(app, scope);
+                }
+            }
+            // Count chip: the number of events in the active scope window
+            // (localized via the `{n}` template).
+            let n = occ.len().to_string();
+            let count_tpl = gcalendar_i18n::tr(&app.locale, "agenda.count")
+                .unwrap_or_else(|| "{} events".into());
+            ui.label(txt(gcalendar_i18n::fmt_msg(&count_tpl, &[&n]), 11.0, t.accent));
+            // Today-jump: anchor = today (the same rule as the `T` key).
+            if ui
+                .button(txt(
+                    gcalendar_i18n::tr(&app.locale, "agenda.today_jump").unwrap_or_default(),
+                    11.0,
+                    t.accent,
+                ))
+                .clicked()
+            {
+                app.anchor =
+                    gcalendar_core::policy::local_date(app.display_tz.as_deref(), &app.clock.now());
+            }
+        });
+        ui.add_space(6.0);
+
+        // ---- events ----
         ui.label(strong(gcalendar_i18n::tr(&app.locale, "events").unwrap_or_default(), 12.0, t.accent));
-        if occ.is_empty() {
-            ui.label(txt(gcalendar_i18n::tr(&app.locale, "no_events").unwrap_or_default(), 13.0, t.muted));
-        }
-        let mut last: Option<NaiveDate> = None;
-        for (ev, st) in occ {
-            let d = gcalendar_core::policy::local_date(app.display_tz.as_deref(), &st);
-            if last != Some(d) {
-                ui.label(strong(fmt_day(&app.locale, d), 12.0, t.accent));
-                last = Some(d);
-            }
-            let fill = palette_color(ev.color_id, t);
-            let (rect, resp) =
-                ui.allocate_at_least(Vec2::new(ui.available_width(), 18.0), Sense::click());
-            if resp.clicked() {
-                app.selected = Some(ev.id.clone());
-                app.editor_open = true;
-            }
-            let p = ui.painter();
-            p.circle_filled(Pos2::new(rect.left() + 5.0, rect.center().y), 3.0, fill);
-            p.text(
-                Pos2::new(rect.left() + 14.0, rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                format!("{}  {} · {}", app.hm(&st), ev.summary, duration_label(app, &ev)),
-                FontId::proportional(12.0),
-                t.text,
+        if agenda_has_no_events(&occ) {
+            // N35: centered empty-state card (scope-aware title + hint + CTA).
+            let title = if app.agenda_scope == AgendaScope::All {
+                gcalendar_i18n::tr(&app.locale, "agenda.empty_all").unwrap_or_default()
+            } else {
+                gcalendar_i18n::tr(&app.locale, "agenda.empty_21d").unwrap_or_default()
+            };
+            empty_state_card(
+                ui,
+                app,
+                t,
+                title,
+                Some(gcalendar_i18n::tr(&app.locale, "agenda.empty_hint").unwrap_or_default()),
+                true,
             );
+        } else {
+            let mut last: Option<NaiveDate> = None;
+            for (ev, st) in occ {
+                let d = gcalendar_core::policy::local_date(app.display_tz.as_deref(), &st);
+                if last != Some(d) {
+                    ui.label(strong(fmt_day(&app.locale, d), 12.0, t.accent));
+                    last = Some(d);
+                }
+                let fill = palette_color(ev.color_id, t);
+                let (rect, resp) =
+                    ui.allocate_at_least(Vec2::new(ui.available_width(), 18.0), Sense::click());
+                if resp.clicked() {
+                    app.selected = Some(ev.id.clone());
+                    app.editor_open = true;
+                }
+                let p = ui.painter();
+                p.circle_filled(Pos2::new(rect.left() + 5.0, rect.center().y), 3.0, fill);
+                p.text(
+                    Pos2::new(rect.left() + 14.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    format!("{}  {} · {}", app.hm(&st), ev.summary, duration_label(app, &ev)),
+                    FontId::proportional(12.0),
+                    t.text,
+                );
+            }
         }
         ui.add_space(6.0);
         ui.label(strong(gcalendar_i18n::tr(&app.locale, "tasks").unwrap_or_default(), 12.0, t.accent));
@@ -4923,6 +5080,16 @@ fn agenda_view(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
             })
             .cloned()
             .collect();
+        if items.is_empty() {
+            // N35: the tasks list can render empty — a minimal localized
+            // "no tasks" line (no card, to stay out of the way of the events
+            // empty-state above).
+            ui.label(txt(
+                gcalendar_i18n::tr(&app.locale, "tasks.empty").unwrap_or_default(),
+                12.0,
+                t.muted,
+            ));
+        }
         for task in items {
             ui.horizontal(|ui| {
                 ui.label(txt(format!("☐ {}", task.title), 12.0, t.text2));
@@ -8098,6 +8265,7 @@ mod tests {
         assert_eq!(parse_builder_date("20261212"), Some(d));
         assert_eq!(parse_builder_date(" 2026-12-12 "), Some(d));
         assert_eq!(parse_builder_date("12.12.2026"), None);
+        assert_eq!(parse_builder_date("12.12.2026"), None);
         assert_eq!(parse_builder_date(""), None);
         assert_eq!(parse_builder_date("2026-13-01"), None);
     }
@@ -8460,6 +8628,49 @@ mod card_tests {
         assert_eq!(badge_upper(&gcalendar_i18n::tr("uk", "card.live").unwrap()), "ТРИВАЄ");
         assert_eq!(badge_upper(&gcalendar_i18n::tr("de", "card.live").unwrap()), "JETZT");
         assert_eq!(badge_upper(&gcalendar_i18n::tr("de", "card.soon").unwrap()), "GLEICH");
+    }
+
+    // ---- N27 agenda scope: the pure window + empty-detection helpers ----
+
+    #[test]
+    fn agenda_scope_span_21d_is_the_existing_window() {
+        // TwentyOneDays = anchor .. anchor + days − 1 (unchanged behaviour).
+        let anchor = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        let (first, last) = agenda_scope_span(anchor, 21, AgendaScope::TwentyOneDays);
+        assert_eq!(first, anchor);
+        assert_eq!(last, anchor + chrono::Duration::days(20));
+        // days <= 1 clamps the last day to the anchor (the existing `.max(0)` rule)
+        let (_, last1) = agenda_scope_span(anchor, 1, AgendaScope::TwentyOneDays);
+        assert_eq!(last1, anchor);
+        let (_, last0) = agenda_scope_span(anchor, 0, AgendaScope::TwentyOneDays);
+        assert_eq!(last0, anchor);
+    }
+
+    #[test]
+    fn agenda_scope_span_all_is_plus_minus_five_years() {
+        // All = anchor ± 5 years, keeping the anchor's month/day.
+        let anchor = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        let (first, last) = agenda_scope_span(anchor, 21, AgendaScope::All);
+        assert_eq!(first, NaiveDate::from_ymd_opt(2021, 12, 18).unwrap());
+        assert_eq!(last, NaiveDate::from_ymd_opt(2031, 12, 18).unwrap());
+        // Feb 29 in a leap year: the shifted years (2023/2033) are not leap,
+        // so both ends fall back to the anchor itself.
+        let leap = NaiveDate::from_ymd_opt(2028, 2, 29).unwrap();
+        let (f, l) = agenda_scope_span(leap, 21, AgendaScope::All);
+        assert_eq!(f, leap);
+        assert_eq!(l, leap);
+    }
+
+    #[test]
+    fn agenda_has_no_events_detects_the_empty_scope() {
+        // an empty scope window → the empty-state card renders
+        assert!(agenda_has_no_events(&[]));
+        // a single occurrence (a real demo event) → not empty
+        let evs = data::demo_events();
+        assert!(!evs.is_empty(), "demo_events must be non-empty");
+        let occ: Vec<(Event, DateTime<Utc>)> =
+            vec![(evs[0].clone(), DateTime::<Utc>::MIN_UTC)];
+        assert!(!agenda_has_no_events(&occ));
     }
 
     #[test]
