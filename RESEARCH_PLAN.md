@@ -26,7 +26,7 @@
 |----------|----------|-------|
 | **eframe x11/wayland feature gating for Windows target** | ✅ Resolved | Done 2026-12-19 (PR #43): target-specific `[target.'cfg(...)'.dependencies]` sections; x11/wayland off the Windows graph (verified: 0 vs 34 x11/wayland crates via `cargo tree`) |
 | **cargo-xwin Windows SDK download size/caching** | ✅ Answered | Cache lands in `~/.cache/cargo-xwin` (~1.2GB: SDK + CRT + bundled lld-link/clang-cl); reused across builds automatically. CI caching = cache that dir keyed on xwin version |
-| **Tauri Windows cross-compile from Linux ARM64** | 🟡 High | webview2-loader, WinRT — cargo-xwin handles but untested on DGX; validation in progress (sprint day 3) |
+| **Tauri Windows cross-compile from Linux ARM64** | ✅ Resolved (build) | 2026-12-19: `gcalendar-shell.exe` builds via cargo-xwin (needed `llvm-rc` from llvm-18 deb — see knowledge log). Tray/popover runtime verification pending (needs real Windows) |
 | **macOS cross-compile (osxcross) viability** | 🟢 Low | Not blocking; native macOS build preferred |
 | **Code signing / notarization pipeline** | 🟡 High | Windows: signtool; macOS: codesign + notarize; Linux: AppImage/Flatpak |
 
@@ -92,7 +92,7 @@ cargo test --workspace --locked
 
 - [x] **eframe feature gating** — Done 2026-12-19, merged via PR #43 (+ `windows_subsystem` fix: exe was console-subsystem)
 - [x] **cargo-xwin validation on DGX** — Full Windows build green 2026-12-19: `gcalendar.exe` PE32+ GUI x64, 17.4MB. Runtime smoke test on real Windows still pending (no Windows/Wine on DGX)
-- [ ] **Tauri Windows cross-compile** — Verify tray/popover/shortcut work (starting sprint day 3)
+- [x] **Tauri Windows cross-compile** — BUILD green 2026-12-19: `gcalendar-shell.exe` PE32+ GUI x64, 18.7MB (needed `llvm-rc` — see knowledge log). Tray/popover runtime verification on real Windows still pending
 - [ ] **CI pipeline for cross-compile** — GitHub Actions with cargo-xwin runner
 
 ### P1 — Performance & Quality
@@ -199,6 +199,22 @@ When you discover something important, add to this log:
 **Source**: ruleset 29804894
 **Machines**: both
 
+### 2026-12-19 — Tauri Windows cross-compile needs llvm-rc (not bundled by cargo-xwin)
+
+**Finding**: `cargo xwin build` for `gcalendar-shell` failed in `tauri-winres` → `embed-resource` with `NotAttempted("llvm-rc")`: cargo-xwin bundles lld-link/clang-cl/llvm-ranlib/llvm-dlltool but NOT llvm-rc (Windows .rc resource compiler used for the app icon/manifest).
+**Context**: Sprint day 3 P0 — Tauri shell cross-compile.
+**Action**: Extract `llvm-18` deb without root (`apt-get download llvm-18 && dpkg -x`), symlink `llvm-rc` into a PATH dir (`~/opt/llvm-bin`), run the build with `PATH=~/opt/llvm-bin:$PATH`. Result: green, 18.7MB GUI-subsystem exe. Add this to the future CI cross-compile workflow (sprint day 5).
+**Source**: src-tauri build.rs → tauri-winres 0.3.7 → embed-resource 3.0.12
+**Machines**: DGX
+
+### 2026-12-19 — local model fleet status (for subagent dispatch)
+
+**Finding**: Live at time of writing — spark01 llama/TensorFold :8083 ✅ (Qwen4-35B-A3B, serves any model name as `serve`; OpenCode provider `spark01-qwen4`); spark02 :8888 ✅ (DeepSeek-V4.1-Flash-1214, accepts any model name; OpenCode provider `spark02`, config model name `qwen3.8-flash-next` is stale but works). DEAD — spark01 ornith :8082 ❌ (OpenCode provider `llamacpp-ornith` points here → ECONNREFUSED for subagents!), spark02-dsv gateway :8000 ❌, :8080/:8081 ❌. NVIDIA free endpoints (glm-5.3-flash, kimi-k3.1-pro, minimax-m3.1-flash) are cost-free but UNRELIABLE for long subagent runs — 3 dispatches died with header timeouts.
+**Context**: Subagent dispatch keeps failing on dead/unreliable endpoints; user wants spark01+spark02 utilized.
+**Action**: Dispatch subagents to `spark01-qwen4/qwen4-35b-a3b` (local) or `spark02/qwen3.8-flash-next` (DeepSeek) — both healthy. Fix or drop the stale `llamacpp-ornith` (:8082) and `spark02-dsv` (:8000) provider entries in `~/.config/opencode/opencode.json`.
+**Source**: curl health checks + subagent ECONNREFUSED/timeout errors
+**Machines**: DGX + spark02
+
 ### 2026-12-19 — local macOS cross-builds blocked without Apple SDK
 
 **Finding**: `cargo check/build --target aarch64-apple-darwin` fails compiling `libsqlite3-sys` bundled C (`cc` can't take `-arch arm64 -mmacosx-version-min`). Needs osxcross + SDK (Apple ID) — not viable headless on DGX.
@@ -215,7 +231,7 @@ When you discover something important, add to this log:
 |-----|-------|-------------|--------|
 | 1 | Environment bootstrap + native build | `cargo build --release` passes | ✅ 2026-12-19 (rustc 1.100.1; 918 workspace tests green) |
 | 2 | cargo-xwin Windows cross-compile | `gcalendar.exe` runs on Windows | ✅ build 2026-12-19 (PE32+ GUI x64); runtime check pending |
-| 3 | Tauri cross-compile + tray test | `gcalendar-shell.exe` shows tray | 🔄 starting |
+| 3 | Tauri cross-compile + tray test | `gcalendar-shell.exe` shows tray | ✅ build 2026-12-19 (llvm-rc fix); tray runtime test pending (needs Windows) |
 | 4 | eframe feature gating fix | Clean Cargo.toml for Windows target | ✅ 2026-12-19, merged via PR #43 |
 | 5 | CI pipeline draft | GitHub Actions YAML for cross-compile | ⏳ |
 | 6-7 | Performance baselines | Benchmark numbers in this doc | ⏳ |
