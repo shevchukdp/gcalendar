@@ -83,7 +83,8 @@ fn main() {
             commands::quick_add,
             commands::export_ics,
             commands::import_ics,
-            commands::popover_hide
+            commands::popover_hide,
+            commands::open_window
         ])
         .setup(|app| {
             build_tray(app)?;
@@ -234,9 +235,12 @@ fn main() {
 /// Generic over the runtime: the tray handler passes the Wry `&App` (deref to
 /// `&AppHandle`), the global-shortcut callback passes its `&AppHandle<R>`.
 fn show_pill_popover<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    use tauri::Emitter;
     if let Some(w) = app.get_webview_window("pill-popover") {
         let _ = w.show();
         let _ = w.set_focus();
+        // D15: a plain open (tray / hotkey) clears any stale notification focus.
+        let _ = app.emit("popover-shown", serde_json::json!({}));
     }
 }
 
@@ -406,7 +410,7 @@ fn toggle_pill_popover<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 
 /// Show the pill-popover positioned near the tray / clamped to work area.
 fn show_pill_popover_positioned<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
-    use tauri::{PhysicalPosition, Position};
+    use tauri::{Emitter, PhysicalPosition, Position};
 
     if let Some(w) = app.get_webview_window("pill-popover") {
         // Get current monitor and work area
@@ -445,6 +449,8 @@ fn show_pill_popover_positioned<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 
         let _ = w.show();
         let _ = w.set_focus();
+        // D15: a plain open (tray / hotkey) clears any stale notification focus.
+        let _ = app.emit("popover-shown", serde_json::json!({}));
     }
 }
 

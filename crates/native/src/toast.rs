@@ -419,7 +419,17 @@ pub fn build_toast_xml(
     let primary_label = action_label(&spec.action, provider, tag);
     let escaped_action_label = xml_escape(&primary_label);
 
-    let primary_args = build_protocol_url(&spec.action, &spec.event_id);
+    // D15: the open-event action carries the occurrence start so the popover
+    // can fetch an out-of-window focused event around it.
+    let primary_args = match &spec.action {
+        ToastAction::GoToEvent => format!(
+            "{}&start={}",
+            build_protocol_url(&spec.action, &spec.event_id),
+            spec.event_start
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        ),
+        _ => build_protocol_url(&spec.action, &spec.event_id),
+    };
 
     // Determine if we should include a secondary Snooze action.
     // Only when the primary action is Join or GoToEvent AND snooze_label is provided.
@@ -885,6 +895,7 @@ mod tests {
         assert!(xml.contains("<actions>"));
         assert!(xml.contains(r#"activation="protocol""#));
         assert!(xml.contains("gcal://event?event=e1"));
+        assert!(xml.contains("&start=2026-12-15T10:00:00Z"));
         assert!(!xml.contains(r#"content="Snooze""#)); // no snooze label
     }
 

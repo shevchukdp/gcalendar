@@ -1520,6 +1520,105 @@ pub fn popover_hide<R: tauri::Runtime>(window: tauri::WebviewWindow<R>) -> Resul
     window.hide().map_err(err)
 }
 
+/// True when `open_window` targets the keep-alive popover: `window` may name
+/// `popover` / `pill-popover`, or the boolean `popover` flag may be set.
+fn open_window_is_popover(window: Option<&str>, popover: Option<bool>) -> bool {
+    match window {
+        Some("popover") | Some("pill-popover") => true,
+        Some(_) => false,
+        None => popover.unwrap_or(false),
+    }
+}
+
+/// Shared body of the `open_window` command and the `gcal://event` deep link
+/// (D15 notification focus). Shows the target window, then emits:
+///
+/// * `popover-shown` — always for a popover target, so the frontend clears
+///   any stale notification focus;
+/// * `popover-focus` — only when a focused event id is supplied, with
+///   `{ focusEventId, focusInstanceStart }`.
+pub fn open_window_impl<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    window: Option<&str>,
+    popover: Option<bool>,
+    focus_event_id: Option<String>,
+    focus_instance_start: Option<String>,
+) -> Result<(), String> {
+    use tauri::{Emitter, Manager};
+
+    let is_popover = open_window_is_popover(window, popover);
+    let candidates: Vec<&str> = if is_popover {
+        // D7 keep-alive tray popover; the legacy `popover` window is a fallback.
+        vec!["pill-popover", "popover"]
+    } else {
+        vec![window.unwrap_or("main")]
+    };
+    let w = candidates
+        .iter()
+        .find_map(|label| app.get_webview_window(label))
+        .ok_or_else(|| format!("window not found: {}", candidates.join("/")))?;
+    w.show().map_err(err)?;
+    let _ = w.set_focus();
+    if is_popover {
+        let _ = app.emit("popover-shown", json!({}));
+        let focus_id = focus_event_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(focus_event_id) = focus_id {
+            let focus_instance_start = focus_instance_start
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let _ = app.emit(
+                "popover-focus",
+                json!({
+                    "focusEventId": focus_event_id,
+                    "focusInstanceStart": focus_instance_start,
+                }),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `open_window` — show a shell window, optionally with notification focus.
+///
+/// The popover target (`window: "popover"` or `popover: true`) is the D7
+/// keep-alive tray popover; `focusEventId` / `focusInstanceStart` are the
+/// D15 notification-focus payload forwarded to the Svelte surface via the
+/// `popover-shown` → `popover-focus` event pair.
+#[tauri::command]
+pub fn open_window<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    window: Option<String>,
+    popover: Option<bool>,
+    focus_event_id: Option<String>,
+    focus_instance_start: Option<String>,
+) -> Result<(), String> {
+    open_window_impl(
+        &app,
+        window.as_deref(),
+        popover,
+        focus_event_id,
+        focus_instance_start,
+    )
+}
+
+/// Deep-link entry (D15): toast action `open` → show the popover focused on
+/// the notification's event occurrence.
+pub fn open_popover_with_focus<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    focus_event_id: String,
+    focus_instance_start: Option<String>,
+) -> Result<(), String> {
+    open_window_impl(
+        app,
+        Some("popover"),
+        None,
+        Some(focus_event_id),
+        focus_instance_start,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3460,5 +3559,29 @@ END:VCALENDAR
         let e = with_db(&app, |db| find_event(db, "e1")).unwrap();
         assert_eq!(e.summary, "Ee1"); // the stored row is untouched
         assert!(outbox(&app, "a1").is_empty());
+    }
+
+    // ---------- D15: notification-focus window routing ----------
+
+    #[test]
+    fn open_window_targets_the_popover_for_notification_focus() {
+        assert!(open_window_is_popover(Some("popover"), None));
+        assert!(open_window_is_popover(Some("pill-popover"), None));
+        assert!(open_window_is_popover(None, Some(true)));
+        assert!(!open_window_is_popover(None, None));
+        assert!(!open_window_is_popover(Some("main"), Some(true)));
+        // Mock app has no windows: a missing target is reported, never panics.
+        let app = mock_app(db_with_account());
+        assert_eq!(
+            open_window(
+                app.handle().clone(),
+                None,
+                Some(true),
+                Some("e1".into()),
+                Some("2026-12-15T10:00:00Z".into()),
+            )
+            .unwrap_err(),
+            "window not found: pill-popover/popover"
+        );
     }
 }

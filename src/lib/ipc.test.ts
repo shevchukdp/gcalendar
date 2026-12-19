@@ -168,6 +168,7 @@ describe("command surface vs src-tauri/src/commands.rs", () => {
     "native_show_toast", "native_taskbar_set_enabled",
     "shortcuts_set",
     "export_ics", "import_ics",
+    "open_window",
   ];
   // Rust-registry names Demo Mode answers (the rest is `resolve_conflict`,
   // the legacy App.svelte alias — see the drift report).
@@ -188,6 +189,7 @@ describe("command surface vs src-tauri/src/commands.rs", () => {
     "native_show_toast", "native_taskbar_set_enabled",
     "shortcuts_set",
     "export_ics", "import_ics",
+    "open_window",
   ];
 
   it("demo never invents command names outside the Rust registry", () => {
