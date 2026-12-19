@@ -199,7 +199,7 @@
   {:else}
     <ol class="agenda">
       {#each filtered as e}
-        <li>{fmtDate(new Date(e.start), locale)} {fmtTime(new Date(e.start), locale)} — {e.summary}</li>
+        <li class="gm3-hover-surface">{fmtDate(new Date(e.start), locale)} {fmtTime(new Date(e.start), locale)} — {e.summary}</li>
       {:else}
         <li>{tr(locale, "no_events")}</li>
       {/each}

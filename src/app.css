@@ -234,3 +234,20 @@ body {
 .gm3-swap {
   animation: gm3-preview-swap var(--dur-view) var(--ease-out) both;
 }
+
+/* D25 hover micro-motion — the 5th item (press/hover/check-draw/spin/preview-swap).
+   Surface hover + event-row lift. Guarded by @media (hover:hover) so touch devices are
+   unaffected; durations come from the token set, so the [data-motion] tiers and the
+   [data-motion="off"] kill-switch apply automatically. */
+.gm3-hover-surface {
+  transition: background-color var(--dur-press) var(--ease-out),
+              transform var(--dur-press) var(--ease-out),
+              filter var(--dur-press) var(--ease-out);
+}
+@media (hover: hover) {
+  .gm3-hover-surface:hover {
+    background-color: var(--bg-surface-hover);
+    transform: translateY(-1px);
+    filter: brightness(0.98);
+  }
+}
