@@ -318,6 +318,11 @@ export const EN: Cat = {
   "sidebar.add_calendar": "Create sub-calendar",
   "sidebar.primary_badge": "Primary",
   "sidebar.calendar_menu": "Calendar options",
+  // undo toast (task D24): event mutations + inverse-chip action.
+  "detail.event_moved": "Event moved",
+  "detail.event_resized": "Event resized",
+  "detail.event_deleted": "Event deleted",
+  "common.undo": "Undo",
   // N27 agenda scope / count / today-jump / empty card + N35 tasks empty
   "agenda.scope_21d": "21 days",
   "agenda.scope_all": "All (±5 years)",
@@ -692,6 +697,10 @@ export const RU: Cat = {
   "sidebar.add_calendar": "Создать подкалендарь",
   "sidebar.primary_badge": "Основной",
   "sidebar.calendar_menu": "Параметры календаря",
+  "detail.event_moved": "Событие перемещено",
+  "detail.event_resized": "Длительность события изменена",
+  "detail.event_deleted": "Событие удалено",
+  "common.undo": "Отменить",
   // N27 agenda scope / count / today-jump / empty card + N35 tasks empty
   "agenda.scope_21d": "21 день",
   "agenda.scope_all": "Всё (±5 лет)",
@@ -1066,6 +1075,10 @@ export const UK: Cat = {
   "sidebar.add_calendar": "Створити підкалендар",
   "sidebar.primary_badge": "Основний",
   "sidebar.calendar_menu": "Параметри календаря",
+  "detail.event_moved": "Подію переміщено",
+  "detail.event_resized": "Тривалість події змінено",
+  "detail.event_deleted": "Подію видалено",
+  "common.undo": "Скасувати",
   // N27 agenda scope / count / today-jump / empty card + N35 tasks empty
   "agenda.scope_21d": "21 день",
   "agenda.scope_all": "Усі (±5 років)",
@@ -1445,6 +1458,10 @@ export const DE: Cat = {
   "sidebar.add_calendar": "Unterkalender erstellen",
   "sidebar.primary_badge": "Primär",
   "sidebar.calendar_menu": "Kalenderoptionen",
+  "detail.event_moved": "Termin verschoben",
+  "detail.event_resized": "Dauer des Termins geändert",
+  "detail.event_deleted": "Termin gelöscht",
+  "common.undo": "Rückgängig",
   // N27 agenda scope / count / today-jump / empty card + N35 tasks empty
   "agenda.scope_21d": "21 Tage",
   "agenda.scope_all": "Alle (±5 Jahre)",

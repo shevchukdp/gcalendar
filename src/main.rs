@@ -285,6 +285,9 @@ pub struct GCalendarApp {
     snooze_counts: std::collections::HashMap<String, usize>,
     /// Reminder notifications waiting to be shown (FR-9), newest last.
     notifications: Vec<ReminderNotification>,
+    /// Task D24 undo toast: single slot, 5.5 s lifetime, holds the revert
+    /// callback that restores the pre-change event state.
+    undo_toast: Option<ui::UndoToast>,
     /// When the reminder scheduler last ran.
     last_reminder_tick: std::time::Instant,
 
@@ -516,6 +519,7 @@ impl GCalendarApp {
             storage_pending: DataLocation::UserAppData,
             snooze_counts: std::collections::HashMap::new(),
             notifications: Vec::new(),
+            undo_toast: None,
             last_reminder_tick: std::time::Instant::now(),
             login_rx: None,
             login_in_flight: false,
