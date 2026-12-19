@@ -81,9 +81,11 @@ fn main() {
             commands::native_taskbar_set_enabled,
             commands::shortcuts_set,
             commands::quick_add,
+            commands::quick_add_parse,
             commands::export_ics,
             commands::import_ics,
-            commands::popover_hide
+            commands::popover_hide,
+            commands::open_window
         ])
         .setup(|app| {
             build_tray(app)?;
@@ -104,14 +106,20 @@ fn main() {
                 }
             }
             // extra lightweight surfaces (spec §5.3)
-            for (label, url) in [("popover", "popover.html"), ("quickadd", "quickadd.html")] {
-                let _ = tauri::WebviewWindowBuilder::new(app, label, tauri::WebviewUrl::App(url.into()))
-                    .title("gcalendar")
-                    .inner_size(360.0, 480.0)
-                    .always_on_top(true)
-                    .visible(false)
-                    .build();
-            }
+            let _ = tauri::WebviewWindowBuilder::new(app, "popover", tauri::WebviewUrl::App("popover.html".into()))
+                .title("gcalendar")
+                .inner_size(360.0, 480.0)
+                .always_on_top(true)
+                .visible(false)
+                .build();
+            // D16: standalone Quick-Add card is frameless and exactly 540×360.
+            let _ = tauri::WebviewWindowBuilder::new(app, "quickadd", tauri::WebviewUrl::App("quickadd.html".into()))
+                .title("gcalendar")
+                .inner_size(540.0, 360.0)
+                .decorations(false)
+                .always_on_top(true)
+                .visible(false)
+                .build();
             // B4 — keep-alive tray popover (380×540 per D7), created once then hidden.
             // We use a separate label so it doesn't conflict with the original §5.3 popover.
             // Window background from Windows theme (no white flash).
@@ -234,9 +242,12 @@ fn main() {
 /// Generic over the runtime: the tray handler passes the Wry `&App` (deref to
 /// `&AppHandle`), the global-shortcut callback passes its `&AppHandle<R>`.
 fn show_pill_popover<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    use tauri::Emitter;
     if let Some(w) = app.get_webview_window("pill-popover") {
         let _ = w.show();
         let _ = w.set_focus();
+        // D15: a plain open (tray / hotkey) clears any stale notification focus.
+        let _ = app.emit("popover-shown", serde_json::json!({}));
     }
 }
 
@@ -406,7 +417,7 @@ fn toggle_pill_popover<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 
 /// Show the pill-popover positioned near the tray / clamped to work area.
 fn show_pill_popover_positioned<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
-    use tauri::{PhysicalPosition, Position};
+    use tauri::{Emitter, PhysicalPosition, Position};
 
     if let Some(w) = app.get_webview_window("pill-popover") {
         // Get current monitor and work area
@@ -445,6 +456,8 @@ fn show_pill_popover_positioned<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 
         let _ = w.show();
         let _ = w.set_focus();
+        // D15: a plain open (tray / hotkey) clears any stale notification focus.
+        let _ = app.emit("popover-shown", serde_json::json!({}));
     }
 }
 

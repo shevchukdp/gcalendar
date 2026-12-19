@@ -104,9 +104,24 @@ fn en() -> HashMap<&'static str, &'static str> {
         "sync.error" => "Sync error",
         "sync.reauth" => "Account needs re-authorization",
         "quickadd" => "Quick Add",
-        "quickadd.time" => "Time range",
+        "quickadd.time" => "Event",
         "quickadd.all_day" => "All day",
         "quickadd.task" => "Task",
+        // Quick-Add standalone window (task D16): 2-step create card
+        "quickadd.title" => "Quick-Add",
+        "quickadd.placeholder" => "Type event or task title, then press Enter...",
+        "quickadd.hint_enter" => "Enter to save",
+        "quickadd.hint_esc" => "Esc to close",
+        "quickadd.hint_back" => "Esc to go back",
+        "quickadd.submit" => "Create Event",
+        "quickadd.submit_task" => "Create Task",
+        "quickadd.step_next" => "Next",
+        "quickadd.target_calendar" => "Target calendar",
+        "quickadd.target_task_list" => "Task list",
+        "quickadd.task_due_optional" => "Due date (optional)",
+        "quickadd.task_notes" => "Task notes (optional)",
+        "quickadd.clear_date" => "Clear date",
+        "quickadd.location_placeholder" => "Location (optional)",
         "quickadd.availability" => "Availability",
         "quickadd.calendar" => "Calendar",
         "quickadd.calendar_settings" => "Calendar settings",
@@ -406,6 +421,27 @@ fn en() -> HashMap<&'static str, &'static str> {
         "rec.hide_raw" => "hide raw",
         "rec.raw_hint" => "raw RRULE string",
         "rec.clear" => "Clear",
+        // RRULE builder D31 parity: preset dropdown (None / Monthly Nth /
+        // Yearly), freq dropdown (+year), Ends (Never / On date / After N),
+        // and the "monthly on the Nth <weekday>" description fragments.
+        "rec.preset.none" => "None",
+        "rec.preset.monthly_nth" => "monthly on the Nth weekday",
+        "rec.preset.yearly" => "every year",
+        "rec.freq.yearly" => "yearly",
+        "rec.freq.year" => "year",
+        "rec.every" => "Every",
+        "rec.every_n_years" => "every {} years",
+        "rec.monthly.by_nth" => "Nth weekday",
+        "rec.monthly_on_nth" => "monthly on the {} {}",
+        "rec.nth.1" => "1st",
+        "rec.nth.2" => "2nd",
+        "rec.nth.3" => "3rd",
+        "rec.nth.4" => "4th",
+        "rec.nth.last" => "last",
+        "rec.ends" => "Ends",
+        "rec.ends.never" => "Never",
+        "rec.ends.on_date" => "On date",
+        "rec.ends.after" => "After N occurrences",
         // Calendar reminders editor (C4)
         "reminder_editor.open" => "Reminders…",
         "reminder_editor.title" => "Calendar Default Reminders",
@@ -486,6 +522,18 @@ fn en() -> HashMap<&'static str, &'static str> {
         "detail.edit" => "Edit",
         "detail.delete" => "Delete",
         "detail.close" => "Close",
+        // calendar delete confirm dialog (task D34): plural-safe count line
+        // picked by `gcalendar_i18n::plural` (one/few/many/other)
+        "calendars.delete_title" => "Delete calendar",
+        "calendars.delete_confirm" => "Delete “{}”? This can’t be undone.",
+        "calendars.delete_events_count.one" => "{} event will be deleted",
+        "calendars.delete_events_count.few" => "{} events will be deleted",
+        "calendars.delete_events_count.many" => "{} events will be deleted",
+        "calendars.delete_events_count.other" => "{} events will be deleted",
+        "calendars.delete_pending" => "{} queued change(s) must sync before this calendar can be deleted.",
+        "calendars.delete_primary_blocked" => "The primary calendar can’t be deleted.",
+        "calendars.delete_action" => "Delete",
+        "calendars.delete_cancel" => "Cancel",
         // sidebar rebuild (task D5): FAB + mini-month + Up Next + calendar rows.
         // The N24/N25 `sidebar.upnext` / `sidebar.join` keys above are reused
         // as the Up-Next heading and the Join button's action word.
@@ -588,9 +636,24 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "sync.error" => "Ошибка синхронизации",
         "sync.reauth" => "Требуется повторная авторизация",
         "quickadd" => "Быстрое добавление",
-        "quickadd.time" => "Диапазон времени",
+        "quickadd.time" => "Событие",
         "quickadd.all_day" => "Весь день",
         "quickadd.task" => "Задача",
+        // Quick-Add standalone window (task D16): 2-step create card
+        "quickadd.title" => "Быстрое добавление",
+        "quickadd.placeholder" => "Введите название события или задачи и нажмите Enter…",
+        "quickadd.hint_enter" => "Enter — сохранить",
+        "quickadd.hint_esc" => "Esc — закрыть",
+        "quickadd.hint_back" => "Esc — вернуться назад",
+        "quickadd.submit" => "Создать событие",
+        "quickadd.submit_task" => "Создать задачу",
+        "quickadd.step_next" => "Далее",
+        "quickadd.target_calendar" => "Целевой календарь",
+        "quickadd.target_task_list" => "Список задач",
+        "quickadd.task_due_optional" => "Срок (необязательно)",
+        "quickadd.task_notes" => "Заметки к задаче (необязательно)",
+        "quickadd.clear_date" => "Очистить дату",
+        "quickadd.location_placeholder" => "Место (необязательно)",
         "quickadd.availability" => "Доступность",
         "quickadd.calendar" => "Календарь",
         "quickadd.calendar_settings" => "Настройки календаря",
@@ -879,6 +942,24 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "rec.hide_raw" => "скрыть RRULE",
         "rec.raw_hint" => "исходная строка RRULE",
         "rec.clear" => "Очистить",
+        "rec.preset.none" => "Нет",
+        "rec.preset.monthly_nth" => "ежемесячно в N-й день недели",
+        "rec.preset.yearly" => "каждый год",
+        "rec.freq.yearly" => "ежегодно",
+        "rec.freq.year" => "год",
+        "rec.every" => "Каждые",
+        "rec.every_n_years" => "каждые {} г.",
+        "rec.monthly.by_nth" => "N-й день недели",
+        "rec.monthly_on_nth" => "ежемесячно: {} {}",
+        "rec.nth.1" => "1-й",
+        "rec.nth.2" => "2-й",
+        "rec.nth.3" => "3-й",
+        "rec.nth.4" => "4-й",
+        "rec.nth.last" => "последний",
+        "rec.ends" => "Окончание",
+        "rec.ends.never" => "Никогда",
+        "rec.ends.on_date" => "По дату",
+        "rec.ends.after" => "После N повторов",
         // Calendar reminders editor (C4)
         "reminder_editor.open" => "Напоминания…",
         "reminder_editor.title" => "Напоминания календаря по умолчанию",
@@ -954,6 +1035,17 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "detail.edit" => "Изменить",
         "detail.delete" => "Удалить",
         "detail.close" => "Закрыть",
+        // calendar delete confirm dialog (task D34)
+        "calendars.delete_title" => "Удалить календарь",
+        "calendars.delete_confirm" => "Удалить «{}»? Это действие нельзя отменить.",
+        "calendars.delete_events_count.one" => "{} событие будет удалено",
+        "calendars.delete_events_count.few" => "{} события будут удалены",
+        "calendars.delete_events_count.many" => "{} событий будет удалено",
+        "calendars.delete_events_count.other" => "{} события будут удалены",
+        "calendars.delete_pending" => "{} изменений в очереди — синхронизируйте их перед удалением календаря.",
+        "calendars.delete_primary_blocked" => "Основной календарь удалить нельзя.",
+        "calendars.delete_action" => "Удалить",
+        "calendars.delete_cancel" => "Отмена",
         // sidebar rebuild (task D5)
         "sidebar.create" => "Создать",
         "sidebar.starts_in" => "Начнётся через {}",
@@ -1052,9 +1144,24 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "sync.error" => "Помилка синхронізації",
         "sync.reauth" => "Потрібна повторна авторизація",
         "quickadd" => "Швидке додавання",
-        "quickadd.time" => "Часовий діапазон",
+        "quickadd.time" => "Подія",
         "quickadd.all_day" => "Весь день",
         "quickadd.task" => "Завдання",
+        // Quick-Add standalone window (task D16): 2-step create card
+        "quickadd.title" => "Швидке додавання",
+        "quickadd.placeholder" => "Введіть назву події або завдання й натисніть Enter…",
+        "quickadd.hint_enter" => "Enter — зберегти",
+        "quickadd.hint_esc" => "Esc — закрити",
+        "quickadd.hint_back" => "Esc — повернутися назад",
+        "quickadd.submit" => "Створити подію",
+        "quickadd.submit_task" => "Створити завдання",
+        "quickadd.step_next" => "Далі",
+        "quickadd.target_calendar" => "Цільовий календар",
+        "quickadd.target_task_list" => "Список завдань",
+        "quickadd.task_due_optional" => "Срок (необов’язково)",
+        "quickadd.task_notes" => "Нотатки до завдання (необов’язково)",
+        "quickadd.clear_date" => "Очистити дату",
+        "quickadd.location_placeholder" => "Місце (необов’язково)",
         "quickadd.availability" => "Доступність",
         "quickadd.calendar" => "Календар",
         "quickadd.calendar_settings" => "Налаштування календаря",
@@ -1343,6 +1450,24 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "rec.hide_raw" => "сховати RRULE",
         "rec.raw_hint" => "вихідний рядок RRULE",
         "rec.clear" => "Очистити",
+        "rec.preset.none" => "Немає",
+        "rec.preset.monthly_nth" => "щомісяця в N-й день тижня",
+        "rec.preset.yearly" => "щороку",
+        "rec.freq.yearly" => "щорічно",
+        "rec.freq.year" => "рік",
+        "rec.every" => "Кожні",
+        "rec.every_n_years" => "кожні {} р.",
+        "rec.monthly.by_nth" => "N-й день тижня",
+        "rec.monthly_on_nth" => "щомісяця: {} {}",
+        "rec.nth.1" => "1-й",
+        "rec.nth.2" => "2-й",
+        "rec.nth.3" => "3-й",
+        "rec.nth.4" => "4-й",
+        "rec.nth.last" => "останній",
+        "rec.ends" => "Закінчення",
+        "rec.ends.never" => "Ніколи",
+        "rec.ends.on_date" => "За датою",
+        "rec.ends.after" => "Після N повторів",
         // Calendar reminders editor (C4)
         "reminder_editor.open" => "Нагадування…",
         "reminder_editor.title" => "Нагадування календаря за замовчуванням",
@@ -1418,6 +1543,17 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "detail.edit" => "Змінити",
         "detail.delete" => "Видалити",
         "detail.close" => "Закрити",
+        // calendar delete confirm dialog (task D34)
+        "calendars.delete_title" => "Видалити календар",
+        "calendars.delete_confirm" => "Видалити «{}»? Цю дію не можна скасувати.",
+        "calendars.delete_events_count.one" => "{} подію буде видалено",
+        "calendars.delete_events_count.few" => "{} події буде видалено",
+        "calendars.delete_events_count.many" => "{} подій буде видалено",
+        "calendars.delete_events_count.other" => "{} події буде видалено",
+        "calendars.delete_pending" => "{} змін у черзі — синхронізуйте їх перед видаленням календаря.",
+        "calendars.delete_primary_blocked" => "Основний календар видалити не можна.",
+        "calendars.delete_action" => "Видалити",
+        "calendars.delete_cancel" => "Скасувати",
         // sidebar rebuild (task D5)
         "sidebar.create" => "Створити",
         "sidebar.starts_in" => "Почнеться через {}",
@@ -1660,9 +1796,24 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "sync.error" => "Synchronisationsfehler",
         "sync.reauth" => "Konto muss neu autorisiert werden",
         "quickadd" => "Schnell hinzufügen",
-        "quickadd.time" => "Zeitraum",
+        "quickadd.time" => "Termin",
         "quickadd.all_day" => "Ganztägig",
         "quickadd.task" => "Aufgabe",
+        // Quick-Add standalone window (task D16): 2-step create card
+        "quickadd.title" => "Schnell hinzufügen",
+        "quickadd.placeholder" => "Termin- oder Aufgabentitel eingeben und Enter drücken…",
+        "quickadd.hint_enter" => "Enter zum Speichern",
+        "quickadd.hint_esc" => "Esc zum Schließen",
+        "quickadd.hint_back" => "Esc zum Zurückgehen",
+        "quickadd.submit" => "Termin erstellen",
+        "quickadd.submit_task" => "Aufgabe erstellen",
+        "quickadd.step_next" => "Weiter",
+        "quickadd.target_calendar" => "Zielkalender",
+        "quickadd.target_task_list" => "Aufgabenliste",
+        "quickadd.task_due_optional" => "Fälligkeitsdatum (optional)",
+        "quickadd.task_notes" => "Aufgabennotizen (optional)",
+        "quickadd.clear_date" => "Datum löschen",
+        "quickadd.location_placeholder" => "Ort (optional)",
         "quickadd.availability" => "Verfügbarkeit",
         "quickadd.calendar" => "Kalender",
         "quickadd.calendar_settings" => "Kalendereinstellungen",
@@ -1890,6 +2041,24 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "rec.hide_raw" => "RRULE verbergen",
         "rec.raw_hint" => "Rohe RRULE-Zeichenkette",
         "rec.clear" => "Entfernen",
+        "rec.preset.none" => "Keine",
+        "rec.preset.monthly_nth" => "monatlich am N-ten Wochentag",
+        "rec.preset.yearly" => "jedes Jahr",
+        "rec.freq.yearly" => "jährlich",
+        "rec.freq.year" => "Jahr",
+        "rec.every" => "Alle",
+        "rec.every_n_years" => "alle {} Jahre",
+        "rec.monthly.by_nth" => "N-ter Wochentag",
+        "rec.monthly_on_nth" => "monatlich am {} {}",
+        "rec.nth.1" => "1.",
+        "rec.nth.2" => "2.",
+        "rec.nth.3" => "3.",
+        "rec.nth.4" => "4.",
+        "rec.nth.last" => "letzten",
+        "rec.ends" => "Endet",
+        "rec.ends.never" => "Nie",
+        "rec.ends.on_date" => "Am Datum",
+        "rec.ends.after" => "Nach N Wiederholungen",
         // Calendar reminders editor (C4)
         "reminder_editor.open" => "Erinnerungen…",
         "reminder_editor.title" => "Standard-Erinnerungen des Kalenders",
@@ -1968,6 +2137,17 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "detail.edit" => "Bearbeiten",
         "detail.delete" => "Löschen",
         "detail.close" => "Schließen",
+        // calendar delete confirm dialog (task D34)
+        "calendars.delete_title" => "Kalender löschen",
+        "calendars.delete_confirm" => "„{}“ löschen? Dies kann nicht rückgängig gemacht werden.",
+        "calendars.delete_events_count.one" => "{} Termin wird gelöscht",
+        "calendars.delete_events_count.few" => "{} Termine werden gelöscht",
+        "calendars.delete_events_count.many" => "{} Termine werden gelöscht",
+        "calendars.delete_events_count.other" => "{} Termine werden gelöscht",
+        "calendars.delete_pending" => "{} ausstehende Änderung(en) müssen synchronisiert werden, bevor dieser Kalender gelöscht werden kann.",
+        "calendars.delete_primary_blocked" => "Der Hauptkalender kann nicht gelöscht werden.",
+        "calendars.delete_action" => "Löschen",
+        "calendars.delete_cancel" => "Abbrechen",
         // sidebar rebuild (task D5)
         "sidebar.create" => "Erstellen",
         "sidebar.starts_in" => "Beginnt in {}",
@@ -2278,6 +2458,98 @@ mod tests {
         assert_eq!(plural("uk", 5), PluralCategory::Many);
         assert_eq!(plural("en", 1), PluralCategory::One);
         assert_eq!(plural("en", 2), PluralCategory::Other);
+    }
+
+    #[test]
+    fn calendar_delete_keys_are_catalogued_and_plural_safe() {
+        // Every key the D34 delete dialog renders resolves in all four
+        // locales (never falls back to the raw key) and carries the `{}`
+        // placeholder where the dialog formats a value.
+        let plain = [
+            "calendars.delete_title",
+            "calendars.delete_confirm",
+            "calendars.delete_pending",
+            "calendars.delete_primary_blocked",
+            "calendars.delete_action",
+            "calendars.delete_cancel",
+        ];
+        let plural_keys = [
+            "calendars.delete_events_count.one",
+            "calendars.delete_events_count.few",
+            "calendars.delete_events_count.many",
+            "calendars.delete_events_count.other",
+        ];
+        for &tag in SUPPORTED_LOCALES {
+            for key in plain.iter().chain(plural_keys.iter()) {
+                let v = tr(tag, key).unwrap_or_else(|| panic!("{tag} missing {key}"));
+                assert_ne!(v, *key, "{tag} {key} fell back to the key");
+                if *key != "calendars.delete_title"
+                    && *key != "calendars.delete_primary_blocked"
+                    && *key != "calendars.delete_action"
+                    && *key != "calendars.delete_cancel"
+                {
+                    assert!(v.contains("{}"), "{tag} {key} lost the placeholder: {v}");
+                }
+            }
+            // the primary-blocked line is a real translation, not the en copy
+            if tag != "en" {
+                assert_ne!(
+                    tr(tag, "calendars.delete_primary_blocked").unwrap(),
+                    tr("en", "calendars.delete_primary_blocked").unwrap(),
+                    "{tag} primary_blocked was not translated"
+                );
+            }
+        }
+        // ru/uk pick one/few/many by CLDR; en/de only one/other
+        assert_eq!(
+            fmt_msg(&tr("ru", "calendars.delete_events_count.one").unwrap(), &["1"]),
+            "1 событие будет удалено"
+        );
+        assert_eq!(
+            fmt_msg(&tr("ru", "calendars.delete_events_count.few").unwrap(), &["2"]),
+            "2 события будут удалены"
+        );
+        assert_eq!(
+            fmt_msg(&tr("ru", "calendars.delete_events_count.many").unwrap(), &["5"]),
+            "5 событий будет удалено"
+        );
+        assert_eq!(
+            fmt_msg(&tr("uk", "calendars.delete_events_count.one").unwrap(), &["21"]),
+            "21 подію буде видалено"
+        );
+        assert_eq!(
+            fmt_msg(&tr("en", "calendars.delete_events_count.one").unwrap(), &["1"]),
+            "1 event will be deleted"
+        );
+        assert_eq!(
+            fmt_msg(&tr("en", "calendars.delete_events_count.other").unwrap(), &["3"]),
+            "3 events will be deleted"
+        );
+        assert_eq!(
+            fmt_msg(&tr("de", "calendars.delete_events_count.other").unwrap(), &["3"]),
+            "3 Termine werden gelöscht"
+        );
+        // the category selector agrees with the locale's plural function
+        for (tag, n, key) in [
+            ("ru", 1i64, "calendars.delete_events_count.one"),
+            ("ru", 2, "calendars.delete_events_count.few"),
+            ("ru", 5, "calendars.delete_events_count.many"),
+            ("uk", 21, "calendars.delete_events_count.one"),
+            ("en", 1, "calendars.delete_events_count.one"),
+            ("en", 2, "calendars.delete_events_count.other"),
+            ("de", 1, "calendars.delete_events_count.one"),
+            ("de", 2, "calendars.delete_events_count.other"),
+        ] {
+            let cat = plural(tag, n);
+            let expected_suffix = match cat {
+                PluralCategory::One => "one",
+                PluralCategory::Few => "few",
+                PluralCategory::Many => "many",
+                PluralCategory::Other => "other",
+            };
+            assert_eq!(key, format!("calendars.delete_events_count.{expected_suffix}"));
+            assert!(tr(tag, key).is_some());
+        }
     }
 
     #[test]
@@ -2886,6 +3158,25 @@ mod tests {
             "rec.hide_raw",
             "rec.raw_hint",
             "rec.clear",
+            // task D31: RRULE builder parity
+            "rec.preset.none",
+            "rec.preset.monthly_nth",
+            "rec.preset.yearly",
+            "rec.freq.yearly",
+            "rec.freq.year",
+            "rec.every",
+            "rec.every_n_years",
+            "rec.monthly.by_nth",
+            "rec.monthly_on_nth",
+            "rec.nth.1",
+            "rec.nth.2",
+            "rec.nth.3",
+            "rec.nth.4",
+            "rec.nth.last",
+            "rec.ends",
+            "rec.ends.never",
+            "rec.ends.on_date",
+            "rec.ends.after",
         ];
         // identical key sets across en/ru/uk (the global parity tests also
         // cover de; repeated here so a future drift names the rec keys)
@@ -2930,11 +3221,18 @@ mod tests {
             "rec.exceptions",
             "rec.added_dates",
             "rec.unsupported",
+            "rec.every_n_years",
         ] {
             for tag in SUPPORTED_LOCALES {
                 let tpl = tr(tag, k).unwrap();
                 assert_eq!(tpl.matches("{}").count(), 1, "{tag} {k} placeholder count");
             }
+        }
+        // the "monthly on the Nth <weekday>" template takes both the ordinal
+        // and the weekday name (task D31)
+        for tag in SUPPORTED_LOCALES {
+            let tpl = tr(tag, "rec.monthly_on_nth").unwrap();
+            assert_eq!(tpl.matches("{}").count(), 2, "{tag} rec.monthly_on_nth placeholder count");
         }
         // authoritative en values + real translations (the task-spec pins)
         assert_eq!(tr("en", "rec.freq.weekly").unwrap(), "weekly");
@@ -2944,6 +3242,16 @@ mod tests {
         assert_eq!(tr("de", "rec.monthly_on_day").unwrap(), "monatlich am {}.");
         assert_eq!(tr("ru", "rec.preset.weekdays").unwrap(), "будни");
         assert_eq!(tr("uk", "rec.preset.weekdays").unwrap(), "будні");
+        assert_eq!(tr("en", "rec.ends.never").unwrap(), "Never");
+        assert_eq!(tr("de", "rec.ends.on_date").unwrap(), "Am Datum");
+        assert_eq!(
+            fmt_msg(&tr("de", "rec.monthly_on_nth").unwrap(), &["2.", "Fr"]),
+            "monatlich am 2. Fr"
+        );
+        assert_eq!(
+            fmt_msg(&tr("ru", "rec.monthly_on_nth").unwrap(), &["2-й", "пт"]),
+            "ежемесячно: 2-й пт"
+        );
         // the description fragments render through fmt_msg
         assert_eq!(
             fmt_msg(&tr("en", "rec.until_date").unwrap(), &["12 Dec 2026"]),

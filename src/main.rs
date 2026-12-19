@@ -66,6 +66,58 @@ pub enum QuickAddMode {
     Task,
 }
 
+/// D34: what [`GCalendarApp::delete_calendar`] did with a delete request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteCalendarOutcome {
+    /// The calendar (and its event rows) is gone — `usize` events removed.
+    Deleted(usize),
+    /// Primary calendars are managed by Google — blocked upstream, nothing
+    /// changed (src-analysis #89).
+    PrimaryBlocked,
+    /// Guard: `{n}` queued event ops must flush before the calendar can go.
+    PendingEvents(usize),
+    /// Unknown calendar id.
+    NotFound,
+    /// The store rejected the delete; in-memory state is untouched.
+    Store(String),
+}
+
+/// D34 pure gate for the delete dialog's confirm action: primary calendars
+/// are blocked upstream, calendars with queued event ops are blocked by the
+/// pending guard, everything else passes with the number of event rows the
+/// cascade will remove. `cal == None` is the unknown-id case.
+fn plan_calendar_delete(
+    cal: Option<&Calendar>,
+    pending_events: usize,
+    event_count: usize,
+) -> DeleteCalendarOutcome {
+    match cal {
+        None => DeleteCalendarOutcome::NotFound,
+        Some(c) if c.is_primary => DeleteCalendarOutcome::PrimaryBlocked,
+        Some(_) if pending_events > 0 => DeleteCalendarOutcome::PendingEvents(pending_events),
+        Some(_) => DeleteCalendarOutcome::Deleted(event_count),
+    }
+}
+
+/// D34 pure join for the pending-events guard: how many *distinct* queued
+/// event ids belong to `calendar_id` (`pending` is already filtered to
+/// `entity='event'`, live states only — [`gcalendar_db::Db::pending_event_ids`]).
+/// Tombstoned rows count too: until the calendar goes, their ops are still
+/// push work this calendar owns.
+fn pending_events_for_calendar(pending: &[String], events: &[Event], calendar_id: &str) -> usize {
+    let mine: std::collections::HashSet<&str> = events
+        .iter()
+        .filter(|e| e.calendar_id == calendar_id)
+        .map(|e| e.id.as_str())
+        .collect();
+    pending
+        .iter()
+        .filter(|id| mine.contains(id.as_str()))
+        .map(String::as_str)
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MotionMode {
     Full,
@@ -1818,6 +1870,67 @@ impl GCalendarApp {
         }
     }
 
+    /// D34 pending-events guard: how many *distinct* queued event ids belong
+    /// to `calendar_id` (any live outbox state; same "queued = not blocked"
+    /// convention as `Db::has_pending_op`). Pure join over the store's queue
+    /// and the in-memory events — see [`pending_events_for_calendar`].
+    pub fn pending_event_ops_for_calendar(&self, calendar_id: &str) -> usize {
+        let Some(cal) = self.calendars.iter().find(|c| c.id == calendar_id) else {
+            return 0;
+        };
+        let Some(db) = self.db.as_ref() else { return 0 };
+        let Ok(queued) = db.pending_event_ids(&cal.account_id) else {
+            return 0;
+        };
+        pending_events_for_calendar(&queued, &self.events, calendar_id)
+    }
+
+    /// D34: delete a non-primary calendar from the confirm dialog. The gate
+    /// ([`plan_calendar_delete`]) runs first — primary calendars are blocked
+    /// upstream (src-analysis #89: the row is managed by Google and never
+    /// deleted here) and calendars with queued event ops are blocked by the
+    /// pending guard — then the store cascade ([`gcalendar_db::Db::remove_calendar`])
+    /// runs and the in-memory snapshot follows the store. Without a store
+    /// (degraded start) the in-memory rows are the only truth, so the delete
+    /// proceeds there alone.
+    pub fn delete_calendar(&mut self, calendar_id: &str) -> DeleteCalendarOutcome {
+        let pending = self.pending_event_ops_for_calendar(calendar_id);
+        let event_count = self
+            .events
+            .iter()
+            .filter(|e| e.calendar_id == calendar_id && e.deleted_at.is_none())
+            .count();
+        let outcome = plan_calendar_delete(
+            self.calendars.iter().find(|c| c.id == calendar_id),
+            pending,
+            event_count,
+        );
+        if !matches!(outcome, DeleteCalendarOutcome::Deleted(_)) {
+            return outcome;
+        }
+        if let Some(db) = self.db.as_ref() {
+            if let Err(e) = db.remove_calendar(calendar_id) {
+                return DeleteCalendarOutcome::Store(e.to_string());
+            }
+        }
+        // follow the store: drop the calendar's rows from the snapshot
+        let gone: std::collections::HashSet<String> = self
+            .events
+            .iter()
+            .filter(|e| e.calendar_id == calendar_id)
+            .map(|e| e.id.clone())
+            .collect();
+        self.events.retain(|e| e.calendar_id != calendar_id);
+        self.notifications.retain(|n| !gone.contains(&n.event_id));
+        if self.selected.as_deref().is_some_and(|id| gone.contains(id)) {
+            self.selected = None;
+        }
+        self.calendars.retain(|c| c.id != calendar_id);
+        self.palette_hits = None;
+        self.status_line = self.build_status_line();
+        DeleteCalendarOutcome::Deleted(event_count)
+    }
+
     /// Records one snooze press for `(event, reminder)` and returns the ladder
     /// step just taken (1 → 5 → 10 → 30 minutes, clamped at the last step).
     /// The snooze is stored per dedupe key so it survives a restart.
@@ -2128,13 +2241,15 @@ impl GCalendarApp {
     /// persisted data (ui.rs), so they are read back through
     /// `ui::persisted_modals_open`.
     pub fn overlay_snapshot(&self, ctx: &egui::Context) -> OverlaySnapshot {
-        let (migration_modal, reminder_editor_modal) = ui::persisted_modals_open(ctx);
+        let (migration_modal, reminder_editor_modal, calendar_delete_modal) =
+            ui::persisted_modals_open(ctx);
         OverlaySnapshot {
             grid_card_drag: self.grid_card_drag.is_some(),
             grid_drag: self.grid_drag.is_some(),
             oauth_wizard: self.oauth_wizard.is_some(),
             migration_modal,
             reminder_editor_modal,
+            calendar_delete_modal,
             ics_import_open: self.ics_import_open,
             palette_open: self.palette_open,
             quickadd_open: self.quickadd_open,
@@ -2154,14 +2269,16 @@ impl GCalendarApp {
     /// in-progress grid gesture is open. Exact list (documented in the task
     /// report): `palette_open`, `quickadd_open`, `editor_open || selected`
     /// (the detail panel), `ics_import_open`, `storage_prompt`,
-    /// `oauth_wizard`, the migration modal, the reminder-editor modal (both
-    /// egui-persisted), `grid_drag`, `grid_card_drag`.
+    /// `oauth_wizard`, the migration modal, the reminder-editor modal and the
+    /// calendar delete dialog (three egui-persisted), `grid_drag`,
+    /// `grid_card_drag`.
     ///
     /// Deliberately NOT included: reminder toasts — they are passive,
     /// non-modal cards with explicit dismiss/snooze buttons, and a stray
     /// keypress must not be able to dismiss a due reminder.
     fn any_overlay_open(&self, ctx: &egui::Context) -> bool {
-        let (migration_modal, reminder_editor_modal) = ui::persisted_modals_open(ctx);
+        let (migration_modal, reminder_editor_modal, calendar_delete_modal) =
+            ui::persisted_modals_open(ctx);
         self.palette_open
             || self.quickadd_open
             || self.editor_open
@@ -2173,6 +2290,7 @@ impl GCalendarApp {
             || self.grid_card_drag.is_some()
             || migration_modal
             || reminder_editor_modal
+            || calendar_delete_modal
             || self.month_overflow.is_some()
     }
 
@@ -2191,6 +2309,7 @@ impl GCalendarApp {
             EscTarget::OauthWizard => self.oauth_wizard = None,
             EscTarget::MigrationModal => ui::close_migration_modal(ctx),
             EscTarget::ReminderEditor => ui::close_reminder_editor_modal(ctx),
+            EscTarget::CalendarDelete => ui::close_calendar_delete_modal(ctx),
             EscTarget::IcsImport => self.ics_import_open = false,
             EscTarget::Palette => self.palette_open = false,
             EscTarget::QuickAdd => {
@@ -2268,8 +2387,8 @@ impl GCalendarApp {
 /// | design-copy slot                         | gcalendar surface                          |
 /// |------------------------------------------|--------------------------------------------|
 /// | cal-menu / event-menu                    | — (no context menus; D20 will add cal-menu)|
-/// | delete-dialog / cal-form / pending-delete| — (no such dialogs)                        |
 /// | pending-reschedule                       | `grid_card_drag` (drag-to-reschedule)      |
+/// | delete-dialog                            | calendar delete confirm dialog (task D34)  |
 /// | oauth                                    | `oauth_wizard` (client-credentials wizard) |
 /// | cal-reminders                            | reminder-editor modal (egui-persisted)     |
 /// | editor / detail                          | the detail panel (`selected` + `editor_open`) — gcalendar edits events inline |
@@ -2294,6 +2413,8 @@ pub enum EscTarget {
     MigrationModal,
     /// Close the calendar default-reminders editor modal (≈ cal-reminders).
     ReminderEditor,
+    /// Close the calendar delete confirm dialog (≈ delete-dialog, task D34).
+    CalendarDelete,
     /// Close the .ics import window (gcalendar-only).
     IcsImport,
     /// Close the command palette / search window (Ctrl+K surface).
@@ -2321,6 +2442,7 @@ pub struct OverlaySnapshot {
     pub oauth_wizard: bool,
     pub migration_modal: bool,
     pub reminder_editor_modal: bool,
+    pub calendar_delete_modal: bool,
     pub ics_import_open: bool,
     pub palette_open: bool,
     pub quickadd_open: bool,
@@ -2335,6 +2457,7 @@ pub fn next_esc_target(s: &OverlaySnapshot) -> EscTarget {
     for (open, target) in [
         (s.grid_card_drag, EscTarget::GridCardDrag),
         (s.grid_drag, EscTarget::GridDrag),
+        (s.calendar_delete_modal, EscTarget::CalendarDelete),
         (s.oauth_wizard, EscTarget::OauthWizard),
         (s.migration_modal, EscTarget::MigrationModal),
         (s.reminder_editor_modal, EscTarget::ReminderEditor),
@@ -2464,6 +2587,28 @@ const SHORTCUT_KEYS: [egui::Key; 13] = [
     egui::Key::ArrowRight,
     egui::Key::F5,
 ];
+
+// ---------------------------------------------------------------- task D32
+// Responsive sidebar auto-collapse (design copy): when the window is narrower
+// than the 720 px floor, the left sidebar collapses visually while the
+// stored show/hide state (`sidebar_open`, written by the `S` shortcut and
+// the ☰ topbar button) is preserved — the collapse never writes back — so
+// widening the window again restores the stored state. The pure helper below
+// keeps the threshold unit-testable without an egui context (see `mod
+// tests` below); `ui::draw` applies it per frame from the viewport width.
+
+/// The responsive floor for the left sidebar (design copy D32): a viewport
+/// strictly narrower than this auto-collapses the sidebar. (The eframe
+/// window's 900 × 560 minimum and the Tauri shell's 720 `minWidth` keep
+/// interactive resizes at/above the floor today; the gate stays live for
+/// programmatic resizes and any future lowered minimum.)
+pub const SIDEBAR_AUTO_COLLAPSE_FLOOR_PX: f32 = 720.0;
+
+/// Whether a viewport width auto-collapses the left sidebar (task D32).
+/// Pure — unit-tested below.
+pub fn sidebar_auto_collapsed(viewport_width: f32) -> bool {
+    viewport_width < SIDEBAR_AUTO_COLLAPSE_FLOOR_PX
+}
 
 /// Any date in the current ISO week with the given weekday (1 = Monday …
 /// 7 = Sunday) — used to render a recurrence hint's weekday name through
@@ -3217,12 +3362,149 @@ fn _domain_surface() {
 
 #[cfg(test)]
 mod tests {
+    use chrono::TimeZone;
+    use chrono::Utc;
     use eframe::egui;
 
     use super::{
-        EscTarget, KeyAction, KeyGate, OverlaySnapshot, key_action, mask_secret, next_esc_target,
-        oauth_first_incomplete_step, oauth_step_complete,
+        DeleteCalendarOutcome, EscTarget, KeyAction, KeyGate, OverlaySnapshot, key_action,
+        mask_secret, next_esc_target, oauth_first_incomplete_step, oauth_step_complete,
+        pending_events_for_calendar, plan_calendar_delete, sidebar_auto_collapsed,
+        SIDEBAR_AUTO_COLLAPSE_FLOOR_PX,
     };
+
+    // ---- task D34: the calendar delete gate ----
+
+    fn d34_cal(is_primary: bool) -> gcalendar_core::models::Calendar {
+        gcalendar_core::models::Calendar {
+            id: "cal-x".into(),
+            account_id: "acc".into(),
+            external_id: Some("g-cal-x".into()),
+            summary: "Team".into(),
+            time_zone: Some("UTC".into()),
+            is_primary,
+            is_selected: true,
+            provenance: gcalendar_core::models::Provenance::Google,
+            sync_token: None,
+            etag: None,
+            deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn delete_gate_blocks_primary_upstream() {
+        // The primary calendar never reaches the store cascade, whatever the
+        // queue says (src-analysis #89).
+        assert_eq!(
+            plan_calendar_delete(Some(&d34_cal(true)), 0, 3),
+            DeleteCalendarOutcome::PrimaryBlocked
+        );
+        assert_eq!(
+            plan_calendar_delete(Some(&d34_cal(true)), 7, 3),
+            DeleteCalendarOutcome::PrimaryBlocked
+        );
+    }
+
+    #[test]
+    fn delete_gate_blocks_while_events_are_queued() {
+        assert_eq!(
+            plan_calendar_delete(Some(&d34_cal(false)), 2, 5),
+            DeleteCalendarOutcome::PendingEvents(2)
+        );
+        // exactly one queued op still blocks
+        assert_eq!(
+            plan_calendar_delete(Some(&d34_cal(false)), 1, 0),
+            DeleteCalendarOutcome::PendingEvents(1)
+        );
+    }
+
+    #[test]
+    fn delete_gate_allows_quiet_non_primary_calendars() {
+        assert_eq!(
+            plan_calendar_delete(Some(&d34_cal(false)), 0, 4),
+            DeleteCalendarOutcome::Deleted(4)
+        );
+        // zero events is a plain calendar-row delete
+        assert_eq!(
+            plan_calendar_delete(Some(&d34_cal(false)), 0, 0),
+            DeleteCalendarOutcome::Deleted(0)
+        );
+    }
+
+    #[test]
+    fn delete_gate_unknown_calendar_is_not_found() {
+        assert_eq!(
+            plan_calendar_delete(None, 0, 0),
+            DeleteCalendarOutcome::NotFound
+        );
+    }
+
+    // ---- task D34: the pending-events guard join ----
+
+    fn d34_ev(id: &str, calendar: &str) -> gcalendar_core::models::Event {
+        gcalendar_core::models::Event {
+            id: id.into(),
+            account_id: "acc".into(),
+            calendar_id: calendar.into(),
+            external_id: None,
+            source_key: None,
+            summary: format!("event {id}"),
+            description: None,
+            location: None,
+            start: Utc.with_ymd_and_hms(2026, 12, 19, 9, 0, 0).unwrap(),
+            end: Utc.with_ymd_and_hms(2026, 12, 19, 10, 0, 0).unwrap(),
+            all_day: false,
+            start_timezone: None,
+            end_timezone: None,
+            rrule: None,
+            exdates: vec![],
+            rdates: vec![],
+            recurring_event_id: None,
+            original_start_time: None,
+            reminders: vec![],
+            attendees: vec![],
+            organizer: None,
+            conferences: vec![],
+            status: gcalendar_core::models::EventStatus::Confirmed,
+            visibility: gcalendar_core::models::Visibility::Default,
+            color_id: None,
+            etag: None,
+            deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn pending_guard_counts_only_this_calendars_queued_events() {
+        let events = [d34_ev("e1", "cal-x"), d34_ev("e2", "cal-other")];
+        let pending = vec![
+            "e1".to_string(),
+            "e2".to_string(),
+            "gone".to_string(), // op for a row not in the snapshot
+        ];
+        assert_eq!(pending_events_for_calendar(&pending, &events, "cal-x"), 1);
+        assert_eq!(
+            pending_events_for_calendar(&pending, &events, "cal-other"),
+            1
+        );
+        assert_eq!(pending_events_for_calendar(&pending, &events, "cal-none"), 0);
+    }
+
+    #[test]
+    fn pending_guard_dedupes_and_covers_tombstoned_rows() {
+        // two queued ops for the same event count as one guarded event
+        let events = [d34_ev("e1", "cal-x")];
+        let mut tombstoned = d34_ev("e3", "cal-x");
+        tombstoned.deleted_at = Some(Utc.with_ymd_and_hms(2026, 12, 18, 9, 0, 0).unwrap());
+        let events = [events[0].clone(), tombstoned];
+        let pending = vec![
+            "e1".to_string(),
+            "e1".to_string(),
+            "e3".to_string(),
+        ];
+        assert_eq!(pending_events_for_calendar(&pending, &events, "cal-x"), 2);
+        // empty queue — never blocked
+        assert_eq!(pending_events_for_calendar(&[], &events, "cal-x"), 0);
+    }
 
     // ---- task D21: the Esc cascade priority ----
 
@@ -3235,9 +3517,10 @@ mod tests {
     fn esc_cascade_each_overlay_maps_to_its_target() {
         // One field open at a time → the matching target, for every surface
         // in the cascade (the full overlay list the app can show).
-        let fields: [(&str, fn(&mut OverlaySnapshot), EscTarget); 10] = [
+        let fields: [(&str, fn(&mut OverlaySnapshot), EscTarget); 11] = [
             ("grid_card_drag", |s| s.grid_card_drag = true, EscTarget::GridCardDrag),
             ("grid_drag", |s| s.grid_drag = true, EscTarget::GridDrag),
+            ("calendar_delete_modal", |s| s.calendar_delete_modal = true, EscTarget::CalendarDelete),
             ("oauth_wizard", |s| s.oauth_wizard = true, EscTarget::OauthWizard),
             ("migration_modal", |s| s.migration_modal = true, EscTarget::MigrationModal),
             ("reminder_editor_modal", |s| s.reminder_editor_modal = true, EscTarget::ReminderEditor),
@@ -3270,7 +3553,7 @@ mod tests {
         // Set the fields in reverse priority order (detail first, the card
         // drag last); after each addition the topmost open surface must win.
         // Pins the whole documented order in one test.
-        let steps: [(fn(&mut OverlaySnapshot), EscTarget); 10] = [
+        let steps: [(fn(&mut OverlaySnapshot), EscTarget); 11] = [
             (|s| s.detail_open = true, EscTarget::Detail),
             (|s| s.storage_prompt = true, EscTarget::StoragePrompt),
             (|s| s.quickadd_open = true, EscTarget::QuickAdd),
@@ -3279,6 +3562,7 @@ mod tests {
             (|s| s.reminder_editor_modal = true, EscTarget::ReminderEditor),
             (|s| s.migration_modal = true, EscTarget::MigrationModal),
             (|s| s.oauth_wizard = true, EscTarget::OauthWizard),
+            (|s| s.calendar_delete_modal = true, EscTarget::CalendarDelete),
             (|s| s.grid_drag = true, EscTarget::GridDrag),
             (|s| s.grid_card_drag = true, EscTarget::GridCardDrag),
         ];
@@ -3456,6 +3740,24 @@ mod tests {
                 "helpers disagree for ({id:?}, {secret:?}, {has})",
             );
         }
+    }
+
+    // ---- task D32: sidebar responsive auto-collapse ----
+
+    #[test]
+    fn sidebar_auto_collapsed_below_floor() {
+        assert!(sidebar_auto_collapsed(719.9));
+        assert!(sidebar_auto_collapsed(360.0));
+        assert!(!sidebar_auto_collapsed(720.0));
+        assert!(!sidebar_auto_collapsed(720.1));
+        assert!(!sidebar_auto_collapsed(1200.0));
+    }
+
+    #[test]
+    fn sidebar_auto_collapsed_floor_is_exclusive() {
+        // The threshold is strictly less than 720.0
+        assert!(!sidebar_auto_collapsed(SIDEBAR_AUTO_COLLAPSE_FLOOR_PX));
+        assert!(sidebar_auto_collapsed(SIDEBAR_AUTO_COLLAPSE_FLOOR_PX - 0.1));
     }
 
     #[test]

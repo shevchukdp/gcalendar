@@ -6,7 +6,7 @@ import { invoke, demo, resetDemo, DEMO_COMMANDS } from "./ipc";
 import { SUPPORTED } from "./i18n";
 
 interface Acct { id: string; provider: string; account_email: string; is_primary: boolean; status: string }
-interface Cal { id: string; accountId: string; account: string; summary: string; timeZone: string; primary: boolean; selected: boolean }
+interface Cal { id: string; accountId: string; account: string; summary: string; timeZone: string; primary: boolean; selected: boolean; accessRole: string }
 interface Ev { id: string; account: string; calendar: string; summary: string; start: string; end: string; allDay: boolean; conferences: { name: string; uri: string }[] }
 interface Task { id: string; summary: string; done: boolean }
 interface Conflict { id: string; event: string; field: string; local: string; remote: string }
@@ -50,8 +50,11 @@ describe("demo ipc bridge", () => {
     for (const c of cals) {
       expect(c.timeZone).toBe("Europe/Kyiv");
       expect(c.selected).toBe(true);
+      expect(["owner", "writer", "reader", "freeBusyReader"]).toContain(c.accessRole);
       expect(accounts.some((a) => a.id === c.account)).toBe(true);
     }
+    // D16: Quick Add only offers writable calendars; demo seeds are owner/writer.
+    expect(cals.filter((c) => c.accessRole === "owner" || c.accessRole === "writer")).toHaveLength(2);
   });
 
   it("events_list uses SQL overlap semantics (start <= to && end >= from)", async () => {
@@ -103,6 +106,18 @@ describe("demo ipc bridge", () => {
     expect(made.summary).toBe("Call");
     expect(made.allDay).toBe(false);
     expect(Date.parse(made.end) - Date.parse(made.start)).toBe(30 * 60000);
+    // D16 step-1 NL receipt uses the Rust-shaped parse command.
+    expect(await invoke("quick_add_parse", { text: "" })).toBeNull();
+    expect(await invoke("quick_add_parse", { text: "x", mode: "all_day" })).toBeNull();
+    const parsed = await invoke<{
+      receipt: string; confidence: string; title: string; start: string | null; allDay: boolean;
+    }>("quick_add_parse", { text: "tomorrow 9:00 standup", mode: "time" });
+    expect(parsed).toBeTruthy();
+    expect(parsed!.confidence).toBe("medium");
+    expect(parsed!.title).toBe("standup");
+    expect(parsed!.allDay).toBe(false);
+    expect(parsed!.start).toBeTruthy();
+    expect(parsed!.receipt.length).toBeGreaterThan(0);
   });
 
   it("quick_add all_day mode creates a full-day event", async () => {
@@ -129,6 +144,9 @@ describe("demo ipc bridge", () => {
     expect(made.summary).toBe("Ship demo");
     expect(made.done).toBe(false);
     expect((await listEvents()).length).toBe(eventsBefore);
+    // D16 task targets use the task-list picker command.
+    const lists = (await invoke<{ id: string; title: string }[]>("task_lists_list")) ?? [];
+    expect(lists.length).toBeGreaterThan(0);
   });
 
   it("resolve_conflict keeps the chosen side and drops the conflict", async () => {
@@ -163,11 +181,12 @@ describe("command surface vs src-tauri/src/commands.rs", () => {
     "sync_now", "sync_status", "sync_backup",
     "conflicts_list", "conflicts_resolve",
     "settings_get", "settings_update", "locale_set", "locale_list",
-    "quick_add",
+    "quick_add", "quick_add_parse",
     "accounts_get_status",
     "native_show_toast", "native_taskbar_set_enabled",
     "shortcuts_set",
     "export_ics", "import_ics",
+    "open_window",
   ];
   // Rust-registry names Demo Mode answers (the rest is `resolve_conflict`,
   // the legacy App.svelte alias — see the drift report).
@@ -175,7 +194,8 @@ describe("command surface vs src-tauri/src/commands.rs", () => {
     "accounts_list", "calendars_list", "events_list", "tasks_list",
     "conflicts_list", "conflicts_resolve",
     "locale_list", "locale_set", "settings_get", "settings_update",
-    "sync_status", "sync_now", "quick_add",
+    "sync_status", "sync_now", "quick_add", "quick_add_parse",
+    "task_lists_list",
   ];
   // Known Demo Mode gaps at the time of writing — kept as an executable
   // ledger so the drift can only change by updating this test on purpose.
@@ -183,11 +203,12 @@ describe("command surface vs src-tauri/src/commands.rs", () => {
     "accounts_add", "accounts_remove", "accounts_set_primary", "accounts_get_status",
     "events_create", "events_update", "events_delete", "events_move", "events_copy",
     "events_split_series",
-    "task_lists_list", "tasks_set",
+    "tasks_set",
     "sync_backup",
     "native_show_toast", "native_taskbar_set_enabled",
     "shortcuts_set",
     "export_ics", "import_ics",
+    "open_window",
   ];
 
   it("demo never invents command names outside the Rust registry", () => {
@@ -212,6 +233,7 @@ describe("command surface vs src-tauri/src/commands.rs", () => {
     for (const c of [
       "accounts_list", "calendars_list", "events_list", "conflicts_list",
       "resolve_conflict", "locale_list", "sync_status", "sync_now", "quick_add",
+      "quick_add_parse", "task_lists_list",
     ]) {
       expect(DEMO_COMMANDS).toContain(c);
     }
