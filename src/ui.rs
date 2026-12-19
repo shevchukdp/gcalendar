@@ -2188,13 +2188,19 @@ fn draw_create_fab(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, SIDEBAR_FAB_H), Sense::hover());
     let id = ui.scope_id().with("sidebar_create_fab");
     let resp = ui.interact(rect, id, Sense::click());
-    let fill = if resp.hovered() { t.hover } else { t.accent_container };
+    // Tempora LeftSidebar.svelte:127-140: an elevated (surface) pill with a
+    // subtle border and `--shadow-sm`; the plus glyph alone carries the
+    // accent. egui paints shadows flat - the offset translucent rect mirrors
+    // the layer-1 shadow token the D1 scale defines for egui side.
+    let fill = if resp.hovered() { t.hover } else { t.surface };
+    ui.painter()
+        .rect_filled(rect.translate(egui::vec2(0.0, 1.0)), SIDEBAR_FAB_RADIUS, t.shadow_sm);
     ui.painter()
         .rect_filled(rect, SIDEBAR_FAB_RADIUS, fill);
     ui.painter().rect_stroke(
         rect,
         SIDEBAR_FAB_RADIUS,
-        Stroke::new(1.0_f32, t.accent),
+        Stroke::new(1.0_f32, t.border),
         egui::StrokeKind::Inside,
     );
     // Plus glyph in the accent colour on the left.
@@ -2205,15 +2211,16 @@ fn draw_create_fab(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
         FontId::proportional(18.0),
         t.accent,
     );
-    // Localized Create label in the middle of the pill (key from the D5
-    // catalog; never a hard-coded English word).
+    // Localized Create label after the plus glyph (Tempora: `gap-3 px-5`),
+    // text-primary like the design source (key from the D5 catalog; never a
+    // hard-coded English word).
     let label = gcalendar_i18n::tr(&app.locale, "sidebar.create").unwrap_or_default();
     ui.painter().text(
-        Pos2::new(rect.center().x, rect.center().y),
-        egui::Align2::CENTER_CENTER,
+        Pos2::new(rect.left() + 34.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
         label,
         FontId::proportional(13.0),
-        t.on_accent_container,
+        t.text,
     );
     // Keyboard hint on the right edge, muted.
     ui.painter().text(
@@ -2541,16 +2548,18 @@ fn draw_mini_month(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, now: D
         .min_col_width(MINI_CELL)
         .max_col_width(MINI_CELL)
         .show(ui, |ui| {
-            // Narrow weekday header row (one 28 px column each).
+            // Narrow weekday header row (one 28 px column each); the
+            // design-copy D5 header is 11 px (`text-[11px]` in Tempora's
+            // LeftSidebar weekdayHeaders).
             for i in 0..7i64 {
                 let d = base + chrono::Duration::days(i);
                 let (rect, _) =
-                    ui.allocate_exact_size(Vec2::new(MINI_CELL, 12.0), Sense::hover());
+                    ui.allocate_exact_size(Vec2::new(MINI_CELL, 14.0), Sense::hover());
                 ui.painter().text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
                     short_weekday(&app.locale, &d),
-                    FontId::proportional(8.5),
+                    FontId::proportional(11.0),
                     t.muted,
                 );
             }
@@ -2580,7 +2589,10 @@ fn draw_mini_month(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, now: D
                 } else {
                     Color32::TRANSPARENT
                 };
-                if !in_month {
+                // Tempora keeps the today/selected fills at full strength
+                // even when such a day pokes into an adjacent month; only
+                // plain out-month days fade to 50 %.
+                if !in_month && !is_today && !is_selected {
                     fill = sidebar_half_opacity(fill);
                 }
                 if fill != Color32::TRANSPARENT {
@@ -2594,7 +2606,7 @@ fn draw_mini_month(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, now: D
                 } else {
                     t.muted
                 };
-                if !in_month {
+                if !in_month && !is_today && !is_selected {
                     color = sidebar_half_opacity(color);
                 }
                 let nudge = if in_month && events > 0 { 1.5 } else { 0.0 };
@@ -2602,7 +2614,9 @@ fn draw_mini_month(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, now: D
                     rect.center() - Vec2::new(0.0, nudge),
                     egui::Align2::CENTER_CENTER,
                     d.day().to_string(),
-                    FontId::monospace(10.0),
+                    // Monospace = the codebase's tabular-figure family; 12 px
+                    // matches Tempora's `text-[12px]` day buttons.
+                    FontId::monospace(12.0),
                     color,
                 );
                 if in_month && events > 0 {
