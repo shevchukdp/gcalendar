@@ -462,6 +462,18 @@ fn en() -> HashMap<&'static str, &'static str> {
         "detail.edit" => "Edit",
         "detail.delete" => "Delete",
         "detail.close" => "Close",
+        // calendar delete confirm dialog (task D34): plural-safe count line
+        // picked by `gcalendar_i18n::plural` (one/few/many/other)
+        "calendars.delete_title" => "Delete calendar",
+        "calendars.delete_confirm" => "Delete “{}”? This can’t be undone.",
+        "calendars.delete_events_count.one" => "{} event will be deleted",
+        "calendars.delete_events_count.few" => "{} events will be deleted",
+        "calendars.delete_events_count.many" => "{} events will be deleted",
+        "calendars.delete_events_count.other" => "{} events will be deleted",
+        "calendars.delete_pending" => "{} queued change(s) must sync before this calendar can be deleted.",
+        "calendars.delete_primary_blocked" => "The primary calendar can’t be deleted.",
+        "calendars.delete_action" => "Delete",
+        "calendars.delete_cancel" => "Cancel",
     }
 }
 
@@ -826,6 +838,17 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "detail.edit" => "Изменить",
         "detail.delete" => "Удалить",
         "detail.close" => "Закрыть",
+        // calendar delete confirm dialog (task D34)
+        "calendars.delete_title" => "Удалить календарь",
+        "calendars.delete_confirm" => "Удалить «{}»? Это действие нельзя отменить.",
+        "calendars.delete_events_count.one" => "{} событие будет удалено",
+        "calendars.delete_events_count.few" => "{} события будут удалены",
+        "calendars.delete_events_count.many" => "{} событий будет удалено",
+        "calendars.delete_events_count.other" => "{} события будут удалены",
+        "calendars.delete_pending" => "{} изменений в очереди — синхронизируйте их перед удалением календаря.",
+        "calendars.delete_primary_blocked" => "Основной календарь удалить нельзя.",
+        "calendars.delete_action" => "Удалить",
+        "calendars.delete_cancel" => "Отмена",
     }
 }
 
@@ -1190,6 +1213,17 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "detail.edit" => "Змінити",
         "detail.delete" => "Видалити",
         "detail.close" => "Закрити",
+        // calendar delete confirm dialog (task D34)
+        "calendars.delete_title" => "Видалити календар",
+        "calendars.delete_confirm" => "Видалити «{}»? Цю дію не можна скасувати.",
+        "calendars.delete_events_count.one" => "{} подію буде видалено",
+        "calendars.delete_events_count.few" => "{} події буде видалено",
+        "calendars.delete_events_count.many" => "{} подій буде видалено",
+        "calendars.delete_events_count.other" => "{} події буде видалено",
+        "calendars.delete_pending" => "{} змін у черзі — синхронізуйте їх перед видаленням календаря.",
+        "calendars.delete_primary_blocked" => "Основний календар видалити не можна.",
+        "calendars.delete_action" => "Видалити",
+        "calendars.delete_cancel" => "Скасувати",
     }
 }
 
@@ -1640,6 +1674,17 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "detail.edit" => "Bearbeiten",
         "detail.delete" => "Löschen",
         "detail.close" => "Schließen",
+        // calendar delete confirm dialog (task D34)
+        "calendars.delete_title" => "Kalender löschen",
+        "calendars.delete_confirm" => "„{}“ löschen? Dies kann nicht rückgängig gemacht werden.",
+        "calendars.delete_events_count.one" => "{} Termin wird gelöscht",
+        "calendars.delete_events_count.few" => "{} Termine werden gelöscht",
+        "calendars.delete_events_count.many" => "{} Termine werden gelöscht",
+        "calendars.delete_events_count.other" => "{} Termine werden gelöscht",
+        "calendars.delete_pending" => "{} ausstehende Änderung(en) müssen synchronisiert werden, bevor dieser Kalender gelöscht werden kann.",
+        "calendars.delete_primary_blocked" => "Der Hauptkalender kann nicht gelöscht werden.",
+        "calendars.delete_action" => "Löschen",
+        "calendars.delete_cancel" => "Abbrechen",
     }
 }
 
@@ -1873,6 +1918,98 @@ mod tests {
         assert_eq!(plural("uk", 5), PluralCategory::Many);
         assert_eq!(plural("en", 1), PluralCategory::One);
         assert_eq!(plural("en", 2), PluralCategory::Other);
+    }
+
+    #[test]
+    fn calendar_delete_keys_are_catalogued_and_plural_safe() {
+        // Every key the D34 delete dialog renders resolves in all four
+        // locales (never falls back to the raw key) and carries the `{}`
+        // placeholder where the dialog formats a value.
+        let plain = [
+            "calendars.delete_title",
+            "calendars.delete_confirm",
+            "calendars.delete_pending",
+            "calendars.delete_primary_blocked",
+            "calendars.delete_action",
+            "calendars.delete_cancel",
+        ];
+        let plural_keys = [
+            "calendars.delete_events_count.one",
+            "calendars.delete_events_count.few",
+            "calendars.delete_events_count.many",
+            "calendars.delete_events_count.other",
+        ];
+        for &tag in SUPPORTED_LOCALES {
+            for key in plain.iter().chain(plural_keys.iter()) {
+                let v = tr(tag, key).unwrap_or_else(|| panic!("{tag} missing {key}"));
+                assert_ne!(v, *key, "{tag} {key} fell back to the key");
+                if *key != "calendars.delete_title"
+                    && *key != "calendars.delete_primary_blocked"
+                    && *key != "calendars.delete_action"
+                    && *key != "calendars.delete_cancel"
+                {
+                    assert!(v.contains("{}"), "{tag} {key} lost the placeholder: {v}");
+                }
+            }
+            // the primary-blocked line is a real translation, not the en copy
+            if tag != "en" {
+                assert_ne!(
+                    tr(tag, "calendars.delete_primary_blocked").unwrap(),
+                    tr("en", "calendars.delete_primary_blocked").unwrap(),
+                    "{tag} primary_blocked was not translated"
+                );
+            }
+        }
+        // ru/uk pick one/few/many by CLDR; en/de only one/other
+        assert_eq!(
+            fmt_msg(&tr("ru", "calendars.delete_events_count.one").unwrap(), &["1"]),
+            "1 событие будет удалено"
+        );
+        assert_eq!(
+            fmt_msg(&tr("ru", "calendars.delete_events_count.few").unwrap(), &["2"]),
+            "2 события будут удалены"
+        );
+        assert_eq!(
+            fmt_msg(&tr("ru", "calendars.delete_events_count.many").unwrap(), &["5"]),
+            "5 событий будет удалено"
+        );
+        assert_eq!(
+            fmt_msg(&tr("uk", "calendars.delete_events_count.one").unwrap(), &["21"]),
+            "21 подію буде видалено"
+        );
+        assert_eq!(
+            fmt_msg(&tr("en", "calendars.delete_events_count.one").unwrap(), &["1"]),
+            "1 event will be deleted"
+        );
+        assert_eq!(
+            fmt_msg(&tr("en", "calendars.delete_events_count.other").unwrap(), &["3"]),
+            "3 events will be deleted"
+        );
+        assert_eq!(
+            fmt_msg(&tr("de", "calendars.delete_events_count.other").unwrap(), &["3"]),
+            "3 Termine werden gelöscht"
+        );
+        // the category selector agrees with the locale's plural function
+        for (tag, n, key) in [
+            ("ru", 1i64, "calendars.delete_events_count.one"),
+            ("ru", 2, "calendars.delete_events_count.few"),
+            ("ru", 5, "calendars.delete_events_count.many"),
+            ("uk", 21, "calendars.delete_events_count.one"),
+            ("en", 1, "calendars.delete_events_count.one"),
+            ("en", 2, "calendars.delete_events_count.other"),
+            ("de", 1, "calendars.delete_events_count.one"),
+            ("de", 2, "calendars.delete_events_count.other"),
+        ] {
+            let cat = plural(tag, n);
+            let expected_suffix = match cat {
+                PluralCategory::One => "one",
+                PluralCategory::Few => "few",
+                PluralCategory::Many => "many",
+                PluralCategory::Other => "other",
+            };
+            assert_eq!(key, format!("calendars.delete_events_count.{expected_suffix}"));
+            assert!(tr(tag, key).is_some());
+        }
     }
 
     #[test]
