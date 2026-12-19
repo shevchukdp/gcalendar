@@ -378,8 +378,11 @@ export const EN: Cat = {
   "agenda.open_quick_add": "Open Quick Add",
   "tasks.empty": "No tasks",
   // D27 empty states: day/week grid centered message + popover
-  // calendar dropdown empty line (the dd-empty fix)
+  // calendar dropdown empty line (the dd-empty fix). common.no_events
+  // mirrors the top-level no_events for the namespaced grid message
+  // (same pattern as pill.no_events next to no_events).
   "common.free_today": "Free today",
+  "common.no_events": "No events",
   "popover.no_calendars": "No calendars",
   // Settings drawer (task D8): the 460 px right drawer, live-apply, no Save.
   "settings.section_google": "Google Account",
@@ -804,8 +807,11 @@ export const RU: Cat = {
   "agenda.open_quick_add": "Открыть быстрое добавление",
   "tasks.empty": "Нет задач",
   // D27 empty states: day/week grid centered message + popover
-  // calendar dropdown empty line (the dd-empty fix)
+  // calendar dropdown empty line (the dd-empty fix). common.no_events
+  // mirrors the top-level no_events for the namespaced grid message
+  // (same pattern as pill.no_events next to no_events).
   "common.free_today": "Сегодня свободно",
+  "common.no_events": "Нет событий",
   "popover.no_calendars": "Нет календарей",
   // Settings drawer (task D8)
   "settings.section_google": "Аккаунт Google",
@@ -1230,8 +1236,11 @@ export const UK: Cat = {
   "agenda.open_quick_add": "Відкрити швидке додавання",
   "tasks.empty": "Немає завдань",
   // D27 empty states: day/week grid centered message + popover
-  // calendar dropdown empty line (the dd-empty fix)
+  // calendar dropdown empty line (the dd-empty fix). common.no_events
+  // mirrors the top-level no_events for the namespaced grid message
+  // (same pattern as pill.no_events next to no_events).
   "common.free_today": "Сьогодні вільно",
+  "common.no_events": "Немає подій",
   "popover.no_calendars": "Немає календарів",
   // Settings drawer (task D8)
   "settings.section_google": "Обліковий запис Google",
@@ -1661,8 +1670,11 @@ export const DE: Cat = {
   "agenda.open_quick_add": "Quick Add öffnen",
   "tasks.empty": "Keine Aufgaben",
   // D27 empty states: day/week grid centered message + popover
-  // calendar dropdown empty line (the dd-empty fix)
+  // calendar dropdown empty line (the dd-empty fix). common.no_events
+  // mirrors the top-level no_events for the namespaced grid message
+  // (same pattern as pill.no_events next to no_events).
   "common.free_today": "Heute frei",
+  "common.no_events": "Keine Termine",
   "popover.no_calendars": "Keine Kalender",
   // Settings drawer (task D8) — German values override the ...EN spread,
   // keeping de at 100% coverage like the Rust de catalog.
