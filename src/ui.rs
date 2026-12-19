@@ -2362,20 +2362,21 @@ fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
             .response
             .on_hover_text(gcalendar_i18n::tr(&locale, "topbar.settings").unwrap_or_default());
 
-            // Tasks toggle: accent when the sidebar tasks section is shown.
+            // Tasks toggle (D11): accent when the tasks right rail is shown.
+            // Repointed from the old left-sidebar `tasks_open` section.
             if ui
                 .selectable_label(
-                    app.tasks_open,
+                    app.tasks_rail_open,
                     txt(
                         "☑",
                         14.0,
-                        if app.tasks_open { t.accent } else { t.text2 },
+                        if app.tasks_rail_open { t.accent } else { t.text2 },
                     ),
                 )
-                .on_hover_text(gcalendar_i18n::tr(&locale, "topbar.tasks").unwrap_or_default())
+                .on_hover_text(gcalendar_i18n::tr(&locale, "tasks.rail_toggle").unwrap_or_default())
                 .clicked()
             {
-                app.tasks_open = !app.tasks_open;
+                set_tasks_rail_open(app, !app.tasks_rail_open);
             }
 
             // Density toggle (state persisted as `density` = compact|comfortable).
@@ -4116,7 +4117,7 @@ fn sidebar(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
         let menu_opened = draw_calendar_rows(ui, app, t);
         render_calendar_menu(ui.ctx(), app, t, menu_opened);
 
-        if app.tasks_open {
+        if app.tasks_rail_open {
             ui.add_space(5.0);
             ui.label(strong(gcalendar_i18n::tr(&app.locale, "tasks").unwrap_or_default(), 12.0, t.text));
             let lists: Vec<(String, String)> = app
@@ -6457,6 +6458,18 @@ pub fn set_agenda_scope(app: &mut GCalendarApp, scope: AgendaScope) {
     }
 }
 
+/// D11: toggle the tasks right rail and persist the choice to the
+/// `tasks_rail_open` settings row (the same `setting`/`set_setting` pattern as
+/// `density` / `agenda_scope`). The write is read back at the next startup
+/// (`GCalendarApp::new`); the in-memory change is instant. Replaces the old
+/// in-memory-only `tasks_open` flag of the left-sidebar tasks section.
+fn set_tasks_rail_open(app: &mut GCalendarApp, open: bool) {
+    app.tasks_rail_open = open;
+    if let Some(d) = app.db.as_ref() {
+        let _ = d.set_setting("tasks_rail_open", if open { "1" } else { "0" });
+    }
+}
+
 /// N27: the agenda date window for a scope, as inclusive `(first, last)`
 /// calendar days. `TwentyOneDays` = the existing `agenda_days` window
 /// (anchor .. anchor + days − 1); `All` = anchor ± 5 years (the design copy
@@ -8713,7 +8726,9 @@ fn palette(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                 }
             }
 
-            // Tasks (open the sidebar so the task is visible).
+            // Tasks (D11: open the tasks right rail so the task is visible —
+            // tasks migrated out of the left sidebar, so the sidebar no longer
+            // has to open for them).
             if !tasks.is_empty() {
                 ui.label(strong(gcalendar_i18n::tr(&app.locale, "tasks").unwrap_or_default(), 12.0, t.accent));
             }
@@ -8721,8 +8736,7 @@ fn palette(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                 if let Some(task) = h.as_task() {
                     let title = task.title.clone();
                     if ui.button(txt(title, 12.0, t.text)).clicked() {
-                        app.tasks_open = true;
-                        app.sidebar_open = true;
+                        set_tasks_rail_open(app, true);
                         app.palette_open = false;
                     }
                 }

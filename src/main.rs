@@ -354,7 +354,11 @@ pub struct GCalendarApp {
     view: ViewMode,
     anchor: NaiveDate,
     sidebar_open: bool,
-    tasks_open: bool,
+    /// D11: the tasks right rail (264px) is shown. Persisted as the
+    /// `tasks_rail_open` settings row (the `density`/`agenda_scope` pattern);
+    /// the repointed ☑ topbar button and the rail's ✕ write it. Replaces the
+    /// old left-sidebar `tasks_open` section, which migrated into `tasks_rail`.
+    tasks_rail_open: bool,
 
     accounts: Vec<Account>,
     selected_account: Option<String>,
@@ -621,6 +625,15 @@ impl GCalendarApp {
             .and_then(|d| d.setting("agenda_scope").ok().flatten())
             .map(|s| AgendaScope::from_stored(&s))
             .unwrap_or(AgendaScope::TwentyOneDays);
+        // D11: the tasks right rail. Anything other than an explicit off value
+        // (missing, corrupted) defaults to open — the D11 collapse rule keeps
+        // the central panel ≥ 240px even at the 900×560 minimum (the detail
+        // panel yields), so an open rail is safe on every supported window.
+        let tasks_rail_open = db
+            .as_ref()
+            .and_then(|d| d.setting("tasks_rail_open").ok().flatten())
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(true);
         let initial_anchor = gcalendar_core::policy::local_date(display_tz.as_deref(), &now);
         let mut app = GCalendarApp {
             clock: SystemClock,
@@ -630,7 +643,7 @@ impl GCalendarApp {
             view: view_override.unwrap_or(ViewMode::Week),
             anchor: initial_anchor,
             sidebar_open: true,
-            tasks_open: true,
+            tasks_rail_open,
             accounts: accounts.clone(),
             selected_account: None,
             calendars,
