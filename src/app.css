@@ -203,3 +203,51 @@ body {
   background: var(--bg-canvas);
   color: var(--text-primary);
 }
+
+/* D25 micro-motion canonical set — GPU-only props (transform/opacity/stroke)
+   so the existing [data-motion="off"] kill-switch zeroes their durations. */
+.gm3-press {
+  transition: transform var(--dur-press) var(--ease-out);
+}
+.gm3-press:active {
+  transform: scale(0.97);
+}
+@keyframes gm3-check-draw {
+  from { stroke-dashoffset: 24; }
+  to { stroke-dashoffset: 0; }
+}
+.gm3-check path {
+  stroke-dasharray: 24;
+  stroke-dashoffset: 24;
+  animation: gm3-check-draw var(--dur-check) var(--ease-out) both;
+}
+@keyframes gm3-spin {
+  to { transform: rotate(360deg); }
+}
+.gm3-spin {
+  animation: gm3-spin 900ms linear infinite;
+}
+@keyframes gm3-preview-swap {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+.gm3-swap {
+  animation: gm3-preview-swap var(--dur-view) var(--ease-out) both;
+}
+
+/* D25 hover micro-motion — the 5th item (press/hover/check-draw/spin/preview-swap).
+   Surface hover + event-row lift. Guarded by @media (hover:hover) so touch devices are
+   unaffected; durations come from the token set, so the [data-motion] tiers and the
+   [data-motion="off"] kill-switch apply automatically. */
+.gm3-hover-surface {
+  transition: background-color var(--dur-press) var(--ease-out),
+              transform var(--dur-press) var(--ease-out),
+              filter var(--dur-press) var(--ease-out);
+}
+@media (hover: hover) {
+  .gm3-hover-surface:hover {
+    background-color: var(--bg-surface-hover);
+    transform: translateY(-1px);
+    filter: brightness(0.98);
+  }
+}

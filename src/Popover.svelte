@@ -1116,7 +1116,7 @@
                         <span class="dot" style="background-color: {colorFor(c.id)}"></span>
                         <span class="dd-option-label">{c.summary}</span>
                         {#if c.id === effectiveCalendarId}
-                          <span class="dd-check" aria-hidden="true">&#10003;</span>
+                          <svg class="dd-check gm3-check" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 6.5 4.5 9 10 3" /></svg>
                         {/if}
                       </button>
                     {:else}
@@ -1206,7 +1206,7 @@
                         >
                           <span class="dd-option-label">{list.title}</span>
                           {#if list.id === effectiveTaskListId}
-                            <span class="dd-check" aria-hidden="true">&#10003;</span>
+                            <svg class="dd-check gm3-check" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 6.5 4.5 9 10 3" /></svg>
                           {/if}
                         </button>
                       {/each}
@@ -1366,6 +1366,7 @@
   .row-main:active,
   .hero-main:active {
     transform: scale(0.98);
+    transition: transform var(--dur-press) var(--ease-out);
   }
 
   .open-app-btn:focus-visible,

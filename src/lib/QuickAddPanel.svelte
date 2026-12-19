@@ -24,7 +24,7 @@
     box-shadow: var(--shadow-lg);
     transform-origin: top right;
     /* GPU-only: transform + opacity, 0ms when the tier is "off" */
-    animation: qa-in var(--t-drawer) var(--ease-drawer) both;
+    animation: qa-in var(--dur-drawer) var(--ease-drawer) both;
   }
   .rounded-2xl { border-radius: 16px; }
   .bg-elevated { background: var(--bg-elevated); }
