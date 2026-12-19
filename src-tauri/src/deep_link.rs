@@ -12,7 +12,13 @@
 //!
 //! # Routing (pinned)
 //!
-//! * `join` / `location` / `event` → focus the main window
+//! * `event` (toast action **open**) → D15 notification focus: show the
+//!   keep-alive tray popover (`pill-popover`) and emit `popover-shown` +
+//!   `popover-focus{event_id, instance_start}` (the occurrence start rides
+//!   along as `&start=<rfc3339>` in the URL when the toast carried it).
+//!   The popover hero spotlights the event with the "From Notification"
+//!   badge and Snooze action.
+//! * `join` / `location` → focus the main window
 //!   (`get_window("main").set_focus()`) and emit the `"gcal-deep-link"`
 //!   window event with a JSON payload (`action` + `event_id`, plus the
 //!   action-specific extras) so the frontend mirror can navigate. Deep
@@ -82,6 +88,22 @@ pub fn event_id_from_url(url: &str) -> Option<String> {
         })
 }
 
+/// The `start=<rfc3339>` query parameter of a `gcal://event` URL (D15: the
+/// occurrence start of the focused event, appended by the toast builder so
+/// the popover can fetch an out-of-window event around it).
+pub fn instance_start_from_url(url: &str) -> Option<String> {
+    let url = normalize_url(url);
+    let rest = url.strip_prefix("gcal://")?;
+    let query = rest.split_once('?')?.1;
+    query
+        .split('&')
+        .find_map(|part| {
+            part.strip_prefix("start=")
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        })
+}
+
 /// JSON payload emitted on the `"gcal-deep-link"` window event: the action
 /// the user clicked, the event id from the URL (the pure parser drops it),
 /// plus the action-specific extras (join platform / snooze minutes).
@@ -120,16 +142,27 @@ pub fn platform_label(p: &ToastPlatform) -> String {
 pub enum Route {
     /// Focus the main window and emit `"gcal-deep-link"` with this payload.
     FocusAndEmit(Value),
+    /// D15: show the popover focused on this event occurrence.
+    OpenPopover {
+        event_id: String,
+        instance_start: Option<String>,
+    },
     /// Persist a snooze for the event (settings row, see [`persist_snooze`]).
     Snooze { event_id: String, minutes: u32 },
 }
 
 /// Map a parsed command onto its routing decision.
 ///
-/// `snooze` never navigates — it re-arms the reminder. The event id comes
-/// from the URL (the parser keeps only the command shape).
+/// `event` (toast action open) targets the popover with notification focus;
+/// `snooze` never navigates — it re-arms the reminder. Event ids and the
+/// occurrence start (`start=`) come from the URL (the parser keeps only the
+/// command shape).
 pub fn route_decision(cmd: &ProtocolCmd, url: &str) -> Route {
     match cmd {
+        ProtocolCmd::Event => Route::OpenPopover {
+            event_id: event_id_from_url(url).unwrap_or_default(),
+            instance_start: instance_start_from_url(url),
+        },
         ProtocolCmd::Snooze { minutes } => Route::Snooze {
             event_id: event_id_from_url(url).unwrap_or_default(),
             minutes: *minutes,
@@ -180,6 +213,20 @@ pub fn route<R: Runtime>(app: &tauri::AppHandle<R>, url: &str) {
             eprintln!(
                 "gcalendar: deep link {url} → main window (payload {payload})"
             );
+        }
+        Route::OpenPopover {
+            event_id,
+            instance_start,
+        } => {
+            if event_id.is_empty() {
+                eprintln!(
+                    "gcalendar: gcal://event without event=<id> ({url}); opening unfocused popover"
+                );
+            }
+            match crate::commands::open_popover_with_focus(app, event_id, instance_start) {
+                Ok(()) => eprintln!("gcalendar: deep link {url} → popover focus"),
+                Err(e) => eprintln!("gcalendar: popover focus failed for {url}: {e}"),
+            }
         }
         Route::Snooze { event_id, minutes } => {
             if event_id.is_empty() {
@@ -342,11 +389,23 @@ mod tests {
             Route::FocusAndEmit(json!({ "action": "location", "event_id": "e9" }))
         );
 
-        // event (open) → navigate + emit
+        // event (toast open) → D15 notification focus on the popover, with
+        // the occurrence start when the URL carries one
         let url = "gcal://event?event=e7";
         assert_eq!(
             route_decision(&parse_ok(url), url),
-            Route::FocusAndEmit(json!({ "action": "event", "event_id": "e7" }))
+            Route::OpenPopover {
+                event_id: "e7".into(),
+                instance_start: None,
+            }
+        );
+        let timed = "gcal://event?event=e7&start=2026-12-15T10:00:00Z";
+        assert_eq!(
+            route_decision(&parse_ok(timed), timed),
+            Route::OpenPopover {
+                event_id: "e7".into(),
+                instance_start: Some("2026-12-15T10:00:00Z".into()),
+            }
         );
 
         // snooze → settings row, never a navigation
@@ -398,6 +457,26 @@ mod tests {
         assert_eq!(
             normalize_url("gcal://Snooze?event=e1&mins=5"),
             "gcal://Snooze?event=e1&mins=5"
+        );
+    }
+
+    #[test]
+    fn instance_start_is_extracted_from_the_event_url() {
+        assert_eq!(
+            instance_start_from_url("gcal://event?event=e7&start=2026-12-15T10:00:00Z").as_deref(),
+            Some("2026-12-15T10:00:00Z")
+        );
+        // first param, no trailing params
+        assert_eq!(
+            instance_start_from_url("gcal://event?start=2026-12-15T10:00:00Z&event=e7").as_deref(),
+            Some("2026-12-15T10:00:00Z")
+        );
+        assert_eq!(instance_start_from_url("gcal://event?event=e7").as_deref(), None);
+        assert_eq!(instance_start_from_url("gcal://event?event=e7&start=").as_deref(), None);
+        // scheme is normalised before parsing
+        assert_eq!(
+            instance_start_from_url("Gcal://event?event=e7&start=2026-12-15T10:00:00Z").as_deref(),
+            Some("2026-12-15T10:00:00Z")
         );
     }
 

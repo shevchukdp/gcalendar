@@ -110,16 +110,37 @@
   const now = new Date();
   const month = $derived(monthMatrix(now.getUTCFullYear(), now.getUTCMonth() + 1, locale));
   const monday = $derived(weekDays(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - ((now.getUTCDay() + 6) % 7)))));
+
+  // D32: TopBar period title (mirrors `period_title` in src/ui.rs). The CSS
+  // below clamps it by viewport tier: sm 100px → lg 210px → xl none.
+  const periodTitle = $derived.by(() => {
+    if (view === "month") {
+      return new Intl.DateTimeFormat(locale === "en" ? "en-GB" : locale, {
+        month: "long",
+        year: "numeric",
+        timeZone: "UTC",
+      }).format(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)));
+    }
+    if (view === "day") return fmtDate(now, locale);
+    if (view === "week") return `${fmtDate(monday[0], locale)} – ${fmtDate(monday[6], locale)}`;
+    return `${fmtDate(now, locale)} +${WINDOW_DAYS.agenda}d`;
+  });
 </script>
 
 <header>
   <strong>{tr(locale, "app.title")}</strong>
+  <span class="period" title={periodTitle}>{periodTitle}</span>
   <nav>
     {#each ["month", "week", "day", "agenda"] as v}
       <button class:active={view === v} onclick={() => (view = v as "month")}>{tr(locale, `view.${v}`)}</button>
     {/each}
     <button onclick={() => (palette = true)}>{tr(locale, "shortcut.search_hint")}</button>
   </nav>
+  {#if conflicts.length}
+    <span class="conflict-badge" role="status" title={tr(locale, "topbar.conflicts")}>
+      <span class="conflict-count">⚠ {conflicts.length}</span><span class="conflict-full"> {tr(locale, "topbar.conflicts")}</span>
+    </span>
+  {/if}
   <select value={selected ?? ""} onchange={(e) => select((e.target as HTMLSelectElement).value || null)}>
     <option value="">{tr(locale, "all_accounts")}</option>
     {#each accounts as a}<option value={a.id}>{a.account_email}</option>{/each}
@@ -199,7 +220,10 @@
 
 <style>
   /* GM3 tokens come from src/app.css (same values as src/ui.rs). */
-  header { display: flex; gap: 8px; align-items: center; padding: 8px; border-bottom: 1px solid var(--border-subtle); }
+  header { display: flex; gap: 8px; align-items: center; padding: 8px; border-bottom: 1px solid var(--border-subtle); min-width: 0; }
+  .period { max-width: 100px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+  .conflict-badge { color: var(--warning); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .conflict-full { display: none; }
   nav { display: flex; gap: 4px; }
   button {
     border: 1px solid var(--border-subtle);
@@ -212,8 +236,10 @@
   button:hover { background: var(--bg-surface-hover); }
   button.active { color: var(--accent); font-weight: 700; background: var(--accent-container); }
   select { border: 1px solid var(--border-subtle); background: var(--bg-elevated); color: var(--text-primary); border-radius: 8px; padding: 2px 6px; }
-  .cols { display: flex; gap: 8px; }
-  .col { flex: 1; min-width: 0; }
+  /* D32 grid columns shrink minmax(0,1fr): each day column is an equal 1fr
+     track that can shrink past its content instead of overflowing. */
+  .cols { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 8px; }
+  .col { min-width: 0; }
   .col h4 { font-variant-numeric: tabular-nums; color: var(--text-muted); }
   .ev { border-left: 3px solid var(--accent); padding: 2px 6px; margin: 4px 0; background: var(--bg-surface); }
   .ev b, .chip, td { font-variant-numeric: tabular-nums; }
@@ -230,4 +256,18 @@
     opacity: 1; transition: opacity var(--t-drawer) var(--ease-drawer);
   }
   .overlay input, .overlay ul { background: var(--bg-elevated); color: var(--text-primary); }
+
+  /* D32 TopBar label breakpoints (sm/lg/xl).
+     sm (<720px, the same floor that auto-collapses the eframe sidebar):
+       conflicts badge keeps the count only, period title clamped 100px.
+     lg (720px..1119px): badge carries the full "Conflicts" label, period
+       title widens to 210px.
+     xl (>=1120px): period title unconstrained (none). */
+  @media (min-width: 720px) {
+    .period { max-width: 210px; }
+    .conflict-full { display: inline; }
+  }
+  @media (min-width: 1120px) {
+    .period { max-width: none; }
+  }
 </style>
