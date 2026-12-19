@@ -483,6 +483,11 @@ fn en() -> HashMap<&'static str, &'static str> {
         "detail.edit" => "Edit",
         "detail.delete" => "Delete",
         "detail.close" => "Close",
+        // undo toast (task D24): event mutations + inverse-chip action.
+        "detail.event_moved" => "Event moved",
+        "detail.event_resized" => "Event resized",
+        "detail.event_deleted" => "Event deleted",
+        "common.undo" => "Undo",
         // N27 agenda scope / count / today-jump / empty card + N35 tasks empty
         "agenda.scope_21d" => "21 days",
         "agenda.scope_all" => "All (±5 years)",
@@ -929,6 +934,10 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "detail.edit" => "Изменить",
         "detail.delete" => "Удалить",
         "detail.close" => "Закрыть",
+        "detail.event_moved" => "Событие перемещено",
+        "detail.event_resized" => "Длительность события изменена",
+        "detail.event_deleted" => "Событие удалено",
+        "common.undo" => "Отменить",
         // N27 agenda scope / count / today-jump / empty card + N35 tasks empty
         "agenda.scope_21d" => "21 день",
         "agenda.scope_all" => "Всё (±5 лет)",
@@ -1374,6 +1383,10 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "detail.edit" => "Змінити",
         "detail.delete" => "Видалити",
         "detail.close" => "Закрити",
+        "detail.event_moved" => "Подію переміщено",
+        "detail.event_resized" => "Тривалість події змінено",
+        "detail.event_deleted" => "Подію видалено",
+        "common.undo" => "Скасувати",
         // N27 agenda scope / count / today-jump / empty card + N35 tasks empty
         "agenda.scope_21d" => "21 день",
         "agenda.scope_all" => "Усі (±5 років)",
@@ -1905,6 +1918,10 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "detail.edit" => "Bearbeiten",
         "detail.delete" => "Löschen",
         "detail.close" => "Schließen",
+        "detail.event_moved" => "Termin verschoben",
+        "detail.event_resized" => "Dauer des Termins geändert",
+        "detail.event_deleted" => "Termin gelöscht",
+        "common.undo" => "Rückgängig",
         // N27 agenda scope / count / today-jump / empty card + N35 tasks empty
         "agenda.scope_21d" => "21 Tage",
         "agenda.scope_all" => "Alle (±5 Jahre)",
@@ -2390,6 +2407,26 @@ mod tests {
         assert!(!is_supported("id"));
         assert_eq!(resolve_locale(Some("id")), "en");
         assert_eq!(resolve_locale(Some("id-ID")), "en");
+    }
+
+    #[test]
+    fn d24_undo_toast_keys_resolve_in_every_locale() {
+        // design-copy D24: `detail.event_moved|resized|deleted` + `common.undo`,
+        // present with real (non-key, non-empty) values in all four catalogs.
+        for tag in SUPPORTED_LOCALES {
+            for key in [
+                "detail.event_moved",
+                "detail.event_resized",
+                "detail.event_deleted",
+                "common.undo",
+            ] {
+                let v = tr(tag, key).unwrap_or_else(|| panic!("{tag} missing {key}"));
+                assert!(!v.trim().is_empty(), "{tag} empty value for {key}");
+                assert_ne!(v, key, "{tag} fell back to the raw key {key}");
+            }
+        }
+        // de carries its own undo label, not the English one
+        assert_eq!(tr("de", "common.undo").as_deref(), Some("Rückgängig"));
     }
 
     #[test]
