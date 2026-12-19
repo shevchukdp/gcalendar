@@ -462,13 +462,11 @@ fn en() -> HashMap<&'static str, &'static str> {
         "detail.edit" => "Edit",
         "detail.delete" => "Delete",
         "detail.close" => "Close",
-<<<<<<< HEAD
         // undo toast (task D24): event mutations + inverse-chip action.
         "detail.event_moved" => "Event moved",
         "detail.event_resized" => "Event resized",
         "detail.event_deleted" => "Event deleted",
         "common.undo" => "Undo",
-=======
         // N27 agenda scope / count / today-jump / empty card + N35 tasks empty
         "agenda.scope_21d" => "21 days",
         "agenda.scope_all" => "All (±5 years)",
@@ -533,7 +531,6 @@ fn en() -> HashMap<&'static str, &'static str> {
         "settings.conflict_local" => "Local",
         "settings.conflict_remote" => "Remote",
         "settings.section_storage" => "Storage",
->>>>>>> origin/main
     }
 }
 
@@ -898,12 +895,10 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "detail.edit" => "Изменить",
         "detail.delete" => "Удалить",
         "detail.close" => "Закрыть",
-<<<<<<< HEAD
         "detail.event_moved" => "Событие перемещено",
         "detail.event_resized" => "Длительность события изменена",
         "detail.event_deleted" => "Событие удалено",
         "common.undo" => "Отменить",
-=======
         // N27 agenda scope / count / today-jump / empty card + N35 tasks empty
         "agenda.scope_21d" => "21 день",
         "agenda.scope_all" => "Всё (±5 лет)",
@@ -967,7 +962,6 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "settings.conflict_local" => "Локально",
         "settings.conflict_remote" => "Удалённо",
         "settings.section_storage" => "Хранилище",
->>>>>>> origin/main
     }
 }
 
@@ -1332,12 +1326,10 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "detail.edit" => "Змінити",
         "detail.delete" => "Видалити",
         "detail.close" => "Закрити",
-<<<<<<< HEAD
         "detail.event_moved" => "Подію переміщено",
         "detail.event_resized" => "Тривалість події змінено",
         "detail.event_deleted" => "Подію видалено",
         "common.undo" => "Скасувати",
-=======
         // N27 agenda scope / count / today-jump / empty card + N35 tasks empty
         "agenda.scope_21d" => "21 день",
         "agenda.scope_all" => "Усі (±5 років)",
@@ -1401,7 +1393,6 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "settings.conflict_local" => "Локально",
         "settings.conflict_remote" => "Віддалено",
         "settings.section_storage" => "Сховище",
->>>>>>> origin/main
     }
 }
 
@@ -1852,12 +1843,10 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "detail.edit" => "Bearbeiten",
         "detail.delete" => "Löschen",
         "detail.close" => "Schließen",
-<<<<<<< HEAD
         "detail.event_moved" => "Termin verschoben",
         "detail.event_resized" => "Dauer des Termins geändert",
         "detail.event_deleted" => "Termin gelöscht",
         "common.undo" => "Rückgängig",
-=======
         // N27 agenda scope / count / today-jump / empty card + N35 tasks empty
         "agenda.scope_21d" => "21 Tage",
         "agenda.scope_all" => "Alle (±5 Jahre)",
@@ -1922,7 +1911,6 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "settings.conflict_local" => "Lokal",
         "settings.conflict_remote" => "Remote",
         "settings.section_storage" => "Speicher",
->>>>>>> origin/main
     }
 }
 
