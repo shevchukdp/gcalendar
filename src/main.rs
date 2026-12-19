@@ -2588,6 +2588,28 @@ const SHORTCUT_KEYS: [egui::Key; 13] = [
     egui::Key::F5,
 ];
 
+// ---------------------------------------------------------------- task D32
+// Responsive sidebar auto-collapse (design copy): when the window is narrower
+// than the 720 px floor, the left sidebar collapses visually while the
+// stored show/hide state (`sidebar_open`, written by the `S` shortcut and
+// the ☰ topbar button) is preserved — the collapse never writes back — so
+// widening the window again restores the stored state. The pure helper below
+// keeps the threshold unit-testable without an egui context (see `mod
+// tests` below); `ui::draw` applies it per frame from the viewport width.
+
+/// The responsive floor for the left sidebar (design copy D32): a viewport
+/// strictly narrower than this auto-collapses the sidebar. (The eframe
+/// window's 900 × 560 minimum and the Tauri shell's 720 `minWidth` keep
+/// interactive resizes at/above the floor today; the gate stays live for
+/// programmatic resizes and any future lowered minimum.)
+pub const SIDEBAR_AUTO_COLLAPSE_FLOOR_PX: f32 = 720.0;
+
+/// Whether a viewport width auto-collapses the left sidebar (task D32).
+/// Pure — unit-tested below.
+pub fn sidebar_auto_collapsed(viewport_width: f32) -> bool {
+    viewport_width < SIDEBAR_AUTO_COLLAPSE_FLOOR_PX
+}
+
 /// Any date in the current ISO week with the given weekday (1 = Monday …
 /// 7 = Sunday) — used to render a recurrence hint's weekday name through
 /// the shared `weekday_name` catalog (single ID source, no drift).
@@ -3347,7 +3369,8 @@ mod tests {
     use super::{
         DeleteCalendarOutcome, EscTarget, KeyAction, KeyGate, OverlaySnapshot, key_action,
         mask_secret, next_esc_target, oauth_first_incomplete_step, oauth_step_complete,
-        pending_events_for_calendar, plan_calendar_delete,
+        pending_events_for_calendar, plan_calendar_delete, sidebar_auto_collapsed,
+        SIDEBAR_AUTO_COLLAPSE_FLOOR_PX,
     };
 
     // ---- task D34: the calendar delete gate ----
@@ -3717,6 +3740,24 @@ mod tests {
                 "helpers disagree for ({id:?}, {secret:?}, {has})",
             );
         }
+    }
+
+    // ---- task D32: sidebar responsive auto-collapse ----
+
+    #[test]
+    fn sidebar_auto_collapsed_below_floor() {
+        assert!(sidebar_auto_collapsed(719.9));
+        assert!(sidebar_auto_collapsed(360.0));
+        assert!(!sidebar_auto_collapsed(720.0));
+        assert!(!sidebar_auto_collapsed(720.1));
+        assert!(!sidebar_auto_collapsed(1200.0));
+    }
+
+    #[test]
+    fn sidebar_auto_collapsed_floor_is_exclusive() {
+        // The threshold is strictly less than 720.0
+        assert!(!sidebar_auto_collapsed(SIDEBAR_AUTO_COLLAPSE_FLOOR_PX));
+        assert!(sidebar_auto_collapsed(SIDEBAR_AUTO_COLLAPSE_FLOOR_PX - 0.1));
     }
 
     #[test]
