@@ -111,6 +111,12 @@
   const month = $derived(monthMatrix(now.getUTCFullYear(), now.getUTCMonth() + 1, locale));
   const monday = $derived(weekDays(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - ((now.getUTCDay() + 6) % 7)))));
 
+  // D27: empty day/week grid — true when no displayed day column holds an
+  // event (the same condition the eframe time_grid empty message keys off).
+  const gridEmpty = $derived(
+    (view === "day" ? monday.slice(0, 1) : monday).every((d) => onDay(d, filtered).length === 0)
+  );
+
   // D32: TopBar period title (mirrors `period_title` in src/ui.rs). The CSS
   // below clamps it by viewport tier: sm 100px → lg 210px → xl none.
   const periodTitle = $derived.by(() => {
@@ -181,20 +187,29 @@
       </tbody>
     </table>
   {:else if view === "week" || view === "day"}
-    <div class="cols">
-      {#each (view === "day" ? monday.slice(0, 1) : monday) as d}
-        <div class="col">
-          <h4>{fmtDate(d, locale)}</h4>
-          {#each onDay(d, filtered) as e}
-            <article class="ev">
-              <b>{fmtTime(new Date(e.start), locale)}</b> {e.summary}
-              {#if e.allDay}<i>· {tr(locale, "quickadd.all_day")}</i>{/if}
-              {#if e.mapsUrl}<a href={e.mapsUrl} target="_blank" rel="noreferrer">{tr(locale, "location")}</a>{/if}
-              {#each e.conferences as c}<a href={c.uri} target="_blank" rel="noreferrer">{c.name}</a>{/each}
-            </article>
-          {/each}
-        </div>
-      {/each}
+    <div class="cols-wrap">
+      <div class="cols">
+        {#each (view === "day" ? monday.slice(0, 1) : monday) as d}
+          <div class="col">
+            <h4>{fmtDate(d, locale)}</h4>
+            {#each onDay(d, filtered) as e}
+              <article class="ev">
+                <b>{fmtTime(new Date(e.start), locale)}</b> {e.summary}
+                {#if e.allDay}<i>· {tr(locale, "quickadd.all_day")}</i>{/if}
+                {#if e.mapsUrl}<a href={e.mapsUrl} target="_blank" rel="noreferrer">{tr(locale, "location")}</a>{/if}
+                {#each e.conferences as c}<a href={c.uri} target="_blank" rel="noreferrer">{c.name}</a>{/each}
+              </article>
+            {/each}
+          </div>
+        {/each}
+      </div>
+      {#if gridEmpty}
+        <!-- D27: centered empty message over the day columns (mirrors the
+             eframe time_grid empty state: day → free_today, week → no_events). -->
+        <p class="grid-empty">
+          {view === "day" ? tr(locale, "common.free_today") : tr(locale, "common.no_events")}
+        </p>
+      {/if}
     </div>
   {:else}
     <ol class="agenda">
@@ -240,7 +255,20 @@
   select { border: 1px solid var(--border-subtle); background: var(--bg-elevated); color: var(--text-primary); border-radius: 8px; padding: 2px 6px; }
   /* D32 grid columns shrink minmax(0,1fr): each day column is an equal 1fr
      track that can shrink past its content instead of overflowing. */
+  .cols-wrap { position: relative; }
   .cols { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 8px; }
+  /* D27: the centered empty-grid message (overlay over the day columns). */
+  .grid-empty {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin: 0;
+    font-size: 13px;
+    color: var(--text-muted);
+    pointer-events: none;
+  }
   .col { min-width: 0; }
   .col h4 { font-variant-numeric: tabular-nums; color: var(--text-muted); }
   .ev { border-left: 3px solid var(--accent); padding: 2px 6px; margin: 4px 0; background: var(--bg-surface); }
