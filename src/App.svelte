@@ -162,6 +162,7 @@
 {/if}
 
 <main>
+  {#key view}<div class="gm3-swap">
   {#if view === "month"}
     <table class="month">
       <tbody>
@@ -204,6 +205,7 @@
       {/each}
     </ol>
   {/if}
+  </div>{/key}
 </main>
 
 {#if palette}
@@ -231,7 +233,7 @@
     color: var(--text-secondary);
     border-radius: 16px;
     padding: 2px 10px;
-    transition: background var(--t-pop) var(--ease-out), color var(--t-pop) var(--ease-out);
+    transition: background var(--dur-press) var(--ease-out), color var(--dur-press) var(--ease-out);
   }
   button:hover { background: var(--bg-surface-hover); }
   button.active { color: var(--accent); font-weight: 700; background: var(--accent-container); }
@@ -253,7 +255,7 @@
   .overlay {
     position: fixed; inset: 0; background: rgba(0, 0, 0, 0.4);
     display: grid; place-items: center;
-    opacity: 1; transition: opacity var(--t-drawer) var(--ease-drawer);
+    opacity: 1; transition: opacity var(--dur-drawer) var(--ease-drawer);
   }
   .overlay input, .overlay ul { background: var(--bg-elevated); color: var(--text-primary); }
 
