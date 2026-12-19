@@ -421,6 +421,27 @@ fn en() -> HashMap<&'static str, &'static str> {
         "rec.hide_raw" => "hide raw",
         "rec.raw_hint" => "raw RRULE string",
         "rec.clear" => "Clear",
+        // RRULE builder D31 parity: preset dropdown (None / Monthly Nth /
+        // Yearly), freq dropdown (+year), Ends (Never / On date / After N),
+        // and the "monthly on the Nth <weekday>" description fragments.
+        "rec.preset.none" => "None",
+        "rec.preset.monthly_nth" => "monthly on the Nth weekday",
+        "rec.preset.yearly" => "every year",
+        "rec.freq.yearly" => "yearly",
+        "rec.freq.year" => "year",
+        "rec.every" => "Every",
+        "rec.every_n_years" => "every {} years",
+        "rec.monthly.by_nth" => "Nth weekday",
+        "rec.monthly_on_nth" => "monthly on the {} {}",
+        "rec.nth.1" => "1st",
+        "rec.nth.2" => "2nd",
+        "rec.nth.3" => "3rd",
+        "rec.nth.4" => "4th",
+        "rec.nth.last" => "last",
+        "rec.ends" => "Ends",
+        "rec.ends.never" => "Never",
+        "rec.ends.on_date" => "On date",
+        "rec.ends.after" => "After N occurrences",
         // Calendar reminders editor (C4)
         "reminder_editor.open" => "Reminders…",
         "reminder_editor.title" => "Calendar Default Reminders",
@@ -909,6 +930,24 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "rec.hide_raw" => "скрыть RRULE",
         "rec.raw_hint" => "исходная строка RRULE",
         "rec.clear" => "Очистить",
+        "rec.preset.none" => "Нет",
+        "rec.preset.monthly_nth" => "ежемесячно в N-й день недели",
+        "rec.preset.yearly" => "каждый год",
+        "rec.freq.yearly" => "ежегодно",
+        "rec.freq.year" => "год",
+        "rec.every" => "Каждые",
+        "rec.every_n_years" => "каждые {} г.",
+        "rec.monthly.by_nth" => "N-й день недели",
+        "rec.monthly_on_nth" => "ежемесячно: {} {}",
+        "rec.nth.1" => "1-й",
+        "rec.nth.2" => "2-й",
+        "rec.nth.3" => "3-й",
+        "rec.nth.4" => "4-й",
+        "rec.nth.last" => "последний",
+        "rec.ends" => "Окончание",
+        "rec.ends.never" => "Никогда",
+        "rec.ends.on_date" => "По дату",
+        "rec.ends.after" => "После N повторов",
         // Calendar reminders editor (C4)
         "reminder_editor.open" => "Напоминания…",
         "reminder_editor.title" => "Напоминания календаря по умолчанию",
@@ -1388,6 +1427,24 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "rec.hide_raw" => "сховати RRULE",
         "rec.raw_hint" => "вихідний рядок RRULE",
         "rec.clear" => "Очистити",
+        "rec.preset.none" => "Немає",
+        "rec.preset.monthly_nth" => "щомісяця в N-й день тижня",
+        "rec.preset.yearly" => "щороку",
+        "rec.freq.yearly" => "щорічно",
+        "rec.freq.year" => "рік",
+        "rec.every" => "Кожні",
+        "rec.every_n_years" => "кожні {} р.",
+        "rec.monthly.by_nth" => "N-й день тижня",
+        "rec.monthly_on_nth" => "щомісяця: {} {}",
+        "rec.nth.1" => "1-й",
+        "rec.nth.2" => "2-й",
+        "rec.nth.3" => "3-й",
+        "rec.nth.4" => "4-й",
+        "rec.nth.last" => "останній",
+        "rec.ends" => "Закінчення",
+        "rec.ends.never" => "Ніколи",
+        "rec.ends.on_date" => "За датою",
+        "rec.ends.after" => "Після N повторів",
         // Calendar reminders editor (C4)
         "reminder_editor.open" => "Нагадування…",
         "reminder_editor.title" => "Нагадування календаря за замовчуванням",
@@ -1950,6 +2007,24 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "rec.hide_raw" => "RRULE verbergen",
         "rec.raw_hint" => "Rohe RRULE-Zeichenkette",
         "rec.clear" => "Entfernen",
+        "rec.preset.none" => "Keine",
+        "rec.preset.monthly_nth" => "monatlich am N-ten Wochentag",
+        "rec.preset.yearly" => "jedes Jahr",
+        "rec.freq.yearly" => "jährlich",
+        "rec.freq.year" => "Jahr",
+        "rec.every" => "Alle",
+        "rec.every_n_years" => "alle {} Jahre",
+        "rec.monthly.by_nth" => "N-ter Wochentag",
+        "rec.monthly_on_nth" => "monatlich am {} {}",
+        "rec.nth.1" => "1.",
+        "rec.nth.2" => "2.",
+        "rec.nth.3" => "3.",
+        "rec.nth.4" => "4.",
+        "rec.nth.last" => "letzten",
+        "rec.ends" => "Endet",
+        "rec.ends.never" => "Nie",
+        "rec.ends.on_date" => "Am Datum",
+        "rec.ends.after" => "Nach N Wiederholungen",
         // Calendar reminders editor (C4)
         "reminder_editor.open" => "Erinnerungen…",
         "reminder_editor.title" => "Standard-Erinnerungen des Kalenders",
@@ -2946,6 +3021,25 @@ mod tests {
             "rec.hide_raw",
             "rec.raw_hint",
             "rec.clear",
+            // task D31: RRULE builder parity
+            "rec.preset.none",
+            "rec.preset.monthly_nth",
+            "rec.preset.yearly",
+            "rec.freq.yearly",
+            "rec.freq.year",
+            "rec.every",
+            "rec.every_n_years",
+            "rec.monthly.by_nth",
+            "rec.monthly_on_nth",
+            "rec.nth.1",
+            "rec.nth.2",
+            "rec.nth.3",
+            "rec.nth.4",
+            "rec.nth.last",
+            "rec.ends",
+            "rec.ends.never",
+            "rec.ends.on_date",
+            "rec.ends.after",
         ];
         // identical key sets across en/ru/uk (the global parity tests also
         // cover de; repeated here so a future drift names the rec keys)
@@ -2990,11 +3084,18 @@ mod tests {
             "rec.exceptions",
             "rec.added_dates",
             "rec.unsupported",
+            "rec.every_n_years",
         ] {
             for tag in SUPPORTED_LOCALES {
                 let tpl = tr(tag, k).unwrap();
                 assert_eq!(tpl.matches("{}").count(), 1, "{tag} {k} placeholder count");
             }
+        }
+        // the "monthly on the Nth <weekday>" template takes both the ordinal
+        // and the weekday name (task D31)
+        for tag in SUPPORTED_LOCALES {
+            let tpl = tr(tag, "rec.monthly_on_nth").unwrap();
+            assert_eq!(tpl.matches("{}").count(), 2, "{tag} rec.monthly_on_nth placeholder count");
         }
         // authoritative en values + real translations (the task-spec pins)
         assert_eq!(tr("en", "rec.freq.weekly").unwrap(), "weekly");
@@ -3004,6 +3105,16 @@ mod tests {
         assert_eq!(tr("de", "rec.monthly_on_day").unwrap(), "monatlich am {}.");
         assert_eq!(tr("ru", "rec.preset.weekdays").unwrap(), "будни");
         assert_eq!(tr("uk", "rec.preset.weekdays").unwrap(), "будні");
+        assert_eq!(tr("en", "rec.ends.never").unwrap(), "Never");
+        assert_eq!(tr("de", "rec.ends.on_date").unwrap(), "Am Datum");
+        assert_eq!(
+            fmt_msg(&tr("de", "rec.monthly_on_nth").unwrap(), &["2.", "Fr"]),
+            "monatlich am 2. Fr"
+        );
+        assert_eq!(
+            fmt_msg(&tr("ru", "rec.monthly_on_nth").unwrap(), &["2-й", "пт"]),
+            "ежемесячно: 2-й пт"
+        );
         // the description fragments render through fmt_msg
         assert_eq!(
             fmt_msg(&tr("en", "rec.until_date").unwrap(), &["12 Dec 2026"]),
