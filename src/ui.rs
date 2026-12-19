@@ -350,9 +350,17 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
     let t = tokens(app.dark);
     // The windows (palette, dialogs, toasts) are ctx-shown, as before.
     let ctx = ui.ctx().clone();
+
+    // Task D32: viewport-width-driven sidebar auto-collapse.
+    // When the viewport is narrower than 720 px, the sidebar is visually
+    // collapsed but the stored `sidebar_open` flag is NEVER written back.
+    // Widening the window restores the stored state.
+    let viewport_width = ctx.viewport_rect().size().x;
+    let sidebar_visibly_open = app.sidebar_open && !crate::sidebar_auto_collapsed(viewport_width);
+
     // Task D4: 68 px topbar (brand chip, editable title, search pill, state cluster).
     egui::Panel::top("header").exact_size(68.0).show(ui, |ui| header(ui, app, &t));
-    if app.sidebar_open {
+    if sidebar_visibly_open {
         egui::Panel::left("sidebar").exact_size(230.0).show(ui, |ui| sidebar(ui, app, &t));
     }
     let detail_id = app.selected.clone();
