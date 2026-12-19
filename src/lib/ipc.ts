@@ -1,7 +1,7 @@
 // Typed IPC boundary — the only bridge to Rust (spec §6).
 // In plain-browser/dev mode (no Tauri) we fall back to demo data (Demo Mode).
 
-import { resolveLocale } from "./i18n";
+import { fmtDate, fmtTime, resolveLocale, tr, type Locale } from "./i18n";
 
 export interface TauriLike {
   core: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> };
@@ -28,6 +28,8 @@ export const DEMO_COMMANDS: readonly string[] = [
   "sync_status",
   "sync_now",
   "quick_add",
+  "quick_add_parse",
+  "task_lists_list",
 ];
 
 const tauri = (): TauriLike | undefined => {
@@ -51,11 +53,20 @@ interface DemoEvent {
 
 interface DemoTask {
   id: string; summary: string; done: boolean;
+  taskListId?: string; notes?: string; due?: string;
 }
 
 interface DemoConflict {
   id: string; event: string; field: string; local: string; remote: string;
 }
+
+interface DemoTaskList {
+  id: string; account: string; externalId: string | null; title: string;
+}
+
+const SEED_TASK_LISTS: DemoTaskList[] = [
+  { id: "tl1", account: "a1", externalId: null, title: "Tasks" },
+];
 
 // Seeds mirror what the Rust shell inserts on first sync.
 const SEED_EVENTS: DemoEvent[] = [
@@ -104,6 +115,202 @@ export function resetDemo(): void {
   seq = 0;
 }
 
+interface DemoParse {
+  receipt: string;
+  confidence: "low" | "medium" | "high";
+  title: string;
+  start: string | null;
+  end: string | null;
+  allDay: boolean;
+  durationMinutes: number | null;
+  recurrenceHint: {
+    freq: "daily" | "weekly";
+    byday: number | null;
+    count: number | null;
+    rrule: string;
+  } | null;
+  calendarHint: string | null;
+  location: string | null;
+  warnings: string[];
+}
+
+function demoClock(hourText: string, minuteText: string | undefined, mer: string | undefined): { h: number; m: number } | null {
+  let h = Number(hourText);
+  const m = minuteText ? Number(minuteText) : 0;
+  if (!Number.isFinite(h) || !Number.isFinite(m) || m < 0 || m > 59) return null;
+  const suffix = mer?.toLowerCase();
+  if (suffix === "am" || suffix === "pm") {
+    if (h < 1 || h > 12) return null;
+    if (suffix === "am" && h === 12) h = 0;
+    else if (suffix === "pm" && h !== 12) h += 12;
+  } else if (h > 23) {
+    return null;
+  }
+  return { h, m };
+}
+
+/**
+ * Small Demo Mode stand-in for the Rust `quick_add_parse` command. It keeps
+ * the same receipt vocabulary and field shape so the Svelte Quick-Add card
+ * renders a live receipt without Tauri, while the real shell delegates to the
+ * full `gcalendar_core::nlp::parse_quick_add` parser.
+ */
+function demoQuickAddParse(text: string, mode?: string | null): DemoParse | null {
+  const trimmed = text.trim();
+  if (!trimmed || mode === "all_day") return null;
+  const locale = resolveLocale(demoSettings.get("ui_locale") ?? "en");
+  const today = new Date();
+  const dayOffsets: Record<Locale, Record<string, number>> = {
+    en: { today: 0, tomorrow: 1, yesterday: -1 },
+    ru: { сегодня: 0, завтра: 1, вчера: -1 },
+    uk: { сьогодні: 0, завтра: 1, вчора: -1 },
+    de: { heute: 0, morgen: 1, gestern: -1 },
+  };
+  const recurWords: Record<Locale, Record<string, "daily" | "weekly">> = {
+    en: { daily: "daily", weekly: "weekly" },
+    ru: { ежедневно: "daily", еженедельно: "weekly" },
+    uk: { щодня: "daily", щотижня: "weekly" },
+    de: { täglich: "daily", wöchentlich: "weekly" },
+  };
+
+  let dayOffset: number | null = null;
+  let recurrence: "daily" | "weekly" | null = null;
+  let calendarHint: string | null = null;
+  let location: string | null = null;
+  let tags = 0;
+  const remaining: string[] = [];
+  for (const token of trimmed.split(/\s+/)) {
+    if (token.startsWith("#") && token.length > 1) {
+      tags++;
+      if (calendarHint === null) calendarHint = token.slice(1);
+      continue;
+    }
+    if (token.startsWith("@") && token.length > 1) {
+      tags++;
+      if (location === null) location = token.slice(1);
+      continue;
+    }
+    const lower = token.toLowerCase();
+    const offset = dayOffsets[locale][lower];
+    if (dayOffset === null && offset !== undefined) {
+      dayOffset = offset;
+      continue;
+    }
+    const recur = recurWords[locale][lower];
+    if (recurrence === null && recur !== undefined) {
+      recurrence = recur;
+      continue;
+    }
+    remaining.push(token);
+  }
+
+  const warnings: string[] = [];
+  if (tags > 1) warnings.push("nlp.warn.multi_tag");
+
+  let body = remaining.join(" ");
+  let startClock: { h: number; m: number } | null = null;
+  let endClock: { h: number; m: number } | null = null;
+  let explicitRange = false;
+  let durationMinutes: number | null = null;
+
+  const rangeRe = /(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*[-–]\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i;
+  const range = rangeRe.exec(body);
+  if (range) {
+    const a = demoClock(range[1], range[2], range[3]);
+    const b = demoClock(range[4], range[5], range[6]);
+    if (a && b) {
+      startClock = a;
+      endClock = b;
+      explicitRange = true;
+      body = (body.slice(0, range.index) + " " + body.slice(range.index + range[0].length)).trim();
+    }
+  }
+  const singleRe = /(?:^|\s)(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?=\s|$)/i;
+  const single = singleRe.exec(body);
+  if (!startClock && single) {
+    const c = demoClock(single[1], single[2], single[3]);
+    if (c) {
+      startClock = c;
+      body = (body.slice(0, single.index) + " " + body.slice(single.index + single[0].length)).trim();
+    }
+  }
+  const durationRe = /(?:^|\s)(\d+)\s*(m|min|minutes|мин|минуты|хв|хвилин|h|hour|hours|ч|час|часа|часов|std|stunden)(?=\s|$)/i;
+  const dur = durationRe.exec(body);
+  if (dur) {
+    const unit = dur[2].toLowerCase();
+    const isHour = ["h", "hour", "hours", "ч", "час", "часа", "часов", "std", "stunden"].includes(unit);
+    durationMinutes = Number(dur[1]) * (isHour ? 60 : 1);
+    body = (body.slice(0, dur.index) + " " + body.slice(dur.index + dur[0].length)).trim();
+  }
+
+  const title = body.replace(/\s+/g, " ").trim();
+  const base = new Date(today.getFullYear(), today.getMonth(), today.getDate() + (dayOffset ?? 0));
+  let start: Date | null = null;
+  let end: Date | null = null;
+  let allDay = false;
+  if (startClock) {
+    start = new Date(base.getFullYear(), base.getMonth(), base.getDate(), startClock.h, startClock.m, 0, 0);
+    if (endClock) {
+      end = new Date(base.getFullYear(), base.getMonth(), base.getDate(), endClock.h, endClock.m, 0, 0);
+      if (end.getTime() <= start.getTime()) end = new Date(end.getTime() + 24 * 60 * 60000);
+    } else {
+      const mins = durationMinutes ?? 60;
+      end = new Date(start.getTime() + mins * 60000);
+    }
+  } else if (dayOffset !== null) {
+    start = new Date(base.getFullYear(), base.getMonth(), base.getDate(), 0, 0, 0, 0);
+    end = new Date(start.getTime() + 24 * 60 * 60000 - 1000);
+    allDay = true;
+  }
+
+  const confidence: DemoParse["confidence"] = allDay || explicitRange || (startClock && durationMinutes !== null)
+    ? "high"
+    : startClock || durationMinutes !== null
+      ? "medium"
+      : "low";
+
+  const parts: string[] = [];
+  const todayYmd = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+  if (allDay && start) {
+    const dayLabel = fmtDate(start, locale);
+    parts.push(`${tr(locale, "nlp.receipt.all_day")} · ${dayLabel}`);
+  } else if (start && end) {
+    const when = tr(locale, "nlp.receipt.when")
+      .replace("{}", fmtTime(start, locale))
+      .replace("{}", fmtTime(end, locale));
+    const startYmd = `${start.getFullYear()}-${String(start.getMonth() + 1).padStart(2, "0")}-${String(start.getDate()).padStart(2, "0")}`;
+    parts.push(startYmd === todayYmd ? when : `${fmtDate(start, locale)} · ${when}`);
+  }
+  if (recurrence) {
+    const phrase = tr(locale, recurrence === "daily" ? "nlp.recur.daily" : "nlp.recur.weekly");
+    parts.push(tr(locale, "nlp.receipt.repeats").replace("{}", phrase));
+  }
+  if (calendarHint) parts.push(tr(locale, "nlp.receipt.calendar").replace("{}", calendarHint));
+  if (location) parts.push(tr(locale, "nlp.receipt.location").replace("{}", location));
+  for (const w of warnings) parts.push(tr(locale, w));
+
+  return {
+    receipt: parts.join(" · "),
+    confidence,
+    title,
+    start: start ? start.toISOString() : null,
+    end: end ? end.toISOString() : null,
+    allDay,
+    durationMinutes,
+    recurrenceHint: recurrence
+      ? {
+          freq: recurrence,
+          byday: null,
+          count: null,
+          rrule: recurrence === "daily" ? "FREQ=DAILY" : "FREQ=WEEKLY",
+        }
+      : null,
+    calendarHint,
+    location,
+    warnings,
+  };
+}
+
 /** Demo Mode fallback for every registered command (spec §6, Demo Mode). */
 export function demo(cmd: string, args?: Record<string, unknown>): unknown {
   switch (cmd) {
@@ -112,11 +319,15 @@ export function demo(cmd: string, args?: Record<string, unknown>): unknown {
         { id: "a1", provider: "google", account_email: "work@example.com", is_primary: true, status: "connected" },
         { id: "a2", provider: "google", account_email: "pers@example.com", is_primary: false, status: "connected" },
       ];
-    case "calendars_list":
+    case "calendars_list": {
+      const ids = args?.accountIds as string[] | undefined;
       return [
-        { id: "c1", accountId: "primary", account: "a1", summary: "Work", timeZone: "Europe/Kyiv", primary: true, selected: true },
-        { id: "c2", accountId: "secondary", account: "a2", summary: "Personal", timeZone: "Europe/Kyiv", primary: true, selected: true },
-      ];
+        { id: "c1", accountId: "primary", account: "a1", summary: "Work", timeZone: "Europe/Kyiv", primary: true, selected: true, accessRole: "owner" },
+        { id: "c2", accountId: "secondary", account: "a2", summary: "Personal", timeZone: "Europe/Kyiv", primary: true, selected: true, accessRole: "writer" },
+      ].filter((c) => !ids || ids.length === 0 || ids.includes(c.account));
+    }
+    case "task_lists_list":
+      return [...SEED_TASK_LISTS];
     case "events_list": {
       // overlap semantics, identical to the SQL filter of the real command
       const from = Date.parse(String(args?.from ?? "0001-01-01T00:00:00Z"));
@@ -189,13 +400,19 @@ export function demo(cmd: string, args?: Record<string, unknown>): unknown {
       const startMs = args?.start ? Date.parse(String(args.start)) || Date.now() : Date.now();
       const id = `demo-${++seq}`;
       if (mode === "task") {
-        demoTasks.push({ id, summary, done: false });
+        demoTasks.push({
+          id, summary, done: false,
+          taskListId: args?.taskListId ? String(args.taskListId) : undefined,
+          notes: args?.notes ? String(args.notes) : undefined,
+          due: args?.due ? String(args.due) : undefined,
+        });
         return id;
       }
+      const location = args?.location ? String(args.location) : undefined;
       if (mode === "all_day") {
         const day = new Date(startMs).toISOString().slice(0, 10);
         demoEvents.push({
-          id, account, calendar, summary,
+          id, account, calendar, summary, location,
           start: `${day}T00:00:00Z`, end: `${day}T23:59:59Z`, allDay: true,
           conferences: [],
         });
@@ -204,7 +421,7 @@ export function demo(cmd: string, args?: Record<string, unknown>): unknown {
       // "time": the Rust default duration is start + 30 min when end is omitted
       const endMs = args?.end ? Date.parse(String(args.end)) : startMs + 30 * 60000;
       demoEvents.push({
-        id, account, calendar, summary,
+        id, account, calendar, summary, location,
         start: new Date(startMs).toISOString(),
         end: new Date(endMs).toISOString(),
         allDay: false,
@@ -212,6 +429,11 @@ export function demo(cmd: string, args?: Record<string, unknown>): unknown {
       });
       return id;
     }
+    case "quick_add_parse":
+      return demoQuickAddParse(
+        String(args?.text ?? ""),
+        args?.mode == null ? null : String(args.mode),
+      );
     default:
       return null;
   }

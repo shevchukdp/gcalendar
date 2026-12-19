@@ -68,7 +68,12 @@
           case "n": quick = true; break;
         }
       }
-      if (ev.key === "Escape") { palette = false; quick = false; }
+      // D16 Esc cascade inside QuickAdd: step 2 goes back to step 1, a second
+      // Esc closes the card (QuickAdd's own listener invokes onDone). Do not
+      // clear the quick flag here while a card is mounted.
+      if (ev.key === "Escape") {
+        palette = false;
+      }
     };
     const onSettings = () => {
       palette = true;
