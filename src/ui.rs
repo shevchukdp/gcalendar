@@ -6494,13 +6494,14 @@ pub fn agenda_has_no_events(occurrences: &[(Event, DateTime<Utc>)]) -> bool {
 
 /// D27: the day/week grid's empty-state message key — the single-column day
 /// view gets the friendly "free today" line, the week view the generic
-/// "no events". Pure so the choice is unit-testable (same pattern as
-/// `agenda_has_no_events`).
+/// "no events" (`common.no_events`, the namespaced twin of the top-level
+/// `no_events` — same pattern as `pill.no_events`). Pure so the choice is
+/// unit-testable (same pattern as `agenda_has_no_events`).
 pub fn grid_empty_message_key(day_count: usize) -> &'static str {
     if day_count <= 1 {
         "common.free_today"
     } else {
-        "no_events"
+        "common.no_events"
     }
 }
 
@@ -11592,7 +11593,7 @@ mod card_tests {
         // D27: the day view (1 column) gets the friendly "free today" line,
         // the week view (7 columns) the generic "no events".
         assert_eq!(grid_empty_message_key(1), "common.free_today");
-        assert_eq!(grid_empty_message_key(7), "no_events");
+        assert_eq!(grid_empty_message_key(7), "common.no_events");
         // the keys resolve in every catalog (parity is covered by the i18n
         // crate tests; this pins the wiring)
         for loc in ["en", "ru", "uk", "de"] {
