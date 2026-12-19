@@ -5,7 +5,7 @@ use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc};
 use eframe::egui::{self, Color32, FontId, Frame, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use uuid::Uuid;
 
-use gcalendar_core::grid::{DragKind, Window, naive_to_utc, PackedInput, pack_timed_events_default};
+use gcalendar_core::grid::{AllDaySpanInput, DragKind, Window, naive_to_utc, PackedInput, pack_all_day_spans, pack_timed_events_default};
 use gcalendar_core::models::{AccountStatus, Attendee, Event, EventStatus, Reminder, ReminderUnit, Task, TaskStatus};
 use gcalendar_core::palette;
 use gcalendar_core::policy::{snooze_new_due, task_due_state, DueState};
@@ -141,7 +141,11 @@ const HOUR_PX: f32 = 42.0;
 /// allocation — shared by `time_grid` and the scroll-target estimate
 /// (`scroll_target_px`) so the two can never drift apart (task D6/N29).
 const GRID_HEADER_H: f32 = 20.0;
-const ALL_DAY_H: f32 = 20.0;
+/// Height of one all-day row (design-copy D19: strip height = rows × 24px;
+/// chips 21px rounded-md).
+const ALL_DAY_ROW_H: f32 = 24.0;
+/// Legacy single-row height (kept for compat during transition; will be removed).
+const ALL_DAY_H: f32 = ALL_DAY_ROW_H;
 const GRID_PAD_H: f32 = 6.0;
 /// Task D10: the detail drawer is Tempora's 392 px right slide-over
 /// (`max-w-[392px]`, EventDetailDrawer.svelte:87); the egui panel was 268 px.
@@ -2872,43 +2876,117 @@ fn scroll_target_px(now_min: f32, strip_h: f32, viewport_h: f32) -> f32 {
     desired.clamp(0.0, (content_h - viewport_h).max(0.0))
 }
 
-/// One day's all-day rollup for the strip: the first event (the painted chip
-/// and the B11 reschedule target) plus how many the day carries (the "+N"
-/// overflow count). `first: None` = the day is empty.
-struct AllDayCell {
-    first: Option<Event>,
-    count: usize,
+/// Packed all-day span for rendering in the strip.
+/// Contains the event, its assigned row, and geometry (left/width %).
+#[derive(Debug, Clone)]
+struct PackedAllDaySpan {
+    event: Event,
+    row: i32,
+    left_pct: f32,
+    width_pct: f32,
+    continues_left: bool,
+    continues_right: bool,
+    is_long_timed: bool,
+    color_id: Option<u8>,
+    start_day: i32,
+    end_day: i32,
 }
 
-/// Per-day all-day rollup, `days` order preserved. Shared by the strip paint
-/// in `time_grid` and the strip-height half of the scroll-target estimate in
-/// `week_day_grid` (task D6/N29) so neither can drift from the other.
-fn all_day_cells(
+/// Pack all-day events + timed events ≥ 24h into rows for the all-day strip.
+/// Returns the packed spans and the total number of rows needed.
+/// Shared by the strip paint in `time_grid` and the scroll-target estimate in
+/// `week_day_grid` so neither can drift from the other.
+fn pack_all_day_strip(
     occ: &[(Event, DateTime<Utc>)],
     days: &[NaiveDate],
     tz_ref: Option<&str>,
-) -> Vec<AllDayCell> {
-    days.iter()
-        .map(|d| {
-            let mut first: Option<Event> = None;
-            let mut count = 0usize;
-            for (ev, st) in occ {
-                if !ev.all_day {
-                    continue;
-                }
-                let sd = gcalendar_core::policy::local_date(tz_ref, st);
-                let end_raw = ev.end - chrono::Duration::seconds(1);
-                let ed = gcalendar_core::policy::local_date(tz_ref, &end_raw.max(*st));
-                if *d >= sd && *d <= ed {
-                    if first.is_none() {
-                        first = Some(ev.clone());
-                    }
-                    count += 1;
-                }
+) -> (Vec<PackedAllDaySpan>, i32) {
+    let num_days = days.len() as i32;
+    if num_days == 0 {
+        return (Vec::new(), 0);
+    }
+
+    // Collect all-day events and timed events ≥ 24h
+    let mut spans: Vec<AllDaySpanInput> = Vec::new();
+    for (idx, (ev, st)) in occ.iter().enumerate() {
+        let sd = gcalendar_core::policy::local_date(tz_ref, st);
+        let end_raw = ev.end - chrono::Duration::seconds(1);
+        let ed = gcalendar_core::policy::local_date(tz_ref, &end_raw.max(*st));
+
+        // Check if this event intersects the visible day range
+        let vis_start = days.first().copied();
+        let vis_end = days.last().copied();
+        if let (Some(vs), Some(ve)) = (vis_start, vis_end) {
+            if ed < vs || sd > ve {
+                continue; // Event is completely outside visible range
             }
-            AllDayCell { first, count }
-        })
-        .collect()
+        }
+
+        let is_all_day = ev.all_day;
+        let duration = ev.end - *st;
+        let is_long_timed = !is_all_day && duration >= chrono::Duration::hours(24);
+
+        if !is_all_day && !is_long_timed {
+            continue; // Regular timed event, not for the all-day strip
+        }
+
+        // Compute day indices relative to the visible range start
+        let vis_start = days[0];
+        let start_day = (sd - vis_start).num_days().max(0) as i32;
+        let end_day = (ed - vis_start).num_days().min(i64::from(num_days - 1)) as i32;
+
+        // Determine continues_left/right based on actual event bounds vs visible range
+        let continues_left = sd < vis_start;
+        let continues_right = ed > days[num_days as usize - 1];
+
+        spans.push(AllDaySpanInput {
+            id: idx,
+            start_day,
+            end_day,
+            is_long_timed,
+            color_id: ev.color_id.map(|c| c.to_string()),
+        });
+    }
+
+    // Sort by start_day asc, then end_day desc (longer spans first)
+    spans.sort_by(|a, b| {
+        a.start_day
+            .cmp(&b.start_day)
+            .then_with(|| b.end_day.cmp(&a.end_day))
+    });
+
+    // Pack using the core algorithm
+    let packed_outputs = pack_all_day_spans(&spans, num_days);
+
+    // Convert to our render struct with the actual event data and continues flags
+    let mut result: Vec<PackedAllDaySpan> = Vec::new();
+    let total_rows = packed_outputs.iter().map(|o| o.total_rows).max().unwrap_or(0);
+
+    for output in packed_outputs {
+        // Find the original event
+        let (ev, st) = &occ[output.id];
+        let sd = gcalendar_core::policy::local_date(tz_ref, st);
+        let end_raw = ev.end - chrono::Duration::seconds(1);
+        let ed = gcalendar_core::policy::local_date(tz_ref, &end_raw.max(*st));
+        let vis_start = days[0];
+        let continues_left = sd < vis_start;
+        let continues_right = ed > days[num_days as usize - 1];
+
+        result.push(PackedAllDaySpan {
+            event: ev.clone(),
+            row: output.row,
+            left_pct: output.left_pct,
+            width_pct: output.width_pct,
+            continues_left,
+            continues_right,
+            is_long_timed: output.is_long_timed,
+            color_id: ev.color_id,
+            start_day: output.start_day,
+            end_day: output.end_day,
+        });
+    }
+
+    (result, total_rows)
 }
 
 /// The week/day time grid inside its vertical scroll area (the same area the
@@ -2926,13 +3004,11 @@ fn week_day_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[
         let nl = gcalendar_core::policy::local_naive(tz_ref, &now);
         let now_min = nl.hour() as f32 * 60.0 + nl.minute() as f32 + nl.second() as f32 / 60.0;
         // The strip height is data-dependent; only this rare frame pays for
-        // the extra occurrence pass (shared `all_day_cells` rollup).
+        // the extra occurrence pass (shared `pack_all_day_strip` rollup).
         let (from, to) = range(app);
-        let strip_h = if all_day_cells(&app.occurrences(from, to), days, tz_ref)
-            .iter()
-            .any(|c| c.first.is_some())
-        {
-            ALL_DAY_H
+        let (_, total_rows) = pack_all_day_strip(&app.occurrences(from, to), days, tz_ref);
+        let strip_h = if total_rows > 0 {
+            total_rows as f32 * ALL_DAY_ROW_H
         } else {
             0.0
         };
@@ -3024,28 +3100,16 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
     let end_min = (LAST_HOUR + 1) * 60;
     let grid_h = (end_min - start_min) as f32 / 60.0 * HOUR_PX;
 
-    // All-day strip (only when needed): first chip per day + "+N" overflow.
-    // The rollup is shared with the scroll-target estimate in `week_day_grid`
-    // (task D6/N29) — same math, no second source of truth.
-    let cells = all_day_cells(&occ, days, tz_ref);
-    let all_day_lines: Vec<Option<String>> = cells
-        .iter()
-        .map(|c| {
-            c.first.as_ref().map(|ev| {
-                let extra = if c.count > 1 {
-                    format!(" +{}", c.count - 1)
-                } else {
-                    String::new()
-                };
-                format!("{}{extra}", ev.summary)
-            })
-        })
-        .collect();
-    // The first all-day event per day — the chip the strip paints. A press on
-    // a chip reschedules that event instead of drag-creating (task B11).
-    let all_day_first: Vec<Option<Event>> = cells.iter().map(|c| c.first.clone()).collect();
-    let has_all_day = all_day_lines.iter().any(Option::is_some);
-    let all_day_h = if has_all_day { ALL_DAY_H } else { 0.0 };
+    // All-day strip: pack multi-day spans into rows using first-free-row algorithm
+    // (design-copy D19). Includes all-day events and timed events ≥ 24h (Google rule).
+    // Strip height = rows × 24px; chips 21px rounded-md.
+    let (packed_spans, total_rows) = pack_all_day_strip(&occ, days, tz_ref);
+    let has_all_day = !packed_spans.is_empty();
+    let all_day_h = if has_all_day {
+        total_rows as f32 * ALL_DAY_ROW_H
+    } else {
+        0.0
+    };
 
     let width = ui.available_width().max(320.0);
     let total = Vec2::new(width, header_h + all_day_h + grid_h + GRID_PAD_H);
@@ -3079,30 +3143,90 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
             vec![Pos2::new(rect.left(), strip.bottom()), Pos2::new(rect.right(), strip.bottom())],
             Stroke::new(1.0_f32, t.grid),
         );
-        for (i, line) in all_day_lines.iter().enumerate() {
-            let Some(text) = line else { continue };
-            let x0 = rect.left() + gutter + i as f32 * col_w + 3.0;
-            let chip = Rect::from_min_size(
-                Pos2::new(x0, strip_top + 3.0),
-                Vec2::new((col_w - 6.0).max(20.0), 14.0),
+
+        // Draw horizontal row separators within the strip
+        for row in 1..total_rows {
+            let y = strip_top + row as f32 * ALL_DAY_ROW_H;
+            p.line(
+                vec![Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+                Stroke::new(1.0_f32, t.grid),
             );
+        }
+
+        // Render each packed span as a chip in its assigned row
+        for span in &packed_spans {
+            let row_top = strip_top + span.row as f32 * ALL_DAY_ROW_H;
+            // Chip height: 21px (design-copy D19), vertically centered in 24px row
+            let chip_h = 21.0;
+            let chip_y = row_top + (ALL_DAY_ROW_H - chip_h) / 2.0;
+
+            // Chip horizontal position: left_pct/width_pct of column width
+            let col_content_w = (col_w - 6.0).max(24.0); // account for 3px padding on each side
+            let chip_left = rect.left() + gutter + span.left_pct / 100.0 * col_content_w;
+            let chip_width = (span.width_pct / 100.0 * col_content_w).max(24.0);
+
+            let chip = Rect::from_min_size(
+                Pos2::new(chip_left, chip_y),
+                Vec2::new(chip_width, chip_h),
+            );
+
+            // Visual indication for continues_left/right: slightly different rounding
+            let corner_radius = if span.continues_left || span.continues_right {
+                2.0 // Less rounded on the continuing side (will be handled by rect_filled)
+            } else {
+                4.0 // Standard rounded-md
+            };
+
             // D2: all-day chips are solid cards — the solid pair of the
             // event colour (solidBg + its AA foreground), never the old
             // accent container fill.
-            let fill = all_day_first
-                .get(i)
-                .and_then(|e| e.as_ref())
-                .map(|ev| palette_color(ev.color_id, t))
-                .unwrap_or(t.accent);
+            let fill = palette_color(span.color_id, t);
             let colors = card_colors(&color32_to_hex(fill), app.dark, CardStyle::Solid);
             let chip_bg = hex_color(&colors.bg, t.accent_container);
             let chip_fg = hex_color(&colors.fg, t.on_accent_container);
-            p.rect_filled(chip, 3.0, chip_bg);
-            let max_chars = ((chip.width() - 6.0) / 5.4).max(3.0) as usize;
+
+            // Draw chip with rounded corners
+            p.rect_filled(chip, corner_radius, chip_bg);
+
+            // If continues_left, draw a small left arrow indicator
+            if span.continues_left {
+                let arrow_size = 8.0;
+                let arrow_x = chip.left() + 2.0;
+                let arrow_y = chip.center().y;
+                p.text(
+                    Pos2::new(arrow_x, arrow_y),
+                    egui::Align2::LEFT_CENTER,
+                    "◀",
+                    FontId::proportional(8.0),
+                    chip_fg,
+                );
+            }
+
+            // If continues_right, draw a small right arrow indicator
+            if span.continues_right {
+                let arrow_size = 8.0;
+                let arrow_x = chip.right() - 10.0;
+                let arrow_y = chip.center().y;
+                p.text(
+                    Pos2::new(arrow_x, arrow_y),
+                    egui::Align2::RIGHT_CENTER,
+                    "▶",
+                    FontId::proportional(8.0),
+                    chip_fg,
+                );
+            }
+
+            // Draw event title
+            let max_chars = ((chip.width() - 16.0) / 5.4).max(3.0) as usize;
+            let text = if span.continues_left || span.continues_right {
+                format!("{}", span.event.summary)
+            } else {
+                span.event.summary.clone()
+            };
             p.text(
-                Pos2::new(chip.left() + 3.0, chip.center().y),
+                Pos2::new(chip.left() + 8.0, chip.center().y),
                 egui::Align2::LEFT_CENTER,
-                clip_text(text, max_chars),
+                clip_text(&text, max_chars),
                 FontId::proportional(10.0),
                 chip_fg,
             );
@@ -3236,11 +3360,30 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
     };
     // The strip's chip rects (same geometry the strip paints): a press on a
     // chip reschedules that all-day event instead of drag-creating (B11).
-    let chip_rect_at = |i: usize| -> Rect {
-        Rect::from_min_size(
-            Pos2::new(rect.left() + gutter + i as f32 * col_w + 3.0, strip_top + 3.0),
-            Vec2::new((col_w - 6.0).max(20.0), 14.0),
-        )
+    // Returns (row, span_index) if a chip is hit, None otherwise.
+    let hit_test_all_day_chip = |pos: Pos2| -> Option<(i32, usize)> {
+        if !has_all_day || pos.y < strip_top || pos.y >= top {
+            return None;
+        }
+        let row = ((pos.y - strip_top) / ALL_DAY_ROW_H).floor() as i32;
+        if row < 0 || row >= total_rows {
+            return None;
+        }
+        let col_content_w = (col_w - 6.0).max(24.0);
+        for (idx, span) in packed_spans.iter().enumerate() {
+            if span.row != row {
+                continue;
+            }
+            let chip_left = rect.left() + gutter + span.left_pct / 100.0 * col_content_w;
+            let chip_width = (span.width_pct / 100.0 * col_content_w).max(24.0);
+            let chip_h = 21.0;
+            let chip_y = strip_top + span.row as f32 * ALL_DAY_ROW_H + (ALL_DAY_ROW_H - chip_h) / 2.0;
+            let chip = Rect::from_min_size(Pos2::new(chip_left, chip_y), Vec2::new(chip_width, chip_h));
+            if chip.contains(pos) {
+                return Some((row, idx));
+            }
+        }
+        None
     };
 
     // Drop a drag stamped by an earlier view/anchor (view switch mid-drag).
@@ -3268,35 +3411,35 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
         } else if pos.y < top {
             // All-day strip: a press on an existing chip reschedules that
             // event; an empty cell drag-creates for the pressed column.
-            let col = grid_day_at(rect.left(), gutter, col_w, n, pos.x);
-            match all_day_first.get(col).cloned().flatten() {
-                Some(ev) if chip_rect_at(col).contains(pos) => {
-                    app.grid_card_drag = Some(GridCardDragState {
-                        view: app.view,
-                        anchor: app.anchor,
-                        event_id: ev.id.clone(),
-                        kind: DragKind::Body, // the strip has no resize band
-                        press_pos: pos,
-                        orig_start_min: 0,
-                        orig_end_min: 0,
-                        day: days[col],
-                        all_day: true,
-                        recurring: ev.is_recurring(),
-                        dragging: false,
-                        cur_pos: pos,
-                    });
-                }
-                _ => {
-                    app.grid_drag = Some(GridDragState {
-                        view: app.view,
-                        anchor: app.anchor,
-                        press_pos: pos,
-                        day: days[col],
-                        all_day: true,
-                        dragging: false,
-                        cur_pos: pos,
-                    });
-                }
+            if let Some((row, span_idx)) = hit_test_all_day_chip(pos) {
+                let span = &packed_spans[span_idx];
+                let ev = &span.event;
+                app.grid_card_drag = Some(GridCardDragState {
+                    view: app.view,
+                    anchor: app.anchor,
+                    event_id: ev.id.clone(),
+                    kind: DragKind::Body, // the strip has no resize band
+                    press_pos: pos,
+                    orig_start_min: 0,
+                    orig_end_min: 0,
+                    day: days[span.start_day as usize],
+                    all_day: true,
+                    recurring: ev.is_recurring(),
+                    dragging: false,
+                    cur_pos: pos,
+                });
+            } else {
+                // Empty area in the all-day strip: drag-create for the pressed column
+                let col = grid_day_at(rect.left(), gutter, col_w, n, pos.x);
+                app.grid_drag = Some(GridDragState {
+                    view: app.view,
+                    anchor: app.anchor,
+                    press_pos: pos,
+                    day: days[col],
+                    all_day: true,
+                    dragging: false,
+                    cur_pos: pos,
+                });
             }
         } else if pos.y > grid.bottom() {
             // the allocation's bottom padding is not grid
@@ -8722,8 +8865,8 @@ mod tests {
         let vp = 500.0;
         // 12:00 → 10:00 at the top: header 20 + 10 h × 42 = 440 (≤ max)
         assert_eq!(scroll_target_px(12.0 * 60.0, 0.0, vp), 440.0);
-        // the all-day strip shifts the target by its row height
-        assert_eq!(scroll_target_px(12.0 * 60.0, ALL_DAY_H, vp), 460.0);
+        // the all-day strip shifts the target by its row height (now 24px)
+        assert_eq!(scroll_target_px(12.0 * 60.0, ALL_DAY_H, vp), 464.0);
         // 14:37 → desired 20 + 757/60 × 42 ≈ 549.9 > max → clamped to 534
         let want = (20.0 + 757.0 / 60.0 * HOUR_PX).min(534.0);
         assert!((scroll_target_px(14.0 * 60.0 + 37.0, 0.0, vp) - want).abs() < 1e-3);
