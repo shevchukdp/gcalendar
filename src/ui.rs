@@ -6,7 +6,7 @@ use eframe::egui::{self, Color32, FontId, Frame, Pos2, Rect, RichText, Sense, St
 use uuid::Uuid;
 
 use gcalendar_core::grid::{AllDaySpanInput, DragKind, Window, naive_to_utc, PackedInput, pack_all_day_spans, pack_timed_events_default};
-use gcalendar_core::models::{AccountStatus, Attendee, Event, EventStatus, Reminder, ReminderUnit, Task, TaskStatus};
+use gcalendar_core::models::{AccountStatus, Attendee, Calendar, Event, EventStatus, Provenance, Reminder, ReminderUnit, Task, TaskStatus};
 use gcalendar_core::palette;
 use gcalendar_core::policy::{snooze_new_due, task_due_state, DueState};
 use gcalendar_core::Clock;
@@ -363,7 +363,9 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
     // Task D4: 68 px topbar (brand chip, editable title, search pill, state cluster).
     egui::Panel::top("header").exact_size(68.0).show(ui, |ui| header(ui, app, &t));
     if app.sidebar_open {
-        egui::Panel::left("sidebar").exact_size(230.0).show(ui, |ui| sidebar(ui, app, &t));
+        egui::Panel::left("sidebar")
+            .exact_size(SIDEBAR_WIDTH)
+            .show(ui, |ui| sidebar(ui, app, &t));
     }
     let detail_id = app.selected.clone();
     egui::Panel::bottom("status").exact_size(20.0).show(ui, |ui| {
@@ -2259,22 +2261,41 @@ pub fn range(app: &GCalendarApp) -> (DateTime<Utc>, DateTime<Utc>) {
 
 // ----------------------------------------------------------------- sidebar
 
-/// N24 preempt emphasis: amber — the same value as the staged-reminder dot
-/// painted further down this sidebar. D12's semantic danger/warning tokens
-/// have not landed in [`Tokens`] yet, so this stays a local constant (per
-/// the dispatch) and gets replaced when the triads arrive.
-const PREEMPT_AMBER: Color32 = Color32::from_rgb(0xE8, 0xA8, 0x38);
-/// Translucent amber fill (~12 % alpha) for the preempt card; reads as a
-/// warm tint on both the light and the dark canvas. Premultiplied for the
-/// const ctor: `0xE8·30/255≈0x1B`, `0xA8·30/255≈0x14`, `0x38·30/255≈0x07`.
-const PREEMPT_AMBER_FILL: Color32 = Color32::from_rgba_premultiplied(0x1B, 0x14, 0x07, 30);
-/// N24 preempt window: an event starting in less than 15 minutes gets the
-/// emphasis (design-copy N24/D5 rule: "preempt <15min").
+/// Task D5: Tempora LeftSidebar is a 224 px rail (`max-w-[224px]` in the
+/// design copy); the egui panel had grown to 230 px.
+const SIDEBAR_WIDTH: f32 = 224.0;
+
+/// D5 FAB: the keyboard hint shown on the Create pill. Pinned to the
+/// `create` entry of the shared shortcut map by
+/// `fab_hint_matches_the_create_shortcut`, so the hint can never drift from
+/// the actual shortcut.
+const FAB_HINT: &str = "C";
+/// D5 sidebar geometry (design-copy D5 / Tempora LeftSidebar.svelte):
+/// h-11 rounded-2xl FAB pill, 7×28 px circular mini-month cells with h-7
+/// nav buttons, 16 px swatch checkbox rows.
+const SIDEBAR_FAB_H: f32 = 44.0;
+const SIDEBAR_FAB_RADIUS: f32 = 16.0;
+const MINI_CELL: f32 = 28.0;
+const MINI_GAP: f32 = 2.0;
+const MINI_NAV: f32 = 28.0;
+const SWATCH: f32 = 16.0;
+const CAL_ROW_H: f32 = 28.0;
+
+/// N24/D5 preempt window: an event starting in less than 15 minutes
+/// outranks a live event in the Up-Next card (design-copy N24/D5 rule:
+/// "event starting <15 min outranks live event").
 const PREEMPT_WINDOW_SECS: i64 = 15 * 60;
 
-/// N24 preempt predicate: true while `start` is strictly within the next
-/// 15 minutes (already-started events never qualify — the Up-Next card only
-/// shows occurrences with `start >= now`).
+/// D5 Up-Next card geometry: rounded border card with padding, and a
+/// rounded countdown chip (danger-bg for live, accent-container for
+/// upcoming).
+const UP_NEXT_CARD_PAD: f32 = 8.0;
+const UP_NEXT_CARD_RADIUS: f32 = 8.0;
+const UP_NEXT_CHIP_H: f32 = 20.0;
+const UP_NEXT_CHIP_RADIUS: f32 = 4.0;
+
+/// N24/D5 preempt predicate: true while `start` is strictly within the next
+/// 15 minutes (already-started events never qualify).
 fn is_up_next_preempt(now: DateTime<Utc>, start: DateTime<Utc>) -> bool {
     let secs = (start - now).num_seconds();
     secs > 0 && secs < PREEMPT_WINDOW_SECS
@@ -2288,18 +2309,125 @@ fn up_next_window(tz: Option<&str>, now: DateTime<Utc>) -> (DateTime<Utc>, DateT
     (now, to)
 }
 
-/// N24 selection: the earliest not-yet-started, not-ended, non-all-day
-/// occurrence in the (already windowed) list. All-day events have no
-/// meaningful start countdown; live events (started, not ended) are out of
-/// the card's scope — reminder toasts and the detail panel cover those.
+/// D5 card scan window: from the start of today in the display zone through
+/// the end of tomorrow, so currently-live occurrences that started today are
+/// included alongside upcoming ones.
+fn up_next_card_window(tz: Option<&str>, now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
+    let today = gcalendar_core::policy::local_date(tz, &now);
+    let (from, _) = gcalendar_core::policy::day_bounds(tz, today);
+    let (_, to) = gcalendar_core::policy::day_bounds(tz, today + chrono::Duration::days(1));
+    (from, to)
+}
+
+/// End instant of one concrete occurrence: recurring instances keep the
+/// master's duration instead of the master row's end date.
+fn occurrence_end(ev: &Event, st: DateTime<Utc>) -> DateTime<Utc> {
+    st + ev.end.signed_duration_since(ev.start)
+}
+
+/// D5 Up-Next selection with live-event support and the preempt rule:
+/// - upcoming events starting in <15 min (preempt) outrank live events;
+/// - otherwise a live event (started, not ended) outranks later upcoming;
+/// - otherwise the earliest upcoming non-all-day occurrence.
+/// Ordering/truncation is delegated to [`gcalendar_native::up_next`] — no
+/// duplicate sort logic here.
+#[derive(Debug, Clone)]
+struct UpNextSelection {
+    ev: Event,
+    start: DateTime<Utc>,
+    live: bool,
+}
+
+/// Feed the bucket through the shared native tray model ordering
+/// ([`gcalendar_native::up_next`]: start time then account id, stable) and
+/// resolve the top `TrayItem` back to its occurrence.
+fn earliest_by_native_up_next(
+    bucket: Vec<(Event, DateTime<Utc>)>,
+) -> Option<(Event, DateTime<Utc>)> {
+    let items: Vec<gcalendar_native::TrayItem> = bucket
+        .iter()
+        .map(|(ev, st)| gcalendar_native::TrayItem {
+            account_id: ev.account_id.clone(),
+            summary: ev.id.clone(), // stable id key to resolve the tray item back
+            start: *st,
+            is_task: false,
+        })
+        .collect();
+    let top = gcalendar_native::up_next(&items, 1).into_iter().next()?;
+    bucket.into_iter().find(|(ev, st)| {
+        ev.id == top.summary && ev.account_id == top.account_id && *st == top.start
+    })
+}
+
+fn select_up_next(
+    occ: &[(Event, DateTime<Utc>)],
+    now: DateTime<Utc>,
+) -> Option<UpNextSelection> {
+    let mut preempt: Vec<(Event, DateTime<Utc>)> = Vec::new();
+    let mut live: Vec<(Event, DateTime<Utc>)> = Vec::new();
+    let mut upcoming: Vec<(Event, DateTime<Utc>)> = Vec::new();
+    for (ev, st) in occ {
+        if ev.all_day {
+            continue;
+        }
+        let end = occurrence_end(ev, *st);
+        if end <= now {
+            continue;
+        }
+        if *st <= now {
+            live.push((ev.clone(), *st));
+        } else if is_up_next_preempt(now, *st) {
+            preempt.push((ev.clone(), *st));
+        } else {
+            upcoming.push((ev.clone(), *st));
+        }
+    }
+    if let Some((ev, st)) = earliest_by_native_up_next(preempt) {
+        return Some(UpNextSelection { ev, start: st, live: false });
+    }
+    if let Some((ev, st)) = earliest_by_native_up_next(live) {
+        return Some(UpNextSelection { ev, start: st, live: true });
+    }
+    earliest_by_native_up_next(upcoming).map(|(ev, st)| UpNextSelection {
+        ev,
+        start: st,
+        live: false,
+    })
+}
+
+/// Compatibility helper (same signature the sidebar tests pin): returns the
+/// selected event + start under the D5 preempt/live rules.
 fn pick_up_next(
     occ: &[(Event, DateTime<Utc>)],
     now: DateTime<Utc>,
 ) -> Option<(Event, DateTime<Utc>)> {
-    occ.iter()
-        .filter(|(ev, st)| !ev.all_day && *st >= now && ev.end > now)
-        .min_by_key(|(_, st)| *st)
-        .cloned()
+    select_up_next(occ, now).map(|s| (s.ev, s.start))
+}
+
+/// D5 countdown chip text: `sidebar.starts_in` / `sidebar.ends_in` templates
+/// with the localized `minutes_short` unit ("Starts in 45 min",
+/// "Начнётся через 45 мин", "Почнеться через 45 хв", "Beginnt in 45 Min.").
+fn up_next_chip_text(locale: &str, key: &str, minutes: i64) -> String {
+    let unit = gcalendar_i18n::tr(locale, "minutes_short")
+        .unwrap_or_else(|| "min".to_string());
+    let arg = format!("{} {}", minutes.max(1), unit);
+    let tpl = gcalendar_i18n::tr(locale, key).unwrap_or_default();
+    gcalendar_i18n::fmt_msg(&tpl, &[arg.as_str()])
+}
+
+/// Ceiling minute count for the chip (minimum 1 min, matching the pill
+/// formatter's ceiling rule for positive deltas).
+fn up_next_chip_minutes(now: DateTime<Utc>, target: DateTime<Utc>) -> i64 {
+    let secs = (target - now).num_seconds().max(0);
+    ((secs + 59) / 60).max(1)
+}
+
+/// Paint the lucide-style Clock icon for upcoming chips (circle + hands).
+fn paint_up_next_clock(painter: &egui::Painter, center: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.2_f32, color);
+    painter.circle_stroke(center, 3.6, stroke);
+    painter.line_segment([center, center + Vec2::new(0.0, -2.2)], stroke);
+    painter.line_segment([center, center + Vec2::new(1.7, 0.2)], stroke);
 }
 
 /// N24 countdown line, reusing the pill model's formatter
@@ -2343,11 +2471,72 @@ fn mini_month_layout(first: NaiveDate) -> (NaiveDate, i64) {
     (first - chrono::Duration::days(lead), cells)
 }
 
-/// N24: the Up-Next card at the top of the sidebar — next event summary +
-/// start time + live countdown, amber emphasis when the start is < 15 min
-/// away, a "Join …" affordance when the event carries a conference, and a
-/// whole-card click that opens the event through the existing
-/// selected + editor path.
+/// D5: Create FAB pill at the very top of the sidebar — 44 px tall, 16 px
+/// rounded pill, accent-coloured plus glyph, localized "Create" label and
+/// the "C" keyboard hint. Clicking it opens the existing Quick Add dialog
+/// (the same effect as the `C` shortcut).
+fn draw_create_fab(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, SIDEBAR_FAB_H), Sense::hover());
+    let id = ui.scope_id().with("sidebar_create_fab");
+    let resp = ui.interact(rect, id, Sense::click());
+    // Tempora LeftSidebar.svelte:127-140: an elevated (surface) pill with a
+    // subtle border and `--shadow-sm`; the plus glyph alone carries the
+    // accent. egui paints shadows flat - the offset translucent rect mirrors
+    // the layer-1 shadow token the D1 scale defines for egui side.
+    let fill = if resp.hovered() { t.hover } else { t.surface };
+    ui.painter()
+        .rect_filled(rect.translate(egui::vec2(0.0, 1.0)), SIDEBAR_FAB_RADIUS, t.shadow_sm);
+    ui.painter()
+        .rect_filled(rect, SIDEBAR_FAB_RADIUS, fill);
+    ui.painter().rect_stroke(
+        rect,
+        SIDEBAR_FAB_RADIUS,
+        Stroke::new(1.0_f32, t.border),
+        egui::StrokeKind::Inside,
+    );
+    // Plus glyph in the accent colour on the left.
+    ui.painter().text(
+        Pos2::new(rect.left() + 18.0, rect.center().y),
+        egui::Align2::CENTER_CENTER,
+        "+",
+        FontId::proportional(18.0),
+        t.accent,
+    );
+    // Localized Create label after the plus glyph (Tempora: `gap-3 px-5`),
+    // text-primary like the design source (key from the D5 catalog; never a
+    // hard-coded English word).
+    let label = gcalendar_i18n::tr(&app.locale, "sidebar.create").unwrap_or_default();
+    ui.painter().text(
+        Pos2::new(rect.left() + 34.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.0),
+        t.text,
+    );
+    // Keyboard hint on the right edge, muted.
+    ui.painter().text(
+        Pos2::new(rect.right() - 14.0, rect.center().y),
+        egui::Align2::CENTER_CENTER,
+        FAB_HINT,
+        FontId::proportional(10.0),
+        t.muted,
+    );
+    let resp = resp.on_hover_text(
+        gcalendar_i18n::tr(&app.locale, "sidebar.create").unwrap_or_default(),
+    );
+    if resp.clicked() {
+        app.quickadd_open = true;
+    }
+    ui.add_space(6.0);
+}
+
+/// D5: the Up-Next card under the mini-month — rounded card with border and
+/// padding. Live event → danger-bg "Ends in …" chip; upcoming → accent
+/// container "Starts in …" chip with a painted Clock icon; title 13 semibold;
+/// time 12 muted; an accent-pill provider/platform Join button when the event
+/// carries a conference URL; <15 min preempt outranks a live event. Selection
+/// and ordering reuse the shared tray model from `crates/native`.
 fn draw_up_next_card(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, now: DateTime<Utc>) {
     ui.label(strong(
         gcalendar_i18n::tr(&app.locale, "sidebar.upnext").unwrap_or_default(),
@@ -2355,45 +2544,74 @@ fn draw_up_next_card(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, now:
         t.text,
     ));
     let tz = app.display_tz.clone();
-    let (from, to) = up_next_window(tz.as_deref(), now);
+    let (from, to) = up_next_card_window(tz.as_deref(), now);
     let occ = app.occurrences(from, to);
-    let Some((ev, start)) = pick_up_next(&occ, now) else {
+
+    // Build the shared tray model snapshot (accounts + native-ranked items).
+    // `up_next` from crates/native owns the deterministic order (start time,
+    // then account id); the card never duplicates that sort.
+    let tray_items: Vec<gcalendar_native::TrayItem> = occ
+        .iter()
+        .filter(|(ev, st)| !ev.all_day && occurrence_end(ev, *st) > now)
+        .map(|(ev, st)| gcalendar_native::TrayItem {
+            account_id: ev.account_id.clone(),
+            summary: ev.id.clone(),
+            start: *st,
+            is_task: false,
+        })
+        .collect();
+    let tray = gcalendar_native::TrayModel {
+        accounts: app
+            .accounts
+            .iter()
+            .map(|a| gcalendar_native::TrayAccount {
+                id: a.id.clone(),
+                label: a.display_name.clone().unwrap_or_else(|| a.account_email.clone()),
+                selected: app.selected_account.as_deref() == Some(a.id.as_str()),
+            })
+            .collect(),
+        up_next: gcalendar_native::up_next(&tray_items, 1),
+        pending_changes: app
+            .db
+            .as_ref()
+            .and_then(|d| d.pending_sync_count().ok())
+            .unwrap_or(0) as usize,
+    };
+    if tray.up_next.is_empty() {
         ui.label(txt(
-            gcalendar_i18n::tr(&app.locale, "no_events").unwrap_or_default(),
+            gcalendar_i18n::tr(&app.locale, "sidebar.no_upcoming").unwrap_or_default(),
+            11.0,
+            t.muted,
+        ));
+        ui.add_space(4.0);
+        return;
+    }
+    let Some(sel) = select_up_next(&occ, now) else {
+        ui.label(txt(
+            gcalendar_i18n::tr(&app.locale, "sidebar.no_upcoming").unwrap_or_default(),
             11.0,
             t.muted,
         ));
         ui.add_space(4.0);
         return;
     };
-    let preempt = is_up_next_preempt(now, start);
-    let (stroke, fill) = if preempt {
-        (
-            Stroke::new(1.0_f32, PREEMPT_AMBER),
-            PREEMPT_AMBER_FILL,
-        )
-    } else {
-        (Stroke::new(1.0_f32, t.border), t.surface)
-    };
+    let ev = sel.ev;
+    let start = sel.start;
+    let live = sel.live;
+
     let frame = Frame::NONE
-        .fill(fill)
-        .stroke(stroke)
-        .inner_margin(8.0)
-        .corner_radius(8.0);
+        .fill(t.surface)
+        .stroke(Stroke::new(1.0_f32, t.border))
+        .inner_margin(UP_NEXT_CARD_PAD)
+        .corner_radius(UP_NEXT_CARD_RADIUS);
     let mut join_clicked = false;
     let id = ui.scope_id().with("upnext_card");
     let ir = frame.show(ui, |ui| {
-        // summary, truncated to the card width
+        // title: 13 px semibold, truncated to the card width
         ui.add(
-            egui::Label::new(txt(
-                ev.summary.clone(),
-                12.0,
-                if preempt { PREEMPT_AMBER } else { t.text },
-            ))
-            .truncate(),
+            egui::Label::new(strong(ev.summary.clone(), 13.0, t.text)).truncate(),
         );
-        // time + countdown row; the Join affordance sits right when the
-        // event carries a conference
+        // time 12 muted
         let time_text = {
             let d = gcalendar_core::policy::local_date(tz.as_deref(), &start);
             let today = gcalendar_core::policy::local_date(tz.as_deref(), &now);
@@ -2406,14 +2624,66 @@ fn draw_up_next_card(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, now:
             }
         };
         ui.horizontal(|ui| {
-            ui.label(txt(time_text, 11.0, t.muted));
-            if let Some(text) = up_next_countdown_text(&app.locale, now, start) {
-                let color = if preempt { PREEMPT_AMBER } else { t.accent };
-                ui.label(txt(text, 11.0, color));
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(txt(time_text, 12.0, t.muted));
+
+            // Countdown chip: live = danger-bg / "Ends in …" (minutes to the
+            // occurrence end); upcoming = accent-container / "Starts in …" +
+            // Clock icon (minutes to the start).
+            let chip_target = if live {
+                occurrence_end(&ev, start)
+            } else {
+                start
+            };
+            let chip_key = if live {
+                "sidebar.ends_in"
+            } else {
+                "sidebar.starts_in"
+            };
+            let chip_text = up_next_chip_text(
+                &app.locale,
+                chip_key,
+                up_next_chip_minutes(now, chip_target),
+            );
+            let chip_fg = if live { t.danger } else { t.on_accent_container };
+            let chip_bg = if live {
+                t.danger_bg
+            } else {
+                t.accent_container
+            };
+            let galley = ui.painter().layout_no_wrap(
+                chip_text.clone(),
+                FontId::proportional(10.5),
+                chip_fg,
+            );
+            let icon_w = if live { 0.0 } else { 12.0 };
+            let chip_w = (galley.size().x + icon_w + 10.0)
+                .min(ui.available_width().max(24.0));
+            let chip_rect = ui
+                .allocate_exact_size(Vec2::new(chip_w, UP_NEXT_CHIP_H), Sense::hover())
+                .0;
+            ui.painter()
+                .rect_filled(chip_rect, UP_NEXT_CHIP_RADIUS, chip_bg);
+            let mut text_x = chip_rect.left() + 5.0;
+            if !live {
+                paint_up_next_clock(
+                    ui.painter(),
+                    Pos2::new(chip_rect.left() + 8.0, chip_rect.center().y),
+                    t.accent,
+                );
+                text_x += icon_w;
             }
-            // <= 30 s to start: the pill formatter's idle boundary — the
-            // start time above is the most useful "countdown" at that point.
-            if !ev.conferences.is_empty() {
+            ui.painter().text(
+                Pos2::new(text_x, chip_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                chip_text,
+                FontId::proportional(10.5),
+                chip_fg,
+            );
+        });
+        // Join accent pill + provider/platform label when a meeting URL exists
+        if !ev.conferences.is_empty() {
+            ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let c = &ev.conferences[0];
                     let provider = gcalendar_core::providers::classify_meeting(
@@ -2423,8 +2693,14 @@ fn draw_up_next_card(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, now:
                     let base =
                         gcalendar_i18n::tr(&app.locale, "sidebar.join").unwrap_or_default();
                     let label = conference_join_label(provider, &base);
+                    // Accent pill: accent-container fill with the paired
+                    // on-accent-container foreground token.
                     if ui
-                        .small_button(txt(label, 10.5, t.accent))
+                        .add(
+                            egui::Button::new(txt(label, 10.5, t.on_accent_container))
+                                .fill(t.accent_container)
+                                .corner_radius(10.0),
+                        )
                         .on_hover_text(c.entry_point.clone())
                         .clicked()
                     {
@@ -2438,8 +2714,8 @@ fn draw_up_next_card(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, now:
                         }
                     }
                 });
-            }
-        });
+            });
+        }
     });
     // whole-card click; the Join button consumes its own clicks first
     let resp = ui.interact(ir.response.rect, id, Sense::click());
@@ -2452,15 +2728,42 @@ fn draw_up_next_card(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, now:
     ui.add_space(6.0);
 }
 
-/// N25: the mini-month card under the Up-Next card — a 7-column grid of the
-/// CURRENT month (numbers + today highlight + event dots); clicking a day
+/// D5 mini-month month state: `stored` (the ‹ › buttons / day click) wins;
+/// `None` follows today's month (the default).
+fn mini_month_shown_first(today: NaiveDate, stored: Option<NaiveDate>) -> NaiveDate {
+    stored.map(first_of_month).unwrap_or_else(|| first_of_month(today))
+}
+
+/// D5 ‹ › step: move the displayed month first-of-month by `dir` months
+/// without leaving the first day of the target month.
+fn mini_month_step(first: NaiveDate, dir: i64) -> NaiveDate {
+    let month_index = first.year() as i64 * 12 + (first.month() as i64 - 1) + dir;
+    let year = month_index.div_euclid(12) as i32;
+    let month = (month_index.rem_euclid(12) + 1) as u32;
+    NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(first)
+}
+
+/// D5 selected-day predicate: only a cell in the displayed month matching the
+/// calendar anchor is selected (`accent-container` fill).
+fn mini_month_is_selected(anchor: NaiveDate, day: NaiveDate, shown_first: NaiveDate) -> bool {
+    anchor == day && anchor.month() == shown_first.month() && anchor.year() == shown_first.year()
+}
+
+/// Out-of-month mini-month cells paint at 50 % opacity (design-copy D5).
+fn sidebar_half_opacity(color: Color32) -> Color32 {
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), color.a() / 2)
+}
+
+/// D5: the mini-month card — a 7×28 px Grid of circular selectable day cells
+/// (today = accent fill, selected = accent-container, out-month = 50 %
+/// opacity), narrow weekday headers and ‹ › month buttons. Clicking a day
 /// jumps the main view through the existing month-view path
 /// (`anchor = day; view = Day`).
 fn draw_mini_month(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, now: DateTime<Utc>) {
     let tz = app.display_tz.clone();
     let today = gcalendar_core::policy::local_date(tz.as_deref(), &now);
-    let first = first_of_month(today);
-    let (base, cells) = mini_month_layout(first);
+    let shown_first = mini_month_shown_first(today, app.mini_month_first);
+    let (base, cells) = mini_month_layout(shown_first);
     let (from, _) = gcalendar_core::policy::day_bounds(tz.as_deref(), base);
     let (_, to) = gcalendar_core::policy::day_bounds(
         tz.as_deref(),
@@ -2470,112 +2773,162 @@ fn draw_mini_month(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, now: D
     let counts = day_event_counts(&occ, tz.as_deref());
 
     ui.add_space(2.0);
-    // header: localized "Month YYYY" — the same helper as the month-view
-    // period title (no new i18n).
-    ui.label(strong(
-        gcalendar_i18n::format_month(&app.locale, today.year(), today.month()),
-        12.0,
-        t.text,
-    ));
-
-    // geometry: 7 columns that fit the panel, like the month view
-    let gap = 2.0;
-    let cell = (((ui.available_width() - gap * 6.0) / 7.0).floor()).max(18.0);
-    let cell_h = (cell * 0.8).floor().max(16.0);
-    let rows = (cells / 7) as usize;
-
-    // weekday header row (narrow, like the month view)
-    let (head_rect, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 13.0), Sense::hover());
-    for i in 0..7i64 {
-        let d = base + chrono::Duration::days(i);
-        let cx = head_rect.left() + i as f32 * (cell + gap) + cell / 2.0;
-        ui.painter().text(
-            Pos2::new(cx, head_rect.top()),
-            egui::Align2::CENTER_TOP,
-            short_weekday(&app.locale, &d),
-            FontId::proportional(9.0),
-            t.muted,
+    // Header row: ‹ › nav pills (h-7 = 28 px) around the localized
+    // "Month YYYY" title (the same helper as the month-view period title).
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        // ‹ previous month
+        let (prev_rect, prev_resp) =
+            ui.allocate_exact_size(Vec2::new(MINI_NAV, MINI_NAV), Sense::click());
+        ui.painter().rect_filled(prev_rect, 12.0, t.surface);
+        ui.painter().rect_stroke(
+            prev_rect,
+            12.0,
+            Stroke::new(1.0_f32, t.border),
+            egui::StrokeKind::Inside,
         );
-    }
-
-    // cells: allocate the grid area, then interact + paint per cell
-    let grid_h = rows as f32 * (cell_h + gap) - gap;
-    let (grid_rect, _) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), grid_h),
-        Sense::hover(),
-    );
-    struct Cell {
-        rect: Rect,
-        day: NaiveDate,
-        in_month: bool,
-        is_today: bool,
-        events: usize,
-        hovered: bool,
-    }
-    let mut cell_list: Vec<Cell> = Vec::with_capacity(cells as usize);
-    let mut clicked: Option<NaiveDate> = None;
-    for i in 0..cells {
-        let row = (i / 7) as usize;
-        let col = (i % 7) as usize;
-        let d = base + chrono::Duration::days(i);
-        let rect = Rect::from_min_size(
-            Pos2::new(
-                grid_rect.left() + col as f32 * (cell + gap),
-                grid_rect.top() + row as f32 * (cell_h + gap),
-            ),
-            Vec2::new(cell, cell_h),
-        );
-        let id = ui.scope_id().with(("mini_month_day", i));
-        let resp = ui.interact(rect, id, Sense::click());
-        if resp.clicked() {
-            clicked = Some(d);
-        }
-        cell_list.push(Cell {
-            rect,
-            day: d,
-            in_month: d.month() == first.month(),
-            is_today: d == today,
-            events: counts.get(&d).copied().unwrap_or(0),
-            hovered: resp.hovered(),
-        });
-    }
-    for c in &cell_list {
-        let inner = c.rect.shrink(0.5);
-        let radius = (cell_h * 0.5).min(cell * 0.5);
-        if c.is_today {
-            // today: accent-container fill (the GM3 active pattern), accent
-            // numeral — same visual language as the month view's today cell
-            ui.painter().rect_filled(inner, radius, t.accent_container);
-        } else if c.hovered && c.in_month {
-            ui.painter().rect_filled(inner, radius, t.hover);
-        }
-        let color = if c.is_today {
-            t.accent
-        } else if c.in_month {
-            t.text
-        } else {
-            t.muted
-        };
-        let nudge = if c.in_month && c.events > 0 { 1.5 } else { 0.0 };
         ui.painter().text(
-            c.rect.center() - Vec2::new(0.0, nudge),
+            prev_rect.center(),
             egui::Align2::CENTER_CENTER,
-            c.day.day().to_string(),
-            FontId::monospace(if c.is_today { 10.5 } else { 9.5 }),
-            color,
+            "‹",
+            FontId::proportional(15.0),
+            t.text2,
         );
-        if c.in_month && c.events > 0 {
-            // event dot at the cell bottom
-            ui.painter().circle_filled(
-                Pos2::new(c.rect.center().x, c.rect.bottom() - 2.5),
-                1.5,
-                t.text2,
-            );
+        if prev_resp
+            .on_hover_text(gcalendar_i18n::tr(&app.locale, "nav.prev").unwrap_or_default())
+            .clicked()
+        {
+            app.mini_month_first = Some(mini_month_step(shown_first, -1));
         }
-    }
+
+        ui.label(strong(
+            gcalendar_i18n::format_month(&app.locale, shown_first.year(), shown_first.month()),
+            12.0,
+            t.text,
+        ));
+
+        // › next month
+        let (next_rect, next_resp) =
+            ui.allocate_exact_size(Vec2::new(MINI_NAV, MINI_NAV), Sense::click());
+        ui.painter().rect_filled(next_rect, 12.0, t.surface);
+        ui.painter().rect_stroke(
+            next_rect,
+            12.0,
+            Stroke::new(1.0_f32, t.border),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            next_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "›",
+            FontId::proportional(15.0),
+            t.text2,
+        );
+        if next_resp
+            .on_hover_text(gcalendar_i18n::tr(&app.locale, "nav.next").unwrap_or_default())
+            .clicked()
+        {
+            app.mini_month_first = Some(mini_month_step(shown_first, 1));
+        }
+    });
+
+    // 7-column Grid of 28 px circular day cells with 2 px gaps.
+    let mut clicked: Option<NaiveDate> = None;
+    egui::Grid::new("sidebar_mini_month")
+        .num_columns(7)
+        .spacing(Vec2::new(MINI_GAP, MINI_GAP))
+        .min_col_width(MINI_CELL)
+        .max_col_width(MINI_CELL)
+        .show(ui, |ui| {
+            // Narrow weekday header row (one 28 px column each); the
+            // design-copy D5 header is 11 px (`text-[11px]` in Tempora's
+            // LeftSidebar weekdayHeaders).
+            for i in 0..7i64 {
+                let d = base + chrono::Duration::days(i);
+                let (rect, _) =
+                    ui.allocate_exact_size(Vec2::new(MINI_CELL, 14.0), Sense::hover());
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    short_weekday(&app.locale, &d),
+                    FontId::proportional(11.0),
+                    t.muted,
+                );
+            }
+            ui.end_row();
+
+            for i in 0..cells {
+                let d = base + chrono::Duration::days(i);
+                let in_month =
+                    d.month() == shown_first.month() && d.year() == shown_first.year();
+                let is_today = d == today;
+                let is_selected = mini_month_is_selected(app.anchor, d, shown_first);
+                let events = counts.get(&d).copied().unwrap_or(0);
+                let (rect, resp) = ui
+                    .allocate_exact_size(Vec2::new(MINI_CELL, MINI_CELL), Sense::click());
+                if resp.clicked() {
+                    clicked = Some(d);
+                }
+
+                // Circular background: today = accent fill; selected =
+                // accent-container; hover on in-month days = hover tint.
+                let mut fill = if is_today {
+                    t.accent
+                } else if is_selected {
+                    t.accent_container
+                } else if resp.hovered() && in_month {
+                    t.hover
+                } else {
+                    Color32::TRANSPARENT
+                };
+                // Tempora keeps the today/selected fills at full strength
+                // even when such a day pokes into an adjacent month; only
+                // plain out-month days fade to 50 %.
+                if !in_month && !is_today && !is_selected {
+                    fill = sidebar_half_opacity(fill);
+                }
+                if fill != Color32::TRANSPARENT {
+                    ui.painter().circle_filled(rect.center(), MINI_CELL / 2.0, fill);
+                }
+
+                let mut color = if is_today || is_selected {
+                    t.on_accent_container
+                } else if in_month {
+                    t.text
+                } else {
+                    t.muted
+                };
+                if !in_month && !is_today && !is_selected {
+                    color = sidebar_half_opacity(color);
+                }
+                let nudge = if in_month && events > 0 { 1.5 } else { 0.0 };
+                ui.painter().text(
+                    rect.center() - Vec2::new(0.0, nudge),
+                    egui::Align2::CENTER_CENTER,
+                    d.day().to_string(),
+                    // Monospace = the codebase's tabular-figure family; 12 px
+                    // matches Tempora's `text-[12px]` day buttons.
+                    FontId::monospace(12.0),
+                    color,
+                );
+                if in_month && events > 0 {
+                    // event dot at the cell bottom
+                    ui.painter().circle_filled(
+                        Pos2::new(rect.center().x, rect.bottom() - 3.0),
+                        1.5,
+                        sidebar_half_opacity(t.text2),
+                    );
+                }
+                if (i + 1) % 7 == 0 {
+                    ui.end_row();
+                }
+            }
+        });
+
     if let Some(d) = clicked {
-        // the existing day-jump path (month-view cell click)
+        // Snaps the mini-month to the clicked day's month + the existing
+        // day-jump path (month-view cell click: anchor = day, view = Day).
+        app.mini_month_first = Some(first_of_month(d));
         app.anchor = d;
         app.view = ViewMode::Day;
     }
@@ -2586,6 +2939,23 @@ fn draw_mini_month(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, now: D
 mod sidebar_tests {
     use super::*;
     use gcalendar_core::models::{EventStatus, Visibility};
+
+    #[test]
+    fn fab_hint_matches_the_create_shortcut() {
+        let entry = gcalendar_native::default_shortcuts()
+            .into_iter()
+            .find(|(_, what)| *what == "create")
+            .expect("create shortcut is part of the shared map");
+        assert_eq!(entry.0, FAB_HINT);
+        assert_eq!(FAB_HINT, "C");
+    }
+
+    #[test]
+    fn sidebar_width_and_fab_geometry_match_d5() {
+        assert_eq!(SIDEBAR_WIDTH, 224.0);
+        assert_eq!(SIDEBAR_FAB_H, 44.0);
+        assert_eq!(SIDEBAR_FAB_RADIUS, 16.0);
+    }
 
     fn dt(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
@@ -2659,7 +3029,18 @@ mod sidebar_tests {
     }
 
     #[test]
-    fn pick_up_next_skips_all_day_past_and_ended() {
+    fn up_next_card_window_includes_today_live_from_local_midnight() {
+        let now = dt(2026, 12, 18, 10, 0);
+        let (from, to) = up_next_card_window(None, now);
+        assert_eq!(from, dt(2026, 12, 18, 0, 0));
+        assert_eq!(to, dt_s(2026, 12, 19, 23, 59, 59));
+        // Kyiv is UTC+2 in winter: local midnight is 22:00Z the prior day
+        let (from_kyiv, _) = up_next_card_window(Some("Europe/Kyiv"), now);
+        assert_eq!(from_kyiv, dt(2026, 12, 17, 22, 0));
+    }
+
+    #[test]
+    fn pick_up_next_live_outranks_later_upcoming_and_skips_all_day_past_and_ended() {
         let now = dt(2026, 12, 18, 10, 0);
         let past = ev("past", dt(2026, 12, 18, 8, 0), dt(2026, 12, 18, 9, 0), false);
         let live = ev("live", dt(2026, 12, 18, 9, 30), dt(2026, 12, 18, 10, 30), false);
@@ -2678,15 +3059,92 @@ mod sidebar_tests {
             (soon.clone(), soon.start),
             (later.clone(), later.start),
         ];
+        // live event is ongoing; soon is 30 min away (>15 min, not preempt)
         let (picked, st) = pick_up_next(&occ, now).unwrap();
-        assert_eq!(picked.id, "soon");
-        assert_eq!(st, soon.start);
-        // nothing upcoming -> None (the live + all-day rows do not qualify)
+        assert_eq!(picked.id, "live");
+        assert_eq!(st, live.start);
+        // live-only + all-day: live qualifies under D5
         let only_live = vec![
             (live.clone(), live.start),
             (all_day_today.clone(), all_day_today.start),
         ];
-        assert!(pick_up_next(&only_live, now).is_none());
+        let (picked_live, _) = pick_up_next(&only_live, now).unwrap();
+        assert_eq!(picked_live.id, "live");
+        // nothing upcoming/live -> None
+        assert!(pick_up_next(&[(all_day_today.clone(), all_day_today.start)], now).is_none());
+        assert!(pick_up_next(&[(past.clone(), past.start)], now).is_none());
+    }
+
+    #[test]
+    fn pick_up_next_preempt_under_15_min_outranks_live() {
+        let now = dt(2026, 12, 18, 10, 0);
+        let live = ev("live", dt(2026, 12, 18, 9, 30), dt(2026, 12, 18, 10, 30), false);
+        let preempt = ev("preempt", dt(2026, 12, 18, 10, 10), dt(2026, 12, 18, 10, 40), false);
+        let exactly_15 = ev("edge", dt(2026, 12, 18, 10, 15), dt(2026, 12, 18, 10, 45), false);
+        let occ = vec![
+            (live.clone(), live.start),
+            (preempt.clone(), preempt.start),
+        ];
+        let sel = select_up_next(&occ, now).unwrap();
+        assert_eq!(sel.ev.id, "preempt");
+        assert_eq!(sel.start, preempt.start);
+        assert!(!sel.live);
+        // exactly 15 min is NOT preempt -> live wins
+        let occ_edge = vec![
+            (live.clone(), live.start),
+            (exactly_15.clone(), exactly_15.start),
+        ];
+        let sel_edge = select_up_next(&occ_edge, now).unwrap();
+        assert_eq!(sel_edge.ev.id, "live");
+        assert!(sel_edge.live);
+    }
+
+    #[test]
+    fn pick_up_next_live_flag_and_occurrence_end_for_recurring() {
+        let now = dt(2026, 12, 18, 10, 0);
+        let live = ev("live", dt(2026, 12, 18, 9, 30), dt(2026, 12, 18, 10, 30), false);
+        let sel = select_up_next(&[(live.clone(), live.start)], now).unwrap();
+        assert!(sel.live);
+        assert_eq!(occurrence_end(&live, live.start), live.end);
+        // a recurring occurrence keeps the master duration (2 h)
+        let master = ev("rec", dt(2026, 12, 1, 9, 0), dt(2026, 12, 1, 11, 0), false);
+        let st = dt(2026, 12, 18, 9, 30);
+        assert_eq!(occurrence_end(&master, st), dt(2026, 12, 18, 11, 30));
+        let sel_rec = select_up_next(&[(master.clone(), st)], now).unwrap();
+        assert!(sel_rec.live);
+    }
+
+    #[test]
+    fn up_next_chip_text_uses_starts_in_and_ends_in_templates() {
+        assert_eq!(
+            up_next_chip_text("en", "sidebar.starts_in", 45),
+            "Starts in 45 min"
+        );
+        assert_eq!(
+            up_next_chip_text("ru", "sidebar.starts_in", 45),
+            "Начнётся через 45 мин"
+        );
+        assert_eq!(
+            up_next_chip_text("uk", "sidebar.starts_in", 45),
+            "Почнеться через 45 хв"
+        );
+        assert_eq!(
+            up_next_chip_text("de", "sidebar.starts_in", 45),
+            "Beginnt in 45 Min."
+        );
+        assert_eq!(up_next_chip_text("en", "sidebar.ends_in", 10), "Ends in 10 min");
+        assert_eq!(up_next_chip_text("ru", "sidebar.ends_in", 10), "Закончится через 10 мин");
+        assert_eq!(up_next_chip_text("uk", "sidebar.ends_in", 10), "Закінчиться через 10 хв");
+        assert_eq!(up_next_chip_text("de", "sidebar.ends_in", 10), "Endet in 10 Min.");
+    }
+
+    #[test]
+    fn up_next_chip_minutes_rounds_up_with_floor_one() {
+        let now = dt(2026, 12, 18, 10, 0);
+        assert_eq!(up_next_chip_minutes(now, now + chrono::Duration::seconds(25)), 1);
+        assert_eq!(up_next_chip_minutes(now, now + chrono::Duration::minutes(1)), 1);
+        assert_eq!(up_next_chip_minutes(now, now + chrono::Duration::minutes(1) + chrono::Duration::seconds(1)), 2);
+        assert_eq!(up_next_chip_minutes(now, now + chrono::Duration::minutes(45)), 45);
     }
 
     #[test]
@@ -2779,6 +3237,553 @@ mod sidebar_tests {
             );
         }
     }
+
+    #[test]
+    fn mini_month_nav_steps_across_year_boundaries() {
+        let jan = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let dec_prev = NaiveDate::from_ymd_opt(2025, 12, 1).unwrap();
+        let dec = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let jan_next = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        assert_eq!(mini_month_step(jan, -1), dec_prev);
+        assert_eq!(mini_month_step(dec, 1), jan_next);
+        assert_eq!(mini_month_step(jan, 1), NaiveDate::from_ymd_opt(2026, 2, 1).unwrap());
+    }
+
+    #[test]
+    fn mini_month_defaults_to_today_and_follows_stored_month() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        assert_eq!(
+            mini_month_shown_first(today, None),
+            NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()
+        );
+        assert_eq!(
+            mini_month_shown_first(
+                today,
+                Some(NaiveDate::from_ymd_opt(2026, 10, 17).unwrap())
+            ),
+            NaiveDate::from_ymd_opt(2026, 10, 1).unwrap()
+        );
+    }
+
+    #[test]
+    fn mini_month_selected_only_in_the_displayed_month() {
+        let dec = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let dec_day = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        let nov_day = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        assert!(mini_month_is_selected(dec_day, dec_day, dec));
+        assert!(!mini_month_is_selected(dec_day, nov_day, dec));
+        assert!(!mini_month_is_selected(
+            NaiveDate::from_ymd_opt(2026, 11, 30).unwrap(),
+            nov_day,
+            dec
+        ));
+    }
+
+    #[test]
+    fn mini_month_geometry_is_7x28_circular() {
+        assert_eq!(MINI_CELL, 28.0);
+        assert_eq!(MINI_GAP, 2.0);
+        assert_eq!(MINI_NAV, 28.0);
+    }
+
+    #[test]
+    fn calendar_row_geometry_is_16px_swatch_in_28px_row() {
+        assert_eq!(SWATCH, 16.0);
+        assert_eq!(CAL_ROW_H, 28.0);
+        let row = Rect::from_min_size(Pos2::new(200.0, 40.0), Vec2::new(220.0, CAL_ROW_H));
+        let swatch = calendar_swatch_rect(row);
+        assert_eq!(swatch.width(), SWATCH);
+        assert_eq!(swatch.height(), SWATCH);
+        assert_eq!(swatch.left(), row.left() + 2.0);
+        assert_eq!(swatch.center().y, row.center().y);
+        let dots = calendar_more_dots_rect(row);
+        assert_eq!(dots.right(), row.right());
+        assert_eq!(dots.height(), CAL_ROW_H);
+    }
+
+    #[test]
+    fn calendar_row_colors_cycle_the_11_palette_ids() {
+        let t = tokens(false);
+        assert_eq!(calendar_row_color(0, &t), palette_color(Some(1), &t));
+        assert_eq!(calendar_row_color(10, &t), palette_color(Some(11), &t));
+        assert_eq!(calendar_row_color(11, &t), palette_color(Some(1), &t));
+        assert_eq!(calendar_row_color(21, &t), palette_color(Some(11), &t));
+    }
+
+    #[test]
+    fn calendar_swatch_check_color_matches_solid_pair() {
+        let swatch = GOOGLE_PALETTE[0];
+        let hex = color32_to_hex(swatch);
+        for (dark, mode) in [(false, "solid-light"), (true, "solid-dark")] {
+            let pair = palette::derive_pair(&hex, mode);
+            assert_eq!(
+                calendar_check_color(swatch, dark),
+                hex_color(&pair.solid, swatch)
+            );
+        }
+    }
+
+    #[test]
+    fn calendar_menu_anchor_clamps_and_falls_back() {
+        let row = Rect::from_min_size(Pos2::new(200.0, 40.0), Vec2::new(220.0, CAL_ROW_H));
+        assert_eq!(
+            calendar_menu_anchor(None, row),
+            Pos2::new(row.right(), row.top())
+        );
+        let inside = Pos2::new(250.0, 50.0);
+        assert_eq!(calendar_menu_anchor(Some(inside), row), inside);
+        assert_eq!(
+            calendar_menu_anchor(Some(Pos2::new(900.0, 10.0)), row),
+            Pos2::new(row.right(), row.top())
+        );
+    }
+
+    #[test]
+    fn calendar_menu_closes_only_on_outside_clicks() {
+        let menu = Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::new(180.0, 80.0));
+        assert!(calendar_menu_outside_click(menu, Some(Pos2::new(99.0, 100.0))));
+        assert!(!calendar_menu_outside_click(menu, None));
+        assert!(!calendar_menu_outside_click(menu, Some(Pos2::new(120.0, 120.0))));
+    }
+
+    #[test]
+    fn calendar_menu_labels_exist_in_all_four_locales() {
+        for locale in ["en", "ru", "uk", "de"] {
+            for key in [
+                "sidebar.my_calendars",
+                "sidebar.calendar_menu",
+                "sidebar.add_calendar",
+                "sidebar.primary_badge",
+                "reminder_editor.open",
+            ] {
+                assert!(
+                    gcalendar_i18n::tr(locale, key).is_some(),
+                    "{locale} missing {key}"
+                );
+            }
+        }
+    }
+}
+
+// -------------------------------------------------------- D5 calendar rows
+//
+// Tempora LeftSidebar calendar rows: a 16 px swatch checkbox (filled + painted
+// check when on, outline stroke when off), a 13 px truncated calendar name, a
+// 10 px localized Primary badge, and hover-revealed MoreVertical dots that open
+// the anchored `sidebar.calendar_menu` context menu. Right-click anywhere on a
+// row opens the same menu. Visibility toggles persist through
+// `persist_calendar_selection` (the stored preference path).
+
+/// Swatch colour for sidebar row `index`: palette colour ids cycle 1..=11
+/// exactly like the month chips and event dots.
+fn calendar_row_color(index: usize, t: &Tokens) -> Color32 {
+    palette_color(Some((index % 11 + 1) as u8), t)
+}
+
+/// Contrast-safe foreground for the painted check inside a filled swatch
+/// (`palette::derive_pair` solid tier, theme-aware like month chips).
+fn calendar_check_color(swatch: Color32, dark: bool) -> Color32 {
+    let hex = color32_to_hex(swatch);
+    let ctx_mode = if dark { "solid-dark" } else { "solid-light" };
+    let pair = palette::derive_pair(&hex, ctx_mode);
+    hex_color(&pair.solid, swatch)
+}
+
+/// Paint the 16 px calendar visibility swatch: on = filled rounded swatch +
+/// painted check glyph; off = rounded outline stroke (no fill).
+fn paint_calendar_swatch(
+    p: &egui::Painter,
+    rect: Rect,
+    color: Color32,
+    on: bool,
+    dark: bool,
+) {
+    if on {
+        p.rect_filled(rect, 4.0, color);
+        let check = calendar_check_color(color, dark);
+        let stroke = Stroke::new(1.6_f32, check);
+        let c = rect.center();
+        let knee = Pos2::new(c.x - 1.0, c.y + 2.2);
+        p.line_segment([Pos2::new(c.x - 3.2, c.y + 0.0), knee], stroke);
+        p.line_segment([knee, Pos2::new(c.x + 3.2, c.y - 2.6)], stroke);
+    } else {
+        p.rect_stroke(
+            rect,
+            4.0,
+            Stroke::new(1.2_f32, color),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+/// Geometry of a calendar row's swatch within the 28 px row.
+fn calendar_swatch_rect(row: Rect) -> Rect {
+    Rect::from_min_size(
+        Pos2::new(row.left() + 2.0, row.center().y - SWATCH / 2.0),
+        Vec2::new(SWATCH, SWATCH),
+    )
+}
+
+/// Hit/geometry slot for the hover-revealed MoreVertical dots (three vertical
+/// dots at the right edge of the row).
+fn calendar_more_dots_rect(row: Rect) -> Rect {
+    Rect::from_min_size(
+        Pos2::new(row.right() - 9.0, row.top()),
+        Vec2::new(9.0, row.height()),
+    )
+}
+
+/// Paint MoreVertical (three vertically stacked dots) at the right edge.
+fn paint_more_vertical_dots(p: &egui::Painter, dots_rect: Rect, color: Color32) {
+    let cx = dots_rect.center().x;
+    let cy = dots_rect.center().y;
+    for dy in [-4.0_f32, 0.0, 4.0] {
+        p.circle_filled(Pos2::new(cx, cy + dy), 1.2, color);
+    }
+}
+
+/// Paint `text` left-aligned at `pos` (vertical center) at `size`, truncating
+/// with `…` to fit `max_w` pixels.
+fn paint_text_truncated(
+    p: &egui::Painter,
+    pos: Pos2,
+    text: &str,
+    size: f32,
+    color: Color32,
+    max_w: f32,
+) {
+    let font = FontId::proportional(size);
+    let full_w = p.layout_no_wrap(text.to_string(), font.clone(), color).size().x;
+    if full_w <= max_w {
+        p.text(pos, egui::Align2::LEFT_CENTER, text.to_string(), font, color);
+        return;
+    }
+    let ellipsis = "…";
+    let ell_w = p
+        .layout_no_wrap(ellipsis.to_string(), font.clone(), color)
+        .size()
+        .x;
+    let mut out = String::new();
+    for ch in text.chars() {
+        let candidate = format!("{out}{ch}");
+        let w = p
+            .layout_no_wrap(candidate.clone(), font.clone(), color)
+            .size()
+            .x;
+        if w + ell_w > max_w {
+            break;
+        }
+        out.push(ch);
+    }
+    p.text(
+        pos,
+        egui::Align2::LEFT_CENTER,
+        format!("{out}{ellipsis}"),
+        font,
+        color,
+    );
+}
+
+/// D5 secondary-click anchor: the pointer press position when available,
+/// clamped to the row, else the row's top-right corner.
+fn calendar_menu_anchor(pointer: Option<Pos2>, row: Rect) -> Pos2 {
+    let p = pointer.unwrap_or(row.right_top());
+    Pos2::new(p.x.clamp(row.left(), row.right()), p.y.clamp(row.top(), row.bottom()))
+}
+
+/// D5 context menu dismissal predicate: a click outside the menu rect closes
+/// the menu (clicks inside keep it open, including its own option buttons).
+fn calendar_menu_outside_click(menu_rect: Rect, click_pos: Option<Pos2>) -> bool {
+    click_pos.is_some_and(|p| !menu_rect.contains(p))
+}
+
+/// Create a local sub-calendar under `account_id` (the calendar-menu option).
+/// Local provenance + selected visibility; persisted through the existing
+/// calendar preference path. Returns the new calendar id.
+fn add_local_subcalendar(app: &mut GCalendarApp, account_id: &str) -> String {
+    let mut n = app.calendars.len() as u32 + 1;
+    loop {
+        let id = format!("cal-local-{n}");
+        if !app.calendars.iter().any(|c| c.id == id) {
+            let base = gcalendar_i18n::tr(&app.locale, "panel.calendars")
+                .unwrap_or_else(|| "Calendar".into());
+            app.calendars.push(Calendar {
+                id: id.clone(),
+                account_id: account_id.to_string(),
+                external_id: None,
+                summary: format!("{base} {n}"),
+                time_zone: None,
+                is_primary: false,
+                is_selected: true,
+                provenance: Provenance::Local,
+                sync_token: None,
+                etag: None,
+                deleted_at: None,
+            });
+            app.persist_calendar_selection();
+            return id;
+        }
+        n += 1;
+    }
+}
+
+/// D5 My Calendars rows. Returns `true` when a row opened/replaced the context
+/// menu on this frame (used to avoid dismissing the freshly anchored menu on
+/// the same pointer click that opened it).
+fn draw_calendar_rows(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) -> bool {
+    ui.label(strong(
+        gcalendar_i18n::tr(&app.locale, "sidebar.my_calendars").unwrap_or_default(),
+        12.0,
+        t.text,
+    ));
+    ui.add_space(2.0);
+    let mut menu_opened = false;
+    let idx: Vec<usize> = app.calendars.iter().enumerate().map(|(i, _)| i).collect();
+    for i in idx {
+        let acc = app.selected_account.clone();
+        if let Some(a) = &acc
+            && app.calendars[i].account_id != *a
+        {
+            continue;
+        }
+        let cal_id = app.calendars[i].id.clone();
+        let cal_name = app.calendars[i].summary.clone();
+        let is_primary = app.calendars[i].is_primary;
+        let selected = app.calendars[i].is_selected;
+        let staged = has_staged_reminders(app, &cal_id);
+        let dot = calendar_row_color(i, t);
+
+        let row_w = ui.available_width();
+        let (row_rect, resp) =
+            ui.allocate_exact_size(Vec2::new(row_w, CAL_ROW_H), Sense::click());
+        let hovered = resp.hovered();
+        if hovered {
+            ui.painter().rect_filled(row_rect, 6.0, t.hover);
+        }
+
+        let swatch_rect = calendar_swatch_rect(row_rect);
+        paint_calendar_swatch(ui.painter(), swatch_rect, dot, selected, app.dark);
+        if staged {
+            // Staged reminder edits keep their amber indicator on the swatch.
+            ui.painter().circle_filled(
+                Pos2::new(swatch_rect.right() - 2.0, swatch_rect.top() + 2.0),
+                1.8,
+                t.warning,
+            );
+        }
+
+        let dots_rect = calendar_more_dots_rect(row_rect);
+        let badge_label = gcalendar_i18n::tr(&app.locale, "sidebar.primary_badge")
+            .unwrap_or_default();
+        let badge_font = FontId::proportional(10.0);
+        let badge_w = if is_primary {
+            ui.painter()
+                .layout_no_wrap(badge_label.clone(), badge_font.clone(), t.on_accent_container)
+                .size()
+                .x
+                + 6.0
+        } else {
+            0.0
+        };
+        let badge_rect = Rect::from_min_size(
+            Pos2::new(dots_rect.left() - badge_w - 4.0, row_rect.center().y - 7.0),
+            Vec2::new(badge_w, 14.0),
+        );
+        let name_pos = Pos2::new(swatch_rect.right() + 6.0, row_rect.center().y);
+        let name_max_w = (if is_primary {
+            badge_rect.left() - 4.0
+        } else {
+            dots_rect.left() - 4.0
+        } - name_pos.x)
+            .max(10.0);
+        paint_text_truncated(
+            ui.painter(),
+            name_pos,
+            &cal_name,
+            13.0,
+            t.text,
+            name_max_w,
+        );
+
+        if is_primary && badge_w > 0.0 {
+            ui.painter()
+                .rect_filled(badge_rect, 3.0, t.accent_container);
+            ui.painter().text(
+                Pos2::new(badge_rect.left() + 3.0, badge_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                badge_label,
+                badge_font,
+                t.on_accent_container,
+            );
+        }
+
+        // MoreVertical dots are revealed only while the row is hovered.
+        if hovered {
+            paint_more_vertical_dots(ui.painter(), dots_rect, t.text2);
+        }
+
+        if resp.secondary_clicked() {
+            let anchor =
+                calendar_menu_anchor(resp.interact_pointer_pos(), row_rect);
+            app.cal_menu = Some((cal_id.clone(), anchor));
+            menu_opened = true;
+        } else if resp.clicked() {
+            let click_pos = resp.interact_pointer_pos();
+            if click_pos.is_some_and(|p| swatch_rect.contains(p)) {
+                app.calendars[i].is_selected = !selected;
+                app.persist_calendar_selection();
+            } else if click_pos.is_some_and(|p| dots_rect.contains(p)) {
+                let anchor = Pos2::new(dots_rect.right() - 4.5, dots_rect.center().y);
+                app.cal_menu = Some((cal_id.clone(), anchor));
+                menu_opened = true;
+            }
+        }
+    }
+    menu_opened
+}
+
+/// The anchored calendar context menu (`sidebar.calendar_menu`) with the two
+/// existing options: `sidebar.add_calendar` (create a local sub-calendar) and
+/// `reminder_editor.open` (open the reminder editor for this calendar).
+fn render_calendar_menu(
+    ctx: &egui::Context,
+    app: &mut GCalendarApp,
+    t: &Tokens,
+    opened_this_frame: bool,
+) {
+    let Some((cal_id, anchor)) = app.cal_menu.clone() else {
+        return;
+    };
+    let Some(cal) = app.calendars.iter().find(|c| c.id == cal_id).cloned() else {
+        app.cal_menu = None;
+        return;
+    };
+    let cal_name = cal.summary.clone();
+    let cal_account = cal.account_id.clone();
+    let title = gcalendar_i18n::tr(&app.locale, "sidebar.calendar_menu").unwrap_or_default();
+    let add_label =
+        gcalendar_i18n::tr(&app.locale, "sidebar.add_calendar").unwrap_or_default();
+    let reminder_label =
+        gcalendar_i18n::tr(&app.locale, "reminder_editor.open").unwrap_or_default();
+
+    let mut add_calendar = false;
+    let mut open_reminder = false;
+    let menu_resp = egui::Area::new(egui::Id::unique("sidebar_calendar_menu"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(anchor)
+        .show(ctx, |ui| {
+            let frame = egui::Frame::NONE
+                .fill(t.dropdown)
+                .stroke(Stroke::new(1.0_f32, t.dropdown_border))
+                .shadow(egui::epaint::Shadow {
+                    color: t.shadow_md,
+                    offset: [0, 4],
+                    blur: 12,
+                    spread: 0,
+                })
+                .inner_margin(8.0)
+                .corner_radius(8.0);
+            frame
+                .show(ui, |ui| {
+                    ui.set_min_width(180.0);
+                    ui.label(strong(title.clone(), 12.0, t.text));
+                    ui.add_space(4.0);
+                    if ui.button(txt(add_label.clone(), 12.0, t.text)).clicked() {
+                        add_calendar = true;
+                    }
+                    if ui
+                        .button(txt(reminder_label.clone(), 12.0, t.text))
+                        .clicked()
+                    {
+                        open_reminder = true;
+                    }
+                })
+                .response
+                .rect
+        });
+    let menu_rect = menu_resp.inner;
+
+    if add_calendar {
+        add_local_subcalendar(app, &cal_account);
+    }
+    if open_reminder {
+        open_reminder_editor_modal(ctx, cal_id.clone(), cal_name);
+    }
+
+    let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let click_pos = ctx.input(|i| {
+        if i.pointer.any_click() {
+            i.pointer.latest_pos()
+        } else {
+            None
+        }
+    });
+    let outside = calendar_menu_outside_click(menu_rect, click_pos);
+    if add_calendar || open_reminder || esc || (!opened_this_frame && outside) {
+        app.cal_menu = None;
+    }
+}
+
+/// D5 account section rows above My Calendars: Tempora-style 28 px rows with a
+/// painted primary/open ring and truncated display name. Selection still goes
+/// through `selected_account`; the login/default/remove actions stay intact.
+fn draw_account_rows(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
+    ui.label(strong(
+        gcalendar_i18n::tr(&app.locale, "accounts").unwrap_or_default(),
+        12.0,
+        t.text,
+    ));
+    ui.add_space(2.0);
+    if ui
+        .selectable_label(
+            app.selected_account.is_none(),
+            gcalendar_i18n::tr(&app.locale, "all_accounts").unwrap_or_default(),
+        )
+        .clicked()
+    {
+        app.selected_account = None;
+    }
+    for i in 0..app.accounts.len() {
+        let a = &app.accounts[i];
+        let id = Some(a.id.clone());
+        let title = a
+            .display_name
+            .clone()
+            .unwrap_or_else(|| a.account_email.clone());
+        let is_primary = a.is_primary;
+        let row_w = ui.available_width();
+        let (row_rect, resp) =
+            ui.allocate_exact_size(Vec2::new(row_w, CAL_ROW_H), Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(row_rect, 6.0, t.hover);
+        }
+        let ring = Rect::from_min_size(
+            Pos2::new(row_rect.left() + 2.0, row_rect.center().y - SWATCH / 2.0),
+            Vec2::new(SWATCH, SWATCH),
+        );
+        if is_primary {
+            ui.painter().circle_filled(ring.center(), 6.5, t.accent);
+        } else {
+            ui.painter().circle_stroke(
+                ring.center(),
+                6.5,
+                Stroke::new(1.2_f32, t.accent),
+            );
+        }
+        let name_pos = Pos2::new(ring.right() + 6.0, row_rect.center().y);
+        let name_max_w = (row_rect.right() - 4.0 - name_pos.x).max(10.0);
+        paint_text_truncated(
+            ui.painter(),
+            name_pos,
+            &title,
+            13.0,
+            t.text,
+            name_max_w,
+        );
+        if resp.clicked() {
+            app.selected_account = id;
+        }
+    }
 }
 
 fn sidebar(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
@@ -2791,30 +3796,16 @@ fn sidebar(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
         .request_repaint_after(std::time::Duration::from_secs(1));
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.add_space(3.0);
-        // N24/N25: the Up-Next card + mini-month sit at the very top of the
-        // sidebar, above the account and calendar sections (design copy D5).
+        // D5 section order (top -> bottom): Create FAB pill, mini-month,
+        // Up-Next card, account rows, My Calendars rows.
+        draw_create_fab(ui, app, t);
+        ui.add_space(2.0);
         let now = Utc::now();
-        draw_up_next_card(ui, app, t, now);
         draw_mini_month(ui, app, t, now);
+        ui.add_space(2.0);
+        draw_up_next_card(ui, app, t, now);
         ui.add_space(5.0);
-        ui.label(strong(gcalendar_i18n::tr(&app.locale, "accounts").unwrap_or_default(), 12.0, t.text));
-        if ui
-            .selectable_label(app.selected_account.is_none(), gcalendar_i18n::tr(&app.locale, "all_accounts").unwrap_or_default())
-            .clicked()
-        {
-            app.selected_account = None;
-        }
-        for a in &app.accounts {
-            let id = Some(a.id.clone());
-            let title = a.display_name.clone().unwrap_or_else(|| a.account_email.clone());
-            let row = ui.horizontal(|ui| {
-                ui.label(txt(if a.is_primary { "●" } else { "○" }, 10.0, t.accent));
-                ui.selectable_label(app.selected_account == id, title).clicked()
-            });
-            if row.inner && app.selected_account != id {
-                app.selected_account = id;
-            }
-        }
+        draw_account_rows(ui, app, t);
         // account actions share the catalog with the tray (§5.7); wrap so a
         // narrow sidebar or expanded pseudo-locale never widens the panel
         ui.horizontal_wrapped(|ui| {
@@ -2844,45 +3835,8 @@ fn sidebar(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
         });
 
         ui.add_space(5.0);
-        ui.label(strong(gcalendar_i18n::tr(&app.locale, "panel.calendars").unwrap_or_default(), 12.0, t.text));
-        let idx: Vec<usize> = app.calendars.iter().enumerate().map(|(i, _)| i).collect();        for i in idx {
-            let acc = app.selected_account.clone();
-            let c = &app.calendars[i];
-            if let Some(a) = &acc
-                && c.account_id != *a
-            {
-                continue;
-            }
-            let dot = palette_color(Some((i % 11 + 1) as u8), t);
-            let cal_id = app.calendars[i].id.clone();
-            let cal_name = app.calendars[i].summary.clone();
-            let staged = has_staged_reminders(app, &cal_id);
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
-                ui.painter().circle_filled(rect.center(), 3.5, dot);
-                let mut sel = app.calendars[i].is_selected;
-                if ui.checkbox(&mut sel, txt(cal_name.clone(), 12.0, t.text)).clicked() {
-                    app.calendars[i].is_selected = sel;
-                    // visibility is a stored preference, not a session flag
-                    app.persist_calendar_selection();
-                }
-                // Staged indicator (amber dot) if this calendar has pending reminder changes
-                if staged {
-                    ui.painter().circle_filled(
-                        ui.cursor().min + egui::vec2(5.0, 5.0),
-                        4.0,
-                        egui::Color32::from_rgb(0xE8, 0xA8, 0x38), // amber
-                    );
-                }
-                // Reminders button
-                if ui
-                    .small_button(txt(gcalendar_i18n::tr(&app.locale, "reminder_editor.open").unwrap_or_default(), 11.0, t.accent))
-                    .clicked()
-                {
-                    open_reminder_editor_modal(ui.ctx(), cal_id, cal_name);
-                }
-            });
-        }
+        let menu_opened = draw_calendar_rows(ui, app, t);
+        render_calendar_menu(ui.ctx(), app, t, menu_opened);
 
         if app.tasks_open {
             ui.add_space(5.0);
