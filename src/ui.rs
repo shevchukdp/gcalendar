@@ -2392,13 +2392,12 @@ fn draw_up_next_card(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, now:
                     let base =
                         gcalendar_i18n::tr(&app.locale, "sidebar.join").unwrap_or_default();
                     let label = conference_join_label(provider, &base);
-                    // Accent pill: fill accent, foreground canvas is readable
-                    // on accent in both themes (same pill pattern as the detail
-                    // drawer's Join CTA).
+                    // Accent pill: accent-container fill with the paired
+                    // on-accent-container foreground token.
                     if ui
                         .add(
-                            egui::Button::new(txt(label, 10.5, t.canvas))
-                                .fill(t.accent)
+                            egui::Button::new(txt(label, 10.5, t.on_accent_container))
+                                .fill(t.accent_container)
                                 .corner_radius(10.0),
                         )
                         .on_hover_text(c.entry_point.clone())
