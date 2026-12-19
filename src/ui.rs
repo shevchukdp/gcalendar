@@ -6504,42 +6504,170 @@ fn empty_state_card(
     ui.add_space(10.0);
 }
 
+/// D13: transient animation state for the agenda scope pill, kept in egui
+/// memory (never persisted, no schema change): when the scope switches, the
+/// `accent_container` pill slides from the old segment to the new one over
+/// `Tokens::view_ms`.
+#[derive(Clone)]
+struct AgendaSegAnim {
+    /// When the slide started.
+    at: std::time::Instant,
+    /// Segment index the pill slides *from* (0 = 21d, 1 = All).
+    from: usize,
+}
+
+/// D13: scope → segment index mapping (0 = 21d, 1 = All) used by the
+/// segmented control's sliding pill. Pure.
+fn agenda_scope_seg_index(scope: AgendaScope) -> usize {
+    match scope {
+        AgendaScope::TwentyOneDays => 0,
+        AgendaScope::All => 1,
+    }
+}
+
+/// D13: agenda scope segmented control — a GM3 pill shell (rounded container,
+/// 1 px border, 2 px inner pad) with an `accent_container` pill behind the
+/// active option, mirroring the Svelte mirror's `.seg`/`.seg-active` sliding
+/// indicator (src/Popover.svelte:2060-2119). The pill slides across segments
+/// over `Tokens::view_ms` (160 ms) with the settings-drawer ease-out-cubic +
+/// `request_repaint_after(16 ms)` pattern. Clicks route through
+/// [`set_agenda_scope`] unchanged: persistence and the N27 tests are intact.
+fn agenda_scope_seg(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
+    let ctx = ui.ctx().clone();
+    const KEYS: [&str; 2] = ["agenda.scope_21d", "agenda.scope_all"];
+    let font = FontId::proportional(11.0);
+    let labels: [String; 2] = [
+        gcalendar_i18n::tr(&app.locale, KEYS[0]).unwrap_or_default(),
+        gcalendar_i18n::tr(&app.locale, KEYS[1]).unwrap_or_default(),
+    ];
+    // Equal-width segments sized to the wider label (the Svelte grid uses
+    // equal columns), so the pill only ever translates horizontally.
+    let p = ui.painter();
+    let g0 = p.layout_no_wrap(labels[0].clone(), font.clone(), Color32::WHITE);
+    let g1 = p.layout_no_wrap(labels[1].clone(), font.clone(), Color32::WHITE);
+    let pad_x = 12.0;
+    let seg_w = g0.size().x.max(g1.size().x) + pad_x * 2.0;
+    let seg_h = g0.size().y.max(g1.size().y) + 8.0;
+
+    let old_idx = agenda_scope_seg_index(app.agenda_scope);
+    // Shell: rounded container (Svelte `.seg`: 2 px pad, 1 px border, fully
+    // rounded; `surface` stands in for the missing bg-elevated token, the
+    // same substitution the settings drawer makes).
+    let frame = egui::Frame::default()
+        .fill(t.surface)
+        .stroke(Stroke::new(1.0, t.border))
+        .corner_radius(999.0)
+        .inner_margin(egui::Margin::same(2));
+    frame.show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            // Two transparent click cells; the pill + labels are painted
+            // manually so the pill can sit *behind* the text while sliding.
+            let (rect0, resp0) =
+                ui.allocate_at_least(Vec2::new(seg_w, seg_h), egui::Sense::click());
+            let (rect1, resp1) =
+                ui.allocate_at_least(Vec2::new(seg_w, seg_h), egui::Sense::click());
+            // Clicks: keep `set_agenda_scope` as the handler (persistence);
+            // clicking the active segment is a no-op (N27 behaviour).
+            // (`on_hover_cursor` consumes the response, so chain it.)
+            let clicked0 = resp0
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked();
+            let clicked1 = resp1
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked();
+            if clicked0 && old_idx != 0 {
+                set_agenda_scope(app, AgendaScope::TwentyOneDays);
+            }
+            if clicked1 && old_idx != 1 {
+                set_agenda_scope(app, AgendaScope::All);
+            }
+            let anim_id = egui::Id::new("agenda_scope_seg_anim");
+            if agenda_scope_seg_index(app.agenda_scope) != old_idx {
+                ctx.data_mut(|d| {
+                    d.insert_temp(
+                        anim_id,
+                        AgendaSegAnim {
+                            at: std::time::Instant::now(),
+                            from: old_idx,
+                        },
+                    );
+                });
+            }
+            let new_idx = agenda_scope_seg_index(app.agenda_scope);
+            let anim: Option<AgendaSegAnim> = ctx.data(|d| d.get_temp(anim_id));
+            let (raw, from_idx) = anim
+                .map(|a| {
+                    (
+                        a.at.elapsed().as_millis() as f32 / t.view_ms.max(1) as f32,
+                        a.from,
+                    )
+                })
+                .unwrap_or((1.0, new_idx));
+            let eased = settings_ease(raw);
+            let from_rect = if from_idx == 0 { rect0 } else { rect1 };
+            let to_rect = if new_idx == 0 { rect0 } else { rect1 };
+            let x = from_rect.left() + (to_rect.left() - from_rect.left()) * eased;
+            let pill = Rect::from_min_size(Pos2::new(x, to_rect.top()), Vec2::new(seg_w, seg_h));
+            let p = ui.painter();
+            // Pill first, labels after → the labels paint on top of the pill.
+            p.rect_filled(pill, 999.0, t.accent_container);
+            for (i, rect) in [(0usize, rect0), (1usize, rect1)] {
+                let fg = if i == new_idx {
+                    t.on_accent_container
+                } else {
+                    t.text2
+                };
+                p.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    labels[i].clone(),
+                    font.clone(),
+                    fg,
+                );
+            }
+            if raw < 1.0 {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
+        });
+    });
+}
+
 fn agenda_view(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
     let (from, to) = range(app);
     let occ = app.occurrences(from, to);
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        // ---- N27 strip: scope switcher + count chip + today-jump ----
+        // ---- N27/D13 strip: scope segmented control + count chip + today-jump ----
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
-            // Scope switcher: selectable button pair (21d default / All ±5y).
-            for (scope, key) in [
-                (AgendaScope::TwentyOneDays, "agenda.scope_21d"),
-                (AgendaScope::All, "agenda.scope_all"),
-            ] {
-                if ui
-                    .selectable_label(
-                        app.agenda_scope == scope,
-                        gcalendar_i18n::tr(&app.locale, key).unwrap_or_default(),
-                    )
-                    .clicked()
-                    && app.agenda_scope != scope
-                {
-                    set_agenda_scope(app, scope);
-                }
-            }
+            // D13: GM3 segmented scope control (sliding accent pill).
+            agenda_scope_seg(ui, app, t);
             // Count chip: the number of events in the active scope window
-            // (localized via the `{n}` template).
+            // (localized via the `{n}` template); D13: wrapped in a pill chip.
             let n = occ.len().to_string();
             let count_tpl = gcalendar_i18n::tr(&app.locale, "agenda.count")
                 .unwrap_or_else(|| "{} events".into());
-            ui.label(txt(gcalendar_i18n::fmt_msg(&count_tpl, &[&n]), 11.0, t.accent));
+            let chip = egui::Frame::default()
+                .fill(t.surface)
+                .stroke(Stroke::new(1.0, t.border))
+                .corner_radius(999.0)
+                .inner_margin(egui::Margin::symmetric(10, 4));
+            chip.show(ui, |ui| {
+                ui.label(txt(gcalendar_i18n::fmt_msg(&count_tpl, &[&n]), 11.0, t.accent));
+            });
             // Today-jump: anchor = today (the same rule as the `T` key).
+            // D13: pill button styled like `settings_pill`, fully rounded.
             if ui
-                .button(txt(
-                    gcalendar_i18n::tr(&app.locale, "agenda.today_jump").unwrap_or_default(),
-                    11.0,
-                    t.accent,
-                ))
+                .add(
+                    egui::Button::new(txt(
+                        gcalendar_i18n::tr(&app.locale, "agenda.today_jump").unwrap_or_default(),
+                        11.0,
+                        t.accent,
+                    ))
+                    .fill(t.canvas)
+                    .stroke(Stroke::new(1.0, t.border))
+                    .corner_radius(999.0),
+                )
                 .clicked()
             {
                 app.anchor =
@@ -6570,25 +6698,43 @@ fn agenda_view(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
             for (ev, st) in occ {
                 let d = gcalendar_core::policy::local_date(app.display_tz.as_deref(), &st);
                 if last != Some(d) {
-                    ui.label(strong(fmt_day(&app.locale, d), 12.0, t.accent));
+                    // D13: day header as an accent-container chip (GM3 chip
+                    // rhythm; same semibold text, chip-filled).
+                    let hdr = egui::Frame::default()
+                        .fill(t.accent_container)
+                        .corner_radius(999.0)
+                        .inner_margin(egui::Margin::symmetric(8, 2));
+                    hdr.show(ui, |ui| {
+                        ui.label(strong(fmt_day(&app.locale, d), 12.0, t.on_accent_container));
+                    });
                     last = Some(d);
                 }
                 let fill = palette_color(ev.color_id, t);
-                let (rect, resp) =
-                    ui.allocate_at_least(Vec2::new(ui.available_width(), 18.0), Sense::click());
-                if resp.clicked() {
-                    app.selected = Some(ev.id.clone());
-                    app.editor_open = true;
-                }
-                let p = ui.painter();
-                p.circle_filled(Pos2::new(rect.left() + 5.0, rect.center().y), 3.0, fill);
-                p.text(
-                    Pos2::new(rect.left() + 14.0, rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    format!("{}  {} · {}", app.hm(&st), ev.summary, duration_label(app, &ev)),
-                    FontId::proportional(12.0),
-                    t.text,
-                );
+                // D13: D2 soft card — surface fill, 8 px radius; the click →
+                // selected/editor_open behaviour is unchanged.
+                let card = egui::Frame::default()
+                    .fill(t.surface)
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::symmetric(8, 2));
+                card.show(ui, |ui| {
+                    let (rect, resp) = ui.allocate_at_least(
+                        Vec2::new(ui.available_width(), 18.0),
+                        Sense::click(),
+                    );
+                    if resp.clicked() {
+                        app.selected = Some(ev.id.clone());
+                        app.editor_open = true;
+                    }
+                    let p = ui.painter();
+                    p.circle_filled(Pos2::new(rect.left() + 5.0, rect.center().y), 3.0, fill);
+                    p.text(
+                        Pos2::new(rect.left() + 14.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        format!("{}  {} · {}", app.hm(&st), ev.summary, duration_label(app, &ev)),
+                        FontId::proportional(12.0),
+                        t.text,
+                    );
+                });
             }
         }
         ui.add_space(6.0);
@@ -11395,6 +11541,14 @@ mod card_tests {
         let occ: Vec<(Event, DateTime<Utc>)> =
             vec![(evs[0].clone(), DateTime::<Utc>::MIN_UTC)];
         assert!(!agenda_has_no_events(&occ));
+    }
+
+    #[test]
+    fn agenda_scope_seg_index_maps_the_two_segments() {
+        // D13: the segmented control's sliding pill indexes the segments
+        // 0 = 21d, 1 = All.
+        assert_eq!(agenda_scope_seg_index(AgendaScope::TwentyOneDays), 0);
+        assert_eq!(agenda_scope_seg_index(AgendaScope::All), 1);
     }
 
     #[test]
