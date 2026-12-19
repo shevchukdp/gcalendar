@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { invoke } from "./lib/ipc";
   import { fmtTime, resolveLocale, tr, type Locale } from "./lib/i18n";
   import {
@@ -50,18 +50,27 @@
       getCurrentWebviewWindow?: () => TauriWindowHandle;
       getAllWebviewWindows?: () => Promise<TauriWindowHandle[]>;
     };
+    event?: {
+      listen?: <T = unknown>(
+        event: string,
+        handler: (event: { payload: T }) => void,
+      ) => Promise<() => void>;
+    };
   }
 
   let {
     focusedEventId = null,
+    focusedInstanceStart = null,
     snoozeMinutes = 5,
     onSnooze,
   }: {
     /** Notification-focus hook: highlights this event in the hero spotlight. */
     focusedEventId?: string | null;
-    /** Snooze duration in minutes used by the hook-only Snooze button. */
+    /** Occurrence start of the focused event (D15 notification focus). */
+    focusedInstanceStart?: string | null;
+    /** Snooze duration in minutes used by the Snooze button. */
     snoozeMinutes?: number;
-    /** Hook-only: called when Snooze is pressed in the focused spotlight card. */
+    /** Optional override for Snooze (defaults to persisting `snooze:<id>`). */
     onSnooze?: (ev: PopoverEvent, minutes: number) => void;
   } = $props();
 
@@ -94,6 +103,12 @@
   let selectedAccount = $state<string | null>(null);
   let scope = $state<Scope>("upcoming");
   let dismissedFocusId = $state<string | null>(null);
+  // D15 notification focus: the prop seeds the first paint; `popover-focus`
+  // events from `open_window` replace it, and `popover-shown` / window blur
+  // clear it so a "From Notification" hero never sticks across opens.
+  let focusId = $state<string | null>(untrack(() => focusedEventId ?? null));
+  let focusStart = $state<string | null>(untrack(() => focusedInstanceStart ?? null));
+  let focusFetchKey: string | null = null;
 
   let listEl = $state<HTMLDivElement | undefined>(undefined);
   let dropdownRoot = $state<HTMLDivElement | undefined>(undefined);
@@ -120,7 +135,7 @@
 
   const todayYmd = $derived(toLocalYmd(new Date(nowMs)));
   const activeFocusId = $derived(
-    focusedEventId && focusedEventId !== dismissedFocusId ? focusedEventId : null,
+    focusId && focusId !== dismissedFocusId ? focusId : null,
   );
   const focusedEvent = $derived(
     activeFocusId ? (events.find((e) => e.id === activeFocusId) ?? null) : null,
@@ -243,6 +258,52 @@
       events = [];
       calendars = [];
     }
+    void ensureFocusedEventLoaded();
+  }
+
+  /**
+   * D15: when the notification-focused event falls outside the popover's
+   * default window, fetch it with a ±1d query around its occurrence start
+   * and merge the row into `events` (the hero spotlight then picks it up).
+   */
+  async function ensureFocusedEventLoaded(): Promise<void> {
+    const id = focusId;
+    if (!id || events.some((e) => e.id === id)) return;
+    const start = focusStart;
+    const anchorMs = start ? Date.parse(start) : Number.NaN;
+    if (!Number.isFinite(anchorMs)) return;
+    const key = `${id}|${start}`;
+    if (focusFetchKey === key) return;
+    focusFetchKey = key;
+    try {
+      const from = new Date(anchorMs - 86_400_000).toISOString();
+      const to = new Date(anchorMs + 86_400_000).toISOString();
+      const accountIds = selectedAccount ? [selectedAccount] : null;
+      const rows = await invoke<PopoverEvent[]>("events_list", { accountIds, from, to });
+      if (focusId !== id || focusStart !== start) return;
+      const hit = (rows ?? []).find((e) => e.id === id);
+      if (hit && !events.some((e) => e.id === hit.id)) {
+        events = [...events, hit];
+      }
+    } catch {
+      // best-effort: the hero falls back to whatever the default window loaded
+    } finally {
+      if (focusFetchKey === key) focusFetchKey = null;
+    }
+  }
+
+  function applyFocus(id: string, start: string | null): void {
+    focusId = id;
+    focusStart = start;
+    dismissedFocusId = null;
+    void ensureFocusedEventLoaded();
+  }
+
+  function clearFocus(): void {
+    focusId = null;
+    focusStart = null;
+    dismissedFocusId = null;
+    focusFetchKey = null;
   }
 
   function selectAccount(id: string | null): void {
@@ -274,7 +335,14 @@
   }
 
   function snoozeFocused(ev: PopoverEvent): void {
-    onSnooze?.(ev, snoozeMinutes);
+    if (onSnooze) {
+      onSnooze(ev, snoozeMinutes);
+    } else {
+      // Same `snooze:<event_id>` settings row the `gcal://snooze` deep link
+      // writes (deep_link::persist_snooze); the reminder scheduler consumes it.
+      const until = new Date(Date.now() + snoozeMinutes * 60_000).toISOString();
+      void invoke("settings_update", { key: `snooze:${ev.id}`, value: until }).catch(() => {});
+    }
     dismissedFocusId = activeFocusId;
   }
 
@@ -569,7 +637,47 @@
     }, 1000);
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("pointerdown", onPointerDown);
+
+    // D15 notification focus: `open_window` / the `gcal://event` deep link
+    // emits `popover-shown` (clear stale focus) then `popover-focus` (apply
+    // `{ focusEventId, focusInstanceStart }`). Blur also clears the focus.
+    let disposed = false;
+    const unlisten: Array<() => void> = [];
+    const register = <T,>(name: string, handler: (event: { payload: T }) => void) => {
+      const api = tauriGlobal()?.event;
+      if (!api?.listen) return;
+      void api
+        .listen<T>(name, handler)
+        .then((off) => {
+          if (disposed) off?.();
+          else if (typeof off === "function") unlisten.push(off);
+        })
+        .catch(() => {});
+    };
+    register("popover-shown", () => clearFocus());
+    register<{ focusEventId?: string | null; focusInstanceStart?: string | null }>(
+      "popover-focus",
+      (event) => {
+        const payload = event.payload ?? {};
+        const id = typeof payload.focusEventId === "string" ? payload.focusEventId.trim() : "";
+        if (!id) {
+          clearFocus();
+          return;
+        }
+        const start =
+          typeof payload.focusInstanceStart === "string" && payload.focusInstanceStart.trim()
+            ? payload.focusInstanceStart
+            : null;
+        applyFocus(id, start);
+      },
+    );
+    const onBlur = () => clearFocus();
+    window.addEventListener("blur", onBlur);
+
     return () => {
+      disposed = true;
+      for (const off of unlisten) off();
+      window.removeEventListener("blur", onBlur);
       window.clearInterval(timer);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("pointerdown", onPointerDown);
