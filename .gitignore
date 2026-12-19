@@ -21,3 +21,17 @@ shots
 client_secret*
 *secret*.json
 gh_token*
+
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OpenCode config (track AGENTS.md, TASKS.md, but not local model configs)
+.opencode/opencode.json
+.opencode/opencode.jsonc*
+!.opencode/skills/
+
+# Cargo
+Cargo.lock
