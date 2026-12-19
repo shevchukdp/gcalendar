@@ -56,6 +56,7 @@ fn main() {
             commands::accounts_set_primary,
             commands::accounts_get_status,
             commands::calendars_list,
+            commands::calendar_save,
             commands::events_list,
             commands::events_create,
             commands::events_update,
