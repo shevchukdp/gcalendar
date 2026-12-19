@@ -60,6 +60,21 @@ export interface PopoverCalendar {
   primary?: boolean;
   selected?: boolean;
   timeZone?: string;
+  /** Google calendarList access role (owner/writer/reader/freeBusyReader). */
+  accessRole?: string;
+}
+
+/** D16: Quick Add targets must be writable (owner or writer). */
+export function isWritableCalendar(calendar: PopoverCalendar): boolean {
+  return calendar.accessRole === "owner" || calendar.accessRole === "writer";
+}
+
+/** Writable calendars for an account filter; null filter keeps all accounts. */
+export function quickAddCalendars(
+  calendars: readonly PopoverCalendar[],
+  accountId?: string | null,
+): PopoverCalendar[] {
+  return calendarsForAccount(calendars, accountId).filter(isWritableCalendar);
 }
 
 export type QuickAddMode = "time" | "all_day" | "task";

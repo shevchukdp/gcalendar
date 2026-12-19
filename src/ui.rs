@@ -11,8 +11,8 @@ use gcalendar_core::palette;
 use gcalendar_core::policy::{snooze_new_due, task_due_state, DueState};
 use gcalendar_core::Clock;
 use gcalendar_core::recurrence::{
-    parse_rrule, preset_monthly_day, preset_weekdays, rrule_from_builder, RecurrenceConfig,
-    RecurrenceFreq, RecurrenceParts, PRESET_DAILY, PRESET_MONTHLY, PRESET_WEEKLY,
+    parse_rrule, preset_monthly_nth, preset_weekdays, rrule_from_builder, RecurrenceConfig,
+    RecurrenceFreq, RecurrenceParts, PRESET_DAILY, PRESET_WEEKLY, PRESET_YEARLY,
 };
 
 use crate::data;
@@ -441,6 +441,7 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
     }
     migration_modal(&ctx, app, &t);
     reminder_editor_modal(&ctx, app, &t);
+    calendar_delete_modal(&ctx, app, &t);
     if !app.notifications.is_empty() {
         reminder_toasts(&ctx, app, &t);
     }
@@ -1709,21 +1710,257 @@ fn reminder_editor_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
     ctx.data_mut(|d| d.insert_persisted(id, modal));
 }
 
+// ------------------------------------------------ task D34: calendar delete
+
+/// Design copy `max-w-md` = 28 rem ≈ 448 px: the confirm dialog never grows
+/// past this, long calendar names wrap instead.
+const CALENDAR_DELETE_MAX_W: f32 = 448.0;
+
+/// D34: transient state for the calendar delete confirm dialog (same
+/// egui-persisted pattern as [`ReminderEditorModal`]). One dialog for every
+/// calendar — the target is re-stamped on each open.
+#[derive(Debug, Clone, Default)]
+struct CalendarDeleteModal {
+    open: bool,
+    calendar_id: Option<String>,
+    calendar_name: String,
+    /// Store error from the last confirm attempt (rendered in the dialog,
+    /// reset on open/close) — the raw message, like the reminder editor.
+    error: Option<String>,
+}
+
+impl CalendarDeleteModal {
+    /// Close and drop the target + error (Cancel / Esc / successful delete).
+    fn close(&mut self) {
+        self.open = false;
+        self.calendar_id = None;
+        self.calendar_name.clear();
+        self.error = None;
+    }
+}
+
+/// Unique ID for the calendar delete dialog's persisted state.
+fn calendar_delete_modal_id() -> egui::Id {
+    egui::Id::unique("calendar-delete-modal")
+}
+
+/// Plural-safe catalog key for the `N events will be deleted` line: the
+/// suffix follows the locale's CLDR category ([`gcalendar_i18n::plural`]),
+/// so ru/uk pick one / few / many and en/de pick one / other.
+fn delete_events_count_key(tag: &str, n: usize) -> &'static str {
+    match gcalendar_i18n::plural(tag, n as i64) {
+        gcalendar_i18n::PluralCategory::One => "calendars.delete_events_count.one",
+        gcalendar_i18n::PluralCategory::Few => "calendars.delete_events_count.few",
+        gcalendar_i18n::PluralCategory::Many => "calendars.delete_events_count.many",
+        gcalendar_i18n::PluralCategory::Other => "calendars.delete_events_count.other",
+    }
+}
+
+/// Open the delete dialog for one calendar. Primary calendars are blocked
+/// upstream (src-analysis #89: the row is managed by Google and never
+/// deleted here) — the dialog never even opens for them, and the sidebar
+/// renders no affordance on a primary row at all.
+fn open_calendar_delete_modal(ctx: &egui::Context, calendar: &Calendar) {
+    if calendar.is_primary {
+        return;
+    }
+    let id = calendar_delete_modal_id();
+    ctx.data_mut(|d| {
+        d.insert_persisted(
+            id,
+            CalendarDeleteModal {
+                open: true,
+                calendar_id: Some(calendar.id.clone()),
+                calendar_name: calendar.summary.clone(),
+                error: None,
+            },
+        )
+    });
+}
+
+/// D34: the calendar delete confirm dialog (design-copy `CalendarDeleteDialog`
+/// / src-analysis #89): a max-w-md modal with the calendar dot + name header,
+/// the "Delete “…”?" prompt, the plural-safe "N events will be deleted" line,
+/// the pending-events guard card (the danger Delete pill is disabled while
+/// event ops of this calendar are queued for sync) and Cancel + Delete
+/// (danger) pills. The guard numbers are re-snapshotted every frame, so a
+/// sync flush or a pull between open and confirm re-arms the guard without
+/// reopening the dialog.
+fn calendar_delete_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
+    let id = calendar_delete_modal_id();
+    let mut modal = ctx
+        .data_mut(|d| d.get_persisted::<CalendarDeleteModal>(id))
+        .unwrap_or_default();
+    if !modal.open {
+        return;
+    }
+    let locale = app.locale.clone();
+    let tr = |k: &str| gcalendar_i18n::tr(&locale, k).unwrap_or_else(|| k.to_string());
+    let cid = modal.calendar_id.clone().unwrap_or_default();
+    // Live snapshot each frame: a sync flush or a pull between open and
+    // confirm re-arms the guard without reopening the dialog.
+    let cal_idx = app.calendars.iter().position(|c| c.id == cid);
+    // Defensive second layer: the open path refuses primary calendars, but a
+    // stale dialog target must still show the guard and disable Delete.
+    let is_primary = cal_idx.is_some_and(|i| app.calendars[i].is_primary);
+    let dot = palette_color(cal_idx.map(|i| (i % 11 + 1) as u8), t);
+    let event_count = app
+        .events
+        .iter()
+        .filter(|e| e.calendar_id == cid && e.deleted_at.is_none())
+        .count();
+    let pending = app.pending_event_ops_for_calendar(&cid);
+    let blocked = is_primary || pending > 0;
+
+    let mut confirm = false;
+    let mut cancel = false;
+    let name = modal.calendar_name.clone();
+    egui::Window::new(tr("calendars.delete_title"))
+        .id(egui::Id::unique("calendar-delete-window"))
+        .default_pos([360.0, 200.0])
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            // max-w-md, min 320 px so short dialogs keep the pill row airy.
+            ui.set_min_width(320.0);
+            ui.set_max_width(CALENDAR_DELETE_MAX_W);
+            // Header: the calendar dot + name.
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
+                ui.painter().circle_filled(rect.center(), 4.5, dot);
+                ui.add(egui::Label::new(strong(name.clone(), 14.0, t.text)).wrap());
+            });
+            ui.add_space(6.0);
+            // Prompt: Delete “<name>”? This can’t be undone.
+            let confirm_tpl = tr("calendars.delete_confirm");
+            ui.add(
+                egui::Label::new(txt(
+                    gcalendar_i18n::fmt_msg(&confirm_tpl, &[&name]),
+                    12.0,
+                    t.text2,
+                ))
+                .wrap(),
+            );
+            ui.add_space(4.0);
+            // Plural-safe count line: N event(s) will be deleted.
+            let count_key = delete_events_count_key(&locale, event_count);
+            let count_tpl = tr(count_key);
+            ui.add(
+                egui::Label::new(txt(
+                    gcalendar_i18n::fmt_msg(&count_tpl, &[&event_count.to_string()]),
+                    12.0,
+                    t.warning,
+                ))
+                .wrap(),
+            );
+            // Guard card (warning triad): queued event ops block the delete.
+            if pending > 0 {
+                ui.add_space(6.0);
+                egui::Frame::NONE
+                    .fill(t.warning_bg)
+                    .stroke(Stroke::new(1.0, t.warning_border))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        let tpl = tr("calendars.delete_pending");
+                        ui.add(
+                            egui::Label::new(txt(
+                                gcalendar_i18n::fmt_msg(&tpl, &[&pending.to_string()]),
+                                11.0,
+                                t.warning,
+                            ))
+                            .wrap(),
+                        );
+                    });
+            }
+            // Primary guard card: shown only if a stale dialog target turned
+            // out to be the primary calendar.
+            if is_primary {
+                ui.add_space(6.0);
+                egui::Frame::NONE
+                    .fill(t.warning_bg)
+                    .stroke(Stroke::new(1.0, t.warning_border))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(txt(tr("calendars.delete_primary_blocked"), 11.0, t.warning))
+                                .wrap(),
+                        );
+                    });
+            }
+            if let Some(error) = &modal.error {
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(txt(error.clone(), 11.0, t.danger)).wrap());
+            }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+            // Pills, right-aligned: Delete (danger) rightmost, Cancel to its left.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // The danger pill: disabled while a guard holds, so a
+                // mid-flush confirm can never race the outbox.
+                let delete_pill = egui::Button::new(txt(tr("calendars.delete_action"), 12.0, t.danger))
+                    .fill(t.danger_bg)
+                    .stroke(Stroke::new(1.0, t.danger_border))
+                    .corner_radius(14.0)
+                    .min_size(Vec2::new(76.0, 28.0));
+                if ui.add_enabled(!blocked, delete_pill).clicked() {
+                    confirm = true;
+                }
+                let cancel_pill = egui::Button::new(txt(tr("calendars.delete_cancel"), 12.0, t.text2))
+                    .corner_radius(14.0)
+                    .min_size(Vec2::new(76.0, 28.0));
+                if ui.add(cancel_pill).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if cancel {
+        modal.close();
+    }
+    if confirm && !blocked {
+        if let Some(cid) = modal.calendar_id.clone() {
+            match app.delete_calendar(&cid) {
+                crate::DeleteCalendarOutcome::Deleted(_) => modal.close(),
+                crate::DeleteCalendarOutcome::Store(msg) => {
+                    modal.error = Some(msg);
+                }
+                // The calendar is already gone (e.g. a sync pull removed it
+                // while the dialog was open) — nothing left to confirm.
+                crate::DeleteCalendarOutcome::NotFound => modal.close(),
+                // Gate outcomes cannot win here: the open path refuses
+                // primary calendars and the pill is disabled while the live
+                // snapshot shows queued ops. Stay open; the next frame's
+                // live snapshot renders the matching guard card.
+                crate::DeleteCalendarOutcome::PrimaryBlocked
+                | crate::DeleteCalendarOutcome::PendingEvents(_) => {}
+            }
+        }
+    }
+    ctx.data_mut(|d| d.insert_persisted(id, modal));
+}
+
 // ------------------------------------------------- task D21: Esc cascade
 
-/// The two modal overlays whose state lives in egui's persisted data (not on
+/// The modal overlays whose state lives in egui's persisted data (not on
 /// `GCalendarApp`): the Esc cascade in `main.rs` reads and closes them
 /// through these helpers because the modal structs' fields are private to
-/// this module. Returns `(migration_modal_open, reminder_editor_modal_open)`
-/// for the current frame.
-pub fn persisted_modals_open(ctx: &egui::Context) -> (bool, bool) {
+/// this module. Returns `(migration_modal_open, reminder_editor_modal_open,
+/// calendar_delete_modal_open)` for the current frame.
+pub fn persisted_modals_open(ctx: &egui::Context) -> (bool, bool, bool) {
     let migration = ctx
         .data_mut(|d| d.get_persisted::<MigrationModal>(migration_modal_id()))
         .is_some_and(|m| m.open);
     let reminders = ctx
         .data_mut(|d| d.get_persisted::<ReminderEditorModal>(reminder_editor_modal_id()))
         .is_some_and(|m| m.open);
-    (migration, reminders)
+    let calendar_delete = ctx
+        .data_mut(|d| d.get_persisted::<CalendarDeleteModal>(calendar_delete_modal_id()))
+        .is_some_and(|m| m.open);
+    (migration, reminders, calendar_delete)
 }
 
 /// Esc on the demo-migration modal ≈ its "Later" button: dismiss without
@@ -1758,6 +1995,20 @@ pub fn close_reminder_editor_modal(ctx: &egui::Context) {
         modal.timed_reminders.clear();
         modal.all_day_reminders.clear();
         modal.error = None;
+        ctx.data_mut(|d| d.insert_persisted(id, modal));
+    }
+}
+
+/// Esc on the D34 calendar delete confirm dialog ≈ its Cancel pill: close
+/// and drop the target + error. Mirrors the cancel branch of
+/// `calendar_delete_modal` exactly.
+pub fn close_calendar_delete_modal(ctx: &egui::Context) {
+    let id = calendar_delete_modal_id();
+    if let Some(mut modal) = ctx
+        .data_mut(|d| d.get_persisted::<CalendarDeleteModal>(id))
+        .filter(|m| m.open)
+    {
+        modal.close();
         ctx.data_mut(|d| d.insert_persisted(id, modal));
     }
 }
@@ -3650,9 +3901,10 @@ fn draw_calendar_rows(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) -> 
     menu_opened
 }
 
-/// The anchored calendar context menu (`sidebar.calendar_menu`) with the two
-/// existing options: `sidebar.add_calendar` (create a local sub-calendar) and
-/// `reminder_editor.open` (open the reminder editor for this calendar).
+/// The anchored calendar context menu (`sidebar.calendar_menu`) with the three
+/// options: `sidebar.add_calendar` (create a local sub-calendar),
+/// `reminder_editor.open` (open the reminder editor for this calendar) and
+/// `calendars.delete_action` (D34 delete dialog — non-primary calendars only).
 fn render_calendar_menu(
     ctx: &egui::Context,
     app: &mut GCalendarApp,
@@ -3673,9 +3925,13 @@ fn render_calendar_menu(
         gcalendar_i18n::tr(&app.locale, "sidebar.add_calendar").unwrap_or_default();
     let reminder_label =
         gcalendar_i18n::tr(&app.locale, "reminder_editor.open").unwrap_or_default();
+    let delete_label =
+        gcalendar_i18n::tr(&app.locale, "calendars.delete_action").unwrap_or_default();
+    let is_primary = cal.is_primary;
 
     let mut add_calendar = false;
     let mut open_reminder = false;
+    let mut delete_calendar = false;
     let menu_resp = egui::Area::new(egui::Id::unique("sidebar_calendar_menu"))
         .order(egui::Order::Foreground)
         .fixed_pos(anchor)
@@ -3705,6 +3961,17 @@ fn render_calendar_menu(
                     {
                         open_reminder = true;
                     }
+                    // D34: delete-dialog trigger. Non-primary calendars only —
+                    // the primary calendar is blocked upstream, so a primary
+                    // row's menu renders no delete item at all (the dialog's
+                    // open path refuses it as a second layer).
+                    if !is_primary
+                        && ui
+                            .button(txt(delete_label.clone(), 12.0, t.danger))
+                            .clicked()
+                        {
+                            delete_calendar = true;
+                        }
                 })
                 .response
                 .rect
@@ -3717,6 +3984,9 @@ fn render_calendar_menu(
     if open_reminder {
         open_reminder_editor_modal(ctx, cal_id.clone(), cal_name);
     }
+    if delete_calendar {
+        open_calendar_delete_modal(ctx, &cal);
+    }
 
     let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     let click_pos = ctx.input(|i| {
@@ -3727,7 +3997,7 @@ fn render_calendar_menu(
         }
     });
     let outside = calendar_menu_outside_click(menu_rect, click_pos);
-    if add_calendar || open_reminder || esc || (!opened_this_frame && outside) {
+    if add_calendar || open_reminder || delete_calendar || esc || (!opened_this_frame && outside) {
         app.cal_menu = None;
     }
 }
@@ -7440,19 +7710,28 @@ fn describe_recurrence(
 ) -> String {
     let tr = |k: &str| gcalendar_i18n::tr(locale, k).unwrap_or_else(|| k.to_string());
     let mut segs: Vec<String> = Vec::new();
-    // 1. frequency phrase — BYMONTHDAY replaces the bare word ("monthly on
-    //    day 15"); an interval ≥ 2 uses "every {} days/weeks/months";
-    //    otherwise the bare freq word.
-    let mut phrase = match (parts.freq, parts.bymonthday) {
-        (Some(RecurrenceFreq::Monthly), Some(d)) => {
+    // "monthly on the Nth <weekday>": "monthly on the 2nd Fri" /
+    // "monatlich am 2. Fr" / "ежемесячно: 2-й пт" (task D31)
+    let nth_phrase = |pos: i64, iso: u32| {
+        let ordinal = tr(nth_pos_key(pos));
+        let day = gcalendar_i18n::weekday_name(locale, &iso_weekday_date(iso));
+        gcalendar_i18n::fmt_msg(&tr("rec.monthly_on_nth"), &[&ordinal, &day])
+    };
+    // 1. frequency phrase — the monthly Nth-weekday / BYMONTHDAY forms
+    //    replace the bare word; an interval ≥ 2 uses "every N
+    //    days/weeks/months/years"; otherwise the bare freq word.
+    let mut phrase = match (parts.freq, parts.bymonthday, parts.byday_nth) {
+        (Some(RecurrenceFreq::Monthly), _, Some((pos, iso))) => nth_phrase(pos, iso),
+        (Some(RecurrenceFreq::Monthly), Some(d), None) => {
             gcalendar_i18n::fmt_msg(&tr("rec.monthly_on_day"), &[&d.to_string()])
         }
-        (Some(freq), _) => match parts.interval {
+        (Some(freq), _, _) => match parts.interval {
             Some(n) if n > 1 => {
                 let key = match freq {
                     RecurrenceFreq::Daily => "rec.every_n_days",
                     RecurrenceFreq::Weekly => "rec.every_n_weeks",
                     RecurrenceFreq::Monthly => "rec.every_n_months",
+                    RecurrenceFreq::Yearly => "rec.every_n_years",
                 };
                 gcalendar_i18n::fmt_msg(&tr(key), &[&n.to_string()])
             }
@@ -7460,11 +7739,15 @@ fn describe_recurrence(
                 RecurrenceFreq::Daily => "rec.freq.daily",
                 RecurrenceFreq::Weekly => "rec.freq.weekly",
                 RecurrenceFreq::Monthly => "rec.freq.monthly",
+                RecurrenceFreq::Yearly => "rec.freq.yearly",
             }),
         },
         // malformed rule (known field, no FREQ): still describe what is there
-        (None, Some(d)) => gcalendar_i18n::fmt_msg(&tr("rec.monthly_on_day"), &[&d.to_string()]),
-        (None, None) => String::new(),
+        (None, Some(d), _) => {
+            gcalendar_i18n::fmt_msg(&tr("rec.monthly_on_day"), &[&d.to_string()])
+        }
+        (None, None, Some((pos, iso))) => nth_phrase(pos, iso),
+        (None, None, None) => String::new(),
     };
     // 2. fragments that append to the phrase — the templates own their
     //    separator (" on {}", ", по {}", " × {}", " until {}"); an orphan
@@ -7528,6 +7811,126 @@ fn parse_builder_date(s: &str) -> Option<NaiveDate> {
         .ok()
 }
 
+/// The preset dropdown's entries (task D31 parity with the reference RRULE
+/// builder: None / Daily / Weekly-anchor / Monthly-by-Nth / Yearly /
+/// Weekdays + Custom).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecurrencePreset {
+    None,
+    Daily,
+    Weekly,
+    MonthlyNth,
+    Yearly,
+    Weekdays,
+    Custom,
+}
+
+impl RecurrencePreset {
+    const ALL: [RecurrencePreset; 7] = [
+        Self::None,
+        Self::Daily,
+        Self::Weekly,
+        Self::MonthlyNth,
+        Self::Yearly,
+        Self::Weekdays,
+        Self::Custom,
+    ];
+
+    fn label_key(self) -> &'static str {
+        match self {
+            Self::None => "rec.preset.none",
+            Self::Daily => "rec.preset.daily",
+            Self::Weekly => "rec.preset.weekly",
+            Self::MonthlyNth => "rec.preset.monthly_nth",
+            Self::Yearly => "rec.preset.yearly",
+            Self::Weekdays => "rec.preset.weekdays",
+            Self::Custom => "rec.custom",
+        }
+    }
+
+    /// Which preset a rule's structured parts describe (`Custom` for
+    /// anything the presets do not cover, `None` for an empty rule).
+    fn of_parts(parts: &RecurrenceParts) -> Self {
+        if parts.is_empty() {
+            return Self::None;
+        }
+        if !parts.extras.is_empty() {
+            return Self::Custom;
+        }
+        let every = parts.interval.unwrap_or(1) == 1;
+        match parts.freq {
+            Some(RecurrenceFreq::Daily)
+                if every
+                    && parts.byday.is_empty()
+                    && parts.bymonthday.is_none()
+                    && parts.byday_nth.is_none() =>
+            {
+                Self::Daily
+            }
+            Some(RecurrenceFreq::Weekly) if every && parts.bymonthday.is_none() && parts.byday_nth.is_none() => {
+                if parts.byday.is_empty() {
+                    Self::Weekly
+                } else if parts.byday == [1, 2, 3, 4, 5] {
+                    Self::Weekdays
+                } else {
+                    Self::Custom
+                }
+            }
+            Some(RecurrenceFreq::Monthly)
+                if every && parts.byday_nth.is_some() && parts.bymonthday.is_none() =>
+            {
+                Self::MonthlyNth
+            }
+            Some(RecurrenceFreq::Yearly)
+                if every
+                    && parts.byday.is_empty()
+                    && parts.bymonthday.is_none()
+                    && parts.byday_nth.is_none() =>
+            {
+                Self::Yearly
+            }
+            _ => Self::Custom,
+        }
+    }
+}
+
+/// Monthly builder mode: fixed day of month vs the Nth weekday.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MonthlyMode {
+    DayOfMonth,
+    NthWeekday,
+}
+
+/// Ends row: never / on a date / after N occurrences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndsMode {
+    Never,
+    OnDate,
+    AfterN,
+}
+
+/// Catalog key for the ordinal of a "monthly on the Nth <weekday>" rule
+/// (`1..=4` or anything else = last, i.e. `-1`).
+fn nth_pos_key(pos: i64) -> &'static str {
+    match pos {
+        1 => "rec.nth.1",
+        2 => "rec.nth.2",
+        3 => "rec.nth.3",
+        4 => "rec.nth.4",
+        _ => "rec.nth.last",
+    }
+}
+
+/// Catalog key for a frequency in the custom panel's dropdown.
+fn freq_option_key(freq: RecurrenceFreq) -> &'static str {
+    match freq {
+        RecurrenceFreq::Daily => "rec.freq.day",
+        RecurrenceFreq::Weekly => "rec.freq.week",
+        RecurrenceFreq::Monthly => "rec.freq.month",
+        RecurrenceFreq::Yearly => "rec.freq.year",
+    }
+}
+
 /// Transient builder state, kept in egui's persisted data keyed by event id
 /// — no new model or app field: `Event.rrule` stays the single source of
 /// truth and the commit path is the existing `persist_event_update`.
@@ -7539,11 +7942,19 @@ struct RecurrenceDraft {
     /// UI state (not data): custom section open, raw editor visible.
     expanded: bool,
     show_raw: bool,
+    /// The preset the dropdown shows (`Custom` when the rule is not one of
+    /// the preset shapes).
+    preset: RecurrencePreset,
     // builder state — mirrors `source` through `parse_rrule`
     freq: RecurrenceFreq,
     interval: u32,
     byday: [bool; 7],
+    monthly_mode: MonthlyMode,
     bymonthday: String,
+    /// Nth-weekday mode: `1..=4` or `-1` (last) + ISO weekday `1..=7`.
+    nth: i64,
+    nth_weekday: u32,
+    ends: EndsMode,
     count: String,
     until: String,
     /// Raw editor buffer (verbatim — the power-user hatch).
@@ -7556,10 +7967,15 @@ impl Default for RecurrenceDraft {
             source: String::new(),
             expanded: false,
             show_raw: false,
+            preset: RecurrencePreset::None,
             freq: RecurrenceFreq::Daily,
             interval: 1,
             byday: [false; 7],
+            monthly_mode: MonthlyMode::DayOfMonth,
             bymonthday: String::new(),
+            nth: 1,
+            nth_weekday: 1,
+            ends: EndsMode::Never,
             count: String::new(),
             until: String::new(),
             raw: String::new(),
@@ -7573,8 +7989,9 @@ impl RecurrenceDraft {
     /// `Event.rrule`.
     fn sync_from(&mut self, current: &str, parts: &RecurrenceParts) {
         self.source = current.to_string();
+        self.preset = RecurrencePreset::of_parts(parts);
         self.freq = parts.freq.unwrap_or(RecurrenceFreq::Daily);
-        self.interval = parts.interval.unwrap_or(1).clamp(1, 4);
+        self.interval = parts.interval.unwrap_or(1).clamp(1, 99);
         self.byday = [false; 7];
         for d in &parts.byday {
             if (1..=7).contains(d) {
@@ -7582,6 +7999,13 @@ impl RecurrenceDraft {
             }
         }
         self.bymonthday = parts.bymonthday.map(|n| n.to_string()).unwrap_or_default();
+        if let Some((pos, iso)) = parts.byday_nth {
+            self.monthly_mode = MonthlyMode::NthWeekday;
+            self.nth = pos;
+            self.nth_weekday = iso.clamp(1, 7);
+        } else {
+            self.monthly_mode = MonthlyMode::DayOfMonth;
+        }
         self.count = parts
             .count
             .filter(|n| *n > 0)
@@ -7591,6 +8015,13 @@ impl RecurrenceDraft {
             .until
             .map(|d| d.format("%Y-%m-%d").to_string())
             .unwrap_or_default();
+        self.ends = if parts.count.is_some() {
+            EndsMode::AfterN
+        } else if parts.until.is_some() {
+            EndsMode::OnDate
+        } else {
+            EndsMode::Never
+        };
         self.raw = current.to_string();
     }
 
@@ -7598,7 +8029,7 @@ impl RecurrenceDraft {
     /// [`Self::to_rrule`] like any builder edit).
     fn apply_config(&mut self, cfg: &RecurrenceConfig) {
         self.freq = cfg.freq;
-        self.interval = cfg.interval.clamp(1, 4);
+        self.interval = cfg.interval.clamp(1, 99);
         self.byday = [false; 7];
         for d in &cfg.byday {
             if (1..=7).contains(d) {
@@ -7606,8 +8037,16 @@ impl RecurrenceDraft {
             }
         }
         self.bymonthday = cfg.bymonthday.map(|n| n.to_string()).unwrap_or_default();
+        if let Some((pos, iso)) = cfg.byday_nth {
+            self.monthly_mode = MonthlyMode::NthWeekday;
+            self.nth = pos;
+            self.nth_weekday = iso.clamp(1, 7);
+        } else {
+            self.monthly_mode = MonthlyMode::DayOfMonth;
+        }
         self.count = String::new();
         self.until = String::new();
+        self.ends = EndsMode::Never;
     }
 
     /// The RRULE this draft's controls describe. `None` = write nothing: a
@@ -7615,14 +8054,20 @@ impl RecurrenceDraft {
     /// rule (never silently overwrite mid-typing). Empty fields clear their
     /// part.
     fn to_rrule(&self) -> Option<String> {
-        let bymonthday = match self.bymonthday.trim() {
-            "" => None,
+        let monthly = self.freq == RecurrenceFreq::Monthly;
+        let bymonthday = match (monthly && self.monthly_mode == MonthlyMode::DayOfMonth, self.bymonthday.trim()) {
+            (false, _) | (true, "") => None,
             // negative days (-1 = last) round-trip too — a raw/external rule
             // carrying them must not be lossy when a control is touched
-            t => match t.parse::<i64>() {
+            (true, t) => match t.parse::<i64>() {
                 Ok(n) if n != 0 && (-31..=31).contains(&n) => Some(n),
                 _ => return None,
             },
+        };
+        let byday_nth = if monthly && self.monthly_mode == MonthlyMode::NthWeekday {
+            Some((self.nth, self.nth_weekday.clamp(1, 7)))
+        } else {
+            None
         };
         let count = match self.count.trim() {
             "" => None,
@@ -7640,9 +8085,10 @@ impl RecurrenceDraft {
         };
         Some(rrule_from_builder(RecurrenceConfig {
             freq: self.freq,
-            interval: self.interval.clamp(1, 4),
+            interval: self.interval.clamp(1, 99),
             byday: (0..7).filter(|i| self.byday[*i]).map(|i| i as u32 + 1).collect(),
             bymonthday,
+            byday_nth,
             count,
             until,
         }))
@@ -7657,13 +8103,17 @@ fn commit_rrule(app: &mut GCalendarApp, idx: usize, rule: Option<String>) {
     app.persist_event_update(&updated);
 }
 
-/// The recurrence editor: preset chips, an expandable custom section, a live
-/// human description under the builder, and a raw-string hatch. Every edit
-/// writes the canonical RRULE string into `Event.rrule` through
-/// [`commit_rrule`] — the same field and commit path as the old raw-string
-/// editing, no new model field. Rules carrying tokens outside the builder
-/// grammar lock the controls and show those tokens verbatim plus a note —
-/// a lossy rebuild that dropped them would be a silent overwrite.
+/// The recurrence editor (task D31 parity with the reference RRULE builder):
+/// a preset dropdown (None / Daily / Weekly / Monthly-by-Nth / Yearly /
+/// Weekdays + Custom), an expandable custom panel (Every N + frequency
+/// dropdown, weekly day toggles, monthly by-day-of-month | Nth-weekday,
+/// Ends: Never / On date / After N occurrences), a live human description
+/// under the builder, and a raw-string hatch. Every edit writes the
+/// canonical RRULE string into `Event.rrule` through [`commit_rrule`] — the
+/// same field and commit path as the old raw-string editing, no new model
+/// field. Rules carrying tokens outside the builder grammar lock the
+/// controls and show those tokens verbatim plus a note — a lossy rebuild
+/// that dropped them would be a silent overwrite.
 fn recurrence_editor(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: &Event) {
     let Some(idx) = app.events.iter().position(|e| e.id == ev.id) else {
         return;
@@ -7675,6 +8125,9 @@ fn recurrence_editor(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: 
     let current = app.events[idx].rrule.clone().unwrap_or_default();
     let parts = parse_rrule(&current);
     let locked = parts.has_unsupported();
+    // anchors for the presets: the event's own ISO weekday (1 = Mon … 7 =
+    // Sun); the day-of-month is read from `ev.start` directly where needed
+    let anchor_weekday = ev.start.naive_utc().weekday().number_from_monday();
 
     // draft state (egui persisted data, keyed by event id)
     let draft_id = egui::Id::unique(("recurrence-draft", ev.id.as_str()));
@@ -7687,44 +8140,51 @@ fn recurrence_editor(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: 
     }
     let mut dirty = false; // a builder control changed this frame
 
-    ui.label(txt(tr("rec.label"), 11.0, t.muted));
-
-    // --- preset chips ---
-    ui.horizontal_wrapped(|ui| {
-        let chips: [(&str, RecurrenceConfig); 4] = [
-            ("rec.preset.daily", PRESET_DAILY),
-            ("rec.preset.weekly", PRESET_WEEKLY),
-            ("rec.preset.monthly", PRESET_MONTHLY),
-            ("rec.preset.weekdays", preset_weekdays()),
-        ];
-        for (key, cfg) in chips {
-            if ui
-                .add_enabled(!locked, egui::Button::new(txt(tr(key), 11.0, t.text2)))
-                .clicked()
-            {
-                draft.apply_config(&cfg);
-                dirty = true;
+    // --- preset dropdown: None / Daily / Weekly (anchor weekday) / Monthly
+    //     Nth weekday / Yearly / Weekdays + Custom ---
+    ui.horizontal(|ui| {
+        ui.label(txt(tr("rec.label"), 11.0, t.muted));
+        let mut choice = draft.preset;
+        ui.add_enabled_ui(!locked, |ui| {
+            egui::ComboBox::from_id_salt(("rec-preset", ev.id.as_str()))
+                .selected_text(tr(choice.label_key()))
+                .show_ui(ui, |ui| {
+                    for p in RecurrencePreset::ALL {
+                        ui.selectable_value(&mut choice, p, tr(p.label_key()));
+                    }
+                });
+        });
+        if choice != draft.preset && !locked {
+            match choice {
+                // clears the recurrence entirely (back to a single event)
+                RecurrencePreset::None => {
+                    commit_rrule(app, idx, None);
+                    draft.sync_from("", &parse_rrule(""));
+                }
+                RecurrencePreset::Custom => draft.expanded = true,
+                RecurrencePreset::Daily => {
+                    draft.apply_config(&PRESET_DAILY);
+                    dirty = true;
+                }
+                RecurrencePreset::Weekly => {
+                    draft.apply_config(&PRESET_WEEKLY);
+                    dirty = true;
+                }
+                RecurrencePreset::MonthlyNth => {
+                    draft.apply_config(&preset_monthly_nth(1, anchor_weekday));
+                    draft.expanded = true;
+                    dirty = true;
+                }
+                RecurrencePreset::Yearly => {
+                    draft.apply_config(&PRESET_YEARLY);
+                    dirty = true;
+                }
+                RecurrencePreset::Weekdays => {
+                    draft.apply_config(&preset_weekdays());
+                    dirty = true;
+                }
             }
-        }
-        // "monthly on day N" — N is the event's own day of month (UTC day;
-        // all-day events store local-midnight UTC, so it is the local day)
-        let day = ev.start.naive_utc().day() as i64;
-        let label = gcalendar_i18n::fmt_msg(&tr("rec.monthly_on_day"), &[&day.to_string()]);
-        if ui
-            .add_enabled(!locked, egui::Button::new(txt(label, 11.0, t.text2)))
-            .clicked()
-        {
-            draft.apply_config(&preset_monthly_day(day));
-            dirty = true;
-        }
-        // clear the recurrence entirely (back to a single event)
-        if !current.is_empty()
-            && ui
-                .add_enabled(!locked, egui::Button::new(txt(tr("rec.clear"), 11.0, t.text2)))
-                .clicked()
-        {
-            commit_rrule(app, idx, None);
-            draft.sync_from("", &parse_rrule(""));
+            draft.preset = choice;
         }
     });
 
@@ -7740,32 +8200,32 @@ fn recurrence_editor(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: 
         draft.expanded = !draft.expanded;
     }
     if draft.expanded {
-        // frequency picker
+        // Every N + frequency dropdown (day / week / month / year)
         ui.horizontal(|ui| {
-            for (f, key) in [
-                (RecurrenceFreq::Daily, "rec.freq.day"),
-                (RecurrenceFreq::Weekly, "rec.freq.week"),
-                (RecurrenceFreq::Monthly, "rec.freq.month"),
-            ] {
-                if ui
-                    .add_enabled(!locked, egui::Button::selectable(draft.freq == f, tr(key)))
-                    .clicked()
-                {
-                    draft.freq = f;
-                    dirty = true;
-                }
-            }
-        });
-        // interval ×1..×4
-        ui.horizontal(|ui| {
-            ui.label(txt(tr("rec.interval"), 11.0, t.muted));
-            let resp = ui.add_enabled(
-                !locked,
-                egui::DragValue::new(&mut draft.interval).range(1..=4).prefix("×"),
-            );
+            ui.label(txt(tr("rec.every"), 11.0, t.muted));
+            // 1..=99, the reference builder's "Every N" input range; a wider
+            // external INTERVAL must also survive a round-trip (no silent
+            // clamp-rewrite on the next edit)
+            let resp = ui.add_enabled(!locked, egui::DragValue::new(&mut draft.interval).range(1..=99));
             if resp.changed() {
                 dirty = true;
             }
+            ui.add_enabled_ui(!locked, |ui| {
+                egui::ComboBox::from_id_salt(("rec-freq", ev.id.as_str()))
+                    .selected_text(tr(freq_option_key(draft.freq)))
+                    .show_ui(ui, |ui| {
+                        for (f, key) in [
+                            (RecurrenceFreq::Daily, "rec.freq.day"),
+                            (RecurrenceFreq::Weekly, "rec.freq.week"),
+                            (RecurrenceFreq::Monthly, "rec.freq.month"),
+                            (RecurrenceFreq::Yearly, "rec.freq.year"),
+                        ] {
+                            if ui.selectable_value(&mut draft.freq, f, tr(key)).changed() {
+                                dirty = true;
+                            }
+                        }
+                    });
+            });
         });
         // weekday multi-toggle (weekly only) — i18n weekday names
         if draft.freq == RecurrenceFreq::Weekly {
@@ -7786,43 +8246,133 @@ fn recurrence_editor(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: 
                 }
             });
         }
-        // day of month (monthly only)
+        // monthly: by day of month | Nth weekday (ordinal + weekday dropdowns)
         if draft.freq == RecurrenceFreq::Monthly {
             ui.horizontal(|ui| {
-                ui.label(txt(tr("rec.day_of_month"), 11.0, t.muted));
-                let resp = ui.add_enabled(
-                    !locked,
-                    egui::TextEdit::singleline(&mut draft.bymonthday).desired_width(40.0),
-                );
-                if resp.changed() {
-                    dirty = true;
+                for (mode, key) in [
+                    (MonthlyMode::DayOfMonth, "rec.day_of_month"),
+                    (MonthlyMode::NthWeekday, "rec.monthly.by_nth"),
+                ] {
+                    if ui
+                        .add_enabled(!locked, egui::Button::selectable(draft.monthly_mode == mode, tr(key)))
+                        .clicked()
+                    {
+                        draft.monthly_mode = mode;
+                        if mode == MonthlyMode::NthWeekday && draft.nth_weekday == 1 {
+                            draft.nth_weekday = anchor_weekday;
+                        }
+                        dirty = true;
+                    }
                 }
             });
+            match draft.monthly_mode {
+                MonthlyMode::DayOfMonth => {
+                    ui.horizontal(|ui| {
+                        ui.label(txt(tr("rec.day_of_month"), 11.0, t.muted));
+                        let resp = ui.add_enabled(
+                            !locked,
+                            egui::TextEdit::singleline(&mut draft.bymonthday).desired_width(40.0),
+                        );
+                        if resp.changed() {
+                            dirty = true;
+                        }
+                    });
+                }
+                MonthlyMode::NthWeekday => {
+                    ui.horizontal(|ui| {
+                        ui.add_enabled_ui(!locked, |ui| {
+                            egui::ComboBox::from_id_salt(("rec-nth-pos", ev.id.as_str()))
+                                .selected_text(tr(nth_pos_key(draft.nth)))
+                                .show_ui(ui, |ui| {
+                                    for pos in [1i64, 2, 3, 4, -1] {
+                                        if ui
+                                            .selectable_value(&mut draft.nth, pos, tr(nth_pos_key(pos)))
+                                            .changed()
+                                        {
+                                            dirty = true;
+                                        }
+                                    }
+                                });
+                            egui::ComboBox::from_id_salt(("rec-nth-day", ev.id.as_str()))
+                                .selected_text(gcalendar_i18n::weekday_name(
+                                    &locale,
+                                    &iso_weekday_date(draft.nth_weekday),
+                                ))
+                                .show_ui(ui, |ui| {
+                                    for iso in 1..=7u32 {
+                                        let name = gcalendar_i18n::weekday_name(
+                                            &locale,
+                                            &iso_weekday_date(iso),
+                                        );
+                                        if ui
+                                            .selectable_value(&mut draft.nth_weekday, iso, name)
+                                            .changed()
+                                        {
+                                            dirty = true;
+                                        }
+                                    }
+                                });
+                        });
+                    });
+                }
+            }
         }
-        // end conditions: after N times / by date
+        // Ends: Never / On date / After N occurrences
         ui.horizontal(|ui| {
-            ui.label(txt(tr("rec.end_after"), 11.0, t.muted));
-            let resp = ui.add_enabled(
-                !locked,
-                egui::TextEdit::singleline(&mut draft.count).desired_width(36.0),
-            );
-            if resp.changed() {
-                dirty = true;
+            ui.label(txt(tr("rec.ends"), 11.0, t.muted));
+            for (mode, key) in [
+                (EndsMode::Never, "rec.ends.never"),
+                (EndsMode::OnDate, "rec.ends.on_date"),
+                (EndsMode::AfterN, "rec.ends.after"),
+            ] {
+                if ui
+                    .add_enabled(!locked, egui::Button::selectable(draft.ends == mode, tr(key)))
+                    .clicked()
+                    && draft.ends != mode
+                {
+                    draft.ends = mode;
+                    match mode {
+                        EndsMode::Never => {
+                            draft.count.clear();
+                            draft.until.clear();
+                        }
+                        EndsMode::OnDate => draft.count.clear(),
+                        EndsMode::AfterN => draft.until.clear(),
+                    }
+                    dirty = true;
+                }
             }
-            ui.label(txt(tr("rec.times"), 11.0, t.muted));
         });
-        ui.horizontal(|ui| {
-            ui.label(txt(tr("rec.end_by"), 11.0, t.muted));
-            let resp = ui.add_enabled(
-                !locked,
-                egui::TextEdit::singleline(&mut draft.until)
-                    .desired_width(90.0)
-                    .hint_text(tr("rec.date_hint")),
-            );
-            if resp.changed() {
-                dirty = true;
+        match draft.ends {
+            EndsMode::Never => {}
+            EndsMode::OnDate => {
+                ui.horizontal(|ui| {
+                    ui.label(txt(tr("rec.end_by"), 11.0, t.muted));
+                    let resp = ui.add_enabled(
+                        !locked,
+                        egui::TextEdit::singleline(&mut draft.until)
+                            .desired_width(90.0)
+                            .hint_text(tr("rec.date_hint")),
+                    );
+                    if resp.changed() {
+                        dirty = true;
+                    }
+                });
             }
-        });
+            EndsMode::AfterN => {
+                ui.horizontal(|ui| {
+                    ui.label(txt(tr("rec.end_after"), 11.0, t.muted));
+                    let resp = ui.add_enabled(
+                        !locked,
+                        egui::TextEdit::singleline(&mut draft.count).desired_width(36.0),
+                    );
+                    if resp.changed() {
+                        dirty = true;
+                    }
+                    ui.label(txt(tr("rec.times"), 11.0, t.muted));
+                });
+            }
+        }
     }
 
     // --- commit builder edits (one place; invalid mid-typing values write
@@ -7831,8 +8381,9 @@ fn recurrence_editor(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: 
         if let Some(rule) = draft.to_rrule() {
             if rule != draft.source {
                 commit_rrule(app, idx, Some(rule.clone()));
-                draft.source = rule;
-                draft.raw = draft.source.clone();
+                draft.source = rule.clone();
+                draft.raw = rule.clone();
+                draft.preset = RecurrencePreset::of_parts(&parse_rrule(&rule));
             }
         }
     }
@@ -10200,6 +10751,20 @@ mod tests {
             describe_recurrence("en", &prule("FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;COUNT=5"), 0, 0),
             "every 2 weeks on Mon and Wed × 5"
         );
+        // task D31: yearly + monthly Nth weekday
+        assert_eq!(describe_recurrence("en", &prule("FREQ=YEARLY"), 0, 0), "yearly");
+        assert_eq!(
+            describe_recurrence("en", &prule("FREQ=YEARLY;INTERVAL=2"), 0, 0),
+            "every 2 years"
+        );
+        assert_eq!(
+            describe_recurrence("en", &prule("FREQ=MONTHLY;BYDAY=2FR"), 0, 0),
+            "monthly on the 2nd Fri"
+        );
+        assert_eq!(
+            describe_recurrence("en", &prule("FREQ=MONTHLY;BYDAY=-1SU;COUNT=4"), 0, 0),
+            "monthly on the last Sun × 4"
+        );
     }
 
     #[test]
@@ -10221,6 +10786,22 @@ mod tests {
             describe_recurrence("ru", &prule("FREQ=DAILY;INTERVAL=3"), 0, 0),
             "каждые 3 дн."
         );
+        // task D31: yearly + monthly Nth weekday in all four locales
+        assert_eq!(describe_recurrence("de", &prule("FREQ=YEARLY"), 0, 0), "jährlich");
+        assert_eq!(describe_recurrence("ru", &prule("FREQ=YEARLY"), 0, 0), "ежегодно");
+        assert_eq!(describe_recurrence("uk", &prule("FREQ=YEARLY"), 0, 0), "щорічно");
+        assert_eq!(
+            describe_recurrence("de", &prule("FREQ=MONTHLY;BYDAY=2FR"), 0, 0),
+            "monatlich am 2. Fr"
+        );
+        assert_eq!(
+            describe_recurrence("ru", &prule("FREQ=MONTHLY;BYDAY=2FR"), 0, 0),
+            "ежемесячно: 2-й пт"
+        );
+        assert_eq!(
+            describe_recurrence("uk", &prule("FREQ=MONTHLY;BYDAY=-1SU"), 0, 0),
+            "щомісяця: останній вс"
+        );
         // the exception/added templates carry no plural machinery (same
         // convention as ics.import_ok) — count 1 keeps the plural form
         assert_eq!(
@@ -10238,11 +10819,21 @@ mod tests {
         let p = prule("FREQ=WEEKLY;WKST=SU");
         assert!(p.has_unsupported());
         assert_eq!(describe_recurrence("en", &p, 0, 0), "weekly · WKST=SU");
-        assert_eq!(describe_recurrence("en", &prule("FREQ=YEARLY"), 0, 0), "FREQ=YEARLY");
+        // task D31: YEARLY is a builder frequency now; a genuinely
+        // unsupported token still rides along verbatim
+        assert_eq!(describe_recurrence("en", &prule("FREQ=YEARLY"), 0, 0), "yearly");
         assert_eq!(
-            describe_recurrence("en", &prule("FREQ=MONTHLY;BYDAY=1MO"), 0, 0),
-            "monthly · BYDAY=1MO"
+            describe_recurrence("en", &prule("FREQ=MONTHLY;BYSETPOS=1"), 0, 0),
+            "monthly · BYSETPOS=1"
         );
+        assert_eq!(
+            describe_recurrence("en", &prule("FREQ=MONTHLY;BYDAY=5MO"), 0, 0),
+            "monthly · BYDAY=5MO"
+        );
+        // a monthly ordinal is the Nth-weekday phrase, not an extra
+        let nth = prule("FREQ=MONTHLY;BYDAY=1MO");
+        assert!(!nth.has_unsupported());
+        assert_eq!(describe_recurrence("en", &nth, 0, 0), "monthly on the 1st Mon");
     }
 
     #[test]
@@ -10277,6 +10868,81 @@ mod tests {
         assert_eq!(d.to_rrule().as_deref(), Some("FREQ=MONTHLY;BYMONTHDAY=3"));
         d.bymonthday = "99".to_string();
         assert_eq!(d.to_rrule(), None);
+        // task D31: yearly preset and the monthly Nth-weekday mode
+        d.bymonthday = String::new();
+        d.freq = RecurrenceFreq::Yearly;
+        assert_eq!(d.to_rrule().as_deref(), Some("FREQ=YEARLY"));
+        d.freq = RecurrenceFreq::Monthly;
+        d.monthly_mode = MonthlyMode::NthWeekday;
+        d.nth = 2;
+        d.nth_weekday = 5;
+        assert_eq!(d.to_rrule().as_deref(), Some("FREQ=MONTHLY;BYDAY=2FR"));
+        d.nth = -1;
+        d.nth_weekday = 7;
+        assert_eq!(d.to_rrule().as_deref(), Some("FREQ=MONTHLY;BYDAY=-1SU"));
+        // a leftover day-of-month text is ignored in Nth mode, and a
+        // leftover ordinal is ignored back in day-of-month mode
+        d.bymonthday = "15".to_string();
+        assert_eq!(d.to_rrule().as_deref(), Some("FREQ=MONTHLY;BYDAY=-1SU"));
+        d.bymonthday = String::new();
+        d.monthly_mode = MonthlyMode::DayOfMonth;
+        d.bymonthday = "15".to_string();
+        assert_eq!(d.to_rrule().as_deref(), Some("FREQ=MONTHLY;BYMONTHDAY=15"));
+    }
+
+    #[test]
+    fn preset_dropdown_each_entry_builds_its_rrule() {
+        // task D31: preset → canonical RRULE string, pinned per entry
+        let build = |cfg: &RecurrenceConfig| {
+            let mut d = RecurrenceDraft::default();
+            d.apply_config(cfg);
+            d.to_rrule()
+        };
+        assert_eq!(build(&PRESET_DAILY).as_deref(), Some("FREQ=DAILY"));
+        assert_eq!(build(&PRESET_WEEKLY).as_deref(), Some("FREQ=WEEKLY"));
+        assert_eq!(
+            build(&preset_monthly_nth(1, 5)).as_deref(),
+            Some("FREQ=MONTHLY;BYDAY=1FR")
+        );
+        assert_eq!(build(&PRESET_YEARLY).as_deref(), Some("FREQ=YEARLY"));
+        assert_eq!(
+            build(&preset_weekdays()).as_deref(),
+            Some("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR")
+        );
+        // the dropdown shows Custom for shapes outside the presets, None
+        // for an empty rule, and recognises each preset round-trip
+        assert_eq!(RecurrencePreset::of_parts(&prule("")), RecurrencePreset::None);
+        assert_eq!(
+            RecurrencePreset::of_parts(&prule("FREQ=WEEKLY;WKST=SU")),
+            RecurrencePreset::Custom
+        );
+        assert_eq!(
+            RecurrencePreset::of_parts(&prule("FREQ=MONTHLY;BYMONTHDAY=15")),
+            RecurrencePreset::Custom
+        );
+        for (cfg, want) in [
+            (PRESET_DAILY, RecurrencePreset::Daily),
+            (PRESET_WEEKLY, RecurrencePreset::Weekly),
+            (preset_monthly_nth(1, 5), RecurrencePreset::MonthlyNth),
+            (PRESET_YEARLY, RecurrencePreset::Yearly),
+            (preset_weekdays(), RecurrencePreset::Weekdays),
+        ] {
+            let rule = rrule_from_builder(cfg);
+            assert_eq!(RecurrencePreset::of_parts(&prule(&rule)), want, "{rule}");
+        }
+        // Ends: switching clears the other field; After N / On date emit
+        let mut d = RecurrenceDraft::default();
+        d.freq = RecurrenceFreq::Daily;
+        d.ends = EndsMode::AfterN;
+        d.count = "5".to_string();
+        assert_eq!(d.to_rrule().as_deref(), Some("FREQ=DAILY;COUNT=5"));
+        d.ends = EndsMode::OnDate;
+        d.count.clear();
+        d.until = "2026-12-31".to_string();
+        assert_eq!(d.to_rrule().as_deref(), Some("FREQ=DAILY;UNTIL=20261231T235959Z"));
+        d.ends = EndsMode::Never;
+        d.until.clear();
+        assert_eq!(d.to_rrule().as_deref(), Some("FREQ=DAILY"));
     }
 
     #[test]
@@ -10289,6 +10955,13 @@ mod tests {
             "FREQ=MONTHLY;BYMONTHDAY=15",
             "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;COUNT=5;UNTIL=20270101T235959Z",
             "FREQ=MONTHLY;INTERVAL=3;BYMONTHDAY=-1",
+            "FREQ=YEARLY",
+            "FREQ=MONTHLY;BYDAY=2FR",
+            "FREQ=MONTHLY;BYDAY=-1SU",
+            "FREQ=YEARLY;INTERVAL=2;COUNT=3",
+            // task D31: the Every-N spinner goes to 99 like the reference
+            // builder - an external INTERVAL above the old 4 survives
+            "FREQ=MONTHLY;INTERVAL=10;BYMONTHDAY=15",
         ] {
             let mut d = RecurrenceDraft::default();
             let p = prule(s);
@@ -10297,6 +10970,16 @@ mod tests {
             assert_eq!(d.source, s);
             assert_eq!(d.to_rrule().as_deref(), Some(s), "{s}");
         }
+        // a monthly Nth rule syncs into Nth mode, a day rule into day mode
+        let mut d = RecurrenceDraft::default();
+        d.sync_from("FREQ=MONTHLY;BYDAY=-1SU", &prule("FREQ=MONTHLY;BYDAY=-1SU"));
+        assert_eq!(d.monthly_mode, MonthlyMode::NthWeekday);
+        assert_eq!((d.nth, d.nth_weekday), (-1, 7));
+        // any monthly Nth-weekday shape reads as the MonthlyNth preset
+        assert_eq!(d.preset, RecurrencePreset::MonthlyNth);
+        d.sync_from("FREQ=DAILY;COUNT=5", &prule("FREQ=DAILY;COUNT=5"));
+        assert_eq!(d.ends, EndsMode::AfterN);
+        assert_eq!(d.monthly_mode, MonthlyMode::DayOfMonth);
     }
 
     #[test]
@@ -10731,5 +11414,124 @@ mod card_tests {
                 assert_ne!(&v, key, "{loc}: {key} fell back to the key");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod calendar_delete_dialog_tests {
+    use super::*;
+
+    fn cal(id: &str, is_primary: bool) -> Calendar {
+        Calendar {
+            id: id.into(),
+            account_id: "acc".into(),
+            external_id: None,
+            summary: format!("cal {id}"),
+            time_zone: None,
+            is_primary,
+            is_selected: true,
+            provenance: gcalendar_core::models::Provenance::Google,
+            sync_token: None,
+            etag: None,
+            deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn delete_count_key_follows_locale_plural_categories() {
+        assert_eq!(delete_events_count_key("en", 1), "calendars.delete_events_count.one");
+        assert_eq!(delete_events_count_key("en", 0), "calendars.delete_events_count.other");
+        assert_eq!(delete_events_count_key("en", 2), "calendars.delete_events_count.other");
+        assert_eq!(delete_events_count_key("de", 1), "calendars.delete_events_count.one");
+        assert_eq!(delete_events_count_key("de", 3), "calendars.delete_events_count.other");
+        assert_eq!(delete_events_count_key("ru", 1), "calendars.delete_events_count.one");
+        assert_eq!(delete_events_count_key("ru", 2), "calendars.delete_events_count.few");
+        assert_eq!(delete_events_count_key("ru", 5), "calendars.delete_events_count.many");
+        assert_eq!(delete_events_count_key("ru", 21), "calendars.delete_events_count.one");
+        assert_eq!(delete_events_count_key("uk", 21), "calendars.delete_events_count.one");
+        assert_eq!(delete_events_count_key("uk", 2), "calendars.delete_events_count.few");
+        assert_eq!(delete_events_count_key("uk", 5), "calendars.delete_events_count.many");
+    }
+
+    #[test]
+    fn delete_dialog_keys_exist_and_render_in_every_locale() {
+        for loc in ["en", "ru", "uk", "de"] {
+            for n in [0usize, 1, 2, 5, 21] {
+                let key = delete_events_count_key(loc, n);
+                let tpl = gcalendar_i18n::tr(loc, key).unwrap_or_else(|| panic!("{loc} missing {key}"));
+                let line = gcalendar_i18n::fmt_msg(&tpl, &[&n.to_string()]);
+                assert!(line.contains(&n.to_string()), "{loc}/{n}: {line}");
+                assert!(!line.contains("{}"), "{loc}/{n}: unfilled placeholder: {line}");
+            }
+            for key in [
+                "calendars.delete_title",
+                "calendars.delete_confirm",
+                "calendars.delete_pending",
+                "calendars.delete_primary_blocked",
+                "calendars.delete_action",
+                "calendars.delete_cancel",
+            ] {
+                let v = gcalendar_i18n::tr(loc, key).unwrap_or_else(|| panic!("{loc} missing {key}"));
+                assert_ne!(v, key);
+            }
+        }
+    }
+
+    #[test]
+    fn delete_modal_close_drops_target_and_error() {
+        let mut m = CalendarDeleteModal {
+            open: true,
+            calendar_id: Some("cal-x".into()),
+            calendar_name: "Team".into(),
+            error: Some("store busy".into()),
+        };
+        m.close();
+        assert!(!m.open);
+        assert!(m.calendar_id.is_none());
+        assert!(m.calendar_name.is_empty());
+        assert!(m.error.is_none());
+    }
+
+    #[test]
+    fn close_calendar_delete_modal_mirrors_cancel() {
+        let ctx = egui::Context::default();
+        let id = calendar_delete_modal_id();
+        // Nothing open: no-op.
+        close_calendar_delete_modal(&ctx);
+        assert!(ctx
+            .data_mut(|d| d.get_persisted::<CalendarDeleteModal>(id))
+            .is_none());
+        // Open dialog: Esc ≈ Cancel drops target + error and clears the flag.
+        open_calendar_delete_modal(&ctx, &cal("team", false));
+        let (_, _, open) = persisted_modals_open(&ctx);
+        assert!(open);
+        close_calendar_delete_modal(&ctx);
+        let got = ctx
+            .data_mut(|d| d.get_persisted::<CalendarDeleteModal>(id))
+            .expect("state kept but closed");
+        assert!(!got.open);
+        assert!(got.calendar_id.is_none());
+        assert!(got.calendar_name.is_empty());
+        assert!(got.error.is_none());
+        let (_, _, open) = persisted_modals_open(&ctx);
+        assert!(!open);
+    }
+
+    #[test]
+    fn open_refuses_primary_and_stamps_non_primary() {
+        let ctx = egui::Context::default();
+        // Primary: the open path refuses, nothing persisted.
+        open_calendar_delete_modal(&ctx, &cal("primary", true));
+        let got = ctx.data_mut(|d| d.get_persisted::<CalendarDeleteModal>(calendar_delete_modal_id()));
+        assert!(got.is_none_or(|m| !m.open), "primary must never open the dialog");
+        // Non-primary: the modal opens stamped with the target, no error.
+        open_calendar_delete_modal(&ctx, &cal("team", false));
+        let got = ctx
+            .data_mut(|d| d.get_persisted::<CalendarDeleteModal>(calendar_delete_modal_id()))
+            .expect("modal persisted");
+        assert!(got.open);
+        assert_eq!(got.calendar_id.as_deref(), Some("team"));
+        assert_eq!(got.calendar_name, "cal team");
+        assert!(got.error.is_none());
     }
 }
