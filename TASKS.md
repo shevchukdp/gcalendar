@@ -30,26 +30,33 @@
 | D24 | #36 | Undo toast (inverse chip) after move/resize/delete |
 | D28 | — | OAuth wizard 3-step layout |
 | D31 | #39 | RRULE builder parity (yearly, monthly-Nth, Ends modes) |
+| D5 | #38 | Left sidebar rebuild (FAB + mini-month + Up Next + calendar rows + context menu) |
+| D9 | #37 | Quick-create anchored popover (448px, 6 sections, live-apply) |
+| D15 | #45 | Notification-focus flow (toast → popover hero) |
+| D16 | #41 | Quick-Add standalone window (540×360, two-step, NL receive) |
+| D32 | #46 | Responsive behavior (<720px sidebar collapse + TopBar breakpoints) |
+| D34 | #40 | Calendar delete dialog (pending-events + primary guards) |
+| Build | #43 | DGX cross-compile: eframe target-specific features (x11/wayland off Windows graph) + Windows GUI subsystem for eframe exe |
+| Docs | #44 | RESEARCH_PLAN.md living doc + DGX knowledge log |
 
 ---
 
-## 🔄 In Progress (Worktrees Active)
+## 🔄 In Progress / Rebuild Queue (DGX Spark, 2026-12-19)
 
-| Task | Worktree | Status | Blockers / Next Steps |
-|------|----------|--------|----------------------|
-| D5 | `wt-d5` (d5/sidebar) | `[~]` PR #38 open | CI green, needs merge after main catches up |
-| D9 | `wt-d9` (d9/quick-create) | `[~]` PR #37 open | CI green, needs merge |
-| D11 | `wt-d11` (d11/tasks-rail) | `[~]` glm agent | Tasks right sidebar (264px) — heavy, continue |
-| D13 | `wt-d13` (d13/tasks) | `[~]` glm agent | Agenda view scopes + count + today-jump + empty state |
-| D15 | `wt-d15` (d15/tasks) | `[~]` PR open? | Notification-focus flow (toast → popover hero) — D15 done |
-| D16 | `wt-d16` (d16/tasks) | `[~]` PR #41 open | Quick-Add standalone window (540×360) — CI green |
-| D25 | `wt-d25` (d25/motion) | `[~]` fleetml | Micro-motion CSS set (press/hover/check-draw/spin/preview-swap) |
-| D26 | `wt-d26` (d26/tasks) | `[~]` spark02 | Reveal-on-hover actions + tooltip policy — done |
-| D27 | `wt-d27` (d27/tasks) | `[~]` fleetml | Empty states (agenda/popover/tasks) — skip N27 overlap |
-| D30 | `wt-d30` | `[ ]` | Reminder editor rows (reference for C4) |
-| D32 | `wt-d32` (d32/tasks) | `[~]` deepseek-free | Responsive behavior (<720px sidebar collapse + TopBar breakpoints) |
-| D33 | `wt-d33` (d33/tasks) | `[~]` PR pending | Calendar form modal (create/edit) — 18 dirty files need commit |
-| D34 | `wt-d34` (d34/tasks) | `[~]` PR #40 open | Calendar delete dialog — CI green, needs merge |
+Worktrees from the Windows machine are gone; DGX work happens in `~/opencode/wt-*`.
+Subagent roster: spark01 local Qwen4-35B (:8083), spark02 DeepSeek-V4.1-Flash (:8888),
+NVIDIA free endpoints (unstable for long runs — see RESEARCH_PLAN.md knowledge log).
+
+| Task | Branch / PR | Status | Notes |
+|------|-------------|--------|-------|
+| D11 | — | `[ ]` rebuild | Tasks right sidebar (264px) — no pushed branch (lost with Windows machine); research plan in progress |
+| D13 | — | `[ ]` rebuild | Agenda scopes + count + today-jump + empty state — research plan in progress |
+| D25 | — | `[ ]` rebuild | Micro-motion CSS set — research plan in progress |
+| D26 | — | `[?]` verify | Reveal-on-hover + tooltip policy — marked done on Windows, never pushed; check if covered by merged work |
+| D27 | — | `[ ]` rebuild | Empty states (agenda/popover/tasks) — research plan in progress |
+| D30 | — | `[ ]` backlog | Reminder editor rows (reference for C4) |
+| D33 | #47 CLOSED | `[ ]` rebuild | Calendar form modal — 18 dirty files never committed on Windows; branch tip had NO implementation (PR closed as empty catch-up). Needs fresh implementation |
+| D5/D9/D15/D16/D32/D34 | merged | `[x]` | See Done table above |
 
 ---
 
@@ -92,7 +99,11 @@
 ## 📝 Notes for DGX Spark Continuation
 
 1. **Disk space**: C: drive on Windows host was tight. On DGX, `cargo clean` + incremental builds should be fine.
-2. **Cross-compile**: `eframe` needs `x11`/`wayland` features **disabled** for Windows target.
-3. **Tauri**: Building the Tauri shell for Windows from Linux ARM64 requires `cargo-xwin` + full Windows SDK (via xwin).
-4. **Subagents**: Current roster — `spark02` (local DeepSeek), `fleetml` (local Qwen), `ultra`/`glm`/`qwen4`/`minimax`/`deepseek-free` (NVIDIA endpoints). 429 rate limits = stagger dispatches.
-5. **Worktrees**: All `wt-*` at `C:\temp\opencode\` — recreate on DGX at `~/opencode/wt-*`.
+2. **Cross-compile**: ✅ RESOLVED (#43) — `eframe` x11/wayland scoped to non-Windows targets via target-specific deps. `cargo xwin build -p gcalendar` green.
+3. **Tauri**: ✅ BUILD RESOLVED — `gcalendar-shell.exe` cross-compiles via cargo-xwin; needs `llvm-rc` (not bundled by xwin — extract llvm-18 deb, PATH shim `~/opt/llvm-bin`, see RESEARCH_PLAN.md). Tray runtime test pending (needs real Windows).
+4. **Subagents**: DGX roster — spark01 local Qwen4-35B-A3B (:8083, provider `spark01-qwen4`), spark02 DeepSeek-V4.1-Flash (:8888, provider `spark02`), NVIDIA free endpoints (cost-free but timeout-prone for long runs). DEAD: ornith :8082, dsv gateway :8000. Stagger dispatches; max 2 concurrent per model.
+5. **Worktrees**: DGX worktrees at `~/opencode/wt-*` (Windows `C:\temp\opencode\` gone). NEVER share `CARGO_TARGET_DIR` across worktrees — stale rlib reuse causes phantom compile errors; use one target dir per worktree.
+6. **Toolchain**: rustc 1.100.1 (updated from 1.96 — `trim_prefix` stabilization). Keep in sync with CI stable (`rustup update`).
+7. **Branch protection**: `protect-main` ruleset keeps 3 required checks; `strict_required_status_checks_policy` stays ON (user decision 2026-12-19) → PR merges are serial (update-branch + CI rerun after each merge). Review in the 2026-12-21 automation.
+8. **Screenshots**: ✅ mechanism landed (PR #48) — `scripts/screenshot.sh` captures the 7-frame C5 set headlessly (xvfb + `--screenshot/--view/--locale`). Dark-theme frames need a future `--theme` flag.
+9. **macOS**: local cross-builds impossible without Apple SDK (libsqlite3-sys C compile). macOS binaries come from CI (`release.yml`: ubuntu + macos x64).
