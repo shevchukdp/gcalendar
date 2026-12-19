@@ -10,7 +10,7 @@ use gcalendar_core::models::{
     TaskList, TaskStatus, Visibility,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 3;
+pub const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 /// Settings-kv key prefix for staged (locally edited, not yet pushed)
 /// per-calendar default reminders, keyed by local calendar id. The value is
@@ -24,6 +24,9 @@ pub const STAGED_CALENDAR_DEFAULTS_PREFIX: &str = "cal_defaults_staged:";
 /// sync. Each trigger keeps its external-content table consistent on
 /// INSERT/UPDATE/DELETE; the DELETE/UPDATE 'delete' form is what an
 /// external-content FTS5 table requires to forget a row (spec §5.4).
+/// D33: the calendar triggers index `calendars.description` too — every
+/// migration path that runs this batch ensures that column first (the shared
+/// batch is validated against the column at CREATE TRIGGER time).
 const FTS_TRIGGERS_SQL: &str = r#"
 DROP TRIGGER IF EXISTS events_ai;
 DROP TRIGGER IF EXISTS events_ad;
@@ -66,18 +69,18 @@ CREATE TRIGGER tasks_au AFTER UPDATE ON tasks BEGIN
 END;
 
 CREATE TRIGGER cal_ai AFTER INSERT ON calendars BEGIN
-  INSERT INTO calendars_fts(rowid, id, account_id, summary)
-    VALUES (new.rowid, new.id, new.account_id, new.summary);
+  INSERT INTO calendars_fts(rowid, id, account_id, summary, description)
+    VALUES (new.rowid, new.id, new.account_id, new.summary, new.description);
 END;
 CREATE TRIGGER cal_ad AFTER DELETE ON calendars BEGIN
-  INSERT INTO calendars_fts(calendars_fts, rowid, id, account_id, summary)
-    VALUES ('delete', old.rowid, old.id, old.account_id, old.summary);
+  INSERT INTO calendars_fts(calendars_fts, rowid, id, account_id, summary, description)
+    VALUES ('delete', old.rowid, old.id, old.account_id, old.summary, old.description);
 END;
 CREATE TRIGGER cal_au AFTER UPDATE ON calendars BEGIN
-  INSERT INTO calendars_fts(calendars_fts, rowid, id, account_id, summary)
-    VALUES ('delete', old.rowid, old.id, old.account_id, old.summary);
-  INSERT INTO calendars_fts(rowid, id, account_id, summary)
-    VALUES (new.rowid, new.id, new.account_id, new.summary);
+  INSERT INTO calendars_fts(calendars_fts, rowid, id, account_id, summary, description)
+    VALUES ('delete', old.rowid, old.id, old.account_id, old.summary, old.description);
+  INSERT INTO calendars_fts(rowid, id, account_id, summary, description)
+    VALUES (new.rowid, new.id, new.account_id, new.summary, new.description);
 END;
 "#;
 
@@ -252,13 +255,14 @@ impl Db {
             0 => self.create_v2(),
             1 => self.migrate_v1_to_v2(),
             2 => self.migrate_v2_to_v3(),
+            3 => self.migrate_v3_to_v4(),
             v if v == CURRENT_SCHEMA_VERSION => Ok(()),
             v => Err(DbError::Other(format!("unknown schema version {v}"))),
         }
     }
 
     /// Full schema (spec §5.4). V2 shape plus the calendars FTS table
-    /// introduced at V3.
+    /// introduced at V3, plus the D33 `calendars.description` column (V4).
     fn create_v2(&self) -> Result<()> {
         self.conn.execute_batch(
             r#"
@@ -281,6 +285,7 @@ CREATE TABLE IF NOT EXISTS calendars (
   account_id TEXT NOT NULL REFERENCES accounts(id),
   external_id TEXT,
   summary TEXT NOT NULL,
+  description TEXT,
   time_zone TEXT,
   color_id TEXT,
   background_color TEXT NOT NULL DEFAULT '#1A73E8',
@@ -415,7 +420,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS tasks_fts USING fts5(
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS calendars_fts USING fts5(
-  id UNINDEXED, account_id UNINDEXED, summary, content='calendars',
+  id UNINDEXED, account_id UNINDEXED, summary, description, content='calendars',
   content_rowid='rowid', tokenize='unicode61 remove_diacritics 2'
 );
 "#,
@@ -423,7 +428,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS calendars_fts USING fts5(
         self.conn.execute_batch(FTS_TRIGGERS_SQL)?;
         self.rebuild_fts()?;
         self.conn.execute(
-            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '3')",
+            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '4')",
             [],
         )?;
         Ok(())
@@ -498,7 +503,7 @@ CREATE VIRTUAL TABLE tasks_fts USING fts5(
 );
 DROP TABLE IF EXISTS calendars_fts;
 CREATE VIRTUAL TABLE calendars_fts USING fts5(
-  id UNINDEXED, account_id UNINDEXED, summary, content='calendars',
+  id UNINDEXED, account_id UNINDEXED, summary, description, content='calendars',
   content_rowid='rowid', tokenize='unicode61 remove_diacritics 2'
 );
 "#,
@@ -535,8 +540,11 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
             )?;
         }
         // V1 tables were narrower: add every V2 column the readers expect.
+        // D33: `calendars.description` is part of the batch so the shared
+        // FTS trigger SQL (which indexes it) validates below.
         for (t, c, d) in [
             ("calendars", "external_id", "TEXT"),
+            ("calendars", "description", "TEXT"),
             ("events", "source_key", "TEXT"),
             ("events", "description", "TEXT"),
             ("events", "location", "TEXT"),
@@ -589,9 +597,9 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
         }
         // V1 lands straight at the current shape: the FTS batch above already
         // creates all three external-content tables and installs every trigger,
-        // so no separate V2→V3 step is needed on this path.
+        // so no separate V2→V3/V3→V4 steps are needed on this path.
         self.conn.execute(
-            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '3')",
+            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '4')",
             [],
         )?;
         Ok(())
@@ -602,7 +610,12 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
     /// `events_fts` / `tasks_fts` tables are kept; every FTS index is
     /// rebuilt afterwards so the new table is populated and all tables are
     /// consistent with the current row set.
+    /// D33: the shared trigger batch indexes `calendars.description`, so the
+    /// column is ensured here too (idempotent `ADD COLUMN`) and the FTS table
+    /// is created in its V4 shape; the V3→V4 step then finishes the version
+    /// marker for stores that arrive here.
     fn migrate_v2_to_v3(&self) -> Result<()> {
+        self.ensure_column("calendars", "description", "TEXT")?;
         // Only create calendars_fts if it does not already exist (idempotent).
         let has_cal_fts: i64 = self
             .conn
@@ -615,7 +628,7 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
         if has_cal_fts == 0 {
             self.conn.execute(
                 "CREATE VIRTUAL TABLE calendars_fts USING fts5(
-                    id UNINDEXED, account_id UNINDEXED, summary, content='calendars',
+                    id UNINDEXED, account_id UNINDEXED, summary, description, content='calendars',
                     content_rowid='rowid', tokenize='unicode61 remove_diacritics 2'
                 )",
                 [],
@@ -625,6 +638,32 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
         self.rebuild_fts()?;
         self.conn.execute(
             "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '3')",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// V3→V4 (D33 — calendar form modal): add the editable `description`
+    /// column to `calendars` and widen `calendars_fts` to index it (the
+    /// events/tasks FTS tables already index description/notes). FTS5 has no
+    /// `ALTER … ADD COLUMN`, so the external-content table is dropped and
+    /// recreated in its V4 shape, every trigger reinstalled by the shared
+    /// batch, then the whole index is rebuilt. Idempotent: stores that
+    /// arrived via the widened V1→V2/V2→V3 paths already have the shape and
+    /// only need the version marker.
+    fn migrate_v3_to_v4(&self) -> Result<()> {
+        self.ensure_column("calendars", "description", "TEXT")?;
+        self.conn.execute_batch(
+            "DROP TABLE IF EXISTS calendars_fts;
+             CREATE VIRTUAL TABLE calendars_fts USING fts5(
+                 id UNINDEXED, account_id UNINDEXED, summary, description, content='calendars',
+                 content_rowid='rowid', tokenize='unicode61 remove_diacritics 2'
+             );",
+        )?;
+        self.conn.execute_batch(FTS_TRIGGERS_SQL)?;
+        self.rebuild_fts()?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '4')",
             [],
         )?;
         Ok(())
@@ -745,16 +784,21 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
 
     pub fn upsert_calendar(&self, c: &Calendar) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO calendars(id, account_id, external_id, summary, time_zone, is_primary, is_selected, provenance, sync_token, etag, deleted_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
-             ON CONFLICT(id) DO UPDATE SET account_id=?2, external_id=?3, summary=?4, time_zone=?5,
-               is_primary=?6, is_selected=?7, provenance=?8, sync_token=?9, etag=?10, deleted_at=?11",
+            "INSERT INTO calendars(id, account_id, external_id, summary, description, time_zone, color_id, is_primary, is_selected, provenance, sync_token, etag, deleted_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+             ON CONFLICT(id) DO UPDATE SET account_id=?2, external_id=?3, summary=?4, description=?5, time_zone=?6, color_id=?7,
+               is_primary=?8, is_selected=?9, provenance=?10, sync_token=?11, etag=?12, deleted_at=?13",
             params![
                 c.id,
                 c.account_id,
                 c.external_id,
                 c.summary,
+                c.description,
                 c.time_zone,
+                // D33: the palette slot lives in the pre-existing TEXT
+                // `color_id` column (the Google calendarList id space is
+                // string-typed); the model reads it back as u8 1..=11.
+                c.color_id.map(|n| n.to_string()),
                 c.is_primary as i64,
                 c.is_selected as i64,
                 provenance_code(&c.provenance),
@@ -762,6 +806,25 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
                 c.etag,
                 c.deleted_at.map(|d| iso(&d)),
             ],
+        )?;
+        Ok(())
+    }
+
+    /// D33: store the swatch pair of a calendar. `background_color` is the
+    /// chosen swatch hex; `foreground_color` the WCAG-derived text colour
+    /// (0.35 luminance threshold —
+    /// [`gcalendar_core::palette::calendar_foreground`]). No-op for a missing
+    /// or soft-deleted row.
+    pub fn set_calendar_colors(
+        &self,
+        calendar_id: &str,
+        background_color: &str,
+        foreground_color: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE calendars SET background_color=?2, foreground_color=?3
+             WHERE id=?1 AND deleted_at IS NULL",
+            params![calendar_id, background_color, foreground_color],
         )?;
         Ok(())
     }
@@ -930,7 +993,7 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
 
     pub fn list_calendars(&self, account_ids: Option<&[AccountId]>) -> Result<Vec<Calendar>> {
         let mut sql = String::from(
-            "SELECT id, account_id, external_id, summary, time_zone, is_primary, is_selected, provenance, sync_token, etag, deleted_at FROM calendars WHERE deleted_at IS NULL",
+            "SELECT id, account_id, external_id, summary, description, time_zone, color_id, is_primary, is_selected, provenance, sync_token, etag, deleted_at FROM calendars WHERE deleted_at IS NULL",
         );
         let owned: Vec<String>;
         let refs: Vec<&str> = if let Some(ids) = account_ids {
@@ -1127,7 +1190,7 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
     //
     // `search_all` is the single entry point the UI search box uses. It spans
     // all three external-content FTS5 tables (events `summary`/`description`/
-    // `location`, tasks `title`/`notes`, calendars `summary`).
+    // `location`, tasks `title`/`notes`, calendars `summary`/`description`).
     //
     // How the user query reaches SQLite:
     //   1. FTS5 path — the query is passed verbatim as an FTS5 expression and
@@ -1229,7 +1292,7 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
         // Calendars: summary.
         let cal_order = if by_rank { "f.rank" } else { "c.rowid" };
         let cal_sql = format!(
-            "SELECT c.id, c.account_id, c.external_id, c.summary, c.time_zone, c.is_primary, c.is_selected, c.provenance, c.sync_token, c.etag, c.deleted_at
+            "SELECT c.id, c.account_id, c.external_id, c.summary, c.description, c.time_zone, c.color_id, c.is_primary, c.is_selected, c.provenance, c.sync_token, c.etag, c.deleted_at
              FROM calendars_fts f JOIN calendars c ON c.rowid=f.rowid
              WHERE calendars_fts MATCH ?1 AND c.deleted_at IS NULL
              ORDER BY {cal_order} LIMIT ?2"
@@ -1293,10 +1356,10 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
             .collect();
 
         let (cal_sql, cal_binds) = like_select(
-            "c.id, c.account_id, c.external_id, c.summary, c.time_zone, c.is_primary, c.is_selected, c.provenance, c.sync_token, c.etag, c.deleted_at",
+            "c.id, c.account_id, c.external_id, c.summary, c.description, c.time_zone, c.color_id, c.is_primary, c.is_selected, c.provenance, c.sync_token, c.etag, c.deleted_at",
             "c",
             "calendars",
-            &["summary"],
+            &["summary", "description"],
             &words,
             limit as i64,
         );
@@ -1866,17 +1929,25 @@ fn map_calendar(r: &rusqlite::Row) -> rusqlite::Result<Calendar> {
         account_id: r.get(1)?,
         external_id: r.get(2)?,
         summary: r.get(3)?,
-        time_zone: r.get(4)?,
-        is_primary: r.get::<_, i64>(5)? != 0,
-        is_selected: r.get::<_, i64>(6)? != 0,
-        provenance: match r.get::<_, String>(7)?.as_str() {
+        description: r.get(4)?,
+        time_zone: r.get(5)?,
+        // D33: the palette slot is stored as TEXT (the column predates the
+        // model field); unparsable or out-of-range values read back as None.
+        color_id: r
+            .get::<_, Option<String>>(6)?
+            .as_deref()
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .filter(|n| (1..=11).contains(n)),
+        is_primary: r.get::<_, i64>(7)? != 0,
+        is_selected: r.get::<_, i64>(8)? != 0,
+        provenance: match r.get::<_, String>(9)?.as_str() {
             "demo" => Provenance::Demo,
             "local" => Provenance::Local,
             _ => Provenance::Google,
         },
-        sync_token: r.get(8)?,
-        etag: r.get(9)?,
-        deleted_at: r.get::<_, Option<String>>(10)?.map(|s| parse(&s)),
+        sync_token: r.get(10)?,
+        etag: r.get(11)?,
+        deleted_at: r.get::<_, Option<String>>(12)?.map(|s| parse(&s)),
     })
 }
 
@@ -1930,7 +2001,9 @@ mod tests {
             account_id: "a1".into(),
             external_id: Some("ext1".into()),
             summary: "Primary".into(),
+            description: None,
             time_zone: Some("Europe/Kyiv".into()),
+            color_id: None,
             is_primary: true,
             is_selected: true,
             provenance: Provenance::Google,
@@ -2241,12 +2314,125 @@ mod tests {
         .unwrap();
         let db = Db { conn, path: None };
         db.migrate().unwrap();
-        assert_eq!(db.schema_version().unwrap(), 3);
+        // D33: V1 lands straight at the current shape (V4) — the FTS batch
+        // above already creates the description-widened calendars_fts.
+        assert_eq!(db.schema_version().unwrap(), 4);
         let accs = db.list_accounts().unwrap();
         assert!(accs.iter().any(|a| a.id == "google-1"));
         let evs = db.list_events(None, dt(0, 0), dt(23, 59)).unwrap();
         assert_eq!(evs.len(), 1); // count preserved
         assert_eq!(evs[0].account_id, "google-1");
+    }
+
+    #[test]
+    fn v3_to_v4_migration_adds_description_and_reindexes_fts() {
+        // Build a V3-shaped DB by hand (no `calendars.description`,
+        // summary-only calendars_fts), then migrate.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO settings(key,value) VALUES('_schema_version','3');
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, provider TEXT NOT NULL DEFAULT 'google', account_email TEXT NOT NULL, display_name TEXT, is_primary INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, revoked_at TEXT);
+             INSERT INTO accounts(id, account_email, is_primary, status, created_at, updated_at) VALUES ('a1','u@example.com',1,'connected','2026-12-15T09:00:00Z','2026-12-15T09:00:00Z');
+             CREATE TABLE calendars (id TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES accounts(id), external_id TEXT, summary TEXT NOT NULL, time_zone TEXT, color_id TEXT, background_color TEXT NOT NULL DEFAULT '#1A73E8', foreground_color TEXT NOT NULL DEFAULT '#FFFFFF', access_role TEXT NOT NULL DEFAULT 'owner' CHECK(access_role IN ('owner','writer','reader','freeBusyReader')), default_reminders_json TEXT NOT NULL DEFAULT '[]', all_day_default_reminders_json TEXT NOT NULL DEFAULT '[]', is_primary INTEGER NOT NULL DEFAULT 0, is_selected INTEGER NOT NULL DEFAULT 1, provenance TEXT NOT NULL DEFAULT 'google', sync_token TEXT, etag TEXT, deleted_at TEXT);
+             INSERT INTO calendars(id, account_id, summary, provenance) VALUES ('c1','a1','Primary','google');
+             CREATE TABLE events (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, calendar_id TEXT NOT NULL, external_id TEXT, source_key TEXT, summary TEXT NOT NULL, description TEXT, location TEXT, start TEXT NOT NULL, end TEXT NOT NULL, all_day INTEGER NOT NULL DEFAULT 0, start_tz TEXT, end_tz TEXT, rrule TEXT, exdate_json TEXT, rdate_json TEXT, recurring_event_id TEXT, original_start_time TEXT, reminder_json TEXT, attendee_json TEXT, organizer TEXT, conference_json TEXT, status TEXT NOT NULL DEFAULT 'confirmed', visibility TEXT NOT NULL DEFAULT 'default', color_id INTEGER, etag TEXT, updated_at TEXT, deleted_at TEXT);
+             CREATE TABLE tasks (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, task_list_id TEXT NOT NULL, external_id TEXT, title TEXT NOT NULL, notes TEXT, status TEXT NOT NULL DEFAULT 'needsAction', due TEXT, parent_task_id TEXT, position TEXT, etag TEXT, deleted_at TEXT);
+             CREATE VIRTUAL TABLE events_fts USING fts5(id UNINDEXED, account_id UNINDEXED, summary, description, location, content='events', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2');
+             CREATE VIRTUAL TABLE tasks_fts USING fts5(id UNINDEXED, account_id UNINDEXED, title, notes, content='tasks', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2');
+             CREATE VIRTUAL TABLE calendars_fts USING fts5(id UNINDEXED, account_id UNINDEXED, summary, content='calendars', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2');",
+        )
+        .unwrap();
+        let db = Db { conn, path: None };
+        db.migrate().unwrap();
+        assert_eq!(db.schema_version().unwrap(), 4);
+        // The widened shape works end to end: description + color round-trip
+        // and the description is searchable through calendars_fts.
+        let mut c = cal();
+        c.description = Some("weekend plans".into());
+        c.color_id = Some(7);
+        db.upsert_calendar(&c).unwrap();
+        let cals = db.list_calendars(None).unwrap();
+        assert_eq!(cals.len(), 1);
+        assert_eq!(cals[0].description.as_deref(), Some("weekend plans"));
+        assert_eq!(cals[0].color_id, Some(7));
+        let hits = db.search_all("weekend", None, 10).unwrap();
+        assert!(
+            hits.iter()
+                .any(|h| h.as_calendar().is_some_and(|c| c.id == "c1")),
+            "description term must match via the widened FTS: {hits:?}"
+        );
+        // Idempotent: a second migrate run is a no-op at the current version.
+        db.migrate().unwrap();
+        assert_eq!(db.schema_version().unwrap(), 4);
+    }
+
+    #[test]
+    fn calendar_description_and_color_roundtrip() {
+        let db = open();
+        let mut c = cal();
+        c.description = Some("Team sync notes".into());
+        c.color_id = Some(7);
+        db.upsert_calendar(&c).unwrap();
+        let cals = db.list_calendars(None).unwrap();
+        assert_eq!(cals.len(), 1);
+        assert_eq!(cals[0].description.as_deref(), Some("Team sync notes"));
+        assert_eq!(cals[0].color_id, Some(7));
+        // Update path: description cleared, color changed.
+        c.description = None;
+        c.color_id = Some(11);
+        db.upsert_calendar(&c).unwrap();
+        let cals = db.list_calendars(None).unwrap();
+        assert_eq!(cals[0].description, None);
+        assert_eq!(cals[0].color_id, Some(11));
+        // The D33 swatch-pair accessor writes the pre-existing bg/fg columns.
+        db.set_calendar_colors("c1", "#D50000", "#FFFFFF").unwrap();
+        let (bg, fg): (String, String) = db
+            .conn()
+            .query_row(
+                "SELECT background_color, foreground_color FROM calendars WHERE id='c1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(bg, "#D50000");
+        assert_eq!(fg, "#FFFFFF");
+    }
+
+    #[test]
+    fn calendar_fts_indexes_description() {
+        let db = open();
+        let mut c = cal();
+        c.description = Some("holidays and vacations".into());
+        db.upsert_calendar(&c).unwrap();
+        // FTS5 path: the description term matches the calendar.
+        let hits = db.search_all("vacations", None, 10).unwrap();
+        assert!(
+            hits.iter()
+                .any(|h| h.as_calendar().is_some_and(|c| c.id == "c1")),
+            "{hits:?}"
+        );
+        // LIKE fallback path: an unclosed `(` is not a valid FTS5 expression,
+        // so the whole query re-runs as a substring match — the literal word
+        // `(maybe` must surface the calendar through its description.
+        c.description = Some("plan (maybe) later".into());
+        db.upsert_calendar(&c).unwrap();
+        let hits = db.search_all("(maybe", None, 10).unwrap();
+        assert!(
+            hits.iter()
+                .any(|h| h.as_calendar().is_some_and(|c| c.id == "c1")),
+            "{hits:?}"
+        );
+        // An UPDATE re-indexes: the old term drops out (cal_au trigger).
+        c.description = Some("groceries".into());
+        db.upsert_calendar(&c).unwrap();
+        assert!(
+            db.search_all("vacations", None, 10)
+                .unwrap()
+                .iter()
+                .all(|h| h.as_calendar().is_none_or(|c| c.id != "c1")),
+            "stale description term must not survive the update trigger"
+        );
     }
 }
 
@@ -2432,7 +2618,9 @@ mod migration_tests {
             account_id: "demo1".into(),
             external_id: None,
             summary: format!("Demo {id}"),
+            description: None,
             time_zone: Some("UTC".into()),
+            color_id: None,
             is_primary: false,
             is_selected: true,
             provenance: Provenance::Demo,
@@ -2448,7 +2636,9 @@ mod migration_tests {
             account_id: "a1".into(),
             external_id: Some("ext1".into()),
             summary: "Primary".into(),
+            description: None,
             time_zone: Some("UTC".into()),
+            color_id: None,
             is_primary: true,
             is_selected: true,
             provenance: Provenance::Google,

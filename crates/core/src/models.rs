@@ -43,13 +43,37 @@ pub struct Calendar {
     pub account_id: AccountId,
     pub external_id: Option<String>,
     pub summary: String,
+    /// D33 (calendar form modal): owner-editable description, mirroring
+    /// [`Event::description`]. Local-only: the sync engine never writes
+    /// calendar fields back to Google (see the D33 report).
+    pub description: Option<String>,
     pub time_zone: Option<String>,
+    /// D33: 11-color palette slot 1..=11 (same range and validation as
+    /// [`Event::color_id`]), or None for no explicit calendar color.
+    pub color_id: Option<u8>,
     pub is_primary: bool,
     pub is_selected: bool,
     pub provenance: Provenance,
     pub sync_token: Option<String>,
     pub etag: Option<String>,
     pub deleted_at: Option<DateTime<Utc>>,
+}
+
+impl Calendar {
+    /// Validate basic invariants; returns human-readable errors (mirrors
+    /// [`Event::validate`]).
+    pub fn validate(&self) -> Vec<String> {
+        let mut errs = Vec::new();
+        if self.summary.trim().is_empty() {
+            errs.push("summary is required".into());
+        }
+        if let Some(cid) = self.color_id
+            && !(1..=11).contains(&cid)
+        {
+            errs.push("color_id must be within the 11-color Google palette".into());
+        }
+        errs
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -435,6 +459,60 @@ mod tests {
                 assert_eq!(e.external_id.as_deref(), Some("google-ev-1"));
             }
             _ => panic!("expected move"),
+        }
+    }
+
+    // ---- D33: Calendar model (description + color_id + validate) ----------
+
+    fn calendar() -> Calendar {
+        Calendar {
+            id: "cal-local-1".into(),
+            account_id: "a1".into(),
+            external_id: None,
+            summary: "Team".into(),
+            description: Some("Weekly sync notes".into()),
+            time_zone: Some("Europe/Kyiv".into()),
+            color_id: Some(7),
+            is_primary: false,
+            is_selected: true,
+            provenance: Provenance::Local,
+            sync_token: None,
+            etag: None,
+            deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn calendar_validate_ok() {
+        assert!(calendar().validate().is_empty());
+        // No explicit color is valid.
+        let mut c = calendar();
+        c.color_id = None;
+        assert!(c.validate().is_empty());
+    }
+
+    #[test]
+    fn calendar_validate_rejects_blank_summary_and_out_of_range_color() {
+        // Mirrors Event::validate's rules (D33): summary required, color_id
+        // within the 11-color palette.
+        let mut c = calendar();
+        c.summary = "   ".into();
+        assert_eq!(c.validate(), vec!["summary is required".to_string()]);
+
+        let mut c = calendar();
+        c.color_id = Some(0);
+        assert_eq!(
+            c.validate(),
+            vec!["color_id must be within the 11-color Google palette".to_string()]
+        );
+        let mut c = calendar();
+        c.color_id = Some(12);
+        assert!(!c.validate().is_empty());
+        // The full valid range passes.
+        for n in 1..=11u8 {
+            let mut c = calendar();
+            c.color_id = Some(n);
+            assert!(c.validate().is_empty(), "slot {n}");
         }
     }
 }
