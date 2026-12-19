@@ -17,9 +17,10 @@ use gcalendar_core::recurrence::{
 
 use crate::data;
 use crate::{
-    GridCardDragState, GridDragState, QuickAddMode, QuickAddDraft, QuickAddScheduleDraft,
-    QuickAddGuestsDraft, QuickAddAttendee, QuickAddSendUpdates, QuickAddMeetDraft,
-    QuickAddCalendarSettingsDraft, QuickAddPopoverDrag, GCalendarApp, ViewMode,
+    AgendaScope, GridCardDragState, GridDragState, QuickAddMode, QuickAddDraft,
+    QuickAddScheduleDraft, QuickAddGuestsDraft, QuickAddAttendee, QuickAddSendUpdates,
+    QuickAddMeetDraft, QuickAddCalendarSettingsDraft, QuickAddPopoverDrag, GCalendarApp,
+    ViewMode,
 };
 
 // ----- GM3 tokens, light -----
@@ -420,6 +421,9 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
     }
     if app.storage_prompt {
         storage_chooser(&ctx, app, &t);
+    }
+    if app.settings_open {
+        settings_drawer(&ctx, app, &t);
     }
     migration_modal(&ctx, app, &t);
     reminder_editor_modal(&ctx, app, &t);
@@ -1952,10 +1956,7 @@ fn view_span(app: &GCalendarApp) -> (NaiveDate, NaiveDate) {
             let base = first - chrono::Duration::days(lead);
             (base, base + chrono::Duration::days(cells - 1))
         }
-        ViewMode::Agenda => (
-            app.anchor,
-            app.anchor + chrono::Duration::days((app.agenda_days - 1).max(0)),
-        ),
+        ViewMode::Agenda => agenda_scope_span(app.anchor, app.agenda_days, app.agenda_scope),
     }
 }
 
@@ -2604,6 +2605,19 @@ fn sidebar(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                 .filter(|l| app.selected_account.as_ref().map_or(true, |a| &l.account_id == a))
                 .map(|l| (l.id.clone(), l.title.clone()))
                 .collect();
+            if lists.is_empty() {
+                // N35: the tasks list renders empty (no task lists in this
+                // account scope) — the same centered card, kept minimal
+                // (title + CTA, no hint).
+                empty_state_card(
+                    ui,
+                    app,
+                    t,
+                    gcalendar_i18n::tr(&app.locale, "tasks.empty").unwrap_or_default(),
+                    None,
+                    true,
+                );
+            }
             for (lid, title) in lists {
                 ui.label(txt(title, 11.0, t.muted));
                 let items: Vec<_> = app.tasks.iter().filter(|x| x.task_list_id == lid).cloned().collect();
@@ -4728,37 +4742,182 @@ fn days_in_month(d: NaiveDate) -> u32 {
 
 // ------------------------------------------------------------------ agenda
 
+/// N27: switch the agenda scope (21-day window / All ±5y), persisting the
+/// choice to the `agenda_scope` settings row (the `setting`/`set_setting`
+/// pattern, like `shortcut:global`/`sync_policy`). The write is read back at
+/// the next startup (`GCalendarApp::new`); the in-memory change is instant.
+pub fn set_agenda_scope(app: &mut GCalendarApp, scope: AgendaScope) {
+    app.agenda_scope = scope;
+    if let Some(d) = app.db.as_ref() {
+        let _ = d.set_setting("agenda_scope", scope.key());
+    }
+}
+
+/// N27: the agenda date window for a scope, as inclusive `(first, last)`
+/// calendar days. `TwentyOneDays` = the existing `agenda_days` window
+/// (anchor .. anchor + days − 1); `All` = anchor ± 5 years (the design copy
+/// pins ±5y, keeping the anchor's month/day and falling back to the anchor
+/// itself when the date is not valid in the shifted year, e.g. Feb 29). Pure
+/// so the window math is unit-testable.
+pub fn agenda_scope_span(
+    anchor: NaiveDate,
+    days: i64,
+    scope: AgendaScope,
+) -> (NaiveDate, NaiveDate) {
+    match scope {
+        AgendaScope::TwentyOneDays => (
+            anchor,
+            anchor + chrono::Duration::days((days - 1).max(0)),
+        ),
+        AgendaScope::All => {
+            let first =
+                NaiveDate::from_ymd_opt(anchor.year() - 5, anchor.month(), anchor.day())
+                    .unwrap_or(anchor);
+            let last =
+                NaiveDate::from_ymd_opt(anchor.year() + 5, anchor.month(), anchor.day())
+                    .unwrap_or(anchor);
+            (first, last)
+        }
+    }
+}
+
+/// N27/N35: the agenda renders its empty-state card when the active scope
+/// window holds no event occurrences. Pure predicate so the empty detection
+/// is unit-testable.
+pub fn agenda_has_no_events(occurrences: &[(Event, DateTime<Utc>)]) -> bool {
+    occurrences.is_empty()
+}
+
+/// N35: the centered empty-state card (text + CTA): a rounded surface card,
+/// centered, with a localized title, an optional one-line hint and an
+/// optional "Open Quick Add" CTA (the existing `quickadd_open` trigger).
+/// Used by the agenda (events empty under the active scope) and the tasks
+/// list (kept minimal: title + CTA, no hint).
+fn empty_state_card(
+    ui: &mut egui::Ui,
+    app: &mut GCalendarApp,
+    t: &Tokens,
+    title: String,
+    hint: Option<String>,
+    with_cta: bool,
+) {
+    let cta_label = gcalendar_i18n::tr(&app.locale, "agenda.open_quick_add").unwrap_or_default();
+    ui.add_space(10.0);
+    let frame = egui::Frame::default()
+        .fill(t.surface)
+        .stroke(egui::Stroke::new(1.0, t.border))
+        .corner_radius(12.0)
+        .inner_margin(20.0);
+    // Outer `vertical_centered` centers the card in the view; the inner one
+    // (inside the frame) centers the content in the card.
+    ui.vertical_centered(|ui| {
+        frame.show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.label(strong(title, 15.0, t.text));
+                if let Some(h) = hint {
+                    ui.label(txt(h, 12.0, t.muted));
+                }
+                if with_cta {
+                    let btn = egui::Button::new(txt(cta_label, 12.0, t.on_accent_container))
+                        .fill(t.accent_container)
+                        .min_size(egui::vec2(0.0, 32.0));
+                    if ui.add(btn).clicked() {
+                        app.quickadd_open = true;
+                    }
+                }
+            });
+        });
+    });
+    ui.add_space(10.0);
+}
+
 fn agenda_view(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
     let (from, to) = range(app);
     let occ = app.occurrences(from, to);
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        // ---- N27 strip: scope switcher + count chip + today-jump ----
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            // Scope switcher: selectable button pair (21d default / All ±5y).
+            for (scope, key) in [
+                (AgendaScope::TwentyOneDays, "agenda.scope_21d"),
+                (AgendaScope::All, "agenda.scope_all"),
+            ] {
+                if ui
+                    .selectable_label(
+                        app.agenda_scope == scope,
+                        gcalendar_i18n::tr(&app.locale, key).unwrap_or_default(),
+                    )
+                    .clicked()
+                    && app.agenda_scope != scope
+                {
+                    set_agenda_scope(app, scope);
+                }
+            }
+            // Count chip: the number of events in the active scope window
+            // (localized via the `{n}` template).
+            let n = occ.len().to_string();
+            let count_tpl = gcalendar_i18n::tr(&app.locale, "agenda.count")
+                .unwrap_or_else(|| "{} events".into());
+            ui.label(txt(gcalendar_i18n::fmt_msg(&count_tpl, &[&n]), 11.0, t.accent));
+            // Today-jump: anchor = today (the same rule as the `T` key).
+            if ui
+                .button(txt(
+                    gcalendar_i18n::tr(&app.locale, "agenda.today_jump").unwrap_or_default(),
+                    11.0,
+                    t.accent,
+                ))
+                .clicked()
+            {
+                app.anchor =
+                    gcalendar_core::policy::local_date(app.display_tz.as_deref(), &app.clock.now());
+            }
+        });
+        ui.add_space(6.0);
+
+        // ---- events ----
         ui.label(strong(gcalendar_i18n::tr(&app.locale, "events").unwrap_or_default(), 12.0, t.accent));
-        if occ.is_empty() {
-            ui.label(txt(gcalendar_i18n::tr(&app.locale, "no_events").unwrap_or_default(), 13.0, t.muted));
-        }
-        let mut last: Option<NaiveDate> = None;
-        for (ev, st) in occ {
-            let d = gcalendar_core::policy::local_date(app.display_tz.as_deref(), &st);
-            if last != Some(d) {
-                ui.label(strong(fmt_day(&app.locale, d), 12.0, t.accent));
-                last = Some(d);
-            }
-            let fill = palette_color(ev.color_id, t);
-            let (rect, resp) =
-                ui.allocate_at_least(Vec2::new(ui.available_width(), 18.0), Sense::click());
-            if resp.clicked() {
-                app.selected = Some(ev.id.clone());
-                app.editor_open = true;
-            }
-            let p = ui.painter();
-            p.circle_filled(Pos2::new(rect.left() + 5.0, rect.center().y), 3.0, fill);
-            p.text(
-                Pos2::new(rect.left() + 14.0, rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                format!("{}  {} · {}", app.hm(&st), ev.summary, duration_label(app, &ev)),
-                FontId::proportional(12.0),
-                t.text,
+        if agenda_has_no_events(&occ) {
+            // N35: centered empty-state card (scope-aware title + hint + CTA).
+            let title = if app.agenda_scope == AgendaScope::All {
+                gcalendar_i18n::tr(&app.locale, "agenda.empty_all").unwrap_or_default()
+            } else {
+                gcalendar_i18n::tr(&app.locale, "agenda.empty_21d").unwrap_or_default()
+            };
+            empty_state_card(
+                ui,
+                app,
+                t,
+                title,
+                Some(gcalendar_i18n::tr(&app.locale, "agenda.empty_hint").unwrap_or_default()),
+                true,
             );
+        } else {
+            let mut last: Option<NaiveDate> = None;
+            for (ev, st) in occ {
+                let d = gcalendar_core::policy::local_date(app.display_tz.as_deref(), &st);
+                if last != Some(d) {
+                    ui.label(strong(fmt_day(&app.locale, d), 12.0, t.accent));
+                    last = Some(d);
+                }
+                let fill = palette_color(ev.color_id, t);
+                let (rect, resp) =
+                    ui.allocate_at_least(Vec2::new(ui.available_width(), 18.0), Sense::click());
+                if resp.clicked() {
+                    app.selected = Some(ev.id.clone());
+                    app.editor_open = true;
+                }
+                let p = ui.painter();
+                p.circle_filled(Pos2::new(rect.left() + 5.0, rect.center().y), 3.0, fill);
+                p.text(
+                    Pos2::new(rect.left() + 14.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    format!("{}  {} · {}", app.hm(&st), ev.summary, duration_label(app, &ev)),
+                    FontId::proportional(12.0),
+                    t.text,
+                );
+            }
         }
         ui.add_space(6.0);
         ui.label(strong(gcalendar_i18n::tr(&app.locale, "tasks").unwrap_or_default(), 12.0, t.accent));
@@ -4782,6 +4941,16 @@ fn agenda_view(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
             })
             .cloned()
             .collect();
+        if items.is_empty() {
+            // N35: the tasks list can render empty — a minimal localized
+            // "no tasks" line (no card, to stay out of the way of the events
+            // empty-state above).
+            ui.label(txt(
+                gcalendar_i18n::tr(&app.locale, "tasks.empty").unwrap_or_default(),
+                12.0,
+                t.muted,
+            ));
+        }
         for task in items {
             ui.horizontal(|ui| {
                 ui.label(txt(format!("☐ {}", task.title), 12.0, t.text2));
@@ -7527,6 +7696,971 @@ fn localize_validation(locale: &str, msg: &str) -> String {
     gcalendar_i18n::tr(locale, key).unwrap_or_else(|| msg.to_string())
 }
 
+// ---------------------------------------------------------- settings drawer (task D8)
+//
+// Tempora's 460 px right slide-over (SettingsDrawer.svelte:86-626), extracted
+// from gcalendar's sidebar-embedded settings. Every control applies instantly
+// — no Save button, no restart: writes go straight to the settings table and
+// the live app state, and fan out to the native surfaces that read the same
+// keys (the Tauri shell: taskbar host, autostart, global shortcut, theme /
+// motion — each control's comment names its fan-out). gcal's storage-profile
+// section (which Tempora lacks) is kept as section ⑥.
+//
+// egui areas/panels carry no slide animation, so the 240 ms gm3-drawer-right
+// transition is reproduced as a width ease over [`Tokens::drawer_ms`] (the
+// close is instant — the accepted egui-side deviation, same note as the D10
+// detail panel). Like Tempora there is no scrim: the drawer is a fixed right
+// panel closed by its X (and the Esc cascade, which `main.rs` owns).
+
+/// Task D8: the drawer's width — Tempora `max-w-[460px]`.
+pub const SETTINGS_DRAWER_WIDTH: f32 = 460.0;
+
+/// Task D8: the "sent" check-mark on the Test Toast button lives 2.5 s
+/// (Tempora SettingsDrawer.svelte:60-67).
+const SETTINGS_TOAST_SENT_MS: u128 = 2500;
+
+/// Task D8: slide-in easing — an ease-out cubic approximating the CSS
+/// `--ease-drawer` cubic-bezier(0.32, 0.72, 0, 1) (src/app.css:50). Pure.
+fn settings_ease(p: f32) -> f32 {
+    let p = p.clamp(0.0, 1.0);
+    1.0 - (1.0 - p).powi(3)
+}
+
+/// Task D8: the taskbar-host badge state. Derived from the two settings the
+/// deskband host writes (`taskbar_enabled` + `taskbar_spike_ok`) through the
+/// same decision function the Tauri shell uses
+/// ([`gcalendar_native::taskbar_decision`]), so the badge can never disagree
+/// with the host. Pure.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HostBadge {
+    /// Flag on + host attached: success.
+    Docked,
+    /// Flag on + host not attached (tray fallback): warning.
+    Floating,
+    /// Flag off: neutral.
+    Disabled,
+}
+
+fn host_badge(flag_on: bool, spike_ok: bool) -> HostBadge {
+    match gcalendar_native::taskbar_decision(flag_on, spike_ok) {
+        gcalendar_native::TaskbarState::Ready => HostBadge::Docked,
+        gcalendar_native::TaskbarState::FallbackToTray => HostBadge::Floating,
+        gcalendar_native::TaskbarState::Disabled => HostBadge::Disabled,
+    }
+}
+
+/// Task D8: parse a conflict snapshot JSON (`local_json` / `remote_json`) into
+/// a one-line "summary (start)" label, mirroring Tempora's parseSnapshotSummary
+/// (SettingsDrawer.svelte:44-58). Garbage falls back to a truncated raw slice.
+/// Pure.
+fn parse_snapshot_summary(json: &str) -> String {
+    let raw = json.trim();
+    if raw.is_empty() || raw == "{}" {
+        return String::new();
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+        let label = v
+            .get("summary")
+            .or_else(|| v.get("title"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        let time = v
+            .get("startAt")
+            .or_else(|| v.get("start_at"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        if label.is_empty() && time.is_empty() {
+            return String::new();
+        }
+        if time.is_empty() {
+            return label.to_string();
+        }
+        return format!("{label} ({time})");
+    }
+    // not JSON: truncated raw slice (Tempora's fallback)
+    raw.chars().take(100).collect()
+}
+
+/// Task D8: parse the snooze-minutes field (Tempora clamps to 1..=120).
+/// `None` = unparseable / out of range (the field keeps its stored value).
+fn parse_snooze_minutes(s: &str) -> Option<u32> {
+    let v = s.trim().parse::<i64>().ok()?;
+    if !(1..=120).contains(&v) {
+        return None;
+    }
+    Some(v as u32)
+}
+
+/// Task D8: parse a "HH:MM" reminder time (00:00..23:59). Pure.
+fn parse_hhmm(s: &str) -> Option<(u32, u32)> {
+    let (h, m) = s.trim().split_once(':')?;
+    let h = h.trim().parse::<u32>().ok()?;
+    let m = m.trim().parse::<u32>().ok()?;
+    if h < 24 && m < 60 {
+        Some((h, m))
+    } else {
+        None
+    }
+}
+
+/// Task D8: the account the drawer's Google-Account card shows — the selected
+/// one, else the primary, else the first. `None` = no account (disconnected).
+fn drawer_account(app: &GCalendarApp) -> Option<&gcalendar_core::models::Account> {
+    app.accounts
+        .iter()
+        .find(|a| app.selected_account.as_deref() == Some(a.id.as_str()))
+        .or_else(|| app.accounts.iter().find(|a| a.is_primary))
+        .or_else(|| app.accounts.first())
+}
+
+/// Task D8: read one settings-table key (`None` = unset / no store).
+fn db_setting(app: &GCalendarApp, key: &str) -> Option<String> {
+    app.db.as_ref().and_then(|d| d.setting(key).ok().flatten())
+}
+
+/// Task D8: write one settings-table key (no-op without a store).
+fn db_set(app: &GCalendarApp, key: &str, value: &str) {
+    if let Some(d) = app.db.as_ref() {
+        let _ = d.set_setting(key, value);
+    }
+}
+
+/// Task D8: locale lookup with the catalog's en fallback (the call the rest of
+/// the file makes, factored for the drawer's many labels).
+fn set_tr(app: &GCalendarApp, key: &str) -> String {
+    gcalendar_i18n::tr(&app.locale, key).unwrap_or_default()
+}
+
+/// Task D8: the account's `lastSyncedAt` — the `last_sync:<account_id>`
+/// setting the sync worker writes (RFC 3339), formatted for the locale.
+fn last_synced_at(app: &GCalendarApp, account_id: &str) -> Option<String> {
+    let raw = db_setting(app, &format!("last_sync:{account_id}"))?;
+    let dt = DateTime::parse_from_rfc3339(&raw)
+        .ok()?
+        .with_timezone(&Utc);
+    Some(gcalendar_i18n::format_datetime(
+        &app.locale,
+        &dt,
+        gcalendar_i18n::DateFormat::Short,
+    ))
+}
+
+/// Task D8: a conflict card's title — the event/task summary when the row is
+/// still in memory, else the raw entity ("event:<id>").
+fn conflict_title(app: &GCalendarApp, rec: &gcalendar_core::policy::ConflictRecord) -> String {
+    let entity_id = rec.entity.split_once(':').map(|(_, id)| id).unwrap_or("");
+    if let Some(ev) = app.events.iter().find(|e| e.id == entity_id) {
+        return ev.summary.clone();
+    }
+    if let Some(task) = app.tasks.iter().find(|t| t.id == entity_id) {
+        return task.title.clone();
+    }
+    rec.entity.clone()
+}
+
+// ----- drawer widget helpers -----
+
+/// Task D8: an icon'd section header (Tempora `h3` 14 semibold + 16 px icon).
+fn settings_section(ui: &mut egui::Ui, t: &Tokens, icon: &str, icon_color: Color32, title: &str) {
+    ui.horizontal(|ui| {
+        ui.label(txt(icon, 13.0, icon_color));
+        ui.label(strong(title.to_string(), 13.0, t.text));
+    });
+    ui.add_space(8.0);
+}
+
+/// Task D8: a field label (Tempora 12 px medium text-secondary).
+fn settings_field_label(ui: &mut egui::Ui, t: &Tokens, text: &str) {
+    ui.label(txt(text, 11.5, t.text2));
+}
+
+/// Task D8: a section divider matching Tempora's `border-t` (border-grid).
+fn settings_divider(ui: &mut egui::Ui, t: &Tokens) {
+    ui.add_space(10.0);
+    let rect = ui.available_rect_before_wrap();
+    ui.painter()
+        .hline(rect.x_range(), rect.min.y, Stroke::new(1.0, t.grid));
+    ui.allocate_space(Vec2::new(rect.width(), 9.0));
+    ui.add_space(10.0);
+}
+
+/// Task D8: a settings dropdown. Renders `current` as the trigger and the
+/// `(value, label)` options in the menu; returns `Some(value)` when the user
+/// picks a *different* option (the caller applies + persists — live-apply).
+fn settings_dropdown(
+    ui: &mut egui::Ui,
+    id: &str,
+    current: &str,
+    options: &[(&str, &str)],
+) -> Option<String> {
+    let mut picked = None;
+    let mut sel = current.to_string();
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(current.to_string())
+        .show_ui(ui, |ui| {
+            for (value, label) in options {
+                if ui
+                    .selectable_value(&mut sel, value.to_string(), label.to_string())
+                    .clicked()
+                    && *value != current
+                {
+                    picked = Some(value.to_string());
+                }
+            }
+        });
+    picked
+}
+
+/// Task D8: a checkbox row; `Some(new_value)` when toggled this frame.
+fn settings_checkbox(ui: &mut egui::Ui, t: &Tokens, checked: bool, label: &str) -> Option<bool> {
+    let mut c = checked;
+    if ui.checkbox(&mut c, txt(label, 12.0, t.text)).changed() {
+        Some(c)
+    } else {
+        None
+    }
+}
+
+/// Task D8: a rounded card (Tempora `rounded-xl border p-3.5`, bg-surface).
+fn settings_card(ui: &mut egui::Ui, t: &Tokens, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::default()
+        .fill(t.canvas)
+        .stroke(Stroke::new(1.0, t.grid))
+        .corner_radius(12.0)
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| add(ui));
+}
+
+/// Task D8: a warning-bordered card (Tempora conflict card, warning-border).
+fn settings_warning_card(ui: &mut egui::Ui, t: &Tokens, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::default()
+        .fill(t.canvas)
+        .stroke(Stroke::new(1.0, t.warning_border))
+        .corner_radius(12.0)
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| add(ui));
+}
+
+/// Task D8: an accent-filled pill button (Tempora primary action). The label
+/// colour is Tempora's `--on-accent` (#fff light / #041e49 dark) — gcal's
+/// [`Tokens`] carries `on_accent_container` only, so the pair is local.
+fn settings_primary(ui: &mut egui::Ui, t: &Tokens, dark: bool, label: &str) -> bool {
+    let fg = if dark {
+        Color32::from_rgb(0x04, 0x1E, 0x49)
+    } else {
+        Color32::WHITE
+    };
+    ui.add(
+        egui::Button::new(txt(label, 12.0, fg))
+            .fill(t.accent)
+            .corner_radius(14.0),
+    )
+    .clicked()
+}
+
+/// Task D8: a bordered pill button (Tempora secondary action / danger outline).
+fn settings_pill(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    label: &str,
+    fg: Color32,
+    border: Color32,
+) -> bool {
+    ui.add(
+        egui::Button::new(txt(label, 11.5, fg))
+            .fill(t.canvas)
+            .stroke(Stroke::new(1.0, border))
+            .corner_radius(13.0),
+    )
+    .clicked()
+}
+
+// ----- drawer sections -----
+
+/// Task D8 §①: Google Account — connected-as card (sync-state icon +
+/// lastSyncedAt + Sync Now + Disconnect), or expired→Reconnect, or
+/// disconnected→Connect.
+fn section_google(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
+    settings_section(
+        ui,
+        t,
+        "✓",
+        t.accent,
+        &set_tr(app, "settings.section_google"),
+    );
+    // Snapshot the account facts first: the card's actions take &mut app.
+    let acc = drawer_account(app).map(|a| {
+        (
+            a.id.clone(),
+            a.display_name
+                .clone()
+                .unwrap_or_else(|| a.account_email.clone()),
+            a.status,
+        )
+    });
+    settings_card(ui, t, |ui| {
+        match acc {
+            Some((_, _, AccountStatus::Reauth | AccountStatus::Revoked)) => {
+                // expired → Reconnect (re-runs the loopback sign-in)
+                ui.horizontal(|ui| {
+                    ui.label(txt(set_tr(app, "settings.expired_session"), 12.0, t.warning));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if settings_primary(ui, t, app.dark, &set_tr(app, "settings.reconnect")) {
+                            app.start_login();
+                        }
+                    });
+                });
+            }
+            Some((id, email, status)) => {
+                // connected-as card
+                let pending = app
+                    .events
+                    .iter()
+                    .filter(|e| e.account_id == id && e.deleted_at.is_none() && e.external_id.is_none())
+                    .count() as i64;
+                let (icon, icon_color) = match status {
+                    AccountStatus::Connected => {
+                        if app.sync_in_flight || pending > 0 {
+                            ("⟳", t.muted)
+                        } else {
+                            ("✓", t.success)
+                        }
+                    }
+                    AccountStatus::Offline => ("⚠", t.warning),
+                    AccountStatus::Error => ("⚠", t.danger),
+                    AccountStatus::Reauth | AccountStatus::Revoked => ("⚠", t.danger),
+                };
+                ui.horizontal(|ui| {
+                    ui.label(txt(icon, 12.0, icon_color));
+                    ui.label(txt(
+                        gcalendar_i18n::fmt_msg(&set_tr(app, "settings.connected_as"), &[&email]),
+                        12.5,
+                        t.text,
+                    ));
+                });
+                if let Some(last) = last_synced_at(app, &id) {
+                    ui.label(txt(
+                        gcalendar_i18n::fmt_msg(&set_tr(app, "settings.last_synced"), &[&last]),
+                        11.0,
+                        t.muted,
+                    ));
+                }
+                ui.horizontal(|ui| {
+                    if settings_pill(ui, t, &set_tr(app, "sync_now"), t.text2, t.border) {
+                        app.start_sync();
+                    }
+                    if settings_pill(
+                        ui,
+                        t,
+                        &set_tr(app, "settings.disconnect"),
+                        t.danger,
+                        t.danger_border,
+                    ) {
+                        // Disconnect = gcal's account removal (revokes the
+                        // refresh token + drops the local rows). Point the
+                        // selection at the shown account so it is the one removed.
+                        if app.selected_account.as_deref() != Some(id.as_str()) {
+                            app.selected_account = Some(id.clone());
+                        }
+                        app.remove_selected_account();
+                    }
+                });
+            }
+            None => {
+                // disconnected → Connect
+                ui.horizontal(|ui| {
+                    ui.label(txt(set_tr(app, "settings.not_connected"), 12.0, t.text2));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if settings_primary(ui, t, app.dark, &set_tr(app, "settings.connect")) {
+                            app.start_login();
+                        }
+                    });
+                });
+            }
+        }
+    });
+}
+
+/// Task D8 §②: Appearance & Language — header name · language · theme ·
+/// animation. Theme + animation are live (app state + install/repaint); the
+/// choice is persisted so the shell/Svelte mirror can fan it out
+/// (`data-motion` / `data-motion-explicit`, src/app.css:154-191).
+fn section_appearance(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
+    settings_section(
+        ui,
+        t,
+        "◐",
+        t.accent,
+        &set_tr(app, "settings.section_appearance"),
+    );
+    // Header name — live: the topbar preview follows app.header_title.
+    settings_field_label(ui, t, &set_tr(app, "settings.header_name"));
+    let title_hint = set_tr(app, "app.title");
+    if ui
+        .add(
+            egui::TextEdit::singleline(&mut app.header_title)
+                .desired_width(f32::INFINITY)
+                .hint_text(title_hint),
+        )
+        .changed()
+    {
+        // clamp to 32 chars (the D4 inline editor's rule) + persist
+        let normalized = normalize_header_title(&app.header_title);
+        if normalized != app.header_title {
+            app.header_title = normalized;
+        }
+        db_set(app, "header_title", &app.header_title);
+    }
+    ui.add_space(8.0);
+    // Language — live: every label re-renders in the new locale at once.
+    ui.horizontal(|ui| {
+        ui.set_min_width(0.5);
+        ui.vertical(|ui| {
+            settings_field_label(ui, t, &set_tr(app, "settings.language"));
+            let cur = app.locale.clone();
+            if let Some(picked) = settings_dropdown(
+                ui,
+                "settings_language",
+                &cur,
+                &[
+                    ("en", "English"),
+                    ("ru", "Русский"),
+                    ("uk", "Українська"),
+                    ("de", "Deutsch"),
+                ],
+            ) {
+                app.locale = gcalendar_i18n::resolve_locale(Some(&picked));
+                db_set(app, "ui_locale", &picked);
+            }
+        });
+        ui.add_space(16.0);
+        ui.vertical(|ui| {
+            settings_field_label(ui, t, &set_tr(app, "settings.theme"));
+            // The selection lives in the settings table (`theme_mode`); the
+            // live application is app.dark + install(). Fan-out: the Tauri
+            // shell reads `theme_mode` for its window backgrounds.
+            let cur = db_setting(app, "theme_mode").unwrap_or_else(|| "system".into());
+            if let Some(picked) = settings_dropdown(
+                ui,
+                "settings_theme",
+                &cur,
+                &[
+                    ("system", &set_tr(app, "settings.theme_system")),
+                    ("light", &set_tr(app, "settings.theme_light")),
+                    ("dark", &set_tr(app, "settings.theme_dark")),
+                ],
+            ) {
+                let dark = match picked.as_str() {
+                    "light" => false,
+                    "dark" => true,
+                    _ => ui.ctx().system_theme() == Some(egui::Theme::Dark),
+                };
+                app.dark = dark;
+                install(ui.ctx(), dark);
+                db_set(app, "theme_mode", &picked);
+            }
+        });
+    });
+    ui.add_space(8.0);
+    // Animation — explicit choice (full/minimal/off). Fan-out: `animation_mode`
+    // is the explicit choice; the shell maps it to data-motion(-explicit).
+    settings_field_label(ui, t, &set_tr(app, "settings.animation"));
+    let cur = db_setting(app, "animation_mode").unwrap_or_else(|| "full".into());
+    if let Some(picked) = settings_dropdown(
+        ui,
+        "settings_animation",
+        &cur,
+        &[
+            ("full", &set_tr(app, "settings.animation_full")),
+            ("minimal", &set_tr(app, "settings.animation_minimal")),
+            ("off", &set_tr(app, "settings.animation_off")),
+        ],
+    ) {
+        app.animation = match picked.as_str() {
+            "minimal" => crate::MotionMode::Minimal,
+            "off" => crate::MotionMode::Off,
+            _ => crate::MotionMode::Full,
+        };
+        db_set(app, "animation_mode", &picked);
+    }
+}
+
+/// Task D8 §③: Calendar — default view · week starts · time format ·
+/// showTasksInAllDay. Default view is live (app.view); the rest persist to the
+/// settings table for the grid/shell wiring (the grid functions are out of this
+/// slice's scope, so those three are store-only fan-outs).
+fn section_calendar(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
+    settings_section(
+        ui,
+        t,
+        "▦",
+        t.accent,
+        &set_tr(app, "settings.section_calendar"),
+    );
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            settings_field_label(ui, t, &set_tr(app, "settings.default_view"));
+            let cur = db_setting(app, "default_view").unwrap_or_else(|| "week".into());
+            if let Some(picked) = settings_dropdown(
+                ui,
+                "settings_default_view",
+                &cur,
+                &[
+                    ("day", &set_tr(app, "view.day")),
+                    ("week", &set_tr(app, "view.week")),
+                    ("month", &set_tr(app, "view.month")),
+                    ("agenda", &set_tr(app, "view.agenda")),
+                ],
+            ) {
+                app.view = match picked.as_str() {
+                    "day" => ViewMode::Day,
+                    "month" => ViewMode::Month,
+                    "agenda" => ViewMode::Agenda,
+                    _ => ViewMode::Week,
+                };
+                db_set(app, "default_view", &picked);
+            }
+        });
+        ui.add_space(16.0);
+        ui.vertical(|ui| {
+            settings_field_label(ui, t, &set_tr(app, "settings.week_starts"));
+            let cur = db_setting(app, "week_start").unwrap_or_else(|| "1".into());
+            if let Some(picked) = settings_dropdown(
+                ui,
+                "settings_week_start",
+                &cur,
+                &[
+                    ("1", &set_tr(app, "settings.week_start_monday")),
+                    ("0", &set_tr(app, "settings.week_start_sunday")),
+                    ("6", &set_tr(app, "settings.week_start_saturday")),
+                ],
+            ) {
+                db_set(app, "week_start", &picked);
+            }
+        });
+        ui.add_space(16.0);
+        ui.vertical(|ui| {
+            settings_field_label(ui, t, &set_tr(app, "settings.time_format"));
+            let cur = db_setting(app, "time_format").unwrap_or_else(|| {
+                if gcalendar_i18n::prefers_24h(&app.locale) {
+                    "24h".into()
+                } else {
+                    "12h".into()
+                }
+            });
+            if let Some(picked) = settings_dropdown(
+                ui,
+                "settings_time_format",
+                &cur,
+                &[
+                    ("24h", &set_tr(app, "settings.time_24h")),
+                    ("12h", &set_tr(app, "settings.time_12h")),
+                ],
+            ) {
+                db_set(app, "time_format", &picked);
+            }
+        });
+    });
+    ui.add_space(8.0);
+    let show = db_setting(app, "show_tasks_in_allday")
+        .map(|v| v == "1")
+        .unwrap_or(true);
+    if let Some(v) = settings_checkbox(
+        ui,
+        t,
+        show,
+        &set_tr(app, "settings.show_tasks_in_allday"),
+    ) {
+        db_set(app, "show_tasks_in_allday", if v { "1" } else { "0" });
+    }
+}
+
+/// Task D8 §④: Windows Desktop & Notifications — autostart · shortcut ·
+/// snooze · daily reminder · taskbar widget + placement · host badge · test
+/// toast. Each control's comment names its native fan-out.
+fn section_desktop(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
+    settings_section(
+        ui,
+        t,
+        "▤",
+        t.accent,
+        &set_tr(app, "settings.section_desktop"),
+    );
+    // Autostart — fan-out: the Tauri autostart plugin / HKCU Run key
+    // (gcalendar_native::AUTOSTART_REG_PATH + AUTOSTART_VALUE_NAME).
+    let autostart = db_setting(app, "autostart")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    if let Some(v) = settings_checkbox(
+        ui,
+        t,
+        autostart,
+        &set_tr(app, "settings.autostart"),
+    ) {
+        db_set(app, "autostart", if v { "1" } else { "0" });
+    }
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            // Global shortcut — the same `shortcut:global` key the sidebar
+            // hotkey row writes; fan-out: the Tauri shell live-reapplies it
+            // (reapply_global_shortcut). Committed per keystroke, like the
+            // sidebar row.
+            settings_field_label(ui, t, &set_tr(app, "settings.global_shortcut"));
+            let mut combo = db_setting(app, "shortcut:global")
+                .unwrap_or_else(|| "Ctrl+Alt+Space".into());
+            if ui
+                .add(egui::TextEdit::singleline(&mut combo).desired_width(150.0))
+                .changed()
+            {
+                let trimmed = combo.trim().to_string();
+                let value = if trimmed.is_empty() {
+                    "Ctrl+Alt+Space".into()
+                } else {
+                    trimmed
+                };
+                db_set(app, "shortcut:global", &value);
+            }
+        });
+        ui.add_space(16.0);
+        ui.vertical(|ui| {
+            // Snooze minutes (1..=120, Tempora's clamp). Fan-out: the shell /
+            // reminder scheduler read `snooze_minutes` (gcal's in-app snooze
+            // keeps its 1→5→10→30 ladder).
+            settings_field_label(ui, t, &set_tr(app, "settings.snooze_minutes"));
+            let mut snooze = db_setting(app, "snooze_minutes").unwrap_or_else(|| "5".into());
+            if ui
+                .add(egui::TextEdit::singleline(&mut snooze).desired_width(60.0))
+                .changed()
+                && let Some(v) = parse_snooze_minutes(&snooze)
+            {
+                db_set(app, "snooze_minutes", &v.to_string());
+            }
+        });
+    });
+    ui.add_space(8.0);
+    // Daily task reminder (+ time when enabled). Fan-out: the shell's
+    // scheduler host reads `daily_task_reminder` / `daily_task_time`.
+    let daily_on = db_setting(app, "daily_task_reminder")
+        .map(|v| v == "1")
+        .unwrap_or(true);
+    if let Some(v) = settings_checkbox(
+        ui,
+        t,
+        daily_on,
+        &set_tr(app, "settings.daily_task_reminder"),
+    ) {
+        db_set(app, "daily_task_reminder", if v { "1" } else { "0" });
+    }
+    if daily_on {
+        ui.horizontal(|ui| {
+            ui.add_space(22.0);
+            settings_field_label(ui, t, &set_tr(app, "settings.daily_task_time"));
+            let mut time = db_setting(app, "daily_task_time").unwrap_or_else(|| "08:00".into());
+            if ui
+                .add(egui::TextEdit::singleline(&mut time).desired_width(60.0))
+                .changed()
+                && parse_hhmm(&time).is_some()
+            {
+                db_set(app, "daily_task_time", time.trim());
+            }
+        });
+    }
+    ui.add_space(8.0);
+    // Taskbar widget + placement + host badge.
+    settings_card(ui, t, |ui| {
+        if let Some(v) = settings_checkbox(
+            ui,
+            t,
+            app.taskbar_enabled,
+            &set_tr(app, "settings.taskbar_widget"),
+        ) {
+            // live: the status line + the shell's registration read this flag
+            app.taskbar_enabled = v;
+            db_set(app, "taskbar_enabled", if v { "1" } else { "0" });
+        }
+        if app.taskbar_enabled {
+            ui.add_space(6.0);
+            settings_field_label(ui, t, &set_tr(app, "settings.taskbar_placement"));
+            let cur = db_setting(app, "taskbar_placement").unwrap_or_else(|| "auto".into());
+            if let Some(picked) = settings_dropdown(
+                ui,
+                "settings_taskbar_placement",
+                &cur,
+                &[
+                    ("auto", &set_tr(app, "settings.placement_auto")),
+                    ("left_edge", &set_tr(app, "settings.placement_left_edge")),
+                    (
+                        "before_notification_area",
+                        &set_tr(app, "settings.placement_before_tray"),
+                    ),
+                    (
+                        "before_start_button",
+                        &set_tr(app, "settings.placement_before_start"),
+                    ),
+                ],
+            ) {
+                // fan-out: the deskband host reads `taskbar_placement`
+                db_set(app, "taskbar_placement", &picked);
+            }
+        }
+        ui.add_space(6.0);
+        // Host-status badge: docked=success / floating=warning / disabled=neutral.
+        let flag_on = db_setting(app, "taskbar_enabled")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(app.taskbar_enabled);
+        let spike_ok = db_setting(app, "taskbar_spike_ok")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        let (badge_key, fg, bg, border) = match host_badge(flag_on, spike_ok) {
+            HostBadge::Docked => ("settings.host_docked", t.success, t.success_bg, t.success_border),
+            HostBadge::Floating => {
+                ("settings.host_floating", t.warning, t.warning_bg, t.warning_border)
+            }
+            HostBadge::Disabled => ("settings.host_disabled", t.muted, t.surface, t.border),
+        };
+        ui.horizontal(|ui| {
+            ui.label(txt(set_tr(app, "settings.host_status"), 11.0, t.muted));
+            ui.add_space(6.0);
+            egui::Frame::default()
+                .fill(bg)
+                .stroke(Stroke::new(1.0, border))
+                .corner_radius(9.0)
+                .inner_margin(egui::Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    let mut label = set_tr(app, badge_key);
+                    // w×h when the host publishes them (defensive: gcal's
+                    // deskband host does not yet write size/reason keys).
+                    if let (Some(w), Some(h)) = (
+                        db_setting(app, "taskbar_host_w"),
+                        db_setting(app, "taskbar_host_h"),
+                    ) {
+                        label.push_str(&format!(" · {w}×{h}"));
+                    }
+                    ui.label(txt(label, 10.5, fg));
+                });
+        });
+        if let Some(reason) = db_setting(app, "taskbar_host_reason") {
+            ui.label(txt(reason, 10.5, t.muted));
+        }
+    });
+    ui.add_space(8.0);
+    // Test toast — 2.5 s "sent" check-mark (Tempora). Fan-out: the native
+    // toast path lives in the Tauri shell (B1); this button validates the
+    // settings write + gives inline feedback in the eframe shell.
+    ui.horizontal(|ui| {
+        if settings_pill(ui, t, &set_tr(app, "settings.test_toast"), t.text, t.border) {
+            app.test_toast_at = Some(std::time::Instant::now());
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(
+                    SETTINGS_TOAST_SENT_MS as u64,
+                ));
+        }
+        if let Some(at) = app.test_toast_at
+            && at.elapsed().as_millis() < SETTINGS_TOAST_SENT_MS
+        {
+            ui.label(txt(
+                format!("✓ {}", set_tr(app, "settings.test_toast_sent")),
+                11.5,
+                t.success,
+            ));
+        }
+    });
+}
+
+/// Task D8 §⑤: Sync Conflicts — warning-bordered cards with local-vs-remote
+/// snapshot rows + Dismiss / Restore (RotateCcw).
+fn section_conflicts(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
+    settings_section(
+        ui,
+        t,
+        "⚠",
+        t.warning,
+        &set_tr(app, "settings.section_conflicts"),
+    );
+    let now = Utc::now();
+    let open: Vec<_> = app
+        .conflicts
+        .iter()
+        .filter(|c| c.expires_at > now)
+        .cloned()
+        .collect();
+    if open.is_empty() {
+        ui.label(txt(set_tr(app, "settings.no_conflicts"), 11.5, t.muted));
+        return;
+    }
+    for rec in open {
+        settings_warning_card(ui, t, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(txt("⚠", 12.0, t.warning));
+                ui.label(strong(conflict_title(app, &rec), 12.0, t.text));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(txt(
+                        gcalendar_i18n::format_date(
+                            &app.locale,
+                            &rec.created_at.date_naive(),
+                        ),
+                        10.0,
+                        t.muted,
+                    ));
+                });
+            });
+            ui.label(txt(conflict_reason(&app.locale, &rec.reason), 10.5, t.muted));
+            ui.add_space(4.0);
+            // local-vs-remote snapshot rows
+            egui::Frame::default()
+                .fill(t.surface)
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    let local = parse_snapshot_summary(&rec.local_json);
+                    let remote = parse_snapshot_summary(&rec.remote_json);
+                    ui.horizontal(|ui| {
+                        ui.label(txt(
+                            format!("{}:", set_tr(app, "settings.conflict_local")),
+                            10.5,
+                            t.accent,
+                        ));
+                        ui.label(txt(if local.is_empty() { "—".into() } else { local }, 10.5, t.text2));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(txt(
+                            format!("{}:", set_tr(app, "settings.conflict_remote")),
+                            10.5,
+                            t.muted,
+                        ));
+                        ui.label(txt(if remote.is_empty() { "—".into() } else { remote }, 10.5, t.text2));
+                    });
+                });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if settings_primary(ui, t, app.dark, &format!("↺ {}", set_tr(app, "conflict.restore")))
+                    {
+                        app.resolve_conflict(&rec.id, true);
+                    }
+                    ui.add_space(8.0);
+                    if ui
+                        .small_button(txt(set_tr(app, "conflict.dismiss"), 11.0, t.text2))
+                        .clicked()
+                    {
+                        app.resolve_conflict(&rec.id, false);
+                    }
+                });
+            });
+        });
+        ui.add_space(8.0);
+    }
+}
+
+/// Task D8 §⑥: Storage — gcal's storage-profile section (Tempora lacks it):
+/// where the store lives + a way to move it (reuses the storage.* keys).
+fn section_storage(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
+    settings_section(
+        ui,
+        t,
+        "▣",
+        t.accent,
+        &set_tr(app, "settings.section_storage"),
+    );
+    let cur_tpl = gcalendar_i18n::tr(&app.locale, "storage.current").unwrap_or_default();
+    ui.add(
+        egui::Label::new(txt(
+            gcalendar_i18n::fmt_msg(&cur_tpl, &[&app.data_dir_label()]),
+            11.0,
+            t.muted,
+        ))
+        .wrap(),
+    );
+    if ui
+        .small_button(txt(set_tr(app, "storage.change"), 11.0, t.accent))
+        .on_hover_text(set_tr(app, "storage.note"))
+        .clicked()
+    {
+        app.open_storage_prompt();
+    }
+}
+
+/// Task D8: draw the settings drawer (460 px right slide-over). Called from
+/// [`draw`] while `app.settings_open`. Opened by the palette's Settings
+/// action; closed by the X (the Esc cascade in `main.rs` owns Esc).
+pub fn settings_drawer(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
+    // slide-in animation (gm3-drawer-right, 240 ms): width eases 0 → 460.
+    let anim_p = app
+        .settings_anim_at
+        .map(|at| {
+            settings_ease(
+                at.elapsed().as_millis() as f32 / t.drawer_ms.max(1) as f32,
+            )
+        })
+        .unwrap_or(1.0);
+    if anim_p < 1.0 {
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+    let w = SETTINGS_DRAWER_WIDTH * anim_p;
+    let screen = ctx.input(|i| i.viewport().monitor_size.unwrap_or(egui::Vec2::new(1920.0, 1080.0)));
+
+    egui::Area::new(egui::Id::new("settings_drawer"))
+        .fixed_pos(Pos2::new(screen.x - w, 0.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            // bg-elevated analog: gcal has no elevated token, so the drawer
+            // uses `surface` (distinct from the canvas it floats over) and the
+            // cards inside use `canvas`. The full-width stroke reads as the
+            // border-l (top/bottom sit at the screen edges).
+            egui::Frame::default()
+                .fill(t.surface)
+                .stroke(Stroke::new(1.0, t.border))
+                .inner_margin(egui::Margin::same(0))
+                .show(ui, |ui| {
+                    ui.set_width(w);
+                    ui.set_height(screen.y);
+                    // header: title 18 semibold + X (SettingsDrawer.svelte:91-107)
+                    ui.horizontal(|ui| {
+                        ui.add_space(20.0);
+                        ui.label(strong(set_tr(app, "settings"), 18.0, t.text));
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(txt("✕", 13.0, t.text2))
+                                            .frame(false)
+                                            .corner_radius(16.0),
+                                    )
+                                    .on_hover_text(set_tr(app, "popover.close"))
+                                    .clicked()
+                                {
+                                    app.settings_open = false;
+                                }
+                                ui.add_space(14.0);
+                            },
+                        );
+                    });
+                    ui.add_space(12.0);
+                    settings_divider(ui, t);
+                    // scrollable sections
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add_space(4.0);
+                            section_google(ui, app, t);
+                            settings_divider(ui, t);
+                            section_appearance(ui, app, t);
+                            settings_divider(ui, t);
+                            section_calendar(ui, app, t);
+                            settings_divider(ui, t);
+                            section_desktop(ui, app, t);
+                            settings_divider(ui, t);
+                            section_conflicts(ui, app, t);
+                            settings_divider(ui, t);
+                            section_storage(ui, app, t);
+                            ui.add_space(16.0);
+                        });
+                });
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7749,6 +8883,7 @@ mod tests {
         assert_eq!(parse_builder_date("2026-12-12"), Some(d));
         assert_eq!(parse_builder_date("20261212"), Some(d));
         assert_eq!(parse_builder_date(" 2026-12-12 "), Some(d));
+        assert_eq!(parse_builder_date("12.12.2026"), None);
         assert_eq!(parse_builder_date("12.12.2026"), None);
         assert_eq!(parse_builder_date(""), None);
         assert_eq!(parse_builder_date("2026-13-01"), None);
@@ -8112,5 +9247,67 @@ mod card_tests {
         assert_eq!(badge_upper(&gcalendar_i18n::tr("uk", "card.live").unwrap()), "ТРИВАЄ");
         assert_eq!(badge_upper(&gcalendar_i18n::tr("de", "card.live").unwrap()), "JETZT");
         assert_eq!(badge_upper(&gcalendar_i18n::tr("de", "card.soon").unwrap()), "GLEICH");
+    }
+
+    // ---- N27 agenda scope: the pure window + empty-detection helpers ----
+
+    #[test]
+    fn agenda_scope_span_21d_is_the_existing_window() {
+        // TwentyOneDays = anchor .. anchor + days − 1 (unchanged behaviour).
+        let anchor = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        let (first, last) = agenda_scope_span(anchor, 21, AgendaScope::TwentyOneDays);
+        assert_eq!(first, anchor);
+        assert_eq!(last, anchor + chrono::Duration::days(20));
+        // days <= 1 clamps the last day to the anchor (the existing `.max(0)` rule)
+        let (_, last1) = agenda_scope_span(anchor, 1, AgendaScope::TwentyOneDays);
+        assert_eq!(last1, anchor);
+        let (_, last0) = agenda_scope_span(anchor, 0, AgendaScope::TwentyOneDays);
+        assert_eq!(last0, anchor);
+    }
+
+    #[test]
+    fn agenda_scope_span_all_is_plus_minus_five_years() {
+        // All = anchor ± 5 years, keeping the anchor's month/day.
+        let anchor = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        let (first, last) = agenda_scope_span(anchor, 21, AgendaScope::All);
+        assert_eq!(first, NaiveDate::from_ymd_opt(2021, 12, 18).unwrap());
+        assert_eq!(last, NaiveDate::from_ymd_opt(2031, 12, 18).unwrap());
+        // Feb 29 in a leap year: the shifted years (2023/2033) are not leap,
+        // so both ends fall back to the anchor itself.
+        let leap = NaiveDate::from_ymd_opt(2028, 2, 29).unwrap();
+        let (f, l) = agenda_scope_span(leap, 21, AgendaScope::All);
+        assert_eq!(f, leap);
+        assert_eq!(l, leap);
+    }
+
+    #[test]
+    fn agenda_has_no_events_detects_the_empty_scope() {
+        // an empty scope window → the empty-state card renders
+        assert!(agenda_has_no_events(&[]));
+        // a single occurrence (a real demo event) → not empty
+        let evs = data::demo_events();
+        assert!(!evs.is_empty(), "demo_events must be non-empty");
+        let occ: Vec<(Event, DateTime<Utc>)> =
+            vec![(evs[0].clone(), DateTime::<Utc>::MIN_UTC)];
+        assert!(!agenda_has_no_events(&occ));
+    }
+
+    #[test]
+    fn settings_drawer_keys_exist_in_every_catalog() {
+        for loc in ["en", "ru", "uk", "de"] {
+            let keys = [
+                "settings.section_google",
+                "settings.section_appearance",
+                "settings.section_calendar",
+                "settings.section_desktop",
+                "settings.section_conflicts",
+                "settings.section_storage",
+            ];
+            for key in &keys {
+                let v = gcalendar_i18n::tr(loc, key).expect(*key);
+                assert!(!v.is_empty(), "{loc}: {key} is empty");
+                assert_ne!(&v, key, "{loc}: {key} fell back to the key");
+            }
+        }
     }
 }
