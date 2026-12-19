@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use tauri::State;
 
 use gcalendar_core::models::{Account, AccountStatus, Event};
+use gcalendar_core::nlp::{Confidence, NlpParse, RecurFreq};
 use gcalendar_db::Db;
 use gcalendar_google::auth::OAuthTokens;
 use gcalendar_google::client::HttpGoogle;
@@ -261,16 +262,23 @@ fn calendars_json(db: &Db, account_ids: Option<Vec<String>>) -> Result<Vec<Value
         Ok(v) if !v.is_empty() => v,
         _ => db.list_calendars(None).map_err(err)?,
     };
-    Ok(cals
-        .iter()
-        .map(|c| {
-            json!({
-                "id": c.id, "accountId": c.external_id, "account": c.account_id,
-                "summary": c.summary, "timeZone": c.time_zone,
-                "primary": c.is_primary, "selected": c.is_selected
-            })
-        })
-        .collect())
+    let mut out = Vec::with_capacity(cals.len());
+    for c in &cals {
+        // D16: Quick Add may only target calendars the account can write to.
+        // The V2 schema stores the Google calendarList accessRole; expose it as
+        // camelCase so the Svelte card can filter owner/writer calendars.
+        let access_role = db
+            .calendar_access_role(&c.id)
+            .map_err(err)?
+            .unwrap_or_else(|| "owner".into());
+        out.push(json!({
+            "id": c.id, "accountId": c.external_id, "account": c.account_id,
+            "summary": c.summary, "timeZone": c.time_zone,
+            "primary": c.is_primary, "selected": c.is_selected,
+            "accessRole": access_role
+        }));
+    }
+    Ok(out)
 }
 
 #[tauri::command]
@@ -848,6 +856,10 @@ pub fn quick_add(
     text: String,
     start: Option<String>,
     end: Option<String>,
+    location: Option<String>,
+    task_list_id: Option<String>,
+    notes: Option<String>,
+    due: Option<String>,
 ) -> Result<String, String> {
     let st = state.lock().map_err(err)?;
     let locale = st.locale();
@@ -860,6 +872,10 @@ pub fn quick_add(
         &text,
         start.as_deref(),
         end.as_deref(),
+        location.as_deref(),
+        task_list_id.as_deref(),
+        notes.as_deref(),
+        due.as_deref(),
     )
 }
 
@@ -877,8 +893,23 @@ fn quick_add_in(
     end: Option<&str>,
 ) -> Result<String, String> {
     quick_add_in_locale(
-        "en", db, mode, account_id, calendar_id, text, start, end,
+        "en",
+        db,
+        mode,
+        account_id,
+        calendar_id,
+        text,
+        start,
+        end,
+        None,
+        None,
+        None,
+        None,
     )
+}
+
+fn trimmed_non_empty(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|s| !s.is_empty())
 }
 
 /// Localized `quick_add` body. The locale is a snapshot of `AppState::locale`
@@ -893,7 +924,72 @@ fn quick_add_in_locale(
     text: &str,
     start: Option<&str>,
     end: Option<&str>,
+    location: Option<&str>,
+    task_list_id: Option<&str>,
+    notes: Option<&str>,
+    due: Option<&str>,
 ) -> Result<String, String> {
+    if mode == "task" {
+        if text.trim().is_empty() {
+            return Err(localize_validation(locale, "summary is required"));
+        }
+        // D16: task creation targets the picked task list, falling back to the
+        // account's first list (then the first visible list) like Quick Add.
+        let list_id = trimmed_non_empty(task_list_id)
+            .map(str::to_string)
+            .or_else(|| {
+                db.list_task_lists(Some(&[account_id.to_string()]))
+                    .ok()
+                    .and_then(|lists| lists.first().map(|l| l.id.clone()))
+            })
+            .or_else(|| {
+                db.list_task_lists(None)
+                    .ok()
+                    .and_then(|lists| lists.first().map(|l| l.id.clone()))
+            })
+            .unwrap_or_else(|| "default".to_string());
+        let id = uuid_v4();
+        let task = gcalendar_core::models::Task {
+            id: id.clone(),
+            account_id: account_id.to_string(),
+            task_list_id: list_id.clone(),
+            external_id: None,
+            title: text.trim().to_string(),
+            notes: trimmed_non_empty(notes).map(str::to_string),
+            status: gcalendar_core::models::TaskStatus::NeedsAction,
+            due: trimmed_non_empty(due)
+                .or_else(|| trimmed_non_empty(start))
+                .map(parse_dt),
+            parent_task_id: None,
+            position: None,
+            etag: None,
+            deleted_at: None,
+        };
+        db.upsert_task(&task).map_err(err)?;
+        let mut payload = json!({
+            "taskListId": list_id,
+            "title": task.title,
+            "status": "needsAction"
+        });
+        if let Some(d) = task.due {
+            payload["due"] = json!(d.to_rfc3339());
+        }
+        if let Some(n) = &task.notes {
+            payload["notes"] = json!(n);
+        }
+        db.enqueue(
+            &account_id.to_string(),
+            "task",
+            &id,
+            "insert",
+            &uuid_v4(),
+            Some(&payload.to_string()),
+            None,
+            0,
+        )
+        .map_err(err)?;
+        return Ok(id);
+    }
     let now = chrono::Utc::now();
     let (start, end) = match mode {
         "time" => {
@@ -920,7 +1016,7 @@ fn quick_add_in_locale(
         source_key: None,
         summary: text.to_string(),
         description: None,
-        location: None,
+        location: trimmed_non_empty(location).map(str::to_string),
         start,
         end,
         all_day: mode == "all_day",
@@ -956,6 +1052,175 @@ fn quick_add_in_locale(
         .enqueue(&account_id.to_string(), "event", &id, "insert", &uuid_v4(), Some(&google_event_payload(&e)), None, 0)
         .map_err(err)?;
     Ok(id)
+}
+
+/// Display zone committed by settings, falling back to the first calendar's
+/// time zone exactly like the eframe shell materialises `display_tz`.
+fn shell_display_tz(db: &Db) -> Option<String> {
+    db.setting("display_timezone")
+        .ok()
+        .flatten()
+        .or_else(|| {
+            db.list_calendars(None)
+                .ok()
+                .and_then(|cals| cals.into_iter().find_map(|c| c.time_zone))
+        })
+}
+
+/// Wall-clock reading in the display zone honouring the locale's 12/24 h rule.
+fn quickadd_hm(locale: &str, tz: Option<&str>, d: &chrono::DateTime<chrono::Utc>) -> String {
+    let n = gcalendar_core::policy::local_naive(tz, d);
+    let (h, m) = (chrono::Timelike::hour(&n), chrono::Timelike::minute(&n));
+    if gcalendar_i18n::prefers_24h(locale) {
+        format!("{h:02}:{m:02}")
+    } else {
+        let mer = if h >= 12 { "PM" } else { "AM" };
+        let h12 = if h % 12 == 0 { 12 } else { h % 12 };
+        format!("{h12}:{m:02} {mer}")
+    }
+}
+
+/// Concrete date for an ISO weekday (1 = Mon … 7 = Sun), used to resolve the
+/// `weekday_name` catalog entry for a weekly recurrence hint.
+fn iso_weekday_date(now: chrono::DateTime<chrono::Utc>, iso: u32) -> chrono::NaiveDate {
+    use chrono::Datelike;
+    let target = iso.clamp(1, 7);
+    let mut d = now.date_naive();
+    let mut c = d.weekday().num_days_from_monday() as u32 + 1;
+    for _ in 0..7 {
+        if c == target {
+            return d;
+        }
+        d = d + chrono::Duration::days(1);
+        c = if c == 7 { 1 } else { c + 1 };
+    }
+    d
+}
+
+/// Compact parse receipt matching the eframe `quickadd_receipt` wording: time
+/// range/all-day + date, recurrence hint, calendar hint, location hint and any
+/// localized parser warnings. All strings come from the shared `nlp.*` keys.
+fn quickadd_receipt(
+    locale: &str,
+    tz: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+    p: &NlpParse,
+) -> String {
+    let tr = |k: &str| gcalendar_i18n::tr(locale, k).unwrap_or_else(|| k.to_string());
+    let mut parts: Vec<String> = Vec::new();
+    let today = gcalendar_core::policy::local_date(tz, &now);
+    if p.all_day {
+        let mut seg = tr("nlp.receipt.all_day");
+        if let Some(s) = p.start {
+            let day = gcalendar_i18n::format_datetime(
+                locale,
+                &s,
+                gcalendar_i18n::DateFormat::Short,
+            );
+            seg = format!("{seg} · {day}");
+        }
+        parts.push(seg);
+    } else if let (Some(s), Some(e)) = (p.start, p.end) {
+        let when = gcalendar_i18n::fmt_msg(
+            &tr("nlp.receipt.when"),
+            &[&quickadd_hm(locale, tz, &s), &quickadd_hm(locale, tz, &e)],
+        );
+        let day = gcalendar_core::policy::local_date(tz, &s);
+        if day != today {
+            let d = gcalendar_i18n::format_datetime(
+                locale,
+                &s,
+                gcalendar_i18n::DateFormat::Short,
+            );
+            parts.push(format!("{d} · {when}"));
+        } else {
+            parts.push(when);
+        }
+    }
+    if let Some(h) = p.recurrence_hint {
+        let phrase = match (h.freq, h.byday) {
+            (RecurFreq::Daily, _) => tr("nlp.recur.daily"),
+            (RecurFreq::Weekly, Some(d)) => {
+                let name = gcalendar_i18n::weekday_name(locale, &iso_weekday_date(now, d));
+                gcalendar_i18n::fmt_msg(&tr("nlp.recur.weekly_on"), &[name])
+            }
+            (RecurFreq::Weekly, None) => tr("nlp.recur.weekly"),
+        };
+        let phrase = match h.count {
+            Some(n) => format!(
+                "{phrase} {}",
+                gcalendar_i18n::fmt_msg(&tr("nlp.recur.count"), &[&n.to_string()])
+            ),
+            None => phrase,
+        };
+        parts.push(gcalendar_i18n::fmt_msg(&tr("nlp.receipt.repeats"), &[&phrase]));
+    }
+    if let Some(c) = &p.calendar_hint {
+        parts.push(gcalendar_i18n::fmt_msg(&tr("nlp.receipt.calendar"), &[c]));
+    }
+    if let Some(l) = &p.location {
+        parts.push(gcalendar_i18n::fmt_msg(&tr("nlp.receipt.location"), &[l]));
+    }
+    for w in &p.warnings {
+        parts.push(tr(w));
+    }
+    parts.join(" · ")
+}
+
+/// D16 NL quick-add parse IPC: step-1 receipt + structured parse for the
+/// Svelte card. Empty text and explicit all-day mode return null, matching the
+/// eframe dialog's `quickadd_nlp` skip rule.
+#[tauri::command]
+pub fn quick_add_parse(
+    state: State<'_, Mutex<AppState>>,
+    text: String,
+    mode: Option<String>,
+) -> Result<Value, String> {
+    let st = state.lock().map_err(err)?;
+    let locale = st.locale();
+    let trimmed = text.trim();
+    if trimmed.is_empty() || mode.as_deref() == Some("all_day") {
+        return Ok(Value::Null);
+    }
+    let now = chrono::Utc::now();
+    let tz = shell_display_tz(&st.db);
+    let p = gcalendar_core::nlp::parse_quick_add(
+        trimmed,
+        &locale,
+        now,
+        tz.as_deref().unwrap_or(""),
+    );
+    let receipt = quickadd_receipt(&locale, tz.as_deref(), now, &p);
+    let confidence = match p.confidence {
+        Confidence::Low => "low",
+        Confidence::Medium => "medium",
+        Confidence::High => "high",
+    };
+    let recurrence_hint = p.recurrence_hint.map(|h| {
+        let freq = match h.freq {
+            RecurFreq::Daily => "daily",
+            RecurFreq::Weekly => "weekly",
+        };
+        json!({
+            "freq": freq,
+            "byday": h.byday,
+            "count": h.count,
+            "rrule": h.to_rrule()
+        })
+    });
+    Ok(json!({
+        "receipt": receipt,
+        "confidence": confidence,
+        "title": p.title,
+        "start": p.start.map(|d| d.to_rfc3339()),
+        "end": p.end.map(|d| d.to_rfc3339()),
+        "allDay": p.all_day,
+        "durationMinutes": p.duration_minutes,
+        "recurrenceHint": recurrence_hint,
+        "calendarHint": p.calendar_hint,
+        "location": p.location,
+        "warnings": p.warnings
+    }))
 }
 
 // ---------- remaining §6.1 families ----------
@@ -1908,7 +2173,7 @@ mod tests {
         let c = &out[0];
         assert_eq!(
             keys(c),
-            ["account", "accountId", "id", "primary", "selected", "summary", "timeZone"]
+            ["accessRole", "account", "accountId", "id", "primary", "selected", "summary", "timeZone"]
         );
         assert_eq!(c["id"], "c1");
         assert_eq!(c["accountId"], "primary"); // external id
@@ -1917,6 +2182,44 @@ mod tests {
         assert_eq!(c["timeZone"], "Europe/Kyiv"); // the key demo mode omitted
         assert_eq!(c["primary"], true);
         assert_eq!(c["selected"], true);
+        // schema default role is owner; Quick Add filters owner/writer
+        assert_eq!(c["accessRole"], "owner");
+    }
+
+    #[test]
+    fn calendars_list_emits_writer_and_reader_access_roles() {
+        let st = state();
+        let db = &st.lock().unwrap().db;
+        db.upsert_calendar(&calendar_row()).unwrap();
+        db.set_calendar_access_role("c1", Some("writer")).unwrap();
+        assert_eq!(calendars_json(db, None).unwrap()[0]["accessRole"], "writer");
+        db.set_calendar_access_role("c1", Some("reader")).unwrap();
+        assert_eq!(calendars_json(db, None).unwrap()[0]["accessRole"], "reader");
+        db.set_calendar_access_role("c1", Some("owner")).unwrap();
+        assert_eq!(calendars_json(db, None).unwrap()[0]["accessRole"], "owner");
+    }
+
+    #[test]
+    fn quick_add_parse_returns_nlp_receipt_and_fields() {
+        let app = mock_app(db_with_account());
+        let s = app.state::<Mutex<AppState>>();
+        let parse = |text: &str, mode: Option<&str>| {
+            quick_add_parse(s.clone(), text.to_string(), mode.map(str::to_string)).unwrap()
+        };
+        assert_eq!(parse("", None), Value::Null);
+        assert_eq!(parse("Anything", Some("all_day")), Value::Null);
+        // "tomorrow 9:00" parses a concrete date-time and strips it from title
+        let row = parse("tomorrow 9:00 standup", Some("time"));
+        assert!(row["receipt"].as_str().unwrap().contains("9:00"));
+        assert_eq!(row["confidence"], "medium");
+        assert_eq!(row["title"], "standup");
+        assert!(row["start"].is_string());
+        assert!(row["end"].is_string());
+        assert_eq!(row["allDay"], false);
+        // day-word-only input is an all-day receipt with a concrete start
+        let day = parse("tomorrow", None);
+        assert_eq!(day["allDay"], true);
+        assert_eq!(day["confidence"], "high");
     }
 
     #[test]
@@ -2032,6 +2335,10 @@ mod tests {
             "   ".into(),
             None,
             None,
+            None,
+            None,
+            None,
+            None,
         )
         .unwrap_err();
         assert_eq!(validation, "название обязательно");
@@ -2072,7 +2379,8 @@ mod tests {
     fn quick_add_time_mode_stores_timed_event() {
         let st = state();
         let db = &st.lock().unwrap().db;
-        let id = quick_add_in(
+        let id = quick_add_in_locale(
+            "en",
             db,
             "time",
             "a1",
@@ -2080,6 +2388,10 @@ mod tests {
             "Standup",
             Some("2026-12-15T09:00:00Z"),
             Some("2026-12-15T09:45:00Z"),
+            Some("Room"),
+            None,
+            None,
+            None,
         )
         .unwrap();
         assert!(!id.is_empty());
@@ -2087,6 +2399,7 @@ mod tests {
         assert_eq!(e.summary, "Standup");
         assert_eq!(e.account_id, "a1");
         assert_eq!(e.calendar_id, "c1");
+        assert_eq!(e.location.as_deref(), Some("Room"));
         assert!(!e.all_day);
         assert_eq!(e.reminders.len(), 0);
         assert_eq!((e.end - e.start).num_minutes(), 45);
@@ -2110,12 +2423,39 @@ mod tests {
     fn quick_add_task_mode_and_default_windows() {
         let st = state();
         let db = &st.lock().unwrap().db;
-        // unknown modes fall through to the 15-minute task default
-        let id = quick_add_in(db, "task", "a1", "c1", "Ship", None, Some("2026-12-15T10:00:00Z")).unwrap();
-        let e = find_event(db, &id).unwrap();
-        assert!(!e.all_day);
-        assert_eq!(e.reminders.len(), 0);
-        assert_eq!((e.end - e.start).num_minutes(), 15);
+        db.upsert_task_list(&gcalendar_core::models::TaskList {
+            id: "tl1".into(),
+            account_id: "a1".into(),
+            external_id: None,
+            title: "Tasks".into(),
+            etag: None,
+            deleted_at: None,
+        })
+        .unwrap();
+        // D16 task mode creates a task in the picked list (due/notes carried),
+        // never an event row.
+        let id = quick_add_in_locale(
+            "en",
+            db,
+            "task",
+            "a1",
+            "c1",
+            "Ship",
+            None,
+            None,
+            Some("Office"),
+            Some("tl1"),
+            Some("pack it"),
+            Some("2026-12-15T10:00:00Z"),
+        )
+        .unwrap();
+        assert!(find_event(db, &id).is_err());
+        let tasks = db.list_tasks("tl1").unwrap();
+        let task = tasks.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(task.title, "Ship");
+        assert_eq!(task.notes.as_deref(), Some("pack it"));
+        assert_eq!(task.due, Some(dt(10, 0)));
+        assert_eq!(db.pending_ops("a1").unwrap().len(), 1);
 
         // no bounds at all: mode-driven default durations
         let timed = find_event(db, &quick_add_in(db, "time", "a1", "c1", "T", None, None).unwrap()).unwrap();
@@ -2166,6 +2506,10 @@ mod tests {
             "Via wrapper".into(),
             Some(format!("{DAY}T09:00:00Z")),
             Some(format!("{DAY}T09:30:00Z")),
+            Some("Room".into()),
+            None,
+            None,
+            None,
         )
         .unwrap();
         assert!(!id.is_empty());
@@ -3257,7 +3601,11 @@ END:VCALENDAR
             "c1".into(),
             "Ghost".into(),
             None,
-            None
+            None,
+            None,
+            None,
+            None,
+            None,
         )
         .is_err());
         assert!(tasks_set(s.clone(), "ghost".into(), "tl1".into(), "t1".into(), "Ghost".into(), false).is_err());

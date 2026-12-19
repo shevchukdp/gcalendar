@@ -19,7 +19,15 @@ const app = mount(QuickAdd, {
   props: {
     locale,
     accounts,
-    onDone: () => unmount(app),
+    onDone: () => {
+      unmount(app);
+      // The standalone surface is hidden (not destroyed) so the tray/menu can
+      // show it again; popover_hide hides the invoking webview window. Reload
+      // after hiding so the next show mounts a fresh step-1 card.
+      void invoke("popover_hide")
+        .catch(() => {})
+        .finally(() => location.reload());
+    },
   },
 });
 export default app;
