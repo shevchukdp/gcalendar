@@ -111,12 +111,60 @@ pub enum EventStatus {
     Cancelled,
 }
 
+/// Free/busy availability for events (Google Calendar API compatibility).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Availability {
+    Busy,
+    Free,
+}
+
+impl Default for Availability {
+    fn default() -> Self {
+        Availability::Busy
+    }
+}
+
+/// Attendee response status (Google Calendar API compatibility).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AttendeeStatus {
+    NeedsAction,
+    Accepted,
+    Declined,
+    Tentative,
+}
+
+impl Default for AttendeeStatus {
+    fn default() -> Self {
+        AttendeeStatus::NeedsAction
+    }
+}
+
+impl std::fmt::Display for AttendeeStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AttendeeStatus::NeedsAction => write!(f, "needsAction"),
+            AttendeeStatus::Accepted => write!(f, "accepted"),
+            AttendeeStatus::Declined => write!(f, "declined"),
+            AttendeeStatus::Tentative => write!(f, "tentative"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Visibility {
     Default,
     Public,
     Private,
+    Confidential,
+}
+
+impl Default for Visibility {
+    fn default() -> Self {
+        Visibility::Default
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
