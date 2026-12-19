@@ -2052,13 +2052,15 @@ impl GCalendarApp {
     /// persisted data (ui.rs), so they are read back through
     /// `ui::persisted_modals_open`.
     pub fn overlay_snapshot(&self, ctx: &egui::Context) -> OverlaySnapshot {
-        let (migration_modal, reminder_editor_modal) = ui::persisted_modals_open(ctx);
+        let (migration_modal, reminder_editor_modal, calendar_delete_modal) =
+            ui::persisted_modals_open(ctx);
         OverlaySnapshot {
             grid_card_drag: self.grid_card_drag.is_some(),
             grid_drag: self.grid_drag.is_some(),
             oauth_wizard: self.oauth_wizard.is_some(),
             migration_modal,
             reminder_editor_modal,
+            calendar_delete_modal,
             ics_import_open: self.ics_import_open,
             palette_open: self.palette_open,
             quickadd_open: self.quickadd_open,
@@ -2078,14 +2080,16 @@ impl GCalendarApp {
     /// in-progress grid gesture is open. Exact list (documented in the task
     /// report): `palette_open`, `quickadd_open`, `editor_open || selected`
     /// (the detail panel), `ics_import_open`, `storage_prompt`,
-    /// `oauth_wizard`, the migration modal, the reminder-editor modal (both
-    /// egui-persisted), `grid_drag`, `grid_card_drag`.
+    /// `oauth_wizard`, the migration modal, the reminder-editor modal and the
+    /// calendar delete dialog (three egui-persisted), `grid_drag`,
+    /// `grid_card_drag`.
     ///
     /// Deliberately NOT included: reminder toasts — they are passive,
     /// non-modal cards with explicit dismiss/snooze buttons, and a stray
     /// keypress must not be able to dismiss a due reminder.
     fn any_overlay_open(&self, ctx: &egui::Context) -> bool {
-        let (migration_modal, reminder_editor_modal) = ui::persisted_modals_open(ctx);
+        let (migration_modal, reminder_editor_modal, calendar_delete_modal) =
+            ui::persisted_modals_open(ctx);
         self.palette_open
             || self.quickadd_open
             || self.editor_open
@@ -2097,6 +2101,7 @@ impl GCalendarApp {
             || self.grid_card_drag.is_some()
             || migration_modal
             || reminder_editor_modal
+            || calendar_delete_modal
             || self.month_overflow.is_some()
     }
 
@@ -2115,6 +2120,7 @@ impl GCalendarApp {
             EscTarget::OauthWizard => self.oauth_wizard = None,
             EscTarget::MigrationModal => ui::close_migration_modal(ctx),
             EscTarget::ReminderEditor => ui::close_reminder_editor_modal(ctx),
+            EscTarget::CalendarDelete => ui::close_calendar_delete_modal(ctx),
             EscTarget::IcsImport => self.ics_import_open = false,
             EscTarget::Palette => self.palette_open = false,
             EscTarget::QuickAdd => {
@@ -2192,8 +2198,8 @@ impl GCalendarApp {
 /// | design-copy slot                         | gcalendar surface                          |
 /// |------------------------------------------|--------------------------------------------|
 /// | cal-menu / event-menu                    | — (no context menus; D20 will add cal-menu)|
-/// | delete-dialog / cal-form / pending-delete| — (no such dialogs)                        |
 /// | pending-reschedule                       | `grid_card_drag` (drag-to-reschedule)      |
+/// | delete-dialog                            | calendar delete confirm dialog (task D34)  |
 /// | oauth                                    | `oauth_wizard` (client-credentials wizard) |
 /// | cal-reminders                            | reminder-editor modal (egui-persisted)     |
 /// | editor / detail                          | the detail panel (`selected` + `editor_open`) — gcalendar edits events inline |
@@ -2218,6 +2224,8 @@ pub enum EscTarget {
     MigrationModal,
     /// Close the calendar default-reminders editor modal (≈ cal-reminders).
     ReminderEditor,
+    /// Close the calendar delete confirm dialog (≈ delete-dialog, task D34).
+    CalendarDelete,
     /// Close the .ics import window (gcalendar-only).
     IcsImport,
     /// Close the command palette / search window (Ctrl+K surface).
@@ -2245,6 +2253,7 @@ pub struct OverlaySnapshot {
     pub oauth_wizard: bool,
     pub migration_modal: bool,
     pub reminder_editor_modal: bool,
+    pub calendar_delete_modal: bool,
     pub ics_import_open: bool,
     pub palette_open: bool,
     pub quickadd_open: bool,
@@ -2259,6 +2268,7 @@ pub fn next_esc_target(s: &OverlaySnapshot) -> EscTarget {
     for (open, target) in [
         (s.grid_card_drag, EscTarget::GridCardDrag),
         (s.grid_drag, EscTarget::GridDrag),
+        (s.calendar_delete_modal, EscTarget::CalendarDelete),
         (s.oauth_wizard, EscTarget::OauthWizard),
         (s.migration_modal, EscTarget::MigrationModal),
         (s.reminder_editor_modal, EscTarget::ReminderEditor),
@@ -3295,9 +3305,10 @@ mod tests {
     fn esc_cascade_each_overlay_maps_to_its_target() {
         // One field open at a time → the matching target, for every surface
         // in the cascade (the full overlay list the app can show).
-        let fields: [(&str, fn(&mut OverlaySnapshot), EscTarget); 10] = [
+        let fields: [(&str, fn(&mut OverlaySnapshot), EscTarget); 11] = [
             ("grid_card_drag", |s| s.grid_card_drag = true, EscTarget::GridCardDrag),
             ("grid_drag", |s| s.grid_drag = true, EscTarget::GridDrag),
+            ("calendar_delete_modal", |s| s.calendar_delete_modal = true, EscTarget::CalendarDelete),
             ("oauth_wizard", |s| s.oauth_wizard = true, EscTarget::OauthWizard),
             ("migration_modal", |s| s.migration_modal = true, EscTarget::MigrationModal),
             ("reminder_editor_modal", |s| s.reminder_editor_modal = true, EscTarget::ReminderEditor),
@@ -3330,7 +3341,7 @@ mod tests {
         // Set the fields in reverse priority order (detail first, the card
         // drag last); after each addition the topmost open surface must win.
         // Pins the whole documented order in one test.
-        let steps: [(fn(&mut OverlaySnapshot), EscTarget); 10] = [
+        let steps: [(fn(&mut OverlaySnapshot), EscTarget); 11] = [
             (|s| s.detail_open = true, EscTarget::Detail),
             (|s| s.storage_prompt = true, EscTarget::StoragePrompt),
             (|s| s.quickadd_open = true, EscTarget::QuickAdd),
@@ -3339,6 +3350,7 @@ mod tests {
             (|s| s.reminder_editor_modal = true, EscTarget::ReminderEditor),
             (|s| s.migration_modal = true, EscTarget::MigrationModal),
             (|s| s.oauth_wizard = true, EscTarget::OauthWizard),
+            (|s| s.calendar_delete_modal = true, EscTarget::CalendarDelete),
             (|s| s.grid_drag = true, EscTarget::GridDrag),
             (|s| s.grid_card_drag = true, EscTarget::GridCardDrag),
         ];

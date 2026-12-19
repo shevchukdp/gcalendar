@@ -1638,19 +1638,22 @@ fn calendar_delete_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
 
 // ------------------------------------------------- task D21: Esc cascade
 
-/// The two modal overlays whose state lives in egui's persisted data (not on
+/// The modal overlays whose state lives in egui's persisted data (not on
 /// `GCalendarApp`): the Esc cascade in `main.rs` reads and closes them
 /// through these helpers because the modal structs' fields are private to
-/// this module. Returns `(migration_modal_open, reminder_editor_modal_open)`
-/// for the current frame.
-pub fn persisted_modals_open(ctx: &egui::Context) -> (bool, bool) {
+/// this module. Returns `(migration_modal_open, reminder_editor_modal_open,
+/// calendar_delete_modal_open)` for the current frame.
+pub fn persisted_modals_open(ctx: &egui::Context) -> (bool, bool, bool) {
     let migration = ctx
         .data_mut(|d| d.get_persisted::<MigrationModal>(migration_modal_id()))
         .is_some_and(|m| m.open);
     let reminders = ctx
         .data_mut(|d| d.get_persisted::<ReminderEditorModal>(reminder_editor_modal_id()))
         .is_some_and(|m| m.open);
-    (migration, reminders)
+    let calendar_delete = ctx
+        .data_mut(|d| d.get_persisted::<CalendarDeleteModal>(calendar_delete_modal_id()))
+        .is_some_and(|m| m.open);
+    (migration, reminders, calendar_delete)
 }
 
 /// Esc on the demo-migration modal ≈ its "Later" button: dismiss without
@@ -1685,6 +1688,20 @@ pub fn close_reminder_editor_modal(ctx: &egui::Context) {
         modal.timed_reminders.clear();
         modal.all_day_reminders.clear();
         modal.error = None;
+        ctx.data_mut(|d| d.insert_persisted(id, modal));
+    }
+}
+
+/// Esc on the D34 calendar delete confirm dialog ≈ its Cancel pill: close
+/// and drop the target + error. Mirrors the cancel branch of
+/// `calendar_delete_modal` exactly.
+pub fn close_calendar_delete_modal(ctx: &egui::Context) {
+    let id = calendar_delete_modal_id();
+    if let Some(mut modal) = ctx
+        .data_mut(|d| d.get_persisted::<CalendarDeleteModal>(id))
+        .filter(|m| m.open)
+    {
+        modal.close();
         ctx.data_mut(|d| d.insert_persisted(id, modal));
     }
 }
@@ -7676,6 +7693,31 @@ mod calendar_delete_dialog_tests {
         assert!(m.calendar_id.is_none());
         assert!(m.calendar_name.is_empty());
         assert!(m.error.is_none());
+    }
+
+    #[test]
+    fn close_calendar_delete_modal_mirrors_cancel() {
+        let ctx = egui::Context::default();
+        let id = calendar_delete_modal_id();
+        // Nothing open: no-op.
+        close_calendar_delete_modal(&ctx);
+        assert!(ctx
+            .data_mut(|d| d.get_persisted::<CalendarDeleteModal>(id))
+            .is_none());
+        // Open dialog: Esc ≈ Cancel drops target + error and clears the flag.
+        open_calendar_delete_modal(&ctx, &cal("team", false));
+        let (_, _, open) = persisted_modals_open(&ctx);
+        assert!(open);
+        close_calendar_delete_modal(&ctx);
+        let got = ctx
+            .data_mut(|d| d.get_persisted::<CalendarDeleteModal>(id))
+            .expect("state kept but closed");
+        assert!(!got.open);
+        assert!(got.calendar_id.is_none());
+        assert!(got.calendar_name.is_empty());
+        assert!(got.error.is_none());
+        let (_, _, open) = persisted_modals_open(&ctx);
+        assert!(!open);
     }
 
     #[test]
