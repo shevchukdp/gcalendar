@@ -584,6 +584,11 @@
           {tr(locale, "quickadd.hint_back")} · {tr(locale, "quickadd.hint_enter")}
         </span>
         <button type="submit" class="save-btn accent pill" disabled={busy || !title.trim()}>
+          {#if busy}
+            <svg class="gm3-spin" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <circle cx="6" cy="6" r="4" stroke-dasharray="16 9" />
+            </svg>
+          {/if}
           {mode === "task" ? tr(locale, "quickadd.submit_task") : tr(locale, "quickadd.submit")}
         </button>
       </footer>
