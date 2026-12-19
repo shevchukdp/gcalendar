@@ -5,7 +5,7 @@ use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc};
 use eframe::egui::{self, Color32, FontId, Frame, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
 use gcalendar_core::grid::{DragKind, Window, naive_to_utc, PackedInput, pack_timed_events_default};
-use gcalendar_core::models::{AccountStatus, Attendee, Event, EventStatus, Reminder, ReminderUnit, Task, TaskStatus};
+use gcalendar_core::models::{AccountStatus, Attendee, Calendar, Event, EventStatus, Reminder, ReminderUnit, Task, TaskStatus};
 use gcalendar_core::palette;
 use gcalendar_core::policy::{snooze_new_due, task_due_state, DueState};
 use gcalendar_core::Clock;
@@ -418,6 +418,7 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
     }
     migration_modal(&ctx, app, &t);
     reminder_editor_modal(&ctx, app, &t);
+    calendar_delete_modal(&ctx, app, &t);
     if !app.notifications.is_empty() {
         reminder_toasts(&ctx, app, &t);
     }
@@ -1399,6 +1400,239 @@ fn reminder_editor_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
         }
     }
 
+    ctx.data_mut(|d| d.insert_persisted(id, modal));
+}
+
+// ------------------------------------------------ task D34: calendar delete
+
+/// Design copy `max-w-md` = 28 rem ≈ 448 px: the confirm dialog never grows
+/// past this, long calendar names wrap instead.
+const CALENDAR_DELETE_MAX_W: f32 = 448.0;
+
+/// D34: transient state for the calendar delete confirm dialog (same
+/// egui-persisted pattern as [`ReminderEditorModal`]). One dialog for every
+/// calendar — the target is re-stamped on each open.
+#[derive(Debug, Clone, Default)]
+struct CalendarDeleteModal {
+    open: bool,
+    calendar_id: Option<String>,
+    calendar_name: String,
+    /// Store error from the last confirm attempt (rendered in the dialog,
+    /// reset on open/close) — the raw message, like the reminder editor.
+    error: Option<String>,
+}
+
+impl CalendarDeleteModal {
+    /// Close and drop the target + error (Cancel / Esc / successful delete).
+    fn close(&mut self) {
+        self.open = false;
+        self.calendar_id = None;
+        self.calendar_name.clear();
+        self.error = None;
+    }
+}
+
+/// Unique ID for the calendar delete dialog's persisted state.
+fn calendar_delete_modal_id() -> egui::Id {
+    egui::Id::unique("calendar-delete-modal")
+}
+
+/// Plural-safe catalog key for the `N events will be deleted` line: the
+/// suffix follows the locale's CLDR category ([`gcalendar_i18n::plural`]),
+/// so ru/uk pick one / few / many and en/de pick one / other.
+fn delete_events_count_key(tag: &str, n: usize) -> &'static str {
+    match gcalendar_i18n::plural(tag, n as i64) {
+        gcalendar_i18n::PluralCategory::One => "calendars.delete_events_count.one",
+        gcalendar_i18n::PluralCategory::Few => "calendars.delete_events_count.few",
+        gcalendar_i18n::PluralCategory::Many => "calendars.delete_events_count.many",
+        gcalendar_i18n::PluralCategory::Other => "calendars.delete_events_count.other",
+    }
+}
+
+/// Open the delete dialog for one calendar. Primary calendars are blocked
+/// upstream (src-analysis #89: the row is managed by Google and never
+/// deleted here) — the dialog never even opens for them, and the sidebar
+/// renders no affordance on a primary row at all.
+fn open_calendar_delete_modal(ctx: &egui::Context, calendar: &Calendar) {
+    if calendar.is_primary {
+        return;
+    }
+    let id = calendar_delete_modal_id();
+    ctx.data_mut(|d| {
+        d.insert_persisted(
+            id,
+            CalendarDeleteModal {
+                open: true,
+                calendar_id: Some(calendar.id.clone()),
+                calendar_name: calendar.summary.clone(),
+                error: None,
+            },
+        )
+    });
+}
+
+/// D34: the calendar delete confirm dialog (design-copy `CalendarDeleteDialog`
+/// / src-analysis #89): a max-w-md modal with the calendar dot + name header,
+/// the "Delete “…”?" prompt, the plural-safe "N events will be deleted" line,
+/// the pending-events guard card (the danger Delete pill is disabled while
+/// event ops of this calendar are queued for sync) and Cancel + Delete
+/// (danger) pills. The guard numbers are re-snapshotted every frame, so a
+/// sync flush or a pull between open and confirm re-arms the guard without
+/// reopening the dialog.
+fn calendar_delete_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
+    let id = calendar_delete_modal_id();
+    let mut modal = ctx
+        .data_mut(|d| d.get_persisted::<CalendarDeleteModal>(id))
+        .unwrap_or_default();
+    if !modal.open {
+        return;
+    }
+    let locale = app.locale.clone();
+    let tr = |k: &str| gcalendar_i18n::tr(&locale, k).unwrap_or_else(|| k.to_string());
+    let cid = modal.calendar_id.clone().unwrap_or_default();
+    // Live snapshot each frame: a sync flush or a pull between open and
+    // confirm re-arms the guard without reopening the dialog.
+    let cal_idx = app.calendars.iter().position(|c| c.id == cid);
+    // Defensive second layer: the open path refuses primary calendars, but a
+    // stale dialog target must still show the guard and disable Delete.
+    let is_primary = cal_idx.is_some_and(|i| app.calendars[i].is_primary);
+    let dot = palette_color(cal_idx.map(|i| (i % 11 + 1) as u8), t);
+    let event_count = app
+        .events
+        .iter()
+        .filter(|e| e.calendar_id == cid && e.deleted_at.is_none())
+        .count();
+    let pending = app.pending_event_ops_for_calendar(&cid);
+    let blocked = is_primary || pending > 0;
+
+    let mut confirm = false;
+    let mut cancel = false;
+    let name = modal.calendar_name.clone();
+    egui::Window::new(tr("calendars.delete_title"))
+        .id(egui::Id::unique("calendar-delete-window"))
+        .default_pos([360.0, 200.0])
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            // max-w-md, min 320 px so short dialogs keep the pill row airy.
+            ui.set_min_width(320.0);
+            ui.set_max_width(CALENDAR_DELETE_MAX_W);
+            // Header: the calendar dot + name.
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
+                ui.painter().circle_filled(rect.center(), 4.5, dot);
+                ui.add(egui::Label::new(strong(name.clone(), 14.0, t.text)).wrap());
+            });
+            ui.add_space(6.0);
+            // Prompt: Delete “<name>”? This can’t be undone.
+            let confirm_tpl = tr("calendars.delete_confirm");
+            ui.add(
+                egui::Label::new(txt(
+                    gcalendar_i18n::fmt_msg(&confirm_tpl, &[&name]),
+                    12.0,
+                    t.text2,
+                ))
+                .wrap(),
+            );
+            ui.add_space(4.0);
+            // Plural-safe count line: N event(s) will be deleted.
+            let count_key = delete_events_count_key(&locale, event_count);
+            let count_tpl = tr(count_key);
+            ui.add(
+                egui::Label::new(txt(
+                    gcalendar_i18n::fmt_msg(&count_tpl, &[&event_count.to_string()]),
+                    12.0,
+                    t.warning,
+                ))
+                .wrap(),
+            );
+            // Guard card (warning triad): queued event ops block the delete.
+            if pending > 0 {
+                ui.add_space(6.0);
+                egui::Frame::NONE
+                    .fill(t.warning_bg)
+                    .stroke(Stroke::new(1.0, t.warning_border))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        let tpl = tr("calendars.delete_pending");
+                        ui.add(
+                            egui::Label::new(txt(
+                                gcalendar_i18n::fmt_msg(&tpl, &[&pending.to_string()]),
+                                11.0,
+                                t.warning,
+                            ))
+                            .wrap(),
+                        );
+                    });
+            }
+            // Primary guard card: shown only if a stale dialog target turned
+            // out to be the primary calendar.
+            if is_primary {
+                ui.add_space(6.0);
+                egui::Frame::NONE
+                    .fill(t.warning_bg)
+                    .stroke(Stroke::new(1.0, t.warning_border))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(txt(tr("calendars.delete_primary_blocked"), 11.0, t.warning))
+                                .wrap(),
+                        );
+                    });
+            }
+            if let Some(error) = &modal.error {
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(txt(error.clone(), 11.0, t.danger)).wrap());
+            }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+            // Pills, right-aligned: Delete (danger) rightmost, Cancel to its left.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // The danger pill: disabled while a guard holds, so a
+                // mid-flush confirm can never race the outbox.
+                let delete_pill = egui::Button::new(txt(tr("calendars.delete_action"), 12.0, t.danger))
+                    .fill(t.danger_bg)
+                    .stroke(Stroke::new(1.0, t.danger_border))
+                    .corner_radius(14.0)
+                    .min_size(Vec2::new(76.0, 28.0));
+                if ui.add_enabled(!blocked, delete_pill).clicked() {
+                    confirm = true;
+                }
+                let cancel_pill = egui::Button::new(txt(tr("calendars.delete_cancel"), 12.0, t.text2))
+                    .corner_radius(14.0)
+                    .min_size(Vec2::new(76.0, 28.0));
+                if ui.add(cancel_pill).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if cancel {
+        modal.close();
+    }
+    if confirm && !blocked {
+        if let Some(cid) = modal.calendar_id.clone() {
+            match app.delete_calendar(&cid) {
+                crate::DeleteCalendarOutcome::Deleted(_) => modal.close(),
+                crate::DeleteCalendarOutcome::Store(msg) => {
+                    modal.error = Some(msg);
+                }
+                // The calendar is already gone (e.g. a sync pull removed it
+                // while the dialog was open) — nothing left to confirm.
+                crate::DeleteCalendarOutcome::NotFound => modal.close(),
+                // Gate outcomes cannot win here: the open path refuses
+                // primary calendars and the pill is disabled while the live
+                // snapshot shows queued ops. Stay open; the next frame's
+                // live snapshot renders the matching guard card.
+                crate::DeleteCalendarOutcome::PrimaryBlocked
+                | crate::DeleteCalendarOutcome::PendingEvents(_) => {}
+            }
+        }
+    }
     ctx.data_mut(|d| d.insert_persisted(id, modal));
 }
 
@@ -2562,6 +2796,7 @@ fn sidebar(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
             let dot = palette_color(Some((i % 11 + 1) as u8), t);
             let cal_id = app.calendars[i].id.clone();
             let cal_name = app.calendars[i].summary.clone();
+            let cal_is_primary = app.calendars[i].is_primary;
             let staged = has_staged_reminders(app, &cal_id);
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
@@ -2586,6 +2821,22 @@ fn sidebar(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                     .clicked()
                 {
                     open_reminder_editor_modal(ui.ctx(), cal_id, cal_name);
+                }
+                // D34: delete-dialog trigger. Non-primary rows only — the
+                // primary calendar is blocked upstream, so a primary row
+                // renders no affordance at all (the dialog's open path
+                // refuses it as a second layer).
+                if !cal_is_primary
+                    && detail_icon_button(
+                        ui,
+                        t,
+                        DetailGlyph::Trash,
+                        t.danger,
+                        &gcalendar_i18n::tr(&app.locale, "calendars.delete_title")
+                            .unwrap_or_default(),
+                    )
+                {
+                    open_calendar_delete_modal(ui.ctx(), &app.calendars[i]);
                 }
             });
         }
@@ -7349,5 +7600,99 @@ mod card_tests {
         assert_eq!(badge_upper(&gcalendar_i18n::tr("uk", "card.live").unwrap()), "ТРИВАЄ");
         assert_eq!(badge_upper(&gcalendar_i18n::tr("de", "card.live").unwrap()), "JETZT");
         assert_eq!(badge_upper(&gcalendar_i18n::tr("de", "card.soon").unwrap()), "GLEICH");
+    }
+}
+
+#[cfg(test)]
+mod calendar_delete_dialog_tests {
+    use super::*;
+
+    fn cal(id: &str, is_primary: bool) -> Calendar {
+        Calendar {
+            id: id.into(),
+            account_id: "acc".into(),
+            external_id: None,
+            summary: format!("cal {id}"),
+            time_zone: None,
+            is_primary,
+            is_selected: true,
+            provenance: gcalendar_core::models::Provenance::Google,
+            sync_token: None,
+            etag: None,
+            deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn delete_count_key_follows_locale_plural_categories() {
+        assert_eq!(delete_events_count_key("en", 1), "calendars.delete_events_count.one");
+        assert_eq!(delete_events_count_key("en", 0), "calendars.delete_events_count.other");
+        assert_eq!(delete_events_count_key("en", 2), "calendars.delete_events_count.other");
+        assert_eq!(delete_events_count_key("de", 1), "calendars.delete_events_count.one");
+        assert_eq!(delete_events_count_key("de", 3), "calendars.delete_events_count.other");
+        assert_eq!(delete_events_count_key("ru", 1), "calendars.delete_events_count.one");
+        assert_eq!(delete_events_count_key("ru", 2), "calendars.delete_events_count.few");
+        assert_eq!(delete_events_count_key("ru", 5), "calendars.delete_events_count.many");
+        assert_eq!(delete_events_count_key("ru", 21), "calendars.delete_events_count.one");
+        assert_eq!(delete_events_count_key("uk", 21), "calendars.delete_events_count.one");
+        assert_eq!(delete_events_count_key("uk", 2), "calendars.delete_events_count.few");
+        assert_eq!(delete_events_count_key("uk", 5), "calendars.delete_events_count.many");
+    }
+
+    #[test]
+    fn delete_dialog_keys_exist_and_render_in_every_locale() {
+        for loc in ["en", "ru", "uk", "de"] {
+            for n in [0usize, 1, 2, 5, 21] {
+                let key = delete_events_count_key(loc, n);
+                let tpl = gcalendar_i18n::tr(loc, key).unwrap_or_else(|| panic!("{loc} missing {key}"));
+                let line = gcalendar_i18n::fmt_msg(&tpl, &[&n.to_string()]);
+                assert!(line.contains(&n.to_string()), "{loc}/{n}: {line}");
+                assert!(!line.contains("{}"), "{loc}/{n}: unfilled placeholder: {line}");
+            }
+            for key in [
+                "calendars.delete_title",
+                "calendars.delete_confirm",
+                "calendars.delete_pending",
+                "calendars.delete_primary_blocked",
+                "calendars.delete_action",
+                "calendars.delete_cancel",
+            ] {
+                let v = gcalendar_i18n::tr(loc, key).unwrap_or_else(|| panic!("{loc} missing {key}"));
+                assert_ne!(v, key);
+            }
+        }
+    }
+
+    #[test]
+    fn delete_modal_close_drops_target_and_error() {
+        let mut m = CalendarDeleteModal {
+            open: true,
+            calendar_id: Some("cal-x".into()),
+            calendar_name: "Team".into(),
+            error: Some("store busy".into()),
+        };
+        m.close();
+        assert!(!m.open);
+        assert!(m.calendar_id.is_none());
+        assert!(m.calendar_name.is_empty());
+        assert!(m.error.is_none());
+    }
+
+    #[test]
+    fn open_refuses_primary_and_stamps_non_primary() {
+        let ctx = egui::Context::default();
+        // Primary: the open path refuses, nothing persisted.
+        open_calendar_delete_modal(&ctx, &cal("primary", true));
+        let got = ctx.data_mut(|d| d.get_persisted::<CalendarDeleteModal>(calendar_delete_modal_id()));
+        assert!(got.is_none_or(|m| !m.open), "primary must never open the dialog");
+        // Non-primary: the modal opens stamped with the target, no error.
+        open_calendar_delete_modal(&ctx, &cal("team", false));
+        let got = ctx
+            .data_mut(|d| d.get_persisted::<CalendarDeleteModal>(calendar_delete_modal_id()))
+            .expect("modal persisted");
+        assert!(got.open);
+        assert_eq!(got.calendar_id.as_deref(), Some("team"));
+        assert_eq!(got.calendar_name, "cal team");
+        assert!(got.error.is_none());
     }
 }
