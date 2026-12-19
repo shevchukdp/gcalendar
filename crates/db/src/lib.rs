@@ -1815,6 +1815,7 @@ fn vis(v: &Visibility) -> &'static str {
         Visibility::Default => "default",
         Visibility::Public => "public",
         Visibility::Private => "private",
+        Visibility::Confidential => "confidential",
     }
 }
 

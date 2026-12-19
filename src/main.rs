@@ -229,6 +229,89 @@ pub struct GridCardDragState {
     pub cur_pos: Pos2,
 }
 
+/// Draft event data for the D9 anchored quick-create popover.
+/// Mirrors the six collapsible sections and is live-synced to the grid preview.
+#[derive(Debug, Clone, Default)]
+struct QuickAddDraft {
+    /// Title input (19px medium, autofocus).
+    pub title: String,
+    /// Section 0: Schedule — date/time inputs, all-day, RruleBuilder.
+    pub schedule: QuickAddScheduleDraft,
+    /// Section 1: Guests — email input + attendee chips, sendUpdates, offline warning.
+    pub guests: QuickAddGuestsDraft,
+    /// Section 2: Video Meet — toggle + offline chip.
+    pub meet: QuickAddMeetDraft,
+    /// Section 3: Location — text input.
+    pub location: String,
+    /// Section 4: Description — multi-line text.
+    pub description: String,
+    /// Section 5: Calendar settings — calendar dropdown, color, availability, visibility, reminders.
+    pub calendar_settings: QuickAddCalendarSettingsDraft,
+}
+
+/// Schedule section draft (section 0).
+#[derive(Debug, Clone, Default)]
+struct QuickAddScheduleDraft {
+    pub start: Option<DateTime<Utc>>,
+    pub end: Option<DateTime<Utc>>,
+    pub all_day: bool,
+    pub timezone: String,
+    pub rrule: Option<String>,
+}
+
+/// Guests section draft (section 1).
+#[derive(Debug, Clone, Default)]
+struct QuickAddGuestsDraft {
+    pub attendees: Vec<QuickAddAttendee>,
+    pub send_updates: QuickAddSendUpdates,
+    pub offline_warning: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuickAddSendUpdates {
+    All,
+    ExternalOnly,
+    None,
+}
+
+impl Default for QuickAddSendUpdates {
+    fn default() -> Self {
+        QuickAddSendUpdates::All
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct QuickAddAttendee {
+    pub email: String,
+    pub name: Option<String>,
+    pub status: gcalendar_core::models::AttendeeStatus,
+}
+
+/// Video Meet section draft (section 2).
+#[derive(Debug, Clone, Default)]
+struct QuickAddMeetDraft {
+    pub enabled: bool,
+    pub offline_warning: bool,
+}
+
+/// Calendar settings section draft (section 5).
+#[derive(Debug, Clone, Default)]
+struct QuickAddCalendarSettingsDraft {
+    pub calendar_id: Option<String>,
+    pub color_id: Option<u8>,
+    pub availability: gcalendar_core::models::Availability,
+    pub visibility: gcalendar_core::models::Visibility,
+    pub reminders_use_default: bool,
+    pub reminders_custom: Vec<gcalendar_core::models::Reminder>,
+}
+
+/// Drag state for the popover itself (grip bar drag).
+#[derive(Debug, Clone)]
+struct QuickAddPopoverDrag {
+    pub start_pos: Pos2,
+    pub popover_pos: Pos2,
+}
+
 /// Posted back by the background sync thread when one cycle finishes.
 struct SyncOutcome {
     /// Text for the status line; empty means "rebuild the default status".
@@ -290,6 +373,18 @@ pub struct GCalendarApp {
     quickadd_mode: QuickAddMode,
     quickadd_text: String,
     quickadd_account: Option<String>,
+    /// Anchored popover state (D9): the popover is positioned relative to a
+    /// grid slot (the drag prefill origin). `None` = centered fallback.
+    quickadd_anchor: Option<egui::Pos2>,
+    /// Per-section collapsed state for the six collapsible sections (D9).
+    /// Order: 0=Schedule, 1=Guests, 2=Video Meet, 3=Location, 4=Description, 5=Calendar settings.
+    quickadd_sections_open: [bool; 6],
+    /// Draft event data while the popover is open (live sync to grid preview).
+    quickadd_draft: Option<QuickAddDraft>,
+    /// Drag state for the popover itself (grip bar drag).
+    quickadd_popover_drag: Option<QuickAddPopoverDrag>,
+    /// Handoff flag: "More options" was clicked → open full editor with draft state.
+    quickadd_handoff_to_editor: bool,
     /// .ics import dialog: open flag + the path the user typed (this stack
     /// has no native file dialog — same pattern as the storage chooser).
     ics_import_open: bool,
@@ -536,6 +631,11 @@ impl GCalendarApp {
             quickadd_mode: QuickAddMode::TimeRange,
             quickadd_text: String::new(),
             quickadd_account: default_account_id.clone(),
+            quickadd_anchor: None,
+            quickadd_sections_open: [false; 6],
+            quickadd_draft: None,
+            quickadd_popover_drag: None,
+            quickadd_handoff_to_editor: false,
             ics_import_open: false,
             ics_import_path: String::new(),
             quickadd_prefill: None,
