@@ -124,6 +124,39 @@ pub enum MotionMode {
     Off,
 }
 
+/// Agenda scope (design-copy N27): "21 days" (the existing 21-day window,
+/// default) or "all" (±5 years around the anchor). The choice persists in
+/// the `agenda_scope` settings row (the `shortcut:global`/`sync_policy`
+/// pattern: read at startup in `GCalendarApp::new`, written on change in
+/// `ui::set_agenda_scope`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgendaScope {
+    /// anchor .. anchor + `agenda_days` − 1 (the 21-day window by default).
+    TwentyOneDays,
+    /// anchor − 5y .. anchor + 5y (the design copy pins ±5 years).
+    All,
+}
+
+impl AgendaScope {
+    /// The value stored in the `agenda_scope` settings row.
+    pub const fn key(self) -> &'static str {
+        match self {
+            AgendaScope::TwentyOneDays => "21d",
+            AgendaScope::All => "all",
+        }
+    }
+
+    /// Resolve a stored settings row; anything that is not "21d"/"all"
+    /// (missing, corrupted, legacy) falls back to the 21-day default. Not a
+    /// `const fn`: matching a `&str` in a const context is unstable.
+    pub fn from_stored(stored: &str) -> Self {
+        match stored {
+            "all" => AgendaScope::All,
+            _ => AgendaScope::TwentyOneDays,
+        }
+    }
+}
+
 /// In-progress drag-to-create gesture on the week/day time grid: a press on
 /// an empty slot, the drag that stretches a ghost block, and the release that
 /// hands the drawn `[start, end)` to Quick Add. Held on the app struct as
@@ -304,6 +337,9 @@ pub struct GCalendarApp {
     snooze_counts: std::collections::HashMap<String, usize>,
     /// Reminder notifications waiting to be shown (FR-9), newest last.
     notifications: Vec<ReminderNotification>,
+    /// Task D24 undo toast: single slot, 5.5 s lifetime, holds the revert
+    /// callback that restores the pre-change event state.
+    undo_toast: Option<ui::UndoToast>,
     /// When the reminder scheduler last ran.
     last_reminder_tick: std::time::Instant,
 
@@ -357,6 +393,26 @@ pub struct GCalendarApp {
     /// cell's "+N more" switches the popover; clicking the day number, the X,
     /// outside, or changing the view closes it.
     month_overflow: Option<NaiveDate>,
+    /// N27 agenda scope (21-day window / All ±5y). Read from the
+    /// `agenda_scope` settings row at startup; written on change by
+    /// `ui::set_agenda_scope`.
+    agenda_scope: AgendaScope,
+
+    // ----- task D8: settings drawer (460 px right slide-over) -----
+    /// The settings drawer is open. Pure UI state — nothing persists; the
+    /// drawer's own controls write the settings table directly (live-apply,
+    /// no Save). Opened by the palette's Settings action (the header gear is
+    /// owned by another slice); closed by the X, a scrim click, or the Esc
+    /// cascade (`main.rs` owns that wiring).
+    settings_open: bool,
+    /// When the drawer's slide-in animation started (gm3-drawer-right,
+    /// 240 ms — `Tokens::drawer_ms`). `None` = no animation running; the
+    /// drawer renders at full width. Reset by every open.
+    settings_anim_at: Option<std::time::Instant>,
+    /// When the drawer's "Test toast" button last fired — drives the 2.5 s
+    /// "sent" check-mark (Tempora SettingsDrawer.svelte:60-67). `None` =
+    /// never fired / the mark has expired.
+    test_toast_at: Option<std::time::Instant>,
 }
 
 impl GCalendarApp {
@@ -448,6 +504,13 @@ impl GCalendarApp {
             .and_then(|d| d.setting("density").ok().flatten())
             .map(|v| v == "compact")
             .unwrap_or(false);
+        // N27: agenda scope. Anything other than "21d"/"all" (missing,
+        // corrupted, legacy) falls back to the 21-day default.
+        let agenda_scope = db
+            .as_ref()
+            .and_then(|d| d.setting("agenda_scope").ok().flatten())
+            .map(|s| AgendaScope::from_stored(&s))
+            .unwrap_or(AgendaScope::TwentyOneDays);
         let initial_anchor = gcalendar_core::policy::local_date(display_tz.as_deref(), &now);
         let mut app = GCalendarApp {
             clock: SystemClock,
@@ -494,6 +557,7 @@ impl GCalendarApp {
             storage_pending: DataLocation::UserAppData,
             snooze_counts: std::collections::HashMap::new(),
             notifications: Vec::new(),
+            undo_toast: None,
             last_reminder_tick: std::time::Instant::now(),
             login_rx: None,
             login_in_flight: false,
@@ -514,6 +578,11 @@ impl GCalendarApp {
             density_compact,
             // task D17: month view overflow popover state
             month_overflow: None,
+            agenda_scope,
+            // task D8: settings drawer state (pure UI; see the field docs)
+            settings_open: false,
+            settings_anim_at: None,
+            test_toast_at: None,
         };
         ui::install(&cc.egui_ctx, app.dark);
         if let Some(d) = app.db.as_ref() {
@@ -537,6 +606,8 @@ impl GCalendarApp {
                     if app.taskbar_enabled { "1" } else { "0" }.to_string(),
                 ),
                 ("sync_policy", app.sync_policy.clone()),
+                // N27: the agenda scope row is self-describing too.
+                ("agenda_scope", app.agenda_scope.key().to_string()),
             ];
             for (k, v) in want {
                 if d.setting(k).ok().flatten().is_none() && !v.is_empty() {
@@ -3455,6 +3526,7 @@ mod tests {
         assert_eq!(key_action(egui::Key::Home, false, false, KeyGate::Idle), None);
         assert_eq!(key_action(egui::Key::End, false, false, KeyGate::Idle), None);
     }
+    use super::AgendaScope;
 
     #[test]
     fn mask_secret_keeps_only_the_ends_of_long_secrets() {
@@ -3527,5 +3599,27 @@ mod tests {
                 "helpers disagree for ({id:?}, {secret:?}, {has})",
             );
         }
+    }
+
+    #[test]
+    fn agenda_scope_key_round_trips_through_from_stored() {
+        // N27: each scope's stored key resolves back to itself.
+        for s in [AgendaScope::TwentyOneDays, AgendaScope::All] {
+            assert_eq!(AgendaScope::from_stored(s.key()), s, "{s:?}");
+        }
+        // the stored keys are exactly the two documented values
+        assert_eq!(AgendaScope::TwentyOneDays.key(), "21d");
+        assert_eq!(AgendaScope::All.key(), "all");
+    }
+
+    #[test]
+    fn agenda_scope_from_stored_falls_back_to_21d() {
+        // N27: missing / corrupted / legacy stored rows → the 21-day default.
+        assert_eq!(AgendaScope::from_stored("21d"), AgendaScope::TwentyOneDays);
+        assert_eq!(AgendaScope::from_stored("all"), AgendaScope::All);
+        assert_eq!(AgendaScope::from_stored(""), AgendaScope::TwentyOneDays);
+        assert_eq!(AgendaScope::from_stored("everything"), AgendaScope::TwentyOneDays);
+        assert_eq!(AgendaScope::from_stored("ALL"), AgendaScope::TwentyOneDays);
+        assert_eq!(AgendaScope::from_stored("21D"), AgendaScope::TwentyOneDays);
     }
 }
