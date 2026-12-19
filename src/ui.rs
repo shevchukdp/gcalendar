@@ -4141,6 +4141,16 @@ fn sidebar(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
             for (lid, title) in lists {
                 ui.label(txt(title, 11.0, t.muted));
                 let items: Vec<_> = app.tasks.iter().filter(|x| x.task_list_id == lid).cloned().collect();
+                if items.is_empty() {
+                    // D27: a task list can exist with zero tasks — a muted
+                    // "no tasks" line under the list title (same key as the
+                    // agenda's empty line, N35).
+                    ui.label(txt(
+                        gcalendar_i18n::tr(&app.locale, "tasks.empty").unwrap_or_default(),
+                        11.0,
+                        t.muted,
+                    ));
+                }
                 for task in items {
                     let mut done = task.status == TaskStatus::Completed;
                     let color = if done { t.muted } else { t.text2 };
@@ -4767,6 +4777,28 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
     for i in 0..=n {
         let x = rect.left() + gutter + i as f32 * col_w;
         p.line(vec![Pos2::new(x, top), Pos2::new(x, grid.bottom())], Stroke::new(1.0_f32, t.grid));
+    }
+
+    // D27: empty day/week grid — a centered, muted message over the visible
+    // slice of the empty time area (painter-only, no widget: the
+    // drag-to-create contract below is untouched). Centering on the visible
+    // slice (not the whole 24 h content) keeps it on screen at any scroll
+    // position; it never shows while occurrences exist.
+    if occ.is_empty() {
+        let visible = grid.intersect(ui.clip_rect());
+        if visible.is_positive() {
+            p.text(
+                visible.center(),
+                egui::Align2::CENTER_CENTER,
+                gcalendar_i18n::tr(
+                    &app.locale,
+                    grid_empty_message_key(days.len()),
+                )
+                .unwrap_or_default(),
+                FontId::proportional(13.0),
+                t.muted,
+            );
+        }
     }
 
     // Card geometry for every column, computed up front: the drag-to-create
@@ -6458,6 +6490,18 @@ pub fn agenda_scope_span(
 /// is unit-testable.
 pub fn agenda_has_no_events(occurrences: &[(Event, DateTime<Utc>)]) -> bool {
     occurrences.is_empty()
+}
+
+/// D27: the day/week grid's empty-state message key — the single-column day
+/// view gets the friendly "free today" line, the week view the generic
+/// "no events". Pure so the choice is unit-testable (same pattern as
+/// `agenda_has_no_events`).
+pub fn grid_empty_message_key(day_count: usize) -> &'static str {
+    if day_count <= 1 {
+        "common.free_today"
+    } else {
+        "no_events"
+    }
 }
 
 /// N35: the centered empty-state card (text + CTA): a rounded surface card,
@@ -11541,6 +11585,23 @@ mod card_tests {
         let occ: Vec<(Event, DateTime<Utc>)> =
             vec![(evs[0].clone(), DateTime::<Utc>::MIN_UTC)];
         assert!(!agenda_has_no_events(&occ));
+    }
+
+    #[test]
+    fn d27_grid_empty_message_key_pairs_day_with_free_today() {
+        // D27: the day view (1 column) gets the friendly "free today" line,
+        // the week view (7 columns) the generic "no events".
+        assert_eq!(grid_empty_message_key(1), "common.free_today");
+        assert_eq!(grid_empty_message_key(7), "no_events");
+        // the keys resolve in every catalog (parity is covered by the i18n
+        // crate tests; this pins the wiring)
+        for loc in ["en", "ru", "uk", "de"] {
+            for key in [grid_empty_message_key(1), grid_empty_message_key(7)] {
+                let v = gcalendar_i18n::tr(loc, key).unwrap_or_else(|| panic!("{loc} missing {key}"));
+                assert!(!v.trim().is_empty(), "{loc} empty value for {key}");
+                assert_ne!(v, key, "{loc} fell back to the raw key {key}");
+            }
+        }
     }
 
     #[test]
