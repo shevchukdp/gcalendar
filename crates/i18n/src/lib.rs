@@ -560,6 +560,10 @@ fn en() -> HashMap<&'static str, &'static str> {
         "agenda.empty_hint" => "Add an event with Quick Add, or widen the scope.",
         "agenda.open_quick_add" => "Open Quick Add",
         "tasks.empty" => "No tasks",
+        // D27 empty states: day/week grid centered message + popover
+        // calendar dropdown empty line (the dd-empty fix)
+        "common.free_today" => "Free today",
+        "popover.no_calendars" => "No calendars",
         // Settings drawer (task D8): the 460 px right drawer, live-apply, no
         // Save. One block, appended after the detail-drawer keys.
         "settings.section_google" => "Google Account",
@@ -1069,6 +1073,10 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "agenda.empty_hint" => "Добавьте событие через быстрое добавление или расширьте диапазон.",
         "agenda.open_quick_add" => "Открыть быстрое добавление",
         "tasks.empty" => "Нет задач",
+        // D27 empty states: day/week grid centered message + popover
+        // calendar dropdown empty line (the dd-empty fix)
+        "common.free_today" => "Сегодня свободно",
+        "popover.no_calendars" => "Нет календарей",
         // Settings drawer (task D8)
         "settings.section_google" => "Аккаунт Google",
         "settings.connected_as" => "Вы вошли как {}",
@@ -1577,6 +1585,10 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "agenda.empty_hint" => "Додайте подію через швидке додавання або розширте діапазон.",
         "agenda.open_quick_add" => "Відкрити швидке додавання",
         "tasks.empty" => "Немає завдань",
+        // D27 empty states: day/week grid centered message + popover
+        // calendar dropdown empty line (the dd-empty fix)
+        "common.free_today" => "Сьогодні вільно",
+        "popover.no_calendars" => "Немає календарів",
         // Settings drawer (task D8)
         "settings.section_google" => "Обліковий запис Google",
         "settings.connected_as" => "Увійшло як {}",
@@ -2171,6 +2183,10 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "agenda.empty_hint" => "Einen Termin per Quick Add anlegen oder den Bereich vergrößern.",
         "agenda.open_quick_add" => "Quick Add öffnen",
         "tasks.empty" => "Keine Aufgaben",
+        // D27 empty states: day/week grid centered message + popover
+        // calendar dropdown empty line (the dd-empty fix)
+        "common.free_today" => "Heute frei",
+        "popover.no_calendars" => "Keine Kalender",
         // Settings drawer (task D8) — German values override the en spread,
         // keeping de at 100% coverage like the rest of the overlay.
         "settings.section_google" => "Google-Konto",
