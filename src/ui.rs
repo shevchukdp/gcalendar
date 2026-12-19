@@ -3,6 +3,7 @@
 
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc};
 use eframe::egui::{self, Color32, FontId, Frame, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use uuid::Uuid;
 
 use gcalendar_core::grid::{DragKind, Window, naive_to_utc, PackedInput, pack_timed_events_default};
 use gcalendar_core::models::{AccountStatus, Attendee, Event, EventStatus, Reminder, ReminderUnit, Task, TaskStatus};
@@ -15,7 +16,11 @@ use gcalendar_core::recurrence::{
 };
 
 use crate::data;
-use crate::{GridCardDragState, GridDragState, QuickAddMode, GCalendarApp, ViewMode};
+use crate::{
+    GridCardDragState, GridDragState, QuickAddMode, QuickAddDraft, QuickAddScheduleDraft,
+    QuickAddGuestsDraft, QuickAddAttendee, QuickAddSendUpdates, QuickAddMeetDraft,
+    QuickAddCalendarSettingsDraft, QuickAddPopoverDrag, GCalendarApp, ViewMode,
+};
 
 // ----- GM3 tokens, light -----
 const L_CANVAS: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
@@ -6430,106 +6435,380 @@ fn palette(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
 }
 
 fn quick_add(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
-    egui::Window::new(gcalendar_i18n::tr(&app.locale, "quickadd").unwrap_or_default())
-        .default_pos([380.0, 120.0])
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                for (mode, key) in [
-                    (QuickAddMode::TimeRange, "quickadd.time"),
-                    (QuickAddMode::AllDay, "quickadd.all_day"),
-                    (QuickAddMode::Task, "quickadd.task"),
-                ] {
-                    if ui
-                        .selectable_label(
-                            app.quickadd_mode == mode,
-                            gcalendar_i18n::tr(&app.locale, key).unwrap_or_default(),
-                        )
-                        .clicked()
-                    {
-                        app.quickadd_mode = mode;
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                for a in &app.accounts {
-                    if ui
-                        .selectable_label(
-                            app.quickadd_account.as_deref() == Some(a.id.as_str()),
-                            a.display_name.clone().unwrap_or_default(),
-                        )
-                        .clicked()
-                    {
-                        app.quickadd_account = Some(a.id.clone());
-                    }
-                }
-            });
-            // A grid drag paints the range (drag-to-create): show exactly
-            // which slot this Quick Add will fill in.
-            if let Some((start, end, all_day)) = app.quickadd_prefill {
-                let label = if all_day {
-                    let day = gcalendar_i18n::format_datetime(
-                        &app.locale,
-                        &start,
-                        gcalendar_i18n::DateFormat::Short,
-                    );
-                    format!(
-                        "{} · {}",
-                        gcalendar_i18n::tr(&app.locale, "quickadd.all_day").unwrap_or_default(),
-                        day
-                    )
-                } else {
-                    format!("{} – {}", app.hm(&start), app.hm(&end))
-                };
-                ui.label(txt(label, 11.0, t.muted));
-            }
-            ui.add(
-                egui::TextEdit::singleline(&mut app.quickadd_text)
-                    .hint_text(gcalendar_i18n::tr(&app.locale, "native.placeholder").unwrap_or_default()),
-            );
-            // NL quick-add parse receipt (`nlp.*` keys): live parse of the
-            // typed text (Time Range / Task modes). Low confidence → a hint
-            // that nothing temporal was found; High/Medium → the parsed
-            // fields. Enter submits with the same parse (see
-            // `submit_quick_add`).
-            if let Some(p) = app.quickadd_nlp() {
-                let line = if p.confidence == gcalendar_core::nlp::Confidence::Low {
-                    gcalendar_i18n::tr(&app.locale, "nlp.low_hint").unwrap_or_default()
-                } else {
-                    app.quickadd_receipt(&p)
-                };
-                if !line.is_empty() {
-                    ui.label(txt(line, 11.0, t.muted));
-                }
-            }
-            if ui
-                .button(txt(gcalendar_i18n::tr(&app.locale, "quickadd.enter").unwrap_or_default(), 12.0, t.accent))
-                .clicked()
-            {
-                submit_quick_add(app);
-            }
-            ui.label(txt(
-                gcalendar_i18n::fmt_msg(
-                    &gcalendar_i18n::tr(&app.locale, "sync.pending").unwrap_or_default(),
-                    &[&app.events.iter().filter(|e| e.deleted_at.is_none() && e.external_id.is_none()).count().to_string()],
-                ),
-                11.0,
-                t.muted,
-            ));
+    // Initialize draft on first open
+    if app.quickadd_draft.is_none() {
+        let now = Utc::now();
+        let prefill = app.quickadd_prefill;
+        let (start, end, all_day) = prefill.unwrap_or((
+            now,
+            now + chrono::Duration::minutes(app.snap(30)),
+            false,
+        ));
+        let display_tz = app.display_tz.clone().unwrap_or_else(|| "UTC".to_string());
+        app.quickadd_draft = Some(QuickAddDraft {
+            title: String::new(),
+            schedule: QuickAddScheduleDraft {
+                start: Some(start),
+                end: Some(end),
+                all_day,
+                timezone: display_tz.clone(),
+                rrule: None,
+            },
+            guests: QuickAddGuestsDraft::default(),
+            meet: QuickAddMeetDraft::default(),
+            location: String::new(),
+            description: String::new(),
+            calendar_settings: QuickAddCalendarSettingsDraft {
+                calendar_id: None,
+                color_id: None,
+                availability: gcalendar_core::models::Availability::Busy,
+                visibility: gcalendar_core::models::Visibility::Default,
+                reminders_use_default: true,
+                reminders_custom: vec![],
+            },
         });
-    // Task D21: the mode tabs are a plain set of selectable labels, so the
-    // segmented-control keys are wired here: ←/→ cycle the modes, Home/End
-    // jump to the first/last — but only while Quick Add is the TOPMOST
-    // overlay (the same priority model as the Esc cascade; egui windows
-    // expose no "is focused" query, hence this gate instead of a
-    // window-focus check) and no editable has focus (then the arrows belong
-    // to the text caret). The global ←/→ (period step) is suppressed while
-    // any overlay is open, so the two never fight over the same press.
+        // Initialize sections as collapsed by default
+        app.quickadd_sections_open = [false; 6];
+    }
+
+    // Compute anchored position
+    let monitor_size = ctx.input(|i| i.viewport().monitor_size).unwrap_or(egui::vec2(800.0, 600.0));
+    let popover_width = 448.0;
+    let popover_max_height = (monitor_size.y * 0.88).min(680.0).max(280.0);
+    let margin = 12.0;
+
+    let anchor_pos = app.quickadd_anchor.unwrap_or_else(|| {
+        egui::pos2(monitor_size.x / 2.0, monitor_size.y / 2.0)
+    });
+
+    // Try right of anchor first, flip left on overflow
+    let mut popover_pos = egui::pos2(anchor_pos.x + 16.0, anchor_pos.y - popover_max_height / 2.0);
+    if popover_pos.x + popover_width > monitor_size.x - margin {
+        popover_pos.x = anchor_pos.x - popover_width - 16.0;
+    }
+    // Clamp Y
+    popover_pos.y = popover_pos.y.clamp(margin, monitor_size.y - popover_max_height - margin);
+
+    // Use egui::Area for fixed positioning with drag support
+    let area_id = egui::Id::unique("quick_add_popover");
+
+    egui::Area::new(area_id)
+        .fixed_pos(popover_pos)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            // Check if click outside to close
+            let popover_rect = ui.max_rect();
+            let response = ui.allocate_rect(popover_rect, egui::Sense::hover());
+            if ctx.input(|i| i.pointer.any_click()) && !response.rect.contains(ctx.input(|i| i.pointer.interact_pos().unwrap_or_default())) {
+                // Click outside - will be handled by the overlay cascade
+            }
+
+            let frame = egui::Frame::popup(&ctx.style_of(egui::Theme::Dark))
+                .fill(t.surface)
+                .corner_radius(egui::CornerRadius::same(24))
+                .shadow(egui::epaint::Shadow {
+                    color: t.shadow_lg,
+                    offset: [0, 4],
+                    blur: 16,
+                    spread: 0,
+                })
+                .stroke(egui::Stroke::new(1.0, t.border))
+                .inner_margin(0.0);
+
+            frame.show(ui, |ui| {
+                ui.set_min_width(popover_width);
+                ui.set_max_width(popover_width);
+                ui.set_max_height(popover_max_height);
+
+                    // Grip bar + close button
+                    ui.horizontal(|ui| {
+                        // Grip handle
+                        let (grip_rect, grip_resp) = ui.allocate_exact_size(
+                            egui::vec2(popover_width - 48.0, 32.0),
+                            egui::Sense::drag(),
+                        );
+                        if grip_resp.dragged() {
+                            if app.quickadd_popover_drag.is_none() {
+                                app.quickadd_popover_drag = Some(QuickAddPopoverDrag {
+                                    start_pos: ctx.input(|i| i.pointer.interact_pos().unwrap_or_default()),
+                                    popover_pos,
+                                });
+                            }
+                            if let Some(drag) = &mut app.quickadd_popover_drag {
+                                let delta = ctx.input(|i| i.pointer.interact_pos().unwrap_or_default()) - drag.start_pos;
+                                drag.popover_pos += delta;
+                                // Clamp to screen
+                                drag.popover_pos.x = drag.popover_pos.x.clamp(margin, monitor_size.x - popover_width - margin);
+                                drag.popover_pos.y = drag.popover_pos.y.clamp(margin, monitor_size.y - popover_max_height - margin);
+                                app.quickadd_anchor = Some(drag.popover_pos);
+                            }
+                        } else if grip_resp.drag_stopped() {
+                            app.quickadd_popover_drag = None;
+                        }
+                        ui.add_space(8.0);
+                        // Grip visual
+                        let painter = ui.painter();
+                        let grip_center = grip_rect.center();
+                        for i in 0..3 {
+                            let x = grip_center.x - 12.0 + i as f32 * 12.0;
+                            painter.circle_filled(
+                                egui::pos2(x, grip_center.y),
+                                2.0,
+                                t.muted,
+                            );
+                        }
+
+                        // Close button
+                        let (close_rect, close_resp) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
+                        if close_resp.clicked() {
+                            app.quickadd_open = false;
+                            app.quickadd_draft = None;
+                            app.quickadd_prefill = None;
+                        }
+                        let painter = ui.painter();
+                        let cr = close_rect.center();
+                        painter.line_segment([
+                            cr - egui::vec2(6.0, 6.0),
+                            cr + egui::vec2(6.0, 6.0),
+                        ], egui::Stroke::new(2.0, t.muted));
+                        painter.line_segment([
+                            cr + egui::vec2(-6.0, 6.0),
+                            cr + egui::vec2(6.0, -6.0),
+                        ], egui::Stroke::new(2.0, t.muted));
+                    });
+
+                    // Title input
+                    ui.add_space(8.0);
+                    let title_response = ui.add(
+                        egui::TextEdit::singleline(
+                            &mut app.quickadd_draft.as_mut().unwrap().title
+                        )
+                        .font(egui::FontId::proportional(19.0))
+                        .hint_text(gcalendar_i18n::tr(&app.locale, "quickadd.title_placeholder").unwrap_or_default())
+                        .desired_width(popover_width - 32.0)
+                    );
+                    // Autofocus on first frame
+                    if app.quickadd_open && !ctx.memory(|m| m.has_focus(title_response.id)) {
+                        title_response.request_focus();
+                    }
+                    // Bottom border accent
+                    let title_rect = title_response.rect;
+                    ui.painter().line_segment([
+                        title_rect.left_bottom(),
+                        title_rect.right_bottom(),
+                    ], egui::Stroke::new(2.0, t.accent));
+                    ui.add_space(12.0);
+
+                    // Event | Task pill tabs
+                    ui.horizontal(|ui| {
+                        ui.add_space(16.0);
+                        for (mode, key) in [
+                            (QuickAddMode::TimeRange, "quickadd.time"),
+                            (QuickAddMode::Task, "quickadd.task"),
+                        ] {
+                            let is_active = app.quickadd_mode == mode;
+                            let label = gcalendar_i18n::tr(&app.locale, key).unwrap_or_default();
+                            let resp = ui.selectable_label(is_active, &label);
+                            if resp.clicked() {
+                                app.quickadd_mode = mode;
+                            }
+                            // Style: accent container for active
+                            if is_active {
+                                let rect = resp.rect;
+                                ui.painter().rect_filled(
+                                    rect.expand(4.0),
+                                    egui::CornerRadius::same(8),
+                                    t.accent_container,
+                                );
+                                // Repaint label on top
+                                ui.painter().text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    label,
+                                    egui::FontId::proportional(13.0),
+                                    t.accent,
+                                );
+                            }
+                        }
+                        // All-day as a toggle chip
+                        let draft = app.quickadd_draft.as_mut().unwrap();
+                        let mut all_day = draft.schedule.all_day;
+                        let all_day_label = gcalendar_i18n::tr(&app.locale, "quickadd.all_day").unwrap_or_default();
+                        let resp = ui.selectable_label(all_day, all_day_label);
+                        if resp.clicked() {
+                            draft.schedule.all_day = !all_day;
+                        }
+                    });
+                    ui.add_space(12.0);
+
+                    // Six collapsible sections
+                    let section_labels = [
+                        ("quickadd.schedule.summary", "🕐"), // Clock
+                        ("quickadd.guests.add", "👥"),         // Users
+                        ("quickadd.meet.video_call", "📹"),    // Video Meet
+                        ("quickadd.location", "📍"),           // MapPin
+                        ("quickadd.description", "📝"),        // AlignLeft
+                        ("quickadd.calendar_settings", "⚙️"),  // Calendar settings
+                    ];
+
+                    for (i, (key, icon)) in section_labels.iter().enumerate() {
+                        let is_open = app.quickadd_sections_open[i];
+                        let label = gcalendar_i18n::tr(&app.locale, key).unwrap_or_default();
+                        
+                        // Summary line for collapsed state
+                        let summary = match i {
+                            0 => {
+                                let d = &app.quickadd_draft.as_ref().unwrap().schedule;
+                                if d.all_day {
+                                    gcalendar_i18n::tr(&app.locale, "quickadd.all_day").unwrap_or_default()
+                                } else if let (Some(s), Some(e)) = (d.start, d.end) {
+                                    format!("{} – {}", app.hm(&s), app.hm(&e))
+                                } else {
+                                    String::new()
+                                }
+                            }
+                            1 => {
+                                let g = &app.quickadd_draft.as_ref().unwrap().guests;
+                                if g.attendees.is_empty() {
+                                    gcalendar_i18n::tr(&app.locale, "quickadd.guests.add").unwrap_or_default()
+                                } else {
+                                    gcalendar_i18n::fmt_msg(
+                                        &gcalendar_i18n::tr(&app.locale, "quickadd.guests.count").unwrap_or_default(),
+                                        &[&g.attendees.len().to_string()],
+                                    )
+                                }
+                            }
+                            2 => {
+                                let m = &app.quickadd_draft.as_ref().unwrap().meet;
+                                if m.enabled {
+                                    gcalendar_i18n::tr(&app.locale, "quickadd.meet.video_call").unwrap_or_default()
+                                } else {
+                                    String::new()
+                                }
+                            }
+                            3 => {
+                                let loc = &app.quickadd_draft.as_ref().unwrap().location;
+                                if loc.is_empty() { String::new() } else { loc.clone() }
+                            }
+                            4 => {
+                                let desc = &app.quickadd_draft.as_ref().unwrap().description;
+                                if desc.is_empty() { String::new() } else { desc.clone() }
+                            }
+                            5 => {
+                                let cs = &app.quickadd_draft.as_ref().unwrap().calendar_settings;
+                                if let Some(cal_id) = &cs.calendar_id {
+                                    if let Some(cal) = app.calendars.iter().find(|c| &c.id == cal_id) {
+                                        cal.summary.clone()
+                                    } else { String::new() }
+                                } else { String::new() }
+                            }
+                            _ => String::new(),
+                        };
+
+                        // Collapsible header
+                        ui.horizontal(|ui| {
+                            ui.add_space(16.0);
+                            // Icon
+                            ui.label(txt(icon.to_string(), 16.0, t.text));
+                            ui.add_space(8.0);
+                            // Label
+                            ui.label(txt(label.clone(), 14.0, t.text));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add_space(16.0);
+                                // Chevron
+                                let chevron = if is_open { "▲" } else { "▼" };
+                                ui.label(txt(chevron.to_string(), 12.0, t.muted));
+                            });
+                        });
+                        ui.add_space(4.0);
+
+                        if !summary.is_empty() {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(40.0);
+                                ui.label(txt(summary, 12.0, t.muted));
+                            });
+                        }
+                        ui.add_space(4.0);
+
+                        // Click to toggle
+                        let header_rect = ui.max_rect();
+                        let header_response = ui.allocate_rect(
+                            egui::Rect::from_min_size(
+                                header_rect.min - egui::vec2(0.0, 20.0),
+                                egui::vec2(popover_width, 40.0),
+                            ),
+                            egui::Sense::click(),
+                        );
+                        if header_response.clicked() {
+                            app.quickadd_sections_open[i] = !is_open;
+                        }
+
+                        // Expanded content
+                        if is_open {
+                            ui.add_space(8.0);
+                            match i {
+                                0 => render_schedule_section(ui, app, t, popover_width),
+                                1 => render_guests_section(ui, app, t, popover_width),
+                                2 => render_meet_section(ui, app, t, popover_width),
+                                3 => render_location_section(ui, app, t, popover_width),
+                                4 => render_description_section(ui, app, t, popover_width),
+                                5 => render_calendar_settings_section(ui, app, t, popover_width),
+                                _ => {}
+                            }
+                            ui.add_space(8.0);
+                        }
+
+                        // Divider
+                        ui.add_space(4.0);
+                        ui.painter().line_segment([
+                            egui::pos2(16.0, ui.max_rect().max.y),
+                            egui::pos2(popover_width - 16.0, ui.max_rect().max.y),
+                        ], egui::Stroke::new(1.0, t.border));
+                        ui.add_space(8.0);
+                    }
+
+                    // Footer: More options | Save
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(16.0);
+                        let more_label = gcalendar_i18n::tr(&app.locale, "quickadd.more_options").unwrap_or_default();
+                        if ui.button(txt(more_label, 13.0, t.accent)).clicked() {
+                            app.quickadd_handoff_to_editor = true;
+                            app.quickadd_open = false;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(16.0);
+                            let save_label = gcalendar_i18n::tr(&app.locale, "quickadd.save").unwrap_or_default();
+                            let draft = app.quickadd_draft.as_ref().unwrap();
+                            let disabled = draft.title.trim().is_empty();
+                            let save_resp = ui.add_enabled(
+                                !disabled,
+                                egui::Button::new(txt(save_label, 13.0, t.on_accent_container))
+                                    .fill(t.accent)
+                                    .corner_radius(egui::CornerRadius::same(20))
+                                    .min_size(egui::vec2(80.0, 36.0)),
+                            );
+                            if save_resp.clicked() {
+                                submit_quick_add_popover(app);
+                            }
+                        });
+                    });
+                    ui.add_space(16.0);
+                });
+        });
+
+    // Update anchor if we dragged the popover
+    if let Some(drag) = &app.quickadd_popover_drag {
+        app.quickadd_anchor = Some(drag.popover_pos);
+    }
+
+    // Handle keyboard navigation for tabs (same as before)
     if !ctx.text_edit_focused()
         && crate::next_esc_target(&app.overlay_snapshot(ctx)) == crate::EscTarget::QuickAdd
     {
-        const MODES: [QuickAddMode; 3] = [
+        const MODES: [QuickAddMode; 2] = [
             QuickAddMode::TimeRange,
-            QuickAddMode::AllDay,
             QuickAddMode::Task,
         ];
         let current = MODES
@@ -6552,6 +6831,490 @@ fn quick_add(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
         }
     }
 }
+
+// Section renderers
+fn render_schedule_section(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, width: f32) {
+    let draft = app.quickadd_draft.as_mut().unwrap();
+    let schedule = &mut draft.schedule;
+
+    ui.horizontal(|ui| {
+        ui.add_space(40.0);
+        // Date/time inputs
+        let start = schedule.start.unwrap_or_else(|| Utc::now());
+        let end = schedule.end.unwrap_or_else(|| Utc::now() + chrono::Duration::minutes(30));
+        
+        let date_str = gcalendar_i18n::format_datetime(&app.locale, &start, gcalendar_i18n::DateFormat::Short);
+        ui.label(txt(date_str, 13.0, t.text));
+        
+        if !schedule.all_day {
+            let start_time = start.format("%H:%M").to_string();
+            let end_time = end.format("%H:%M").to_string();
+            ui.label(txt(format!("{} – {}", start_time, end_time), 13.0, t.text));
+        }
+    });
+    // All-day checkbox
+    ui.horizontal(|ui| {
+        ui.add_space(40.0);
+        let mut all_day = schedule.all_day;
+        if ui.checkbox(&mut all_day, gcalendar_i18n::tr(&app.locale, "quickadd.all_day").unwrap_or_default()).changed() {
+            schedule.all_day = all_day;
+        }
+    });
+    // Timezone
+    ui.horizontal(|ui| {
+        ui.add_space(40.0);
+        ui.label(txt(gcalendar_i18n::tr(&app.locale, "quickadd.schedule.timezone").unwrap_or_default(), 13.0, t.muted));
+        ui.add_space(8.0);
+        ui.text_edit_singleline(&mut schedule.timezone);
+    });
+    // Recurrence (RruleBuilder - stub for now)
+    ui.horizontal(|ui| {
+        ui.add_space(40.0);
+        ui.label(txt(gcalendar_i18n::tr(&app.locale, "quickadd.schedule.recurrence").unwrap_or_default(), 13.0, t.muted));
+        ui.add_space(8.0);
+        if let Some(rrule) = &schedule.rrule {
+            ui.label(txt(rrule.clone(), 13.0, t.text));
+        } else {
+            ui.label(txt(gcalendar_i18n::tr(&app.locale, "rec.custom").unwrap_or_default(), 13.0, t.muted));
+        }
+        // TODO: Wire RruleBuilder
+    });
+}
+
+fn render_guests_section(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, width: f32) {
+    let draft = app.quickadd_draft.as_mut().unwrap();
+    let guests = &mut draft.guests;
+
+    // Email input + Plus button
+    ui.horizontal(|ui| {
+        ui.add_space(40.0);
+        let mut email = String::new();
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut email)
+                .hint_text(gcalendar_i18n::tr(&app.locale, "quickadd.guests.add").unwrap_or_default())
+                .desired_width(width - 100.0),
+        );
+        if resp.lost_focus() && !email.trim().is_empty() {
+            guests.attendees.push(QuickAddAttendee {
+                email: email.trim().to_string(),
+                name: None,
+                status: gcalendar_core::models::AttendeeStatus::NeedsAction,
+            });
+        }
+        if ui.button("+").clicked() && !email.trim().is_empty() {
+            guests.attendees.push(QuickAddAttendee {
+                email: email.trim().to_string(),
+                name: None,
+                status: gcalendar_core::models::AttendeeStatus::NeedsAction,
+            });
+        }
+    });
+    // Attendee chips
+    if !guests.attendees.is_empty() {
+        let mut to_remove = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(40.0);
+            for (idx, attendee) in guests.attendees.iter().enumerate() {
+                let (chip_rect, _) = ui.allocate_exact_size(egui::vec2(120.0, 28.0), egui::Sense::hover());
+                ui.painter().rect_filled(
+                    chip_rect,
+                    egui::CornerRadius::same(14),
+                    t.accent_container,
+                );
+                ui.painter().text(
+                    chip_rect.center() - egui::vec2(16.0, 0.0),
+                    egui::Align2::CENTER_CENTER,
+                    attendee.email.clone(),
+                    egui::FontId::proportional(12.0),
+                    t.text,
+                );
+                // X button
+                let x_rect = egui::Rect::from_min_size(
+                    chip_rect.right_top() - egui::vec2(24.0, 0.0),
+                    egui::vec2(24.0, 28.0),
+                );
+                let x_resp = ui.allocate_rect(x_rect, egui::Sense::click());
+                if x_resp.clicked() {
+                    to_remove = Some(idx);
+                }
+                ui.painter().text(
+                    x_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "✕",
+                    egui::FontId::proportional(10.0),
+                    t.muted,
+                );
+            }
+        });
+        if let Some(idx) = to_remove {
+            guests.attendees.remove(idx);
+        }
+    }
+    // Send updates dropdown
+    ui.horizontal(|ui| {
+        ui.add_space(40.0);
+        ui.label(txt("Send updates:", 12.0, t.muted));
+        ui.add_space(8.0);
+        egui::ComboBox::from_id_salt("send_updates")
+            .selected_text(match guests.send_updates {
+                QuickAddSendUpdates::All => "All guests",
+                QuickAddSendUpdates::ExternalOnly => "External only",
+                QuickAddSendUpdates::None => "Don't send",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut guests.send_updates, QuickAddSendUpdates::All, "All guests");
+                ui.selectable_value(&mut guests.send_updates, QuickAddSendUpdates::ExternalOnly, "External only");
+                ui.selectable_value(&mut guests.send_updates, QuickAddSendUpdates::None, "Don't send");
+            });
+    });
+    // Offline warning chip
+    if guests.offline_warning {
+        ui.horizontal(|ui| {
+            ui.add_space(40.0);
+            let (chip_rect, _) = ui.allocate_exact_size(egui::vec2(width - 80.0, 28.0), egui::Sense::hover());
+            ui.painter().rect_filled(chip_rect, egui::CornerRadius::same(14), t.warning_bg);
+            ui.painter().text(
+                chip_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                gcalendar_i18n::tr(&app.locale, "quickadd.guests.pending_until_online").unwrap_or_default(),
+                egui::FontId::proportional(12.0),
+                t.warning,
+            );
+        });
+    }
+}
+
+fn render_meet_section(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, width: f32) {
+    let draft = app.quickadd_draft.as_mut().unwrap();
+    let meet = &mut draft.meet;
+
+    ui.horizontal(|ui| {
+        ui.add_space(40.0);
+        // Toggle with accent icon + check circle
+        let mut enabled = meet.enabled;
+        if ui.checkbox(&mut enabled, gcalendar_i18n::tr(&app.locale, "quickadd.meet.video_call").unwrap_or_default()).changed() {
+            meet.enabled = enabled;
+        }
+        if enabled {
+            ui.label(txt("✓", 16.0, t.accent));
+        }
+    });
+    // Offline warning
+    if meet.offline_warning {
+        ui.horizontal(|ui| {
+            ui.add_space(40.0);
+            let (chip_rect, _) = ui.allocate_exact_size(egui::vec2(width - 80.0, 28.0), egui::Sense::hover());
+            ui.painter().rect_filled(chip_rect, egui::CornerRadius::same(14), t.warning_bg);
+            ui.painter().text(
+                chip_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                gcalendar_i18n::tr(&app.locale, "quickadd.meet.offline").unwrap_or_default(),
+                egui::FontId::proportional(12.0),
+                t.warning,
+            );
+        });
+    }
+}
+
+fn render_location_section(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, width: f32) {
+    let draft = app.quickadd_draft.as_mut().unwrap();
+    ui.horizontal(|ui| {
+        ui.add_space(40.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut draft.location)
+                .hint_text(gcalendar_i18n::tr(&app.locale, "popover.location_placeholder").unwrap_or_default())
+                .desired_width(width - 80.0),
+        );
+    });
+}
+
+fn render_description_section(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, width: f32) {
+    let draft = app.quickadd_draft.as_mut().unwrap();
+    ui.horizontal(|ui| {
+        ui.add_space(40.0);
+        ui.add(
+            egui::TextEdit::multiline(&mut draft.description)
+                .hint_text("Add description...")
+                .desired_width(width - 80.0)
+                .desired_rows(3),
+        );
+    });
+}
+
+fn render_calendar_settings_section(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, width: f32) {
+    let draft = app.quickadd_draft.as_mut().unwrap();
+    let cs = &mut draft.calendar_settings;
+
+    // Calendar dropdown (with dot color)
+    ui.horizontal(|ui| {
+        ui.add_space(40.0);
+        ui.label(txt(gcalendar_i18n::tr(&app.locale, "quickadd.calendar").unwrap_or_default(), 13.0, t.muted));
+        ui.add_space(8.0);
+        let selected_cal = cs.calendar_id.as_ref()
+            .and_then(|id| app.calendars.iter().find(|c| &c.id == id))
+            .map(|c| c.summary.clone())
+            .unwrap_or_else(|| gcalendar_i18n::tr(&app.locale, "popover.target_calendar").unwrap_or_default());
+        egui::ComboBox::from_id_salt("quickadd_calendar")
+            .selected_text(selected_cal)
+            .show_ui(ui, |ui| {
+                for cal in &app.calendars {
+                    // Calendar doesn't have color_id, use accent
+                    let mut text = cal.summary.clone();
+                    // Could add a color dot here
+                    ui.selectable_value(&mut cs.calendar_id, Some(cal.id.clone()), text);
+                }
+            });
+    });
+    // Color dropdown (11 colors + "Calendar default")
+    ui.horizontal(|ui| {
+        ui.add_space(40.0);
+        ui.label(txt(gcalendar_i18n::tr(&app.locale, "quickadd.color").unwrap_or_default(), 13.0, t.muted));
+        ui.add_space(8.0);
+        let selected_color = cs.color_id.as_ref()
+            .map(|id| format!("Color {}", id))
+            .unwrap_or_else(|| gcalendar_i18n::tr(&app.locale, "quickadd.calendar").unwrap_or_default() + " default");
+        egui::ComboBox::from_id_salt("quickadd_color")
+            .selected_text(selected_color)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut cs.color_id, None, "Calendar default");
+                for (id, name) in GOOGLE_COLOR_NAMES {
+                    ui.selectable_value(&mut cs.color_id, Some(id.parse::<u8>().unwrap_or(1)), *name);
+                }
+            });
+    });
+    // Availability dropdown
+    ui.horizontal(|ui| {
+        ui.add_space(40.0);
+        ui.label(txt(gcalendar_i18n::tr(&app.locale, "quickadd.availability").unwrap_or_default(), 13.0, t.muted));
+        ui.add_space(8.0);
+        egui::ComboBox::from_id_salt("quickadd_availability")
+            .selected_text(match cs.availability {
+                gcalendar_core::models::Availability::Busy => "Busy",
+                gcalendar_core::models::Availability::Free => "Free",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut cs.availability, gcalendar_core::models::Availability::Busy, "Busy");
+                ui.selectable_value(&mut cs.availability, gcalendar_core::models::Availability::Free, "Free");
+            });
+    });
+    // Visibility dropdown
+    ui.horizontal(|ui| {
+        ui.add_space(40.0);
+        ui.label(txt(gcalendar_i18n::tr(&app.locale, "quickadd.visibility").unwrap_or_default(), 13.0, t.muted));
+        ui.add_space(8.0);
+        egui::ComboBox::from_id_salt("quickadd_visibility")
+            .selected_text(match cs.visibility {
+                gcalendar_core::models::Visibility::Default => "Default",
+                gcalendar_core::models::Visibility::Public => "Public",
+                gcalendar_core::models::Visibility::Private => "Private",
+                gcalendar_core::models::Visibility::Confidential => "Confidential",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut cs.visibility, gcalendar_core::models::Visibility::Default, "Default");
+                ui.selectable_value(&mut cs.visibility, gcalendar_core::models::Visibility::Public, "Public");
+                ui.selectable_value(&mut cs.visibility, gcalendar_core::models::Visibility::Private, "Private");
+                ui.selectable_value(&mut cs.visibility, gcalendar_core::models::Visibility::Confidential, "Confidential");
+            });
+    });
+    // Reminders: use-default radio with inherited list preview | custom ReminderEditor
+    ui.horizontal(|ui| {
+        ui.add_space(40.0);
+        let mut use_default = cs.reminders_use_default;
+        if ui.checkbox(&mut use_default, gcalendar_i18n::tr(&app.locale, "quickadd.reminders.use_default").unwrap_or_default()).changed() {
+            cs.reminders_use_default = use_default;
+        }
+    });
+    if !cs.reminders_use_default {
+        ui.horizontal(|ui| {
+            ui.add_space(40.0);
+            ui.label(txt(gcalendar_i18n::tr(&app.locale, "quickadd.reminders.custom").unwrap_or_default(), 13.0, t.muted));
+            // TODO: Wire ReminderEditor
+            ui.label(txt("(ReminderEditor TODO)", 12.0, t.muted));
+        });
+    } else {
+        ui.horizontal(|ui| {
+            ui.add_space(40.0);
+            ui.label(txt(gcalendar_i18n::tr(&app.locale, "detail.using_calendar_default").unwrap_or_default(), 12.0, t.muted));
+        });
+    }
+}
+
+// Submit from the new popover
+fn submit_quick_add_popover(app: &mut GCalendarApp) {
+    let draft = app.quickadd_draft.take().unwrap();
+    let text = draft.title.trim().to_string();
+    if text.is_empty() {
+        app.quickadd_open = false;
+        app.quickadd_prefill = None;
+        return;
+    }
+    let acc = app
+        .quickadd_account
+        .clone()
+        .or_else(|| app.selected_account.clone())
+        .or_else(|| app.default_account_id.clone())
+        .unwrap_or_else(|| data::WORK.to_string());
+    let now = Utc::now();
+    let prefill = app.quickadd_prefill.take();
+    let from_grid = prefill.is_some();
+    let (mut start, mut end, mut all_day) =
+        prefill.unwrap_or((now, now + chrono::Duration::minutes(app.snap(30)), false));
+    
+    // Apply schedule from draft
+    if let Some(s) = draft.schedule.start { start = s; }
+    if let Some(e) = draft.schedule.end { end = e; }
+    all_day = draft.schedule.all_day;
+    let rrule = draft.schedule.rrule.clone();
+    let location = if draft.location.is_empty() { None } else { Some(draft.location.clone()) };
+    let description = if draft.description.is_empty() { None } else { Some(draft.description.clone()) };
+    let description_for_task = description.clone();
+    
+    let calendar_id = draft.calendar_settings.calendar_id.clone()
+        .or_else(|| app.calendars.iter().find(|c| c.account_id == acc).map(|c| c.id.clone()))
+        .unwrap_or_else(|| "cal-local".to_string());
+    let color_id = draft.calendar_settings.color_id;
+    let _availability = draft.calendar_settings.availability;
+    let visibility = draft.calendar_settings.visibility;
+    let reminders = if draft.calendar_settings.reminders_use_default {
+        vec![]
+    } else {
+        draft.calendar_settings.reminders_custom.clone()
+    };
+    let attendees = draft.guests.attendees.clone().into_iter().map(|a| gcalendar_core::models::Attendee {
+        email: a.email,
+        display_name: a.name,
+        response_status: Some(a.status.to_string().to_lowercase()),
+        optional: false,
+    }).collect();
+    let conferences = if draft.meet.enabled {
+        vec![gcalendar_core::models::Conference {
+            name: "Google Meet".to_string(),
+            entry_point: format!("https://meet.google.com/{}", Uuid::new_v4().to_string().split('-').next().unwrap()),
+        }]
+    } else {
+        vec![]
+    };
+
+    let id = format!("local-{}", now.timestamp_millis());
+    let mut e = Event {
+        id: id.clone(),
+        account_id: acc.clone(),
+        calendar_id,
+        external_id: None,
+        source_key: None,
+        summary: text.clone(),
+        description,
+        location,
+        start,
+        end,
+        all_day,
+        start_timezone: Some(app.display_tz.clone().unwrap_or_else(|| "UTC".to_string())),
+        end_timezone: Some(app.display_tz.clone().unwrap_or_else(|| "UTC".to_string())),
+        rrule,
+        exdates: vec![],
+        rdates: vec![],
+        recurring_event_id: None,
+        original_start_time: None,
+        reminders,
+        attendees,
+        organizer: None,
+        conferences,
+        status: gcalendar_core::models::EventStatus::Confirmed,
+        visibility,
+        color_id,
+        etag: None,
+        deleted_at: None,
+    };
+    let mut grid_created = false;
+    match app.quickadd_mode {
+        QuickAddMode::Task => {
+            let tl = app
+                .task_lists
+                .iter()
+                .find(|l| l.account_id == acc)
+                .map(|x| x.id.clone())
+                .or_else(|| app.task_lists.first().map(|x| x.id.clone()))
+                .unwrap_or_default();
+            let id = format!("local-t-{}", now.timestamp_millis());
+            let task = gcalendar_core::models::Task {
+                id,
+                account_id: acc,
+                task_list_id: tl,
+                external_id: None,
+                title: text,
+                notes: description_for_task,
+                status: TaskStatus::NeedsAction,
+                due: draft.schedule.start,
+                parent_task_id: None,
+                position: None,
+                etag: None,
+                deleted_at: None,
+            };
+            app.persist_task(&task);
+            app.tasks.push(task);
+        }
+        mode => {
+            if mode == QuickAddMode::AllDay && !from_grid {
+                e.all_day = true;
+                let today = gcalendar_core::policy::local_date(app.display_tz.as_deref(), &now);
+                let (day_start, day_end) =
+                    gcalendar_core::policy::day_bounds(app.display_tz.as_deref(), today);
+                e.start = day_start;
+                e.end = day_end;
+            }
+            let errs: Vec<String> = e
+                .validate()
+                .iter()
+                .map(|m| localize_validation(&app.locale, m))
+                .collect();
+            if !errs.is_empty() {
+                app.status_line = errs.join("; ");
+                app.quickadd_draft = Some(draft); // restore draft on error
+                return;
+            }
+            app.persist_event(&e);
+            app.events.push(e);
+            app.selected = Some(id);
+            grid_created = from_grid;
+        }
+    }
+    app.quickadd_open = false;
+    app.quickadd_prefill = None;
+    app.status_line = if grid_created {
+        gcalendar_i18n::tr(&app.locale, "create.created").unwrap_or_default()
+    } else {
+        app.build_status_line()
+    };
+}
+
+// Google Calendar color palette (11 colors)
+const GOOGLE_COLORS: &[(&str, egui::Color32)] = &[
+    ("1", egui::Color32::from_rgb(226, 87, 87)),    // Tomato
+    ("2", egui::Color32::from_rgb(239, 116, 116)),  // Flamingo
+    ("3", egui::Color32::from_rgb(255, 162, 66)),   // Tangerine
+    ("4", egui::Color32::from_rgb(255, 213, 79)),   // Banana
+    ("5", egui::Color32::from_rgb(167, 204, 147)),  // Sage
+    ("6", egui::Color32::from_rgb(119, 186, 139)),  // Basil
+    ("7", egui::Color32::from_rgb(74, 174, 178)),   // Peacock
+    ("8", egui::Color32::from_rgb(79, 149, 230)),   // Blueberry
+    ("9", egui::Color32::from_rgb(159, 128, 217)),  // Lavender
+    ("10", egui::Color32::from_rgb(194, 123, 160)), // Grape
+    ("11", egui::Color32::from_rgb(102, 102, 102)), // Graphite
+];
+
+const GOOGLE_COLOR_NAMES: &[(&str, &str)] = &[
+    ("1", "Tomato"),
+    ("2", "Flamingo"),
+    ("3", "Tangerine"),
+    ("4", "Banana"),
+    ("5", "Sage"),
+    ("6", "Basil"),
+    ("7", "Peacock"),
+    ("8", "Blueberry"),
+    ("9", "Lavender"),
+    ("10", "Grape"),
+    ("11", "Graphite"),
+];
 
 fn submit_quick_add(app: &mut GCalendarApp) {
     let text = app.quickadd_text.trim().to_string();
