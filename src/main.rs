@@ -436,6 +436,20 @@ pub struct GCalendarApp {
     /// cell's "+N more" switches the popover; clicking the day number, the X,
     /// outside, or changing the view closes it.
     month_overflow: Option<NaiveDate>,
+    // ---- task D5: sidebar state (appended at the very end of the struct;
+    // other parallel slices append here too — resolve merges by placement) ----
+    /// Sidebar (task D5): the first day of the month the mini-month grid
+    /// shows. `None` = follow today (the default); the ‹ › buttons step it
+    /// and a day click snaps it to the clicked day's month (Tempora
+    /// LeftSidebar.svelte:41-44, 91-97). Read/written only by `ui::sidebar`.
+    mini_month_first: Option<NaiveDate>,
+    /// Sidebar (task D5): the calendar whose right-click / MoreVertical
+    /// context menu is open — `(calendar id, menu anchor in screen space)`.
+    /// `None` = closed. The menu itself is an `egui::Area` anchored at the
+    /// stored point, the same pattern as `month_overflow` (D17). Read/written
+    /// only by `ui::sidebar`.
+    cal_menu: Option<(String, Pos2)>,
+
     /// N27 agenda scope (21-day window / All ±5y). Read from the
     /// `agenda_scope` settings row at startup; written on change by
     /// `ui::set_agenda_scope`.
@@ -626,6 +640,9 @@ impl GCalendarApp {
             density_compact,
             // task D17: month view overflow popover state
             month_overflow: None,
+            // task D5: sidebar state (mini-month month + calendar context menu)
+            mini_month_first: None,
+            cal_menu: None,
             agenda_scope,
             // task D8: settings drawer state (pure UI; see the field docs)
             settings_open: false,
