@@ -6125,7 +6125,7 @@ impl RecurrenceDraft {
         self.source = current.to_string();
         self.preset = RecurrencePreset::of_parts(parts);
         self.freq = parts.freq.unwrap_or(RecurrenceFreq::Daily);
-        self.interval = parts.interval.unwrap_or(1).clamp(1, 4);
+        self.interval = parts.interval.unwrap_or(1).clamp(1, 99);
         self.byday = [false; 7];
         for d in &parts.byday {
             if (1..=7).contains(d) {
@@ -6163,7 +6163,7 @@ impl RecurrenceDraft {
     /// [`Self::to_rrule`] like any builder edit).
     fn apply_config(&mut self, cfg: &RecurrenceConfig) {
         self.freq = cfg.freq;
-        self.interval = cfg.interval.clamp(1, 4);
+        self.interval = cfg.interval.clamp(1, 99);
         self.byday = [false; 7];
         for d in &cfg.byday {
             if (1..=7).contains(d) {
@@ -6219,7 +6219,7 @@ impl RecurrenceDraft {
         };
         Some(rrule_from_builder(RecurrenceConfig {
             freq: self.freq,
-            interval: self.interval.clamp(1, 4),
+            interval: self.interval.clamp(1, 99),
             byday: (0..7).filter(|i| self.byday[*i]).map(|i| i as u32 + 1).collect(),
             bymonthday,
             byday_nth,
@@ -6337,7 +6337,10 @@ fn recurrence_editor(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: 
         // Every N + frequency dropdown (day / week / month / year)
         ui.horizontal(|ui| {
             ui.label(txt(tr("rec.every"), 11.0, t.muted));
-            let resp = ui.add_enabled(!locked, egui::DragValue::new(&mut draft.interval).range(1..=4));
+            // 1..=99, the reference builder's "Every N" input range; a wider
+            // external INTERVAL must also survive a round-trip (no silent
+            // clamp-rewrite on the next edit)
+            let resp = ui.add_enabled(!locked, egui::DragValue::new(&mut draft.interval).range(1..=99));
             if resp.changed() {
                 dirty = true;
             }
@@ -7367,6 +7370,9 @@ mod tests {
             "FREQ=MONTHLY;BYDAY=2FR",
             "FREQ=MONTHLY;BYDAY=-1SU",
             "FREQ=YEARLY;INTERVAL=2;COUNT=3",
+            // task D31: the Every-N spinner goes to 99 like the reference
+            // builder - an external INTERVAL above the old 4 survives
+            "FREQ=MONTHLY;INTERVAL=10;BYMONTHDAY=15",
         ] {
             let mut d = RecurrenceDraft::default();
             let p = prule(s);

@@ -423,7 +423,7 @@ pub fn parse_rrule(rrule: &str) -> RecurrenceParts {
             "BYDAY" => {
                 // Bare weekdays and (monthly, single) ordinal entries are
                 // structured; junk or an unusable mix sends the whole token
-                // to extras verbatim — never half-drop.
+                // to extras verbatim - never half-drop.
                 let mut days: Vec<u32> = Vec::new();
                 let mut ord: Option<(i64, u32)> = None;
                 let mut ok = true;
@@ -458,7 +458,9 @@ pub fn parse_rrule(rrule: &str) -> RecurrenceParts {
                 if !ok || (days.is_empty() && ord.is_none()) {
                     parts.extras.push(token.to_string());
                 } else if let Some((pos, iso)) = ord {
-                    if scan_freq == Some(RecurrenceFreq::Monthly) {
+                    // a second ordinal BYDAY token must not silently
+                    // overwrite the first (never silently drop - pinned)
+                    if scan_freq == Some(RecurrenceFreq::Monthly) && parts.byday_nth.is_none() {
                         parts.byday_nth = Some((pos, iso));
                     } else {
                         parts.extras.push(token.to_string());
@@ -554,7 +556,7 @@ fn parse_until_date(value: &str) -> Option<chrono::NaiveDate> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecurrenceConfig {
     pub freq: RecurrenceFreq,
-    /// ×1..×4 in the UI; `1` = every day/week/month (omitted from the
+    /// ×1..×99 in the UI; `1` = every day/week/month/year (omitted from the
     /// string, mirroring [`crate::nlp::RecurrenceHint::to_rrule`]).
     pub interval: u32,
     /// ISO weekdays 1–7; weekly only, empty = the event's own weekday.
@@ -1099,6 +1101,12 @@ mod builder_tests {
             assert_eq!(p.extras, vec![token.to_string()], "{bad}");
             assert!(p.has_unsupported(), "{bad}");
         }
+        // a second ordinal BYDAY token never silently overwrites the first:
+        // it rides along verbatim in extras and locks the editor
+        let p = parse_rrule("FREQ=MONTHLY;BYDAY=3FR;BYDAY=-1SU");
+        assert_eq!(p.byday_nth, Some((3, 5)));
+        assert_eq!(p.extras, vec!["BYDAY=-1SU".to_string()]);
+        assert!(p.has_unsupported());
         // extras keep their exact source position around an ordinal token
         let p = parse_rrule("FREQ=WEEKLY;WKST=SU;BYDAY=1MO;JUNK");
         assert_eq!(
