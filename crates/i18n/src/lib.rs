@@ -560,6 +560,12 @@ fn en() -> HashMap<&'static str, &'static str> {
         "agenda.empty_hint" => "Add an event with Quick Add, or widen the scope.",
         "agenda.open_quick_add" => "Open Quick Add",
         "tasks.empty" => "No tasks",
+        // D11 tasks right rail (264px): the ☑/✕ toggle, the footer "Add task"
+        // button, and the collapsed Completed section (disclosure + heading).
+        "tasks.rail_toggle" => "Toggle tasks rail",
+        "tasks.rail_add" => "Add task",
+        "tasks.rail_show_completed" => "Show completed",
+        "tasks.rail_completed" => "Completed",
         // D27 empty states: day/week grid centered message + popover
         // calendar dropdown empty line (the dd-empty fix). common.no_events
         // mirrors the top-level no_events for the namespaced grid message
@@ -1076,6 +1082,12 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "agenda.empty_hint" => "Добавьте событие через быстрое добавление или расширьте диапазон.",
         "agenda.open_quick_add" => "Открыть быстрое добавление",
         "tasks.empty" => "Нет задач",
+        // D11 tasks right rail (264px): the ☑/✕ toggle, the footer "Add task"
+        // button, and the collapsed Completed section (disclosure + heading).
+        "tasks.rail_toggle" => "Показать или скрыть панель задач",
+        "tasks.rail_add" => "Добавить задачу",
+        "tasks.rail_show_completed" => "Показать выполненные",
+        "tasks.rail_completed" => "Выполненные",
         // D27 empty states: day/week grid centered message + popover
         // calendar dropdown empty line (the dd-empty fix). common.no_events
         // mirrors the top-level no_events for the namespaced grid message
@@ -1591,6 +1603,12 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "agenda.empty_hint" => "Додайте подію через швидке додавання або розширте діапазон.",
         "agenda.open_quick_add" => "Відкрити швидке додавання",
         "tasks.empty" => "Немає завдань",
+        // D11 tasks right rail (264px): the ☑/✕ toggle, the footer "Add task"
+        // button, and the collapsed Completed section (disclosure + heading).
+        "tasks.rail_toggle" => "Показати або сховати панель завдань",
+        "tasks.rail_add" => "Додати завдання",
+        "tasks.rail_show_completed" => "Показати виконані",
+        "tasks.rail_completed" => "Виконані",
         // D27 empty states: day/week grid centered message + popover
         // calendar dropdown empty line (the dd-empty fix). common.no_events
         // mirrors the top-level no_events for the namespaced grid message
@@ -2192,6 +2210,12 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "agenda.empty_hint" => "Einen Termin per Quick Add anlegen oder den Bereich vergrößern.",
         "agenda.open_quick_add" => "Quick Add öffnen",
         "tasks.empty" => "Keine Aufgaben",
+        // D11 tasks right rail (264px): the ☑/✕ toggle, the footer "Add task"
+        // button, and the collapsed Completed section (disclosure + heading).
+        "tasks.rail_toggle" => "Aufgabenleiste umschalten",
+        "tasks.rail_add" => "Aufgabe hinzufügen",
+        "tasks.rail_show_completed" => "Erledigte anzeigen",
+        "tasks.rail_completed" => "Erledigt",
         // D27 empty states: day/week grid centered message + popover
         // calendar dropdown empty line (the dd-empty fix). common.no_events
         // mirrors the top-level no_events for the namespaced grid message
