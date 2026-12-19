@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! gcalendar — an alternative Google Calendar / Google Tasks desktop client.
 //!
 //! Rebuild of the reference client's core features with eframe/egui:

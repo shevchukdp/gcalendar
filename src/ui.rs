@@ -11,8 +11,8 @@ use gcalendar_core::palette;
 use gcalendar_core::policy::{snooze_new_due, task_due_state, DueState};
 use gcalendar_core::Clock;
 use gcalendar_core::recurrence::{
-    parse_rrule, preset_monthly_day, preset_weekdays, rrule_from_builder, RecurrenceConfig,
-    RecurrenceFreq, RecurrenceParts, PRESET_DAILY, PRESET_MONTHLY, PRESET_WEEKLY,
+    parse_rrule, preset_monthly_nth, preset_weekdays, rrule_from_builder, RecurrenceConfig,
+    RecurrenceFreq, RecurrenceParts, PRESET_DAILY, PRESET_WEEKLY, PRESET_YEARLY,
 };
 
 use crate::data;
@@ -7702,19 +7702,28 @@ fn describe_recurrence(
 ) -> String {
     let tr = |k: &str| gcalendar_i18n::tr(locale, k).unwrap_or_else(|| k.to_string());
     let mut segs: Vec<String> = Vec::new();
-    // 1. frequency phrase — BYMONTHDAY replaces the bare word ("monthly on
-    //    day 15"); an interval ≥ 2 uses "every {} days/weeks/months";
-    //    otherwise the bare freq word.
-    let mut phrase = match (parts.freq, parts.bymonthday) {
-        (Some(RecurrenceFreq::Monthly), Some(d)) => {
+    // "monthly on the Nth <weekday>": "monthly on the 2nd Fri" /
+    // "monatlich am 2. Fr" / "ежемесячно: 2-й пт" (task D31)
+    let nth_phrase = |pos: i64, iso: u32| {
+        let ordinal = tr(nth_pos_key(pos));
+        let day = gcalendar_i18n::weekday_name(locale, &iso_weekday_date(iso));
+        gcalendar_i18n::fmt_msg(&tr("rec.monthly_on_nth"), &[&ordinal, &day])
+    };
+    // 1. frequency phrase — the monthly Nth-weekday / BYMONTHDAY forms
+    //    replace the bare word; an interval ≥ 2 uses "every N
+    //    days/weeks/months/years"; otherwise the bare freq word.
+    let mut phrase = match (parts.freq, parts.bymonthday, parts.byday_nth) {
+        (Some(RecurrenceFreq::Monthly), _, Some((pos, iso))) => nth_phrase(pos, iso),
+        (Some(RecurrenceFreq::Monthly), Some(d), None) => {
             gcalendar_i18n::fmt_msg(&tr("rec.monthly_on_day"), &[&d.to_string()])
         }
-        (Some(freq), _) => match parts.interval {
+        (Some(freq), _, _) => match parts.interval {
             Some(n) if n > 1 => {
                 let key = match freq {
                     RecurrenceFreq::Daily => "rec.every_n_days",
                     RecurrenceFreq::Weekly => "rec.every_n_weeks",
                     RecurrenceFreq::Monthly => "rec.every_n_months",
+                    RecurrenceFreq::Yearly => "rec.every_n_years",
                 };
                 gcalendar_i18n::fmt_msg(&tr(key), &[&n.to_string()])
             }
@@ -7722,11 +7731,15 @@ fn describe_recurrence(
                 RecurrenceFreq::Daily => "rec.freq.daily",
                 RecurrenceFreq::Weekly => "rec.freq.weekly",
                 RecurrenceFreq::Monthly => "rec.freq.monthly",
+                RecurrenceFreq::Yearly => "rec.freq.yearly",
             }),
         },
         // malformed rule (known field, no FREQ): still describe what is there
-        (None, Some(d)) => gcalendar_i18n::fmt_msg(&tr("rec.monthly_on_day"), &[&d.to_string()]),
-        (None, None) => String::new(),
+        (None, Some(d), _) => {
+            gcalendar_i18n::fmt_msg(&tr("rec.monthly_on_day"), &[&d.to_string()])
+        }
+        (None, None, Some((pos, iso))) => nth_phrase(pos, iso),
+        (None, None, None) => String::new(),
     };
     // 2. fragments that append to the phrase — the templates own their
     //    separator (" on {}", ", по {}", " × {}", " until {}"); an orphan
@@ -7790,6 +7803,126 @@ fn parse_builder_date(s: &str) -> Option<NaiveDate> {
         .ok()
 }
 
+/// The preset dropdown's entries (task D31 parity with the reference RRULE
+/// builder: None / Daily / Weekly-anchor / Monthly-by-Nth / Yearly /
+/// Weekdays + Custom).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecurrencePreset {
+    None,
+    Daily,
+    Weekly,
+    MonthlyNth,
+    Yearly,
+    Weekdays,
+    Custom,
+}
+
+impl RecurrencePreset {
+    const ALL: [RecurrencePreset; 7] = [
+        Self::None,
+        Self::Daily,
+        Self::Weekly,
+        Self::MonthlyNth,
+        Self::Yearly,
+        Self::Weekdays,
+        Self::Custom,
+    ];
+
+    fn label_key(self) -> &'static str {
+        match self {
+            Self::None => "rec.preset.none",
+            Self::Daily => "rec.preset.daily",
+            Self::Weekly => "rec.preset.weekly",
+            Self::MonthlyNth => "rec.preset.monthly_nth",
+            Self::Yearly => "rec.preset.yearly",
+            Self::Weekdays => "rec.preset.weekdays",
+            Self::Custom => "rec.custom",
+        }
+    }
+
+    /// Which preset a rule's structured parts describe (`Custom` for
+    /// anything the presets do not cover, `None` for an empty rule).
+    fn of_parts(parts: &RecurrenceParts) -> Self {
+        if parts.is_empty() {
+            return Self::None;
+        }
+        if !parts.extras.is_empty() {
+            return Self::Custom;
+        }
+        let every = parts.interval.unwrap_or(1) == 1;
+        match parts.freq {
+            Some(RecurrenceFreq::Daily)
+                if every
+                    && parts.byday.is_empty()
+                    && parts.bymonthday.is_none()
+                    && parts.byday_nth.is_none() =>
+            {
+                Self::Daily
+            }
+            Some(RecurrenceFreq::Weekly) if every && parts.bymonthday.is_none() && parts.byday_nth.is_none() => {
+                if parts.byday.is_empty() {
+                    Self::Weekly
+                } else if parts.byday == [1, 2, 3, 4, 5] {
+                    Self::Weekdays
+                } else {
+                    Self::Custom
+                }
+            }
+            Some(RecurrenceFreq::Monthly)
+                if every && parts.byday_nth.is_some() && parts.bymonthday.is_none() =>
+            {
+                Self::MonthlyNth
+            }
+            Some(RecurrenceFreq::Yearly)
+                if every
+                    && parts.byday.is_empty()
+                    && parts.bymonthday.is_none()
+                    && parts.byday_nth.is_none() =>
+            {
+                Self::Yearly
+            }
+            _ => Self::Custom,
+        }
+    }
+}
+
+/// Monthly builder mode: fixed day of month vs the Nth weekday.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MonthlyMode {
+    DayOfMonth,
+    NthWeekday,
+}
+
+/// Ends row: never / on a date / after N occurrences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndsMode {
+    Never,
+    OnDate,
+    AfterN,
+}
+
+/// Catalog key for the ordinal of a "monthly on the Nth <weekday>" rule
+/// (`1..=4` or anything else = last, i.e. `-1`).
+fn nth_pos_key(pos: i64) -> &'static str {
+    match pos {
+        1 => "rec.nth.1",
+        2 => "rec.nth.2",
+        3 => "rec.nth.3",
+        4 => "rec.nth.4",
+        _ => "rec.nth.last",
+    }
+}
+
+/// Catalog key for a frequency in the custom panel's dropdown.
+fn freq_option_key(freq: RecurrenceFreq) -> &'static str {
+    match freq {
+        RecurrenceFreq::Daily => "rec.freq.day",
+        RecurrenceFreq::Weekly => "rec.freq.week",
+        RecurrenceFreq::Monthly => "rec.freq.month",
+        RecurrenceFreq::Yearly => "rec.freq.year",
+    }
+}
+
 /// Transient builder state, kept in egui's persisted data keyed by event id
 /// — no new model or app field: `Event.rrule` stays the single source of
 /// truth and the commit path is the existing `persist_event_update`.
@@ -7801,11 +7934,19 @@ struct RecurrenceDraft {
     /// UI state (not data): custom section open, raw editor visible.
     expanded: bool,
     show_raw: bool,
+    /// The preset the dropdown shows (`Custom` when the rule is not one of
+    /// the preset shapes).
+    preset: RecurrencePreset,
     // builder state — mirrors `source` through `parse_rrule`
     freq: RecurrenceFreq,
     interval: u32,
     byday: [bool; 7],
+    monthly_mode: MonthlyMode,
     bymonthday: String,
+    /// Nth-weekday mode: `1..=4` or `-1` (last) + ISO weekday `1..=7`.
+    nth: i64,
+    nth_weekday: u32,
+    ends: EndsMode,
     count: String,
     until: String,
     /// Raw editor buffer (verbatim — the power-user hatch).
@@ -7818,10 +7959,15 @@ impl Default for RecurrenceDraft {
             source: String::new(),
             expanded: false,
             show_raw: false,
+            preset: RecurrencePreset::None,
             freq: RecurrenceFreq::Daily,
             interval: 1,
             byday: [false; 7],
+            monthly_mode: MonthlyMode::DayOfMonth,
             bymonthday: String::new(),
+            nth: 1,
+            nth_weekday: 1,
+            ends: EndsMode::Never,
             count: String::new(),
             until: String::new(),
             raw: String::new(),
@@ -7835,8 +7981,9 @@ impl RecurrenceDraft {
     /// `Event.rrule`.
     fn sync_from(&mut self, current: &str, parts: &RecurrenceParts) {
         self.source = current.to_string();
+        self.preset = RecurrencePreset::of_parts(parts);
         self.freq = parts.freq.unwrap_or(RecurrenceFreq::Daily);
-        self.interval = parts.interval.unwrap_or(1).clamp(1, 4);
+        self.interval = parts.interval.unwrap_or(1).clamp(1, 99);
         self.byday = [false; 7];
         for d in &parts.byday {
             if (1..=7).contains(d) {
@@ -7844,6 +7991,13 @@ impl RecurrenceDraft {
             }
         }
         self.bymonthday = parts.bymonthday.map(|n| n.to_string()).unwrap_or_default();
+        if let Some((pos, iso)) = parts.byday_nth {
+            self.monthly_mode = MonthlyMode::NthWeekday;
+            self.nth = pos;
+            self.nth_weekday = iso.clamp(1, 7);
+        } else {
+            self.monthly_mode = MonthlyMode::DayOfMonth;
+        }
         self.count = parts
             .count
             .filter(|n| *n > 0)
@@ -7853,6 +8007,13 @@ impl RecurrenceDraft {
             .until
             .map(|d| d.format("%Y-%m-%d").to_string())
             .unwrap_or_default();
+        self.ends = if parts.count.is_some() {
+            EndsMode::AfterN
+        } else if parts.until.is_some() {
+            EndsMode::OnDate
+        } else {
+            EndsMode::Never
+        };
         self.raw = current.to_string();
     }
 
@@ -7860,7 +8021,7 @@ impl RecurrenceDraft {
     /// [`Self::to_rrule`] like any builder edit).
     fn apply_config(&mut self, cfg: &RecurrenceConfig) {
         self.freq = cfg.freq;
-        self.interval = cfg.interval.clamp(1, 4);
+        self.interval = cfg.interval.clamp(1, 99);
         self.byday = [false; 7];
         for d in &cfg.byday {
             if (1..=7).contains(d) {
@@ -7868,8 +8029,16 @@ impl RecurrenceDraft {
             }
         }
         self.bymonthday = cfg.bymonthday.map(|n| n.to_string()).unwrap_or_default();
+        if let Some((pos, iso)) = cfg.byday_nth {
+            self.monthly_mode = MonthlyMode::NthWeekday;
+            self.nth = pos;
+            self.nth_weekday = iso.clamp(1, 7);
+        } else {
+            self.monthly_mode = MonthlyMode::DayOfMonth;
+        }
         self.count = String::new();
         self.until = String::new();
+        self.ends = EndsMode::Never;
     }
 
     /// The RRULE this draft's controls describe. `None` = write nothing: a
@@ -7877,14 +8046,20 @@ impl RecurrenceDraft {
     /// rule (never silently overwrite mid-typing). Empty fields clear their
     /// part.
     fn to_rrule(&self) -> Option<String> {
-        let bymonthday = match self.bymonthday.trim() {
-            "" => None,
+        let monthly = self.freq == RecurrenceFreq::Monthly;
+        let bymonthday = match (monthly && self.monthly_mode == MonthlyMode::DayOfMonth, self.bymonthday.trim()) {
+            (false, _) | (true, "") => None,
             // negative days (-1 = last) round-trip too — a raw/external rule
             // carrying them must not be lossy when a control is touched
-            t => match t.parse::<i64>() {
+            (true, t) => match t.parse::<i64>() {
                 Ok(n) if n != 0 && (-31..=31).contains(&n) => Some(n),
                 _ => return None,
             },
+        };
+        let byday_nth = if monthly && self.monthly_mode == MonthlyMode::NthWeekday {
+            Some((self.nth, self.nth_weekday.clamp(1, 7)))
+        } else {
+            None
         };
         let count = match self.count.trim() {
             "" => None,
@@ -7902,9 +8077,10 @@ impl RecurrenceDraft {
         };
         Some(rrule_from_builder(RecurrenceConfig {
             freq: self.freq,
-            interval: self.interval.clamp(1, 4),
+            interval: self.interval.clamp(1, 99),
             byday: (0..7).filter(|i| self.byday[*i]).map(|i| i as u32 + 1).collect(),
             bymonthday,
+            byday_nth,
             count,
             until,
         }))
@@ -7919,13 +8095,17 @@ fn commit_rrule(app: &mut GCalendarApp, idx: usize, rule: Option<String>) {
     app.persist_event_update(&updated);
 }
 
-/// The recurrence editor: preset chips, an expandable custom section, a live
-/// human description under the builder, and a raw-string hatch. Every edit
-/// writes the canonical RRULE string into `Event.rrule` through
-/// [`commit_rrule`] — the same field and commit path as the old raw-string
-/// editing, no new model field. Rules carrying tokens outside the builder
-/// grammar lock the controls and show those tokens verbatim plus a note —
-/// a lossy rebuild that dropped them would be a silent overwrite.
+/// The recurrence editor (task D31 parity with the reference RRULE builder):
+/// a preset dropdown (None / Daily / Weekly / Monthly-by-Nth / Yearly /
+/// Weekdays + Custom), an expandable custom panel (Every N + frequency
+/// dropdown, weekly day toggles, monthly by-day-of-month | Nth-weekday,
+/// Ends: Never / On date / After N occurrences), a live human description
+/// under the builder, and a raw-string hatch. Every edit writes the
+/// canonical RRULE string into `Event.rrule` through [`commit_rrule`] — the
+/// same field and commit path as the old raw-string editing, no new model
+/// field. Rules carrying tokens outside the builder grammar lock the
+/// controls and show those tokens verbatim plus a note — a lossy rebuild
+/// that dropped them would be a silent overwrite.
 fn recurrence_editor(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: &Event) {
     let Some(idx) = app.events.iter().position(|e| e.id == ev.id) else {
         return;
@@ -7937,6 +8117,9 @@ fn recurrence_editor(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: 
     let current = app.events[idx].rrule.clone().unwrap_or_default();
     let parts = parse_rrule(&current);
     let locked = parts.has_unsupported();
+    // anchors for the presets: the event's own ISO weekday (1 = Mon … 7 =
+    // Sun); the day-of-month is read from `ev.start` directly where needed
+    let anchor_weekday = ev.start.naive_utc().weekday().number_from_monday();
 
     // draft state (egui persisted data, keyed by event id)
     let draft_id = egui::Id::unique(("recurrence-draft", ev.id.as_str()));
@@ -7949,44 +8132,51 @@ fn recurrence_editor(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: 
     }
     let mut dirty = false; // a builder control changed this frame
 
-    ui.label(txt(tr("rec.label"), 11.0, t.muted));
-
-    // --- preset chips ---
-    ui.horizontal_wrapped(|ui| {
-        let chips: [(&str, RecurrenceConfig); 4] = [
-            ("rec.preset.daily", PRESET_DAILY),
-            ("rec.preset.weekly", PRESET_WEEKLY),
-            ("rec.preset.monthly", PRESET_MONTHLY),
-            ("rec.preset.weekdays", preset_weekdays()),
-        ];
-        for (key, cfg) in chips {
-            if ui
-                .add_enabled(!locked, egui::Button::new(txt(tr(key), 11.0, t.text2)))
-                .clicked()
-            {
-                draft.apply_config(&cfg);
-                dirty = true;
+    // --- preset dropdown: None / Daily / Weekly (anchor weekday) / Monthly
+    //     Nth weekday / Yearly / Weekdays + Custom ---
+    ui.horizontal(|ui| {
+        ui.label(txt(tr("rec.label"), 11.0, t.muted));
+        let mut choice = draft.preset;
+        ui.add_enabled_ui(!locked, |ui| {
+            egui::ComboBox::from_id_salt(("rec-preset", ev.id.as_str()))
+                .selected_text(tr(choice.label_key()))
+                .show_ui(ui, |ui| {
+                    for p in RecurrencePreset::ALL {
+                        ui.selectable_value(&mut choice, p, tr(p.label_key()));
+                    }
+                });
+        });
+        if choice != draft.preset && !locked {
+            match choice {
+                // clears the recurrence entirely (back to a single event)
+                RecurrencePreset::None => {
+                    commit_rrule(app, idx, None);
+                    draft.sync_from("", &parse_rrule(""));
+                }
+                RecurrencePreset::Custom => draft.expanded = true,
+                RecurrencePreset::Daily => {
+                    draft.apply_config(&PRESET_DAILY);
+                    dirty = true;
+                }
+                RecurrencePreset::Weekly => {
+                    draft.apply_config(&PRESET_WEEKLY);
+                    dirty = true;
+                }
+                RecurrencePreset::MonthlyNth => {
+                    draft.apply_config(&preset_monthly_nth(1, anchor_weekday));
+                    draft.expanded = true;
+                    dirty = true;
+                }
+                RecurrencePreset::Yearly => {
+                    draft.apply_config(&PRESET_YEARLY);
+                    dirty = true;
+                }
+                RecurrencePreset::Weekdays => {
+                    draft.apply_config(&preset_weekdays());
+                    dirty = true;
+                }
             }
-        }
-        // "monthly on day N" — N is the event's own day of month (UTC day;
-        // all-day events store local-midnight UTC, so it is the local day)
-        let day = ev.start.naive_utc().day() as i64;
-        let label = gcalendar_i18n::fmt_msg(&tr("rec.monthly_on_day"), &[&day.to_string()]);
-        if ui
-            .add_enabled(!locked, egui::Button::new(txt(label, 11.0, t.text2)))
-            .clicked()
-        {
-            draft.apply_config(&preset_monthly_day(day));
-            dirty = true;
-        }
-        // clear the recurrence entirely (back to a single event)
-        if !current.is_empty()
-            && ui
-                .add_enabled(!locked, egui::Button::new(txt(tr("rec.clear"), 11.0, t.text2)))
-                .clicked()
-        {
-            commit_rrule(app, idx, None);
-            draft.sync_from("", &parse_rrule(""));
+            draft.preset = choice;
         }
     });
 
@@ -8002,32 +8192,32 @@ fn recurrence_editor(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: 
         draft.expanded = !draft.expanded;
     }
     if draft.expanded {
-        // frequency picker
+        // Every N + frequency dropdown (day / week / month / year)
         ui.horizontal(|ui| {
-            for (f, key) in [
-                (RecurrenceFreq::Daily, "rec.freq.day"),
-                (RecurrenceFreq::Weekly, "rec.freq.week"),
-                (RecurrenceFreq::Monthly, "rec.freq.month"),
-            ] {
-                if ui
-                    .add_enabled(!locked, egui::Button::selectable(draft.freq == f, tr(key)))
-                    .clicked()
-                {
-                    draft.freq = f;
-                    dirty = true;
-                }
-            }
-        });
-        // interval ×1..×4
-        ui.horizontal(|ui| {
-            ui.label(txt(tr("rec.interval"), 11.0, t.muted));
-            let resp = ui.add_enabled(
-                !locked,
-                egui::DragValue::new(&mut draft.interval).range(1..=4).prefix("×"),
-            );
+            ui.label(txt(tr("rec.every"), 11.0, t.muted));
+            // 1..=99, the reference builder's "Every N" input range; a wider
+            // external INTERVAL must also survive a round-trip (no silent
+            // clamp-rewrite on the next edit)
+            let resp = ui.add_enabled(!locked, egui::DragValue::new(&mut draft.interval).range(1..=99));
             if resp.changed() {
                 dirty = true;
             }
+            ui.add_enabled_ui(!locked, |ui| {
+                egui::ComboBox::from_id_salt(("rec-freq", ev.id.as_str()))
+                    .selected_text(tr(freq_option_key(draft.freq)))
+                    .show_ui(ui, |ui| {
+                        for (f, key) in [
+                            (RecurrenceFreq::Daily, "rec.freq.day"),
+                            (RecurrenceFreq::Weekly, "rec.freq.week"),
+                            (RecurrenceFreq::Monthly, "rec.freq.month"),
+                            (RecurrenceFreq::Yearly, "rec.freq.year"),
+                        ] {
+                            if ui.selectable_value(&mut draft.freq, f, tr(key)).changed() {
+                                dirty = true;
+                            }
+                        }
+                    });
+            });
         });
         // weekday multi-toggle (weekly only) — i18n weekday names
         if draft.freq == RecurrenceFreq::Weekly {
@@ -8048,43 +8238,133 @@ fn recurrence_editor(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: 
                 }
             });
         }
-        // day of month (monthly only)
+        // monthly: by day of month | Nth weekday (ordinal + weekday dropdowns)
         if draft.freq == RecurrenceFreq::Monthly {
             ui.horizontal(|ui| {
-                ui.label(txt(tr("rec.day_of_month"), 11.0, t.muted));
-                let resp = ui.add_enabled(
-                    !locked,
-                    egui::TextEdit::singleline(&mut draft.bymonthday).desired_width(40.0),
-                );
-                if resp.changed() {
-                    dirty = true;
+                for (mode, key) in [
+                    (MonthlyMode::DayOfMonth, "rec.day_of_month"),
+                    (MonthlyMode::NthWeekday, "rec.monthly.by_nth"),
+                ] {
+                    if ui
+                        .add_enabled(!locked, egui::Button::selectable(draft.monthly_mode == mode, tr(key)))
+                        .clicked()
+                    {
+                        draft.monthly_mode = mode;
+                        if mode == MonthlyMode::NthWeekday && draft.nth_weekday == 1 {
+                            draft.nth_weekday = anchor_weekday;
+                        }
+                        dirty = true;
+                    }
                 }
             });
+            match draft.monthly_mode {
+                MonthlyMode::DayOfMonth => {
+                    ui.horizontal(|ui| {
+                        ui.label(txt(tr("rec.day_of_month"), 11.0, t.muted));
+                        let resp = ui.add_enabled(
+                            !locked,
+                            egui::TextEdit::singleline(&mut draft.bymonthday).desired_width(40.0),
+                        );
+                        if resp.changed() {
+                            dirty = true;
+                        }
+                    });
+                }
+                MonthlyMode::NthWeekday => {
+                    ui.horizontal(|ui| {
+                        ui.add_enabled_ui(!locked, |ui| {
+                            egui::ComboBox::from_id_salt(("rec-nth-pos", ev.id.as_str()))
+                                .selected_text(tr(nth_pos_key(draft.nth)))
+                                .show_ui(ui, |ui| {
+                                    for pos in [1i64, 2, 3, 4, -1] {
+                                        if ui
+                                            .selectable_value(&mut draft.nth, pos, tr(nth_pos_key(pos)))
+                                            .changed()
+                                        {
+                                            dirty = true;
+                                        }
+                                    }
+                                });
+                            egui::ComboBox::from_id_salt(("rec-nth-day", ev.id.as_str()))
+                                .selected_text(gcalendar_i18n::weekday_name(
+                                    &locale,
+                                    &iso_weekday_date(draft.nth_weekday),
+                                ))
+                                .show_ui(ui, |ui| {
+                                    for iso in 1..=7u32 {
+                                        let name = gcalendar_i18n::weekday_name(
+                                            &locale,
+                                            &iso_weekday_date(iso),
+                                        );
+                                        if ui
+                                            .selectable_value(&mut draft.nth_weekday, iso, name)
+                                            .changed()
+                                        {
+                                            dirty = true;
+                                        }
+                                    }
+                                });
+                        });
+                    });
+                }
+            }
         }
-        // end conditions: after N times / by date
+        // Ends: Never / On date / After N occurrences
         ui.horizontal(|ui| {
-            ui.label(txt(tr("rec.end_after"), 11.0, t.muted));
-            let resp = ui.add_enabled(
-                !locked,
-                egui::TextEdit::singleline(&mut draft.count).desired_width(36.0),
-            );
-            if resp.changed() {
-                dirty = true;
+            ui.label(txt(tr("rec.ends"), 11.0, t.muted));
+            for (mode, key) in [
+                (EndsMode::Never, "rec.ends.never"),
+                (EndsMode::OnDate, "rec.ends.on_date"),
+                (EndsMode::AfterN, "rec.ends.after"),
+            ] {
+                if ui
+                    .add_enabled(!locked, egui::Button::selectable(draft.ends == mode, tr(key)))
+                    .clicked()
+                    && draft.ends != mode
+                {
+                    draft.ends = mode;
+                    match mode {
+                        EndsMode::Never => {
+                            draft.count.clear();
+                            draft.until.clear();
+                        }
+                        EndsMode::OnDate => draft.count.clear(),
+                        EndsMode::AfterN => draft.until.clear(),
+                    }
+                    dirty = true;
+                }
             }
-            ui.label(txt(tr("rec.times"), 11.0, t.muted));
         });
-        ui.horizontal(|ui| {
-            ui.label(txt(tr("rec.end_by"), 11.0, t.muted));
-            let resp = ui.add_enabled(
-                !locked,
-                egui::TextEdit::singleline(&mut draft.until)
-                    .desired_width(90.0)
-                    .hint_text(tr("rec.date_hint")),
-            );
-            if resp.changed() {
-                dirty = true;
+        match draft.ends {
+            EndsMode::Never => {}
+            EndsMode::OnDate => {
+                ui.horizontal(|ui| {
+                    ui.label(txt(tr("rec.end_by"), 11.0, t.muted));
+                    let resp = ui.add_enabled(
+                        !locked,
+                        egui::TextEdit::singleline(&mut draft.until)
+                            .desired_width(90.0)
+                            .hint_text(tr("rec.date_hint")),
+                    );
+                    if resp.changed() {
+                        dirty = true;
+                    }
+                });
             }
-        });
+            EndsMode::AfterN => {
+                ui.horizontal(|ui| {
+                    ui.label(txt(tr("rec.end_after"), 11.0, t.muted));
+                    let resp = ui.add_enabled(
+                        !locked,
+                        egui::TextEdit::singleline(&mut draft.count).desired_width(36.0),
+                    );
+                    if resp.changed() {
+                        dirty = true;
+                    }
+                    ui.label(txt(tr("rec.times"), 11.0, t.muted));
+                });
+            }
+        }
     }
 
     // --- commit builder edits (one place; invalid mid-typing values write
@@ -8093,8 +8373,9 @@ fn recurrence_editor(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: 
         if let Some(rule) = draft.to_rrule() {
             if rule != draft.source {
                 commit_rrule(app, idx, Some(rule.clone()));
-                draft.source = rule;
-                draft.raw = draft.source.clone();
+                draft.source = rule.clone();
+                draft.raw = rule.clone();
+                draft.preset = RecurrencePreset::of_parts(&parse_rrule(&rule));
             }
         }
     }
@@ -10462,6 +10743,20 @@ mod tests {
             describe_recurrence("en", &prule("FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;COUNT=5"), 0, 0),
             "every 2 weeks on Mon and Wed × 5"
         );
+        // task D31: yearly + monthly Nth weekday
+        assert_eq!(describe_recurrence("en", &prule("FREQ=YEARLY"), 0, 0), "yearly");
+        assert_eq!(
+            describe_recurrence("en", &prule("FREQ=YEARLY;INTERVAL=2"), 0, 0),
+            "every 2 years"
+        );
+        assert_eq!(
+            describe_recurrence("en", &prule("FREQ=MONTHLY;BYDAY=2FR"), 0, 0),
+            "monthly on the 2nd Fri"
+        );
+        assert_eq!(
+            describe_recurrence("en", &prule("FREQ=MONTHLY;BYDAY=-1SU;COUNT=4"), 0, 0),
+            "monthly on the last Sun × 4"
+        );
     }
 
     #[test]
@@ -10483,6 +10778,22 @@ mod tests {
             describe_recurrence("ru", &prule("FREQ=DAILY;INTERVAL=3"), 0, 0),
             "каждые 3 дн."
         );
+        // task D31: yearly + monthly Nth weekday in all four locales
+        assert_eq!(describe_recurrence("de", &prule("FREQ=YEARLY"), 0, 0), "jährlich");
+        assert_eq!(describe_recurrence("ru", &prule("FREQ=YEARLY"), 0, 0), "ежегодно");
+        assert_eq!(describe_recurrence("uk", &prule("FREQ=YEARLY"), 0, 0), "щорічно");
+        assert_eq!(
+            describe_recurrence("de", &prule("FREQ=MONTHLY;BYDAY=2FR"), 0, 0),
+            "monatlich am 2. Fr"
+        );
+        assert_eq!(
+            describe_recurrence("ru", &prule("FREQ=MONTHLY;BYDAY=2FR"), 0, 0),
+            "ежемесячно: 2-й пт"
+        );
+        assert_eq!(
+            describe_recurrence("uk", &prule("FREQ=MONTHLY;BYDAY=-1SU"), 0, 0),
+            "щомісяця: останній вс"
+        );
         // the exception/added templates carry no plural machinery (same
         // convention as ics.import_ok) — count 1 keeps the plural form
         assert_eq!(
@@ -10500,11 +10811,21 @@ mod tests {
         let p = prule("FREQ=WEEKLY;WKST=SU");
         assert!(p.has_unsupported());
         assert_eq!(describe_recurrence("en", &p, 0, 0), "weekly · WKST=SU");
-        assert_eq!(describe_recurrence("en", &prule("FREQ=YEARLY"), 0, 0), "FREQ=YEARLY");
+        // task D31: YEARLY is a builder frequency now; a genuinely
+        // unsupported token still rides along verbatim
+        assert_eq!(describe_recurrence("en", &prule("FREQ=YEARLY"), 0, 0), "yearly");
         assert_eq!(
-            describe_recurrence("en", &prule("FREQ=MONTHLY;BYDAY=1MO"), 0, 0),
-            "monthly · BYDAY=1MO"
+            describe_recurrence("en", &prule("FREQ=MONTHLY;BYSETPOS=1"), 0, 0),
+            "monthly · BYSETPOS=1"
         );
+        assert_eq!(
+            describe_recurrence("en", &prule("FREQ=MONTHLY;BYDAY=5MO"), 0, 0),
+            "monthly · BYDAY=5MO"
+        );
+        // a monthly ordinal is the Nth-weekday phrase, not an extra
+        let nth = prule("FREQ=MONTHLY;BYDAY=1MO");
+        assert!(!nth.has_unsupported());
+        assert_eq!(describe_recurrence("en", &nth, 0, 0), "monthly on the 1st Mon");
     }
 
     #[test]
@@ -10539,6 +10860,81 @@ mod tests {
         assert_eq!(d.to_rrule().as_deref(), Some("FREQ=MONTHLY;BYMONTHDAY=3"));
         d.bymonthday = "99".to_string();
         assert_eq!(d.to_rrule(), None);
+        // task D31: yearly preset and the monthly Nth-weekday mode
+        d.bymonthday = String::new();
+        d.freq = RecurrenceFreq::Yearly;
+        assert_eq!(d.to_rrule().as_deref(), Some("FREQ=YEARLY"));
+        d.freq = RecurrenceFreq::Monthly;
+        d.monthly_mode = MonthlyMode::NthWeekday;
+        d.nth = 2;
+        d.nth_weekday = 5;
+        assert_eq!(d.to_rrule().as_deref(), Some("FREQ=MONTHLY;BYDAY=2FR"));
+        d.nth = -1;
+        d.nth_weekday = 7;
+        assert_eq!(d.to_rrule().as_deref(), Some("FREQ=MONTHLY;BYDAY=-1SU"));
+        // a leftover day-of-month text is ignored in Nth mode, and a
+        // leftover ordinal is ignored back in day-of-month mode
+        d.bymonthday = "15".to_string();
+        assert_eq!(d.to_rrule().as_deref(), Some("FREQ=MONTHLY;BYDAY=-1SU"));
+        d.bymonthday = String::new();
+        d.monthly_mode = MonthlyMode::DayOfMonth;
+        d.bymonthday = "15".to_string();
+        assert_eq!(d.to_rrule().as_deref(), Some("FREQ=MONTHLY;BYMONTHDAY=15"));
+    }
+
+    #[test]
+    fn preset_dropdown_each_entry_builds_its_rrule() {
+        // task D31: preset → canonical RRULE string, pinned per entry
+        let build = |cfg: &RecurrenceConfig| {
+            let mut d = RecurrenceDraft::default();
+            d.apply_config(cfg);
+            d.to_rrule()
+        };
+        assert_eq!(build(&PRESET_DAILY).as_deref(), Some("FREQ=DAILY"));
+        assert_eq!(build(&PRESET_WEEKLY).as_deref(), Some("FREQ=WEEKLY"));
+        assert_eq!(
+            build(&preset_monthly_nth(1, 5)).as_deref(),
+            Some("FREQ=MONTHLY;BYDAY=1FR")
+        );
+        assert_eq!(build(&PRESET_YEARLY).as_deref(), Some("FREQ=YEARLY"));
+        assert_eq!(
+            build(&preset_weekdays()).as_deref(),
+            Some("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR")
+        );
+        // the dropdown shows Custom for shapes outside the presets, None
+        // for an empty rule, and recognises each preset round-trip
+        assert_eq!(RecurrencePreset::of_parts(&prule("")), RecurrencePreset::None);
+        assert_eq!(
+            RecurrencePreset::of_parts(&prule("FREQ=WEEKLY;WKST=SU")),
+            RecurrencePreset::Custom
+        );
+        assert_eq!(
+            RecurrencePreset::of_parts(&prule("FREQ=MONTHLY;BYMONTHDAY=15")),
+            RecurrencePreset::Custom
+        );
+        for (cfg, want) in [
+            (PRESET_DAILY, RecurrencePreset::Daily),
+            (PRESET_WEEKLY, RecurrencePreset::Weekly),
+            (preset_monthly_nth(1, 5), RecurrencePreset::MonthlyNth),
+            (PRESET_YEARLY, RecurrencePreset::Yearly),
+            (preset_weekdays(), RecurrencePreset::Weekdays),
+        ] {
+            let rule = rrule_from_builder(cfg);
+            assert_eq!(RecurrencePreset::of_parts(&prule(&rule)), want, "{rule}");
+        }
+        // Ends: switching clears the other field; After N / On date emit
+        let mut d = RecurrenceDraft::default();
+        d.freq = RecurrenceFreq::Daily;
+        d.ends = EndsMode::AfterN;
+        d.count = "5".to_string();
+        assert_eq!(d.to_rrule().as_deref(), Some("FREQ=DAILY;COUNT=5"));
+        d.ends = EndsMode::OnDate;
+        d.count.clear();
+        d.until = "2026-12-31".to_string();
+        assert_eq!(d.to_rrule().as_deref(), Some("FREQ=DAILY;UNTIL=20261231T235959Z"));
+        d.ends = EndsMode::Never;
+        d.until.clear();
+        assert_eq!(d.to_rrule().as_deref(), Some("FREQ=DAILY"));
     }
 
     #[test]
@@ -10551,6 +10947,13 @@ mod tests {
             "FREQ=MONTHLY;BYMONTHDAY=15",
             "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;COUNT=5;UNTIL=20270101T235959Z",
             "FREQ=MONTHLY;INTERVAL=3;BYMONTHDAY=-1",
+            "FREQ=YEARLY",
+            "FREQ=MONTHLY;BYDAY=2FR",
+            "FREQ=MONTHLY;BYDAY=-1SU",
+            "FREQ=YEARLY;INTERVAL=2;COUNT=3",
+            // task D31: the Every-N spinner goes to 99 like the reference
+            // builder - an external INTERVAL above the old 4 survives
+            "FREQ=MONTHLY;INTERVAL=10;BYMONTHDAY=15",
         ] {
             let mut d = RecurrenceDraft::default();
             let p = prule(s);
@@ -10559,6 +10962,16 @@ mod tests {
             assert_eq!(d.source, s);
             assert_eq!(d.to_rrule().as_deref(), Some(s), "{s}");
         }
+        // a monthly Nth rule syncs into Nth mode, a day rule into day mode
+        let mut d = RecurrenceDraft::default();
+        d.sync_from("FREQ=MONTHLY;BYDAY=-1SU", &prule("FREQ=MONTHLY;BYDAY=-1SU"));
+        assert_eq!(d.monthly_mode, MonthlyMode::NthWeekday);
+        assert_eq!((d.nth, d.nth_weekday), (-1, 7));
+        // any monthly Nth-weekday shape reads as the MonthlyNth preset
+        assert_eq!(d.preset, RecurrencePreset::MonthlyNth);
+        d.sync_from("FREQ=DAILY;COUNT=5", &prule("FREQ=DAILY;COUNT=5"));
+        assert_eq!(d.ends, EndsMode::AfterN);
+        assert_eq!(d.monthly_mode, MonthlyMode::DayOfMonth);
     }
 
     #[test]
