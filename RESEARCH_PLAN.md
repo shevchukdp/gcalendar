@@ -24,9 +24,9 @@
 
 | Question | Priority | Notes |
 |----------|----------|-------|
-| **eframe x11/wayland feature gating for Windows target** | 🔴 Critical | Must disable for `x86_64-pc-windows-msvc`; target-specific Cargo.toml sections needed |
-| **cargo-xwin Windows SDK download size/caching** | 🟡 High | First run downloads ~2GB; can we cache in CI? |
-| **Tauri Windows cross-compile from Linux ARM64** | 🟡 High | webview2-loader, WinRT — cargo-xwin handles but untested on DGX |
+| **eframe x11/wayland feature gating for Windows target** | ✅ Resolved | Done 2026-12-19 (PR #43): target-specific `[target.'cfg(...)'.dependencies]` sections; x11/wayland off the Windows graph (verified: 0 vs 34 x11/wayland crates via `cargo tree`) |
+| **cargo-xwin Windows SDK download size/caching** | ✅ Answered | Cache lands in `~/.cache/cargo-xwin` (~1.2GB: SDK + CRT + bundled lld-link/clang-cl); reused across builds automatically. CI caching = cache that dir keyed on xwin version |
+| **Tauri Windows cross-compile from Linux ARM64** | 🟡 High | webview2-loader, WinRT — cargo-xwin handles but untested on DGX; validation in progress (sprint day 3) |
 | **macOS cross-compile (osxcross) viability** | 🟢 Low | Not blocking; native macOS build preferred |
 | **Code signing / notarization pipeline** | 🟡 High | Windows: signtool; macOS: codesign + notarize; Linux: AppImage/Flatpak |
 
@@ -90,9 +90,9 @@ cargo test --workspace --locked
 
 ### P0 — Blocking 0.2.0 Release
 
-- [ ] **eframe feature gating** — Target-specific deps in root Cargo.toml for Windows cross-compile
-- [ ] **cargo-xwin validation on DGX** — Full Windows build + smoke test
-- [ ] **Tauri Windows cross-compile** — Verify tray/popover/shortcut work
+- [x] **eframe feature gating** — Done 2026-12-19, merged via PR #43 (+ `windows_subsystem` fix: exe was console-subsystem)
+- [x] **cargo-xwin validation on DGX** — Full Windows build green 2026-12-19: `gcalendar.exe` PE32+ GUI x64, 17.4MB. Runtime smoke test on real Windows still pending (no Windows/Wine on DGX)
+- [ ] **Tauri Windows cross-compile** — Verify tray/popover/shortcut work (starting sprint day 3)
 - [ ] **CI pipeline for cross-compile** — GitHub Actions with cargo-xwin runner
 
 ### P1 — Performance & Quality
@@ -151,18 +151,77 @@ When you discover something important, add to this log:
 **Machines**: <Windows / DGX / both>
 ```
 
+### 2026-12-19 — Shared CARGO_TARGET_DIR across worktrees causes phantom errors
+
+**Finding**: Building two worktrees against one `CARGO_TARGET_DIR` reuses rlibs compiled from the *other* worktree's sources (cargo fingerprints path deps by name+version, not absolute path). D34's new `Db::remove_calendar`/`pending_event_ids` were invisible to the bin — `error[E0599]` on correct code.
+**Context**: Any parallel worktree workflow (subagents, D-items).
+**Action**: NEVER share `CARGO_TARGET_DIR` across worktrees — use one dir per worktree (e.g. `/tmp/opencode/target-<task>`). First build per dir is a full dep rebuild; that's the price of correctness.
+**Source**: wt-d34 test failure → isolated rerun green (918 passed)
+**Machines**: DGX
+
+### 2026-12-19 — i18n keep-both merges need a TS duplicate-key scan
+
+**Finding**: Branch i18n conflicts resolve cleanly as keep-both unions in `crates/i18n/src/lib.rs`, but the TS mirror `src/lib/i18n.ts` can end up with parallel copies of the same keys (stale draft section + final section) → svelte-check "object literal cannot have multiple properties with the same name". Mid-line unquoted keys (`search`, `events`, `tasks`) are easy to miss with naive line-regex scans.
+**Context**: D16 PR #41 frontend CI failure; recurred during D34 re-merge.
+**Action**: After any i18n union: (1) Rust catalog key count ≤4 per key (4 locales), (2) `npm run check` (svelte-check) in the worktree — node 22 available on DGX.
+**Source**: PR #41 CI logs + wt-d16 local repro
+**Machines**: DGX
+
+### 2026-12-19 — DGX toolchain must track CI stable (1.96 → 1.100.1)
+
+**Finding**: DGX had rustc 1.96 (May 2026); CI uses current stable. `str::trim_prefix` (used in `gcalendar-native` tests) is unstable on 1.96 → E0658, while CI passed. `rustup update stable` → 1.100.1 fixed it.
+**Context**: Any "works on CI, fails locally" surprise.
+**Action**: `rustup update` before trusting local builds; toolchain bumps invalidate cargo caches (full rebuild).
+**Source**: crates/native/src/lib.rs:444
+**Machines**: DGX
+
+### 2026-12-19 — cargo-xwin bundles its own LLVM tools
+
+**Finding**: System `lld` is NOT required: cargo-xwin ships `lld-link`/`clang-cl`/`llvm-ranlib` in `~/.cache/cargo-xwin`. SDK+CRT (~1.2GB) auto-download once and cache (DONE marker + `sdk/` dir).
+**Context**: DGX sudo doesn't elevate (apt install impossible) — worked around by extracting debs with `dpkg -x` into `~/opt/`, but turned out unnecessary.
+**Action**: For fresh machines: install cargo-xwin + rustup msvc target only; let xwin self-provision.
+**Source**: ~/.cache/cargo-xwin layout
+**Machines**: DGX
+
+### 2026-12-19 — eframe exe shipped as console subsystem
+
+**Finding**: `src-tauri/src/main.rs` had `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` but the primary eframe app didn't → every `gcalendar.exe` launch opened a console window (0.1.2 included).
+**Context**: Primary deliverable quality.
+**Action**: Fixed in PR #43; verify PE subsystem == 2 (GUI) in release checks.
+**Source**: src/main.rs:1
+**Machines**: both
+
+### 2026-12-19 — strict branch protection serializes PR merges
+
+**Finding**: `strict_required_status_checks_policy: true` on `protect-main` means every merge moves main and invalidates all other open PRs (re-update + CI rerun, ~8 min each). With 4+ queued PRs this costs ~1h of waiting.
+**Context**: Merge wave D5/D9/D31/D16/D34 + build fixes.
+**Action**: User approved disabling the strict flag (3 required checks stay). Toggle: Settings → Rules → protect-main → "Require branches to be up to date before merging". Re-evaluate in the 2026-12-21 review (automation `aut_28e834b820019ce011jO1OIwGZ`).
+**Source**: ruleset 29804894
+**Machines**: both
+
+### 2026-12-19 — local macOS cross-builds blocked without Apple SDK
+
+**Finding**: `cargo check/build --target aarch64-apple-darwin` fails compiling `libsqlite3-sys` bundled C (`cc` can't take `-arch arm64 -mmacosx-version-min`). Needs osxcross + SDK (Apple ID) — not viable headless on DGX.
+**Context**: "win/mac/linux versions" request.
+**Action**: macOS binaries come from CI (`release.yml`: ubuntu-latest + macos-latest x64). Local mac validation limited to code review; full builds on macOS runners or real Macs.
+**Source**: /tmp/opencode mac check log
+**Machines**: DGX
+
 ---
 
 ## 7. Current Sprint Research Focus (DGX Spark Week 1)
 
-| Day | Focus | Deliverable |
-|-----|-------|-------------|
-| 1 | Environment bootstrap + native build | `cargo build --release` passes |
-| 2 | cargo-xwin Windows cross-compile | `gcalendar.exe` runs on Windows |
-| 3 | Tauri cross-compile + tray test | `gcalendar-shell.exe` shows tray |
-| 4 | eframe feature gating fix | Clean Cargo.toml for Windows target |
-| 5 | CI pipeline draft | GitHub Actions YAML for cross-compile |
-| 6-7 | Performance baselines | Benchmark numbers in this doc |
+| Day | Focus | Deliverable | Status |
+|-----|-------|-------------|--------|
+| 1 | Environment bootstrap + native build | `cargo build --release` passes | ✅ 2026-12-19 (rustc 1.100.1; 918 workspace tests green) |
+| 2 | cargo-xwin Windows cross-compile | `gcalendar.exe` runs on Windows | ✅ build 2026-12-19 (PE32+ GUI x64); runtime check pending |
+| 3 | Tauri cross-compile + tray test | `gcalendar-shell.exe` shows tray | 🔄 starting |
+| 4 | eframe feature gating fix | Clean Cargo.toml for Windows target | ✅ 2026-12-19, merged via PR #43 |
+| 5 | CI pipeline draft | GitHub Actions YAML for cross-compile | ⏳ |
+| 6-7 | Performance baselines | Benchmark numbers in this doc | ⏳ |
+
+> Note (2026-12-19, DGX): day 1–4 compressed into one session — the merge wave
+> (D5/D9/D31/D16/D34 PRs + build fixes) ran in parallel with bootstrap.
 
 ---
 
