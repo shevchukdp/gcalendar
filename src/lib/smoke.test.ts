@@ -78,6 +78,24 @@ describe("i18n", () => {
     expect(eventsCount("en", 3)).toBe("3 events");
   });
 
+  it("calendar delete dialog keys exist in every locale (task D34)", () => {
+    const keys = [
+      "calendars.delete_title", "calendars.delete_confirm",
+      "calendars.delete_events_count.one", "calendars.delete_events_count.few",
+      "calendars.delete_events_count.many", "calendars.delete_events_count.other",
+      "calendars.delete_pending", "calendars.delete_primary_blocked",
+      "calendars.delete_action", "calendars.delete_cancel",
+    ];
+    for (const loc of SUPPORTED) {
+      for (const k of keys) {
+        expect(tr(loc, k), `${loc} ${k}`).not.toBe(k);
+      }
+    }
+    expect(tr("de", "calendars.delete_cancel")).toBe("Abbrechen");
+    expect(tr("ru", "calendars.delete_events_count.few")).toContain("{}");
+    expect(tr("uk", "calendars.delete_primary_blocked")).toBe("Основний календар видалити не можна.");
+  });
+
   // ---- new keys (shortcuts / status line / sync thread / detail / validation) ----
 
   const NEW_KEYS = [
