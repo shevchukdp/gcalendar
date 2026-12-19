@@ -9,7 +9,6 @@ name = "gcalendar"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 gcalendar-core = { path = "crates/core" }
 gcalendar-db = { path = "crates/db" }
 gcalendar-google = { path = "crates/google" }
@@ -23,6 +22,17 @@ png = "0.18"
 keyring.workspace = true
 tokio = { version = "1", features = ["rt", "time", "macros"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+uuid = { version = "1", features = ["v4"] }
+
+# eframe backend features are platform-specific: x11/wayland only exist (and
+# only make sense) on Linux/Unix. Keeping them out of the Windows dep graph
+# lets `cargo xwin --target x86_64-pc-windows-msvc` skip the X11/Wayland
+# sys-crates entirely (see AGENTS.md "C Dependencies & Cross-Compilation").
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
 
 [workspace]
 resolver = "2"
