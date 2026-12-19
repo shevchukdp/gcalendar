@@ -152,6 +152,34 @@ const GRID_PAD_H: f32 = 6.0;
 /// egui panels carry no slide animation — the static panel is the accepted
 /// egui-side deviation for D10.
 const DETAIL_PANEL_WIDTH: f32 = 392.0;
+/// D11: the tasks right rail is a 264 px panel (design copy) — tasks migrated
+/// out of the 224 px left sidebar into this dedicated right-side home.
+const TASKS_RAIL_WIDTH: f32 = 264.0;
+/// D11: the central-panel floor. Whatever edge panels are open, the calendar
+/// grid keeps at least this much width; when the tasks rail would squeeze the
+/// central area below it, the detail panel yields (see
+/// `detail_yields_to_tasks_rail`).
+const CENTRAL_MIN_WIDTH_PX: f32 = 240.0;
+
+/// D11: whether the detail panel yields (hides) to the tasks right rail. The
+/// detail panel is selection-transient while the rail is a persistent
+/// workspace, so when the rail is open and the visible edge panels (sidebar +
+/// detail + rail) would leave the central grid narrower than
+/// [`CENTRAL_MIN_WIDTH_PX`], the detail panel gives up its space and the rail
+/// stays. Pure — the D32 `sidebar_auto_collapsed` pattern: unit-tested without
+/// an egui context (see `mod tests`).
+fn detail_yields_to_tasks_rail(
+    tasks_rail_open: bool,
+    sidebar_visibly_open: bool,
+    viewport_width: f32,
+) -> bool {
+    if !tasks_rail_open {
+        return false;
+    }
+    let left = if sidebar_visibly_open { SIDEBAR_WIDTH } else { 0.0 };
+    let edges = left + TASKS_RAIL_WIDTH + DETAIL_PANEL_WIDTH;
+    viewport_width - edges < CENTRAL_MIN_WIDTH_PX
+}
 /// The copy-link pill flips to "Copied" for 1.8 s (Tempora
 /// EventDetailDrawer.svelte:70-81), then flips back.
 const DETAIL_COPIED_MS: i64 = 1800;
@@ -376,6 +404,11 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
             .show(ui, |ui| sidebar(ui, app, &t));
     }
     let detail_id = app.selected.clone();
+    // D11: when the tasks rail is open and the edge panels would squeeze the
+    // central grid below the floor, the detail panel yields (selection-
+    // transient) so the persistent rail + grid keep their space.
+    let detail_yields =
+        detail_yields_to_tasks_rail(app.tasks_rail_open, sidebar_visibly_open, viewport_width);
     egui::Panel::bottom("status").exact_size(20.0).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -394,6 +427,7 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
 
     if let Some(id) = detail_id
         && let Some(ev) = app.events.iter().find(|e| e.id == id).cloned()
+        && !detail_yields
     {
         // The panel can outgrow the window (5 reminders + attendees + conference
         // + editor), so it scrolls instead of clipping its bottom.
@@ -407,6 +441,15 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
                     detail(&ctx, ui, app, &t, &ev);
                 });
         });
+    }
+
+    // D11: the tasks right rail (264 px). Added after the detail panel so the
+    // detail stays outermost (screen edge) and the rail sits between the detail
+    // and the central grid; the CentralPanel stays last (see the module note).
+    if app.tasks_rail_open {
+        egui::Panel::right("tasks_rail")
+            .exact_size(TASKS_RAIL_WIDTH)
+            .show(ui, |ui| tasks_rail(ui, app, &t));
     }
     egui::CentralPanel::default().show(ui, |ui| match app.view {
         ViewMode::Day => {
@@ -2362,20 +2405,21 @@ fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
             .response
             .on_hover_text(gcalendar_i18n::tr(&locale, "topbar.settings").unwrap_or_default());
 
-            // Tasks toggle: accent when the sidebar tasks section is shown.
+            // Tasks toggle (D11): accent when the tasks right rail is shown.
+            // Repointed from the old left-sidebar `tasks_open` section.
             if ui
                 .selectable_label(
-                    app.tasks_open,
+                    app.tasks_rail_open,
                     txt(
                         "☑",
                         14.0,
-                        if app.tasks_open { t.accent } else { t.text2 },
+                        if app.tasks_rail_open { t.accent } else { t.text2 },
                     ),
                 )
-                .on_hover_text(gcalendar_i18n::tr(&locale, "topbar.tasks").unwrap_or_default())
+                .on_hover_text(gcalendar_i18n::tr(&locale, "tasks.rail_toggle").unwrap_or_default())
                 .clicked()
             {
-                app.tasks_open = !app.tasks_open;
+                set_tasks_rail_open(app, !app.tasks_rail_open);
             }
 
             // Density toggle (state persisted as `density` = compact|comfortable).
@@ -4115,65 +4159,6 @@ fn sidebar(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
         ui.add_space(5.0);
         let menu_opened = draw_calendar_rows(ui, app, t);
         render_calendar_menu(ui.ctx(), app, t, menu_opened);
-
-        if app.tasks_open {
-            ui.add_space(5.0);
-            ui.label(strong(gcalendar_i18n::tr(&app.locale, "tasks").unwrap_or_default(), 12.0, t.text));
-            let lists: Vec<(String, String)> = app
-                .task_lists
-                .iter()
-                .filter(|l| app.selected_account.as_ref().map_or(true, |a| &l.account_id == a))
-                .map(|l| (l.id.clone(), l.title.clone()))
-                .collect();
-            if lists.is_empty() {
-                // N35: the tasks list renders empty (no task lists in this
-                // account scope) — the same centered card, kept minimal
-                // (title + CTA, no hint).
-                empty_state_card(
-                    ui,
-                    app,
-                    t,
-                    gcalendar_i18n::tr(&app.locale, "tasks.empty").unwrap_or_default(),
-                    None,
-                    true,
-                );
-            }
-            for (lid, title) in lists {
-                ui.label(txt(title, 11.0, t.muted));
-                let items: Vec<_> = app.tasks.iter().filter(|x| x.task_list_id == lid).cloned().collect();
-                if items.is_empty() {
-                    // D27: a task list can exist with zero tasks — a muted
-                    // "no tasks" line under the list title (same key as the
-                    // agenda's empty line, N35).
-                    ui.label(txt(
-                        gcalendar_i18n::tr(&app.locale, "tasks.empty").unwrap_or_default(),
-                        11.0,
-                        t.muted,
-                    ));
-                }
-                for task in items {
-                    let mut done = task.status == TaskStatus::Completed;
-                    let color = if done { t.muted } else { t.text2 };
-                    // clone the title: the row keeps using `task` for the badge
-                    let title = task.title.clone();
-                    ui.horizontal(|ui| {
-                        if ui.checkbox(&mut done, txt(title, 11.0, color)).clicked() {
-                            if let Some(i) = app.tasks.iter().position(|x| x.id == task.id) {
-                                app.tasks[i].status =
-                                    if done { TaskStatus::Completed } else { TaskStatus::NeedsAction };
-                                // durable: store + outbox, never memory only (FR-6)
-                                let updated = app.tasks[i].clone();
-                                app.persist_task_update(&updated);
-                            }
-                        }
-                        // due badge + snooze for open tasks (same path as agenda)
-                        if !done {
-                            task_due_badge(ui, app, t, &task);
-                        }
-                    });
-                }
-            }
-        }
 
         ui.add_space(5.0);
         ui.label(strong(gcalendar_i18n::tr(&app.locale, "panel.shortcuts").unwrap_or_default(), 12.0, t.text));
@@ -6457,6 +6442,18 @@ pub fn set_agenda_scope(app: &mut GCalendarApp, scope: AgendaScope) {
     }
 }
 
+/// D11: toggle the tasks right rail and persist the choice to the
+/// `tasks_rail_open` settings row (the same `setting`/`set_setting` pattern as
+/// `density` / `agenda_scope`). The write is read back at the next startup
+/// (`GCalendarApp::new`); the in-memory change is instant. Replaces the old
+/// in-memory-only `tasks_open` flag of the left-sidebar tasks section.
+fn set_tasks_rail_open(app: &mut GCalendarApp, open: bool) {
+    app.tasks_rail_open = open;
+    if let Some(d) = app.db.as_ref() {
+        let _ = d.set_setting("tasks_rail_open", if open { "1" } else { "0" });
+    }
+}
+
 /// N27: the agenda date window for a scope, as inclusive `(first, last)`
 /// calendar days. `TwentyOneDays` = the existing `agenda_days` window
 /// (anchor .. anchor + days − 1); `All` = anchor ± 5 years (the design copy
@@ -6881,6 +6878,200 @@ fn snooze_task(app: &mut GCalendarApp, task_id: &str) {
             let tpl = gcalendar_i18n::tr(&app.locale, "task.snoozed").unwrap_or_default();
             let day = gcalendar_core::policy::local_date(app.display_tz.as_deref(), &new_due);
             app.status_line = gcalendar_i18n::fmt_msg(&tpl, &[&fmt_day(&app.locale, day)]);
+        }
+    }
+}
+
+// ------------------------------------------------------------- tasks rail
+
+/// D11: the tasks right rail (264px) — the dedicated home tasks migrated into
+/// from the old left-sidebar section. A fixed header (title + open-task count
+/// + ✕ close), a scrolling body with one section per in-scope task list, and a
+/// fixed footer "Add task" button that opens Quick Add in Task mode. Each list
+/// renders its open tasks as durable checkbox rows (`persist_task_update`:
+/// store + outbox, never memory-only — FR-6) with due badges, plus a collapsed
+/// "Completed" section. With no task lists in scope it shows the same empty
+/// card the sidebar section used; a list with zero tasks keeps the muted "no
+/// tasks" line (D27).
+fn tasks_rail(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
+    // Task lists in the current account scope (same filter as the old section).
+    let lists: Vec<(String, String)> = app
+        .task_lists
+        .iter()
+        .filter(|l| app.selected_account.as_ref().map_or(true, |a| &l.account_id == a))
+        .map(|l| (l.id.clone(), l.title.clone()))
+        .collect();
+    // Open-task count across the in-scope lists (the header badge).
+    let open_count = app
+        .tasks
+        .iter()
+        .filter(|x| x.status == TaskStatus::NeedsAction)
+        .filter(|x| lists.iter().any(|(lid, _)| x.task_list_id == *lid))
+        .count();
+
+    // Header: title + open count + ✕ close (right-aligned, settings-drawer ✕).
+    ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        ui.label(strong(
+            gcalendar_i18n::tr(&app.locale, "tasks").unwrap_or_default(),
+            13.0,
+            t.text,
+        ));
+        if open_count > 0 {
+            ui.label(num(open_count.to_string(), 11.0, t.muted));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(10.0);
+            if ui
+                .add(
+                    egui::Button::new(txt("✕", 12.0, t.text2))
+                        .frame(false)
+                        .corner_radius(14.0),
+                )
+                .on_hover_text(gcalendar_i18n::tr(&app.locale, "tasks.rail_toggle").unwrap_or_default())
+                .clicked()
+            {
+                set_tasks_rail_open(app, false);
+            }
+        });
+    });
+    ui.separator();
+
+    // Footer "Add task" reserved height: the body ScrollArea is capped to the
+    // space left above it so the footer stays pinned at the rail's bottom.
+    const FOOTER_H: f32 = 46.0;
+    let body_max = (ui.available_height() - FOOTER_H).max(0.0);
+
+    if lists.is_empty() {
+        // N35/D11: no task lists in this account scope — the same centered
+        // card the sidebar section used (title + CTA, no hint).
+        empty_state_card(
+            ui,
+            app,
+            t,
+            gcalendar_i18n::tr(&app.locale, "tasks.empty").unwrap_or_default(),
+            None,
+            true,
+        );
+    } else {
+        egui::ScrollArea::vertical()
+            .max_height(body_max)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                for (lid, title) in &lists {
+                    ui.label(txt(title, 11.0, t.muted));
+                    let open: Vec<Task> = app
+                        .tasks
+                        .iter()
+                        .filter(|x| x.task_list_id == *lid && x.status == TaskStatus::NeedsAction)
+                        .cloned()
+                        .collect();
+                    let done: Vec<Task> = app
+                        .tasks
+                        .iter()
+                        .filter(|x| x.task_list_id == *lid && x.status == TaskStatus::Completed)
+                        .cloned()
+                        .collect();
+                    if open.is_empty() && done.is_empty() {
+                        // D27: a task list can exist with zero tasks — a muted
+                        // "no tasks" line under the list title (same key as the
+                        // agenda's empty line, N35).
+                        ui.label(txt(
+                            gcalendar_i18n::tr(&app.locale, "tasks.empty").unwrap_or_default(),
+                            11.0,
+                            t.muted,
+                        ));
+                    }
+                    for task in &open {
+                        task_row(ui, app, t, task);
+                    }
+                    if !done.is_empty() {
+                        completed_section(ui, app, t, lid, &done);
+                    }
+                }
+                ui.add_space(4.0);
+            });
+    }
+
+    // Footer: "Add task" → Quick Add in Task mode (centered, fresh draft).
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        if ui
+            .button(gcalendar_i18n::tr(&app.locale, "tasks.rail_add").unwrap_or_default())
+            .clicked()
+        {
+            // Open Quick Add in Task mode with a clean form: the popover title
+            // binds to `quickadd_draft.title`, so dropping the draft lets
+            // `quick_add` re-init a fresh one (the grid-path `quickadd_text`
+            // and the anchored position are cleared too; anchor=None centres).
+            app.quickadd_mode = QuickAddMode::Task;
+            app.quickadd_draft = None;
+            app.quickadd_text.clear();
+            app.quickadd_prefill = None;
+            app.quickadd_anchor = None;
+            app.quickadd_open = true;
+        }
+    });
+}
+
+/// D11: one task row in the rail — a durable checkbox (store + outbox via
+/// `persist_task_update`, never memory-only: FR-6) plus the due badge + snooze
+/// for open tasks (the same path as the agenda). This is the migrated body of
+/// the old left-sidebar task row.
+fn task_row(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, task: &Task) {
+    let mut done = task.status == TaskStatus::Completed;
+    let color = if done { t.muted } else { t.text2 };
+    // clone the title: the row keeps using `task` for the badge
+    let title = task.title.clone();
+    ui.horizontal(|ui| {
+        if ui.checkbox(&mut done, txt(title, 11.0, color)).clicked() {
+            if let Some(i) = app.tasks.iter().position(|x| x.id == task.id) {
+                app.tasks[i].status =
+                    if done { TaskStatus::Completed } else { TaskStatus::NeedsAction };
+                // durable: store + outbox, never memory only (FR-6)
+                let updated = app.tasks[i].clone();
+                app.persist_task_update(&updated);
+            }
+        }
+        // due badge + snooze for open tasks (same path as agenda)
+        if !done {
+            task_due_badge(ui, app, t, task);
+        }
+    });
+}
+
+/// D11: the collapsed "Completed" section of a task list. Starts closed; the
+/// disclosure reads "Show completed (N)" while collapsed and flips to the
+/// "Completed (N)" heading once expanded. Open/closed state is transient egui
+/// data keyed by the list id (UI-only, not persisted — same as the other
+/// toggles). Completed rows use the same durable checkbox path as open tasks.
+fn completed_section(
+    ui: &mut egui::Ui,
+    app: &mut GCalendarApp,
+    t: &Tokens,
+    list_id: &str,
+    done: &[Task],
+) {
+    let id = egui::Id::unique(("tasks_rail_completed_open", list_id));
+    let open = ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    let key = if open {
+        "tasks.rail_completed"
+    } else {
+        "tasks.rail_show_completed"
+    };
+    let label = format!(
+        "{} ({})",
+        gcalendar_i18n::tr(&app.locale, key).unwrap_or_default(),
+        done.len()
+    );
+    if ui.small_button(txt(label, 11.0, t.muted)).clicked() {
+        ui.ctx().data_mut(|d| d.insert_temp(id, !open));
+    }
+    if open {
+        for task in done {
+            task_row(ui, app, t, task);
         }
     }
 }
@@ -8713,7 +8904,9 @@ fn palette(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                 }
             }
 
-            // Tasks (open the sidebar so the task is visible).
+            // Tasks (D11: open the tasks right rail so the task is visible —
+            // tasks migrated out of the left sidebar, so the sidebar no longer
+            // has to open for them).
             if !tasks.is_empty() {
                 ui.label(strong(gcalendar_i18n::tr(&app.locale, "tasks").unwrap_or_default(), 12.0, t.accent));
             }
@@ -8721,8 +8914,7 @@ fn palette(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                 if let Some(task) = h.as_task() {
                     let title = task.title.clone();
                     if ui.button(txt(title, 12.0, t.text)).clicked() {
-                        app.tasks_open = true;
-                        app.sidebar_open = true;
+                        set_tasks_rail_open(app, true);
                         app.palette_open = false;
                     }
                 }
@@ -10828,6 +11020,40 @@ pub fn settings_drawer(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- task D11: the tasks-rail / detail-panel collapse rule ----
+    // The detail panel (selection-transient) yields to the persistent tasks
+    // rail whenever the open edge panels would squeeze the central grid below
+    // CENTRAL_MIN_WIDTH_PX. Thresholds: sidebar(224) + detail(392) + rail(264)
+    // = 880 → yields below 880 + 240 = 1120; sidebar closed → 656 → below 896.
+
+    #[test]
+    fn detail_never_yields_when_the_rail_is_closed() {
+        // No rail → the detail panel keeps its space at any width.
+        assert!(!detail_yields_to_tasks_rail(false, true, 900.0));
+        assert!(!detail_yields_to_tasks_rail(false, false, 300.0));
+        assert!(!detail_yields_to_tasks_rail(false, true, 10_000.0));
+    }
+
+    #[test]
+    fn detail_yields_when_the_rail_squeezes_the_central_floor() {
+        // Sidebar open: edges = 224 + 392 + 264 = 880; the floor is 240, so the
+        // detail yields below 1120. At the 900px minimum the central area would
+        // be a 20px sliver → the detail gives up its space.
+        assert!(detail_yields_to_tasks_rail(true, true, 900.0));
+        assert!(detail_yields_to_tasks_rail(true, true, 1119.9));
+        assert!(!detail_yields_to_tasks_rail(true, true, 1120.0)); // exactly at the floor
+        assert!(!detail_yields_to_tasks_rail(true, true, 1200.0));
+    }
+
+    #[test]
+    fn detail_kept_when_sidebar_closed_at_the_min_window() {
+        // Sidebar closed: edges = 392 + 264 = 656; the floor is reached at 896,
+        // so the 900px minimum window (244px central) keeps the detail panel.
+        assert!(!detail_yields_to_tasks_rail(true, false, 900.0));
+        assert!(detail_yields_to_tasks_rail(true, false, 895.9));
+        assert!(!detail_yields_to_tasks_rail(true, false, 896.0));
+    }
 
     // The grid's y↔minute mapping and column hit-testing (the drag-to-create
     // geometry). The snapping math itself is unit-tested in gcalendar-core
