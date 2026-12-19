@@ -916,7 +916,14 @@
     {#if displayedDays.length === 0}
       {#if spotlightEvents.length === 0}
         <div class="empty">
-          {scope === "all" ? L("popover.all_empty") : L("popover.no_upcoming")}
+          <!-- D27: empty-state card — mirrors the eframe `empty_state_card`
+               recipe (surface + border + r12, title + hint). No CTA. -->
+          <div class="empty-card">
+            <p class="empty-title">
+              {scope === "all" ? L("popover.all_empty") : L("popover.no_upcoming")}
+            </p>
+            <p class="empty-hint">{L("agenda.empty_hint")}</p>
+          </div>
         </div>
       {:else}
         <div class="empty-spacer"></div>
@@ -1120,7 +1127,7 @@
                         {/if}
                       </button>
                     {:else}
-                      <div class="dd-empty">{L("panel.calendars")}</div>
+                      <div class="dd-empty">{L("popover.no_calendars")}</div>
                     {/each}
                   </div>
                 {/if}
@@ -1820,6 +1827,29 @@
     padding: 0 12px;
     text-align: center;
     font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  /* D27: the empty-state card (surface + border + r12 + title + hint,
+     mirroring the eframe `empty_state_card`; no CTA). */
+  .empty-card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 12px;
+    padding: 14px 16px;
+    text-align: center;
+    max-width: 300px;
+  }
+
+  .empty-title {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-primary);
+  }
+
+  .empty-hint {
+    margin: 4px 0 0;
+    font-size: 11px;
     color: var(--text-muted);
   }
 
