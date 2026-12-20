@@ -37,6 +37,11 @@ const REMINDER_HORIZON_MIN: i64 = 24 * 60;
 /// Seconds between scheduler ticks (the poll cadence drives repaints anyway).
 const REMINDER_TICK_SECS: u64 = 30;
 
+/// Obsidian Phase 1: debounce window (ms) for vault FS-watch rescans — a
+/// save storm (editor swap files, sync clients) collapses into one rescan
+/// once the watcher goes quiet for this long.
+const VAULT_DEBOUNCE_MS: u128 = 400;
+
 /// A reminder that is due now (FR-9): shown as an in-app notification with
 /// open / join / snooze / dismiss actions.
 #[derive(Debug, Clone)]
@@ -545,6 +550,32 @@ pub struct GCalendarApp {
     /// "sent" check-mark (Tempora SettingsDrawer.svelte:60-67). `None` =
     /// never fired / the mark has expired.
     test_toast_at: Option<std::time::Instant>,
+
+    // ----- Obsidian Phase 1: read-only vault connector (appended at the
+    // very end of the struct; other parallel slices append here too) -----
+    /// Vault integration on. Persisted as the `obsidian_enabled` settings
+    /// row; the settings drawer's checkbox writes it through
+    /// [`GCalendarApp::apply_obsidian`], which re-validates the vault shape.
+    obsidian_enabled: bool,
+    /// Vault directory (must contain `.obsidian/`). `obsidian_vault_path` row.
+    obsidian_vault_path: String,
+    /// Optional vault-relative subfolder holding the daily notes (e.g.
+    /// "Daily"). `obsidian_note_folder` row; empty = scan the whole vault.
+    obsidian_note_folder: String,
+    /// Parsed vault cache — display-only, never written back. `None` =
+    /// disabled, invalid or not yet scanned. Refreshed by
+    /// [`GCalendarApp::rescan_vault`] (watcher tick / Rescan button / boot).
+    vault: Option<gcalendar_obsidian::VaultSnapshot>,
+    /// Inline vault-guard error (i18n key) shown in the settings drawer.
+    /// Set by [`GCalendarApp::apply_obsidian`] when the enable/save gate
+    /// rejects the path (ROADMAP acceptance criterion).
+    vault_error: Option<&'static str>,
+    /// FS watcher + change channel; `None` = not watching (disabled, invalid
+    /// path, or the watcher could not start — the Rescan button still works).
+    vault_watcher: Option<gcalendar_obsidian::VaultWatcher>,
+    /// Debounce stamp: when the watcher last signalled a change. The rescan
+    /// runs once [`VAULT_DEBOUNCE_MS`] of quiet pass (`poll_vault`).
+    vault_dirty_at: Option<std::time::Instant>,
 }
 
 impl GCalendarApp {
@@ -652,6 +683,23 @@ impl GCalendarApp {
             .and_then(|d| d.setting("tasks_rail_open").ok().flatten())
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(true);
+        // Obsidian Phase 1: read-only vault connector settings (the
+        // `density`/`agenda_scope` settings-row pattern). The connector is
+        // off by default; `apply_obsidian` below re-validates + scans when
+        // it was left on.
+        let obsidian_enabled = db
+            .as_ref()
+            .and_then(|d| d.setting("obsidian_enabled").ok().flatten())
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let obsidian_vault_path = db
+            .as_ref()
+            .and_then(|d| d.setting("obsidian_vault_path").ok().flatten())
+            .unwrap_or_default();
+        let obsidian_note_folder = db
+            .as_ref()
+            .and_then(|d| d.setting("obsidian_note_folder").ok().flatten())
+            .unwrap_or_default();
         let initial_anchor = gcalendar_core::policy::local_date(display_tz.as_deref(), &now);
         let mut app = GCalendarApp {
             clock: SystemClock,
@@ -732,12 +780,26 @@ impl GCalendarApp {
             settings_open: false,
             settings_anim_at: None,
             test_toast_at: None,
+            // Obsidian Phase 1: read-only vault connector (see the field docs)
+            obsidian_enabled,
+            obsidian_vault_path,
+            obsidian_note_folder,
+            vault: None,
+            vault_error: None,
+            vault_watcher: None,
+            vault_dirty_at: None,
         };
         ui::install(&cc.egui_ctx, app.dark);
         if let Some(d) = app.db.as_ref() {
             // Crash recovery: ops left `in_flight` by a previous run are handed
             // back to the queue so they are retried instead of stranded.
             let _ = d.recover_in_flight();
+        }
+        // Obsidian Phase 1: a remembered-on connector re-validates its vault
+        // shape here (a moved/removed vault surfaces the inline error in the
+        // settings drawer instead of failing silently) and starts the watch.
+        if app.obsidian_enabled {
+            app.apply_obsidian();
         }
         if let Some(d) = app.db.as_ref() {
             // keep the §5.4 keys present so the store is self-describing
@@ -757,6 +819,14 @@ impl GCalendarApp {
                 ("sync_policy", app.sync_policy.clone()),
                 // N27: the agenda scope row is self-describing too.
                 ("agenda_scope", app.agenda_scope.key().to_string()),
+                // Obsidian Phase 1: the vault connector rows too (empty path/
+                // folder are simply not seeded — same rule as the others).
+                (
+                    "obsidian_enabled",
+                    if app.obsidian_enabled { "1" } else { "0" }.to_string(),
+                ),
+                ("obsidian_vault_path", app.obsidian_vault_path.clone()),
+                ("obsidian_note_folder", app.obsidian_note_folder.clone()),
             ];
             for (k, v) in want {
                 if d.setting(k).ok().flatten().is_none() && !v.is_empty() {
@@ -1142,6 +1212,137 @@ impl GCalendarApp {
             self.status_line = self.build_status_line();
         } else {
             self.status_line = outcome.summary;
+        }
+    }
+
+    // -------------------------------------------------- Obsidian Phase 1
+
+    /// Persist + apply the vault settings.
+    ///
+    /// Validation gate (ROADMAP acceptance criterion): the path must exist and
+    /// look like a vault (`.obsidian/` present) before the connector turns on
+    /// — otherwise an inline error is shown and nothing is watched or parsed.
+    /// The raw fields are persisted first (the drawer live-applies every other
+    /// setting the same way), so an in-progress edit survives a failed gate;
+    /// the *enabled* flag is re-persisted corrected when the gate rejects.
+    /// Read-only contract: this never writes to the vault.
+    pub fn apply_obsidian(&mut self) {
+        if let Some(d) = self.db.as_ref() {
+            let _ = d.set_setting(
+                "obsidian_enabled",
+                if self.obsidian_enabled { "1" } else { "0" },
+            );
+            let _ = d.set_setting("obsidian_vault_path", &self.obsidian_vault_path);
+            let _ = d.set_setting("obsidian_note_folder", &self.obsidian_note_folder);
+        }
+        if !self.obsidian_enabled {
+            self.vault_watcher = None;
+            self.vault = None;
+            self.vault_error = None;
+            self.vault_dirty_at = None;
+            return;
+        }
+        let path = std::path::Path::new(self.obsidian_vault_path.trim());
+        if self.obsidian_vault_path.trim().is_empty() {
+            self.disable_vault_with_error("obsidian.err_no_path");
+            return;
+        }
+        match gcalendar_obsidian::validate_vault(path) {
+            Ok(()) => {}
+            Err(err) => {
+                let key = match err {
+                    gcalendar_obsidian::VaultGuardError::PathMissing => "obsidian.err_not_found",
+                    gcalendar_obsidian::VaultGuardError::NotADirectory => "obsidian.err_not_dir",
+                    gcalendar_obsidian::VaultGuardError::NotAVault => "obsidian.err_not_vault",
+                };
+                self.disable_vault_with_error(key);
+                return;
+            }
+        }
+        self.vault_error = None;
+        // Watch root: the note folder when set, else the vault root (that is
+        // where the daily notes live in both configurations).
+        let vault_path = path.to_path_buf();
+        let note_folder = self.obsidian_note_folder.trim();
+        let watch_root = if note_folder.is_empty() {
+            vault_path.clone()
+        } else {
+            vault_path.join(note_folder)
+        };
+        // Best-effort watch: when it cannot start (permissions, watch limits)
+        // the connector still works via the boot scan + the Rescan button.
+        self.vault_watcher =
+            gcalendar_obsidian::VaultWatcher::start(std::slice::from_ref(&watch_root)).ok();
+        self.rescan_vault();
+    }
+
+    /// Tear the connector down with an inline error (the enable gate rejected
+    /// the path — the checkbox stays off until the path is fixed again).
+    fn disable_vault_with_error(&mut self, key: &'static str) {
+        self.obsidian_enabled = false;
+        if let Some(d) = self.db.as_ref() {
+            let _ = d.set_setting("obsidian_enabled", "0");
+        }
+        self.vault_error = Some(key);
+        self.vault_watcher = None;
+        self.vault = None;
+        self.vault_dirty_at = None;
+    }
+
+    /// Re-read the vault from disk into [`GCalendarApp::vault`] (display-only;
+    /// never writes to the vault). Called at boot, on apply, on Rescan and on
+    /// watcher ticks.
+    pub fn rescan_vault(&mut self) {
+        if !self.obsidian_enabled {
+            return;
+        }
+        let path = std::path::Path::new(self.obsidian_vault_path.trim());
+        let note_folder = self.obsidian_note_folder.trim();
+        let folder = if note_folder.is_empty() {
+            None
+        } else {
+            Some(note_folder)
+        };
+        let today =
+            gcalendar_core::policy::local_date(self.display_tz.as_deref(), &self.clock.now());
+        match gcalendar_obsidian::scan_vault(path, folder, today) {
+            Ok(snapshot) => {
+                self.vault = Some(snapshot);
+                self.vault_error = None;
+            }
+            Err(err) => {
+                self.vault = None;
+                self.vault_error = Some(match err {
+                    gcalendar_obsidian::VaultGuardError::PathMissing => "obsidian.err_not_found",
+                    gcalendar_obsidian::VaultGuardError::NotADirectory => "obsidian.err_not_dir",
+                    gcalendar_obsidian::VaultGuardError::NotAVault => "obsidian.err_not_vault",
+                });
+            }
+        }
+    }
+
+    /// Obsidian Phase 1: drain the FS watcher (debounced) and rescan once the
+    /// vault goes quiet for [`VAULT_DEBOUNCE_MS`]. While a watch is up the UI
+    /// wakes once per second so note changes surface without user input (the
+    /// agenda view otherwise never repaints on its own).
+    fn poll_vault(&mut self, ctx: &egui::Context) {
+        if self.vault_watcher.is_none() {
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        let mut dirty = false;
+        if let Some(watcher) = self.vault_watcher.as_ref() {
+            dirty = watcher.drain();
+        }
+        if dirty {
+            self.vault_dirty_at = Some(std::time::Instant::now());
+        }
+        if let Some(at) = self.vault_dirty_at
+            && at.elapsed().as_millis() >= VAULT_DEBOUNCE_MS
+        {
+            self.vault_dirty_at = None;
+            self.rescan_vault();
+            ctx.request_repaint();
         }
     }
 
@@ -1667,6 +1868,19 @@ impl GCalendarApp {
             if !v.is_empty() {
                 self.sync_policy = v;
             }
+        }
+        // Obsidian Phase 1: the vault connector rows follow the store.
+        if let Ok(Some(v)) = db.setting("obsidian_enabled") {
+            self.obsidian_enabled = v == "1" || v.eq_ignore_ascii_case("true");
+        }
+        if let Ok(Some(v)) = db.setting("obsidian_vault_path") {
+            self.obsidian_vault_path = v;
+        }
+        if let Ok(Some(v)) = db.setting("obsidian_note_folder") {
+            self.obsidian_note_folder = v;
+        }
+        if self.obsidian_enabled {
+            self.apply_obsidian();
         }
         self.anchor = gcalendar_core::policy::local_date(self.display_tz.as_deref(), &self.clock.now());
     }
@@ -3284,6 +3498,7 @@ impl eframe::App for GCalendarApp {
         self.poll_login();
         self.poll_sync();
         self.poll_oauth_test();
+        self.poll_vault(ctx);
         self.tick_reminders();
         self.handle_shortcuts(ctx);
         self.maybe_auto_sync(ctx);
