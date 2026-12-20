@@ -11092,18 +11092,133 @@ fn render_calendar_settings_section(ui: &mut egui::Ui, app: &mut GCalendarApp, t
         }
     });
     if !cs.reminders_use_default {
+        // Locale-cloned helpers: `cs` borrows `app.quickadd_draft`, so the
+        // `unit_name(app, …)` helper can't be called inside the row loop.
+        let locale = app.locale.clone();
+        let tr = |k: &str| gcalendar_i18n::tr(&locale, k).unwrap_or_else(|| k.to_string());
+        let unit_label = |u: ReminderUnit| -> String {
+            let key = match u {
+                ReminderUnit::Minute => "minutes_short",
+                ReminderUnit::Hour => "hours_short",
+                ReminderUnit::Day => "days_short",
+                ReminderUnit::Week => "weeks_short",
+            };
+            tr(key)
+        };
+        // Custom reminders — add/edit/remove rows mirroring the D35 editor.
         ui.horizontal(|ui| {
             ui.add_space(40.0);
-            ui.label(txt(gcalendar_i18n::tr(&app.locale, "quickadd.reminders.custom").unwrap_or_default(), 13.0, t.muted));
-            // TODO: Wire ReminderEditor
-            ui.label(txt("(ReminderEditor TODO)", 12.0, t.muted));
+            ui.label(txt(tr("quickadd.reminders.custom"), 13.0, t.muted));
         });
+        let mut remove_idx: Option<usize> = None;
+        for (i, reminder) in cs.reminders_custom.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.add_space(40.0);
+                let mut amount_str = reminder.amount.to_string();
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut amount_str)
+                            .desired_width(48.0)
+                            .hint_text("15"),
+                    )
+                    .changed()
+                    && let Ok(v) = amount_str.parse::<i64>()
+                    && (0..=40320).contains(&v)
+                {
+                    reminder.amount = v;
+                }
+                egui::ComboBox::from_id_salt(("quickadd_reminder_unit", i))
+                    .selected_text(unit_label(reminder.unit))
+                    .show_ui(ui, |ui| {
+                        for u in [
+                            ReminderUnit::Minute,
+                            ReminderUnit::Hour,
+                            ReminderUnit::Day,
+                            ReminderUnit::Week,
+                        ] {
+                            ui.selectable_value(&mut reminder.unit, u, unit_label(u));
+                        }
+                    });
+                egui::ComboBox::from_id_salt(("quickadd_reminder_method", i))
+                    .selected_text(
+                        if reminder.method == gcalendar_core::models::ReminderMethod::Email {
+                            tr("reminder_editor.method_email")
+                        } else {
+                            tr("reminder_editor.method_popup")
+                        },
+                    )
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut reminder.method,
+                            gcalendar_core::models::ReminderMethod::Popup,
+                            tr("reminder_editor.method_popup"),
+                        );
+                        ui.selectable_value(
+                            &mut reminder.method,
+                            gcalendar_core::models::ReminderMethod::Email,
+                            tr("reminder_editor.method_email"),
+                        );
+                    });
+                if ui
+                    .small_button(txt(tr("reminder_editor.remove"), 11.0, t.now))
+                    .clicked()
+                {
+                    remove_idx = Some(i);
+                }
+            });
+        }
+        if let Some(idx) = remove_idx {
+            cs.reminders_custom.remove(idx);
+        }
+        // Add row — disabled at the 5-row cap (Event::validate's bound).
+        let at_cap = cs.reminders_custom.len() >= EVENT_REMINDER_MAX;
+        ui.horizontal(|ui| {
+            ui.add_space(40.0);
+            if ui
+                .add_enabled(
+                    !at_cap,
+                    egui::Button::new(txt(tr("reminder_editor.add"), 11.0, t.accent)),
+                )
+                .clicked()
+            {
+                cs.reminders_custom.push(Reminder {
+                    method: gcalendar_core::models::ReminderMethod::Popup,
+                    amount: 15,
+                    unit: ReminderUnit::Minute,
+                });
+            }
+        });
+        if at_cap {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.add_space(40.0);
+                ui.add(
+                    egui::Label::new(txt(tr("validation.reminders_max"), 10.5, t.muted)).wrap(),
+                );
+            });
+        }
     } else {
         ui.horizontal(|ui| {
             ui.add_space(40.0);
             ui.label(txt(gcalendar_i18n::tr(&app.locale, "detail.using_calendar_default").unwrap_or_default(), 12.0, t.muted));
         });
     }
+}
+
+/// Quick-Add: the `Event.reminders` list for the event created by the
+/// popover. "Use default" stages no overrides (the calendar defaults apply);
+/// otherwise the custom rows carry over — capped at the same 5-row bound
+/// `Event::validate` enforces. Pure — unit-tested.
+fn plan_quickadd_reminders_save(
+    cs: &QuickAddCalendarSettingsDraft,
+) -> Result<Vec<Reminder>, &'static str> {
+    if cs.reminders_use_default {
+        return Ok(Vec::new());
+    }
+    if cs.reminders_custom.len() > EVENT_REMINDER_MAX {
+        return Err("validation.reminders_max");
+    }
+    Ok(cs.reminders_custom.clone())
 }
 
 // Submit from the new popover
@@ -11142,10 +11257,13 @@ fn submit_quick_add_popover(app: &mut GCalendarApp) {
     let color_id = draft.calendar_settings.color_id;
     let _availability = draft.calendar_settings.availability;
     let visibility = draft.calendar_settings.visibility;
-    let reminders = if draft.calendar_settings.reminders_use_default {
-        vec![]
-    } else {
-        draft.calendar_settings.reminders_custom.clone()
+    let reminders = match plan_quickadd_reminders_save(&draft.calendar_settings) {
+        Ok(r) => r,
+        Err(key) => {
+            app.status_line = gcalendar_i18n::tr(&app.locale, key).unwrap_or_default();
+            app.quickadd_draft = Some(draft); // restore draft on error
+            return;
+        }
     };
     let attendees = draft.guests.attendees.clone().into_iter().map(|a| gcalendar_core::models::Attendee {
         email: a.email,
@@ -12518,6 +12636,87 @@ mod tests {
         // Removing every row is a valid save: the calendar simply keeps no
         // defaults (new events fall back to their own reminders).
         check_reminders_cap(&[]).expect("0 rows is valid");
+    }
+
+    // ---- task: quick-add popover custom reminders ----
+    // The rows edited in the calendar-settings section persist into
+    // `draft.calendar_settings.reminders_custom` (live-synced to the grid
+    // preview) and flow into the created event's `Event.reminders` through
+    // `plan_quickadd_reminders_save` — pure, unit-tested here.
+
+    #[test]
+    fn quickadd_reminders_round_trip_preserves_rows() {
+        let custom = vec![
+            Reminder {
+                method: gcalendar_core::models::ReminderMethod::Email,
+                amount: 10,
+                unit: ReminderUnit::Minute,
+            },
+            Reminder {
+                method: gcalendar_core::models::ReminderMethod::Popup,
+                amount: 2,
+                unit: ReminderUnit::Day,
+            },
+        ];
+        let cs = QuickAddCalendarSettingsDraft {
+            reminders_use_default: false,
+            reminders_custom: custom.clone(),
+            ..Default::default()
+        };
+        let saved = plan_quickadd_reminders_save(&cs).expect("rows within the cap");
+        assert_eq!(saved, custom);
+    }
+
+    #[test]
+    fn quickadd_reminders_cap_rejects_sixth_row() {
+        let custom = vec![
+            Reminder {
+                method: gcalendar_core::models::ReminderMethod::Popup,
+                amount: 15,
+                unit: ReminderUnit::Minute,
+            };
+            EVENT_REMINDER_MAX + 1
+        ];
+        let cs = QuickAddCalendarSettingsDraft {
+            reminders_use_default: false,
+            reminders_custom: custom,
+            ..Default::default()
+        };
+        let err = plan_quickadd_reminders_save(&cs).expect_err("6 rows exceed the cap");
+        assert_eq!(err, "validation.reminders_max");
+        assert_eq!(EVENT_REMINDER_MAX, 5);
+    }
+
+    #[test]
+    fn quickadd_reminders_use_default_stages_no_overrides() {
+        // Checking "use calendar default" must stage an empty override list
+        // (the calendar defaults apply) — custom rows stay untouched in the
+        // draft but never reach the wire.
+        let custom = vec![Reminder {
+            method: gcalendar_core::models::ReminderMethod::Email,
+            amount: 30,
+            unit: ReminderUnit::Hour,
+        }];
+        let cs = QuickAddCalendarSettingsDraft {
+            reminders_use_default: true,
+            reminders_custom: custom,
+            ..Default::default()
+        };
+        let saved = plan_quickadd_reminders_save(&cs).expect("use-default mode is valid");
+        assert!(saved.is_empty());
+    }
+
+    #[test]
+    fn quickadd_reminders_empty_custom_list_is_valid() {
+        // Unchecking "use default" with no rows means "no reminders"
+        // (empty overrides on the wire) — the event keeps no reminders.
+        let cs = QuickAddCalendarSettingsDraft {
+            reminders_use_default: false,
+            reminders_custom: vec![],
+            ..Default::default()
+        };
+        let saved = plan_quickadd_reminders_save(&cs).expect("0 rows is valid");
+        assert!(saved.is_empty());
     }
 
     // ---- task D11: the tasks-rail / detail-panel collapse rule ----
