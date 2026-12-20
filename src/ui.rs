@@ -1375,10 +1375,32 @@ fn load_reminder_editor_modal(app: &GCalendarApp, modal: &mut ReminderEditorModa
     }
 }
 
+/// Calendar-defaults reminder cap guard: the Google API accepts at most 5
+/// overrides per calendar, the same bound D35's [`EVENT_REMINDER_MAX`]
+/// enforces per event — applied here per section (timed list ≤ 5, all-day
+/// list ≤ 5, matching the modal's two-section structure). Pure — unit-tested.
+fn check_reminders_cap(rows: &[ReminderDraft]) -> Result<(), &'static str> {
+    if rows.len() > EVENT_REMINDER_MAX {
+        return Err("validation.reminders_max");
+    }
+    Ok(())
+}
+
 /// Save the edited reminders to the staged settings.
 fn save_reminder_editor_modal(app: &mut GCalendarApp, modal: &mut ReminderEditorModal) {
     let Some(cal_id) = &modal.calendar_id else { return };
     let Some(db) = &app.db else { return };
+    // Belt-and-braces: the add buttons are disabled at the cap, so this
+    // should be unreachable — but if a list somehow exceeds 5 rows, refuse
+    // to stage it (the API would reject >5 overrides per calendar).
+    if check_reminders_cap(&modal.timed_reminders).is_err()
+        || check_reminders_cap(&modal.all_day_reminders).is_err()
+    {
+        modal.error = Some(
+            gcalendar_i18n::tr(&app.locale, "validation.reminders_max").unwrap_or_default(),
+        );
+        return;
+    }
     let timed: Vec<gcalendar_core::models::Reminder> = modal
         .timed_reminders
         .iter()
@@ -1556,9 +1578,19 @@ fn reminder_editor_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
                     if let Some(idx) = timed_remove_idx {
                         modal.timed_reminders.remove(idx);
                     }
+                    // Add row — disabled at the 5-row cap (Google API bound),
+                    // mirroring the D35 event editor's `at_cap` pattern.
+                    let timed_at_cap = modal.timed_reminders.len() >= EVENT_REMINDER_MAX;
                     ui.horizontal(|ui| {
                         if ui
-                            .button(txt(gcalendar_i18n::tr(&app.locale, "reminder_editor.add").unwrap_or_default(), 11.0, t.accent))
+                            .add_enabled(
+                                !timed_at_cap,
+                                egui::Button::new(txt(
+                                    gcalendar_i18n::tr(&app.locale, "reminder_editor.add").unwrap_or_default(),
+                                    11.0,
+                                    t.accent,
+                                )),
+                            )
                             .clicked()
                         {
                             modal.timed_reminders.push(ReminderDraft {
@@ -1568,6 +1600,17 @@ fn reminder_editor_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
                             });
                         }
                     });
+                    if timed_at_cap {
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(txt(
+                                gcalendar_i18n::tr(&app.locale, "validation.reminders_max").unwrap_or_default(),
+                                10.5,
+                                t.muted,
+                            ))
+                            .wrap(),
+                        );
+                    }
                     ui.add_space(8.0);
 
                     // All-day reminders section
@@ -1647,9 +1690,19 @@ fn reminder_editor_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
                     if let Some(idx) = allday_remove_idx {
                         modal.all_day_reminders.remove(idx);
                     }
+                    // Add row — disabled at the 5-row cap (Google API bound),
+                    // mirroring the D35 event editor's `at_cap` pattern.
+                    let all_day_at_cap = modal.all_day_reminders.len() >= EVENT_REMINDER_MAX;
                     ui.horizontal(|ui| {
                         if ui
-                            .button(txt(gcalendar_i18n::tr(&app.locale, "reminder_editor.add").unwrap_or_default(), 11.0, t.accent))
+                            .add_enabled(
+                                !all_day_at_cap,
+                                egui::Button::new(txt(
+                                    gcalendar_i18n::tr(&app.locale, "reminder_editor.add").unwrap_or_default(),
+                                    11.0,
+                                    t.accent,
+                                )),
+                            )
                             .clicked()
                         {
                             modal.all_day_reminders.push(ReminderDraft {
@@ -1659,6 +1712,17 @@ fn reminder_editor_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
                             });
                         }
                     });
+                    if all_day_at_cap {
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(txt(
+                                gcalendar_i18n::tr(&app.locale, "validation.reminders_max").unwrap_or_default(),
+                                10.5,
+                                t.muted,
+                            ))
+                            .wrap(),
+                        );
+                    }
                     ui.add_space(8.0);
 
                     // Live preview
@@ -11831,6 +11895,32 @@ mod tests {
         // reminders" (useDefault=false + empty overrides on the wire).
         let saved = plan_event_reminders_save(&[]).expect("0 rows is valid");
         assert!(saved.is_empty());
+    }
+
+    // ---- calendar-defaults reminder editor: per-list 5-row cap ----
+    // The Google API accepts at most 5 overrides per calendar; the modal
+    // caps each section (timed, all-day) at [`EVENT_REMINDER_MAX`], reusing
+    // D35's bound and the existing `validation.reminders_max` key.
+
+    #[test]
+    fn calendar_defaults_reminder_cap_allows_up_to_five_rows() {
+        let rows = vec![ReminderDraft::default(); EVENT_REMINDER_MAX];
+        check_reminders_cap(&rows).expect("5 rows is within the cap");
+    }
+
+    #[test]
+    fn calendar_defaults_reminder_cap_rejects_more_than_five() {
+        let rows = vec![ReminderDraft::default(); EVENT_REMINDER_MAX + 1];
+        let err = check_reminders_cap(&rows).expect_err("6 rows exceed the cap");
+        assert_eq!(err, "validation.reminders_max");
+        assert_eq!(EVENT_REMINDER_MAX, 5);
+    }
+
+    #[test]
+    fn calendar_defaults_reminder_cap_empty_rows_pass() {
+        // Removing every row is a valid save: the calendar simply keeps no
+        // defaults (new events fall back to their own reminders).
+        check_reminders_cap(&[]).expect("0 rows is valid");
     }
 
     // ---- task D11: the tasks-rail / detail-panel collapse rule ----
