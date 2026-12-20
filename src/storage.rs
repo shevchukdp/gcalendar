@@ -120,22 +120,34 @@ pub fn save_pointer(pointer: &Pointer) -> std::io::Result<()> {
     std::fs::write(path, serde_json::to_string_pretty(pointer).unwrap_or_default())
 }
 
+/// Returns a resolved data dir after running the one-time legacy OAuth token
+/// migration for it (first launch after upgrade): plaintext token files are
+/// moved into the OS keyring and zeroized/removed. Best-effort — a keyring or
+/// parse failure leaves the file for the next launch and never blocks startup.
+fn resolved(dir: PathBuf) -> Option<PathBuf> {
+    let _ = gcalendar_google::token_store::migrate_legacy_tokens_in_dirs(
+        &gcalendar_google::token_store::KeyringBackend,
+        std::slice::from_ref(&dir),
+    );
+    Some(dir)
+}
+
 /// Effective store directory, honouring the overrides:
 /// 1. `--data-dir <path>` (CLI), 2. `GCAL_DATA_DIR` (environment),
 /// 3. the remembered pointer, 4. `None` → ask the user.
 pub fn resolve(cli_dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(d) = cli_dir {
-        return Some(d.to_path_buf());
+        return resolved(d.to_path_buf());
     }
     if let Ok(d) = std::env::var("GCAL_DATA_DIR") {
         if !d.trim().is_empty() {
-            return Some(PathBuf::from(d));
+            return resolved(PathBuf::from(d));
         }
     }
     let pointer = load_pointer()?;
     let stored = PathBuf::from(&pointer.path);
     if stored.is_file() || stored.parent().map_or(false, |p| p.is_dir()) {
-        return Some(match stored.parent() {
+        return resolved(match stored.parent() {
             Some(p) if p.is_dir() => p.to_path_buf(),
             _ => Path::new(&pointer.path)
                 .parent()
@@ -145,7 +157,9 @@ pub fn resolve(cli_dir: Option<&Path>) -> Option<PathBuf> {
     }
     // The remembered path is gone: fall back to the location default when it
     // resolves, otherwise ask again.
-    DataLocation::parse(&pointer.location).and_then(DataLocation::dir)
+    DataLocation::parse(&pointer.location)
+        .and_then(DataLocation::dir)
+        .and_then(resolved)
 }
 
 /// Creates the directory (and checks it is writable) and returns the DB path.
