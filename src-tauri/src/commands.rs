@@ -274,11 +274,133 @@ fn calendars_json(db: &Db, account_ids: Option<Vec<String>>) -> Result<Vec<Value
         out.push(json!({
             "id": c.id, "accountId": c.external_id, "account": c.account_id,
             "summary": c.summary, "timeZone": c.time_zone,
+            // D33: the form-modal fields — description + 11-color palette slot.
+            "description": c.description, "colorId": c.color_id,
             "primary": c.is_primary, "selected": c.is_selected,
             "accessRole": access_role
         }));
     }
     Ok(out)
+}
+
+// ---------- calendar form (D33) ----------
+
+/// D33: create or update a calendar from the form modal. `id == None` creates
+/// a local calendar (`cal-local-{n}`, next free number, under the primary —
+/// else first — account, mirroring `import_ics`); `id == Some(..)` updates the
+/// editable fields of an existing calendar in place, preserving its identity
+/// (external id, provenance, primary/selection flags, access role). Returns
+/// the calendar id.
+///
+/// No outbox op is enqueued: the sync engine's `exec_op` handles only
+/// `event`/`task` entities and calendar fields never sync back to Google (the
+/// only calendar write is `calendar_patch` for default reminders), so the
+/// save is store-local by design.
+#[tauri::command]
+pub fn calendar_save(
+    state: State<'_, Mutex<AppState>>,
+    id: Option<String>,
+    name: String,
+    description: Option<String>,
+    color_id: Option<u8>,
+    time_zone: Option<String>,
+) -> Result<String, String> {
+    let st = state.lock().map_err(err)?;
+    let locale = st.locale();
+    calendar_save_in(
+        &st.db,
+        &locale,
+        id.as_deref(),
+        &name,
+        description.as_deref(),
+        color_id,
+        time_zone.as_deref(),
+    )
+}
+
+/// The `calendar_save` body — testable without a Tauri runtime (mirrors the
+/// `quick_add_in_locale` split).
+fn calendar_save_in(
+    db: &Db,
+    locale: &str,
+    id: Option<&str>,
+    name: &str,
+    description: Option<&str>,
+    color_id: Option<u8>,
+    time_zone: Option<&str>,
+) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(localize_validation(locale, "summary is required"));
+    }
+    let description = trimmed_non_empty(description).map(str::to_string);
+    let time_zone = trimmed_non_empty(time_zone).map(str::to_string);
+    let cal = match trimmed_non_empty(id) {
+        Some(id) => {
+            // Update: load the stored row and edit it in place so the Google
+            // identity, provenance and selection state survive the upsert.
+            let existing = db
+                .list_calendars(None)
+                .map_err(err)?
+                .into_iter()
+                .find(|c| c.id == id)
+                .ok_or_else(|| format!("calendar not found: {id}"))?;
+            let mut cal = existing;
+            cal.summary = name.to_string();
+            cal.description = description;
+            cal.color_id = color_id;
+            cal.time_zone = time_zone;
+            cal
+        }
+        None => {
+            // Create: local provenance under the primary (else first) account.
+            let accounts = db.list_accounts().map_err(err)?;
+            let account = accounts
+                .iter()
+                .find(|a| a.is_primary)
+                .or_else(|| accounts.first())
+                .ok_or_else(|| "no account to create a calendar in".to_string())?;
+            let taken: Vec<String> = db
+                .list_calendars(None)
+                .map_err(err)?
+                .into_iter()
+                .map(|c| c.id)
+                .collect();
+            // Review blocker: scan from 1 upward (shared pure helper), NOT
+            // from `taken.len() + 1` — with [c1, cal-local-1] present the
+            // free slot is cal-local-2, not cal-local-3.
+            let new_id = gcalendar_core::models::next_local_calendar_id(&taken);
+            gcalendar_core::models::Calendar {
+                id: new_id,
+                account_id: account.id.clone(),
+                external_id: None,
+                summary: name.to_string(),
+                description,
+                time_zone,
+                color_id,
+                is_primary: false,
+                is_selected: true,
+                provenance: gcalendar_core::models::Provenance::Local,
+                sync_token: None,
+                etag: None,
+                deleted_at: None,
+            }
+        }
+    };
+    // Same validation entries as events_create — Calendar::validate mirrors
+    // Event's rules (summary required, palette slot 1..=11).
+    for p in cal.validate() {
+        return Err(localize_validation(locale, &p));
+    }
+    db.upsert_calendar(&cal).map_err(err)?;
+    // D33 swatch pair: background = the chosen palette hex, foreground = the
+    // 0.35-luminance WCAG pick. No color chosen → columns keep their values.
+    if let Some(cid) = cal.color_id {
+        let bg = gcalendar_core::palette::EVENT_HEXES[(cid - 1) as usize];
+        let fg = gcalendar_core::palette::calendar_foreground(bg);
+        db.set_calendar_colors(&cal.id, bg, fg).map_err(err)?;
+    }
+    Ok(cal.id)
 }
 
 #[tauri::command]
@@ -1917,7 +2039,9 @@ mod tests {
             account_id: "a1".into(),
             external_id: Some("primary".into()),
             summary: "Primary".into(),
+            description: None,
             time_zone: Some("Europe/Kyiv".into()),
+            color_id: None,
             is_primary: true,
             is_selected: true,
             provenance: Provenance::Google,
@@ -1996,7 +2120,9 @@ mod tests {
             account_id: account_id.into(),
             external_id: Some(format!("ext-{calendar_id}")),
             summary: format!("Cal {calendar_id}"),
+            description: None,
             time_zone: Some("UTC".into()),
+            color_id: None,
             is_primary: false,
             is_selected: true,
             provenance: Provenance::Google,
@@ -2173,17 +2299,183 @@ mod tests {
         let c = &out[0];
         assert_eq!(
             keys(c),
-            ["accessRole", "account", "accountId", "id", "primary", "selected", "summary", "timeZone"]
+            [
+                "accessRole", "account", "accountId", "colorId", "description", "id",
+                "primary", "selected", "summary", "timeZone"
+            ]
         );
         assert_eq!(c["id"], "c1");
         assert_eq!(c["accountId"], "primary"); // external id
         assert_eq!(c["account"], "a1");
         assert_eq!(c["summary"], "Primary");
         assert_eq!(c["timeZone"], "Europe/Kyiv"); // the key demo mode omitted
+        // D33 form fields: unset on a pulled row, camelCase colorId.
+        assert!(c["description"].is_null());
+        assert!(c["colorId"].is_null());
         assert_eq!(c["primary"], true);
         assert_eq!(c["selected"], true);
         // schema default role is owner; Quick Add filters owner/writer
         assert_eq!(c["accessRole"], "owner");
+    }
+
+    #[test]
+    fn calendars_list_emits_description_and_color_id() {
+        let st = state();
+        let db = &st.lock().unwrap().db;
+        let mut c = calendar_row();
+        c.description = Some("Team sync notes".into());
+        c.color_id = Some(7);
+        db.upsert_calendar(&c).unwrap();
+        let out = calendars_json(db, None).unwrap();
+        assert_eq!(out[0]["description"], "Team sync notes");
+        assert_eq!(out[0]["colorId"], 7);
+    }
+
+    // ---------- D33: calendar_save (form modal create/edit) ----------
+
+    #[test]
+    fn calendar_save_creates_a_local_calendar_with_the_next_free_id() {
+        let db = db_with_account();
+        db.upsert_calendar(&calendar_row()).unwrap(); // c1
+        // an existing cal-local-1 forces the next free number to 2
+        let mut taken = calendar_row();
+        taken.id = "cal-local-1".into();
+        taken.external_id = None;
+        taken.is_primary = false;
+        taken.provenance = Provenance::Local;
+        db.upsert_calendar(&taken).unwrap();
+
+        let id = calendar_save_in(
+            &db,
+            "en",
+            None,
+            "  Team  ",
+            Some("Weekly sync notes"),
+            Some(7),
+            Some("Europe/Kyiv"),
+        )
+        .unwrap();
+        assert_eq!(id, "cal-local-2");
+
+        let cals = db.list_calendars(None).unwrap();
+        let c = cals.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(c.summary, "Team"); // trimmed
+        assert_eq!(c.description.as_deref(), Some("Weekly sync notes"));
+        assert_eq!(c.color_id, Some(7));
+        assert_eq!(c.time_zone.as_deref(), Some("Europe/Kyiv"));
+        assert_eq!(c.account_id, "a1"); // primary account
+        assert_eq!(c.provenance, Provenance::Local);
+        assert!(c.external_id.is_none());
+        assert!(!c.is_primary);
+        assert!(c.is_selected);
+        // the swatch pair lands in the bg/fg columns: slot 7 = #039BE5
+        // (luminance < 0.35 → light foreground #FFFFFF)
+        let (bg, fg): (String, String) = db
+            .conn()
+            .query_row(
+                "SELECT background_color, foreground_color FROM calendars WHERE id=?1",
+                rusqlite::params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(bg, gcalendar_core::palette::EVENT_HEXES[6]);
+        assert_eq!(fg, gcalendar_core::palette::calendar_foreground(&bg));
+        // no outbox op: calendar fields never sync back to Google
+        assert!(db.pending_ops("a1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn calendar_save_update_preserves_identity_and_selection() {
+        let db = db_with_account();
+        db.upsert_calendar(&calendar_row()).unwrap(); // c1: Google, external "primary"
+        db.set_calendar_access_role("c1", Some("writer")).unwrap();
+
+        let id =
+            calendar_save_in(&db, "en", Some("c1"), "Renamed", None, None, None).unwrap();
+        assert_eq!(id, "c1");
+        let c = db.list_calendars(None).unwrap().remove(0);
+        assert_eq!(c.summary, "Renamed");
+        assert_eq!(c.description, None);
+        assert_eq!(c.color_id, None);
+        // identity + flags + access role survive the in-place edit
+        assert_eq!(c.external_id.as_deref(), Some("primary"));
+        assert_eq!(c.provenance, Provenance::Google);
+        assert!(c.is_primary);
+        assert!(c.is_selected);
+        assert_eq!(db.calendar_access_role("c1").unwrap().as_deref(), Some("writer"));
+    }
+
+    #[test]
+    fn calendar_save_rejects_blank_name_and_out_of_range_color() {
+        let db = db_with_account();
+        assert_eq!(
+            calendar_save_in(&db, "en", None, "   ", None, None, None).unwrap_err(),
+            "summary is required"
+        );
+        assert_eq!(
+            calendar_save_in(&db, "en", None, "X", None, Some(12), None).unwrap_err(),
+            "color_id must be within the 11-color Google palette"
+        );
+        assert_eq!(
+            calendar_save_in(&db, "en", None, "X", None, Some(0), None).unwrap_err(),
+            "color_id must be within the 11-color Google palette"
+        );
+        // nothing was stored
+        assert!(db.list_calendars(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn calendar_save_update_of_unknown_or_deleted_id_fails() {
+        let db = db_with_account();
+        assert!(
+            calendar_save_in(&db, "en", Some("nope"), "X", None, None, None)
+                .unwrap_err()
+                .contains("calendar not found")
+        );
+        // a removed calendar is not editable through the form
+        db.upsert_calendar(&calendar_row()).unwrap();
+        db.remove_calendar("c1").unwrap();
+        assert!(
+            calendar_save_in(&db, "en", Some("c1"), "X", None, None, None)
+                .unwrap_err()
+                .contains("calendar not found")
+        );
+    }
+
+    #[test]
+    fn calendar_save_requires_an_account_to_create_into() {
+        let db = Db::open_in_memory().unwrap(); // no accounts at all
+        assert_eq!(
+            calendar_save_in(&db, "en", None, "X", None, None, None).unwrap_err(),
+            "no account to create a calendar in"
+        );
+    }
+
+    #[test]
+    fn calendar_save_command_round_trips_through_the_store() {
+        let db = db_with_account();
+        let app = mock_app(db);
+        let s = app.state::<Mutex<AppState>>();
+        let id = calendar_save(
+            s.clone(),
+            None,
+            "Team".into(),
+            Some("notes".into()),
+            Some(4),
+            Some("Europe/Kyiv".into()),
+        )
+        .unwrap();
+        assert_eq!(id, "cal-local-1");
+        let out = with_db(&app, |db| calendars_json(db, None).unwrap());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["summary"], "Team");
+        assert_eq!(out[0]["description"], "notes");
+        assert_eq!(out[0]["colorId"], 4);
+        // blank name is refused at the command boundary too
+        assert_eq!(
+            calendar_save(s.clone(), None, " ".into(), None, None, None).unwrap_err(),
+            "summary is required"
+        );
     }
 
     #[test]

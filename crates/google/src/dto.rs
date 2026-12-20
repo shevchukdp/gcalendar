@@ -415,7 +415,12 @@ pub fn map_calendar(g: &GCalendarItem, account_id: &str, local_id: &str) -> Cale
         account_id: account_id.to_string(),
         external_id: Some(g.id.clone()),
         summary: g.summary.clone().unwrap_or_default(),
+        // D33: calendarList carries neither description nor a consumed color
+        // field on the read side, and the sync engine never writes calendar
+        // fields back — both stay None on the Google pull path.
+        description: None,
         time_zone: g.time_zone.clone(),
+        color_id: None,
         is_primary: g.primary.unwrap_or(false),
         is_selected: g.selected.unwrap_or(true),
         provenance: Provenance::Google,

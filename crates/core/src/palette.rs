@@ -221,6 +221,27 @@ pub fn derive_pair(base: &str, context: &str) -> WcagPair {
     }
 }
 
+/// D33 (calendar form modal): the luminance threshold that splits a calendar
+/// swatch into "light" (dark text) vs "dark" (white text).
+pub const CALENDAR_FG_LUMINANCE_THRESHOLD: f64 = 0.35;
+/// D33: the dark foreground chosen for light calendar swatches.
+pub const CALENDAR_FG_DARK: &str = "#1D1D1D";
+/// D33: the light foreground chosen for dark calendar swatches.
+pub const CALENDAR_FG_LIGHT: &str = "#FFFFFF";
+
+/// D33: the WCAG-checked foreground for one calendar swatch `base` colour:
+/// [`CALENDAR_FG_DARK`] when the relative luminance is ≥
+/// [`CALENDAR_FG_LUMINANCE_THRESHOLD`], else [`CALENDAR_FG_LIGHT`]. Unparsable
+/// input falls back to the light foreground (the default swatch base is dark).
+pub fn calendar_foreground(base: &str) -> &'static str {
+    match parse_hex(base) {
+        Some([r, g, b]) if relative_luminance(r, g, b) >= CALENDAR_FG_LUMINANCE_THRESHOLD => {
+            CALENDAR_FG_DARK
+        }
+        _ => CALENDAR_FG_LIGHT,
+    }
+}
+
 // ---------------------------------------------------------------- internals
 
 type Rgb = [f64; 3];
@@ -649,5 +670,37 @@ mod tests {
         assert_eq!(to_hex(picked), "#6F0000"); // mix(#D50000, #000, 0.48), == Tempora ev11 text
         // At the 7.0 soft tier the same seed still passes for tomato.
         assert_eq!(to_hex(pick_first_passing(bg, &candidates(base, false), TEXT_SOFT_MIN_RATIO)), "#6F0000");
+    }
+
+    // ---- D33: calendar swatch foreground (0.35 luminance threshold) ------
+
+    #[test]
+    fn calendar_foreground_splits_at_the_luminance_threshold() {
+        // Light swatches (luminance ≥ 0.35) get the dark foreground …
+        assert_eq!(calendar_foreground("#F6BF26"), CALENDAR_FG_DARK); // Banana
+        assert_eq!(calendar_foreground("#FFFFFF"), CALENDAR_FG_DARK);
+        // … dark swatches get white.
+        assert_eq!(calendar_foreground("#D50000"), CALENDAR_FG_LIGHT); // Tomato
+        assert_eq!(calendar_foreground("#0B8043"), CALENDAR_FG_LIGHT); // Sage-dark
+        assert_eq!(calendar_foreground("#000000"), CALENDAR_FG_LIGHT);
+        // Invalid input falls back to the light foreground.
+        assert_eq!(calendar_foreground("garbage"), CALENDAR_FG_LIGHT);
+        assert_eq!(calendar_foreground(""), CALENDAR_FG_LIGHT);
+    }
+
+    #[test]
+    fn calendar_foreground_is_one_of_the_two_pinned_fgs_for_every_canonical_hex() {
+        // D33 pins the pair (#1D1D1D / #FFFFFF) and the split rule (0.35
+        // relative luminance) — a design-copy decision, not a full AA
+        // guarantee. The test pins the rule itself: every canonical colour
+        // maps to exactly one of the two constants, on the correct side of
+        // the threshold.
+        for hex in EVENT_HEXES.iter().chain(CALENDAR_HEXES.iter()) {
+            let fg = calendar_foreground(hex);
+            assert!(fg == CALENDAR_FG_DARK || fg == CALENDAR_FG_LIGHT, "{hex} → {fg}");
+            let [r, g, b] = parse_hex(hex).unwrap();
+            let light = relative_luminance(r, g, b) >= CALENDAR_FG_LUMINANCE_THRESHOLD;
+            assert_eq!(fg, if light { CALENDAR_FG_DARK } else { CALENDAR_FG_LIGHT }, "{hex}");
+        }
     }
 }

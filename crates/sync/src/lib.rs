@@ -535,6 +535,12 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
                     // keep the stored incremental cursor: `map_calendar` starts
                     // from None and would reset it on every pull otherwise
                     cal.sync_token = old.sync_token;
+                    // D33: description/color are local-only — calendarList
+                    // carries neither and nothing pushes them back, so keep
+                    // the owner's edits instead of resetting them to None on
+                    // every pull (same preservation idea as id/sync_token).
+                    cal.description = old.description;
+                    cal.color_id = old.color_id;
                 }
             }
             self.db.upsert_calendar(&cal)?;
@@ -1320,7 +1326,9 @@ mod tests {
             account_id: account_id.into(),
             external_id: Some("primary".into()),
             summary: "Primary".into(),
+            description: None,
             time_zone: None,
+            color_id: None,
             is_primary: true,
             is_selected: true,
             provenance: gcalendar_core::models::Provenance::Google,
@@ -1373,7 +1381,9 @@ mod tests {
             account_id: "a1".into(),
             external_id: Some("primary".into()),
             summary: "Primary".into(),
+            description: None,
             time_zone: None,
+            color_id: None,
             is_primary: true,
             is_selected: true,
             provenance: gcalendar_core::models::Provenance::Google,
@@ -1692,6 +1702,27 @@ mod tests {
         assert_eq!(evs[0].id, "ev-local");
         assert_eq!(evs[0].summary, "Remote");
         assert_eq!(evs[0].external_id.as_deref(), Some("g1"));
+    }
+
+    /// D33: a Google pull must not wipe the local-only calendar fields —
+    /// calendarList carries neither description nor a consumed color, and
+    /// nothing pushes them back, so the owner's edits survive the pull
+    /// (same preservation idea as the stored id / sync cursor).
+    #[tokio::test]
+    async fn pull_keeps_local_calendar_description_and_color() {
+        let db = seeded();
+        let mut cal = calendar_row("cal-a1-0", "a1", None);
+        cal.description = Some("Team sync notes".into());
+        cal.color_id = Some(7);
+        db.upsert_calendar(&cal).unwrap();
+        let fake = Fake::default();
+        let engine = SyncEngine::new(&db, &fake);
+        let mut t = tokens("a", Some("r"));
+        engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+        let cal = db.list_calendars(Some(&["a1".into()])).unwrap().remove(0);
+        assert_eq!(cal.id, "cal-a1-0");
+        assert_eq!(cal.description.as_deref(), Some("Team sync notes"));
+        assert_eq!(cal.color_id, Some(7));
     }
 
     /// Pending local op + locally-newer edit → conflict snapshot, remote does
