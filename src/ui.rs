@@ -486,6 +486,7 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
     reminder_editor_modal(&ctx, app, &t);
     calendar_delete_modal(&ctx, app, &t);
     calendar_form_modal(&ctx, app, &t);
+    calendar_share_modal(&ctx, app, &t);
     if !app.notifications.is_empty() {
         reminder_toasts(&ctx, app, &t);
     }
@@ -2059,9 +2060,9 @@ fn calendar_delete_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
 /// `GCalendarApp`): the Esc cascade in `main.rs` reads and closes them
 /// through these helpers because the modal structs' fields are private to
 /// this module. Returns `(migration_modal_open, reminder_editor_modal_open,
-/// calendar_delete_modal_open, calendar_form_modal_open)` for the current
-/// frame.
-pub fn persisted_modals_open(ctx: &egui::Context) -> (bool, bool, bool, bool) {
+/// calendar_delete_modal_open, calendar_form_modal_open,
+/// calendar_share_modal_open)` for the current frame.
+pub fn persisted_modals_open(ctx: &egui::Context) -> (bool, bool, bool, bool, bool) {
     let migration = ctx
         .data_mut(|d| d.get_persisted::<MigrationModal>(migration_modal_id()))
         .is_some_and(|m| m.open);
@@ -2074,7 +2075,10 @@ pub fn persisted_modals_open(ctx: &egui::Context) -> (bool, bool, bool, bool) {
     let calendar_form = ctx
         .data_mut(|d| d.get_persisted::<CalendarFormModal>(calendar_form_modal_id()))
         .is_some_and(|m| m.open);
-    (migration, reminders, calendar_delete, calendar_form)
+    let calendar_share = ctx
+        .data_mut(|d| d.get_persisted::<CalendarShareModal>(calendar_share_modal_id()))
+        .is_some_and(|m| m.open);
+    (migration, reminders, calendar_delete, calendar_form, calendar_share)
 }
 
 /// Esc on the demo-migration modal ≈ its "Later" button: dismiss without
@@ -2460,6 +2464,563 @@ fn trimmed(s: String) -> Option<String> {
     } else {
         Some(t.to_string())
     }
+}
+
+// ------------------------------------------- task: Calendar ACL / sharing
+
+const CALENDAR_SHARE_MAX_W: f32 = 448.0;
+
+/// Whether a calendar can be shared via the Google calendarAcl API: the same
+/// Google-backed rule as the D33 form's source badge (external id present or
+/// Google provenance). Local calendars (`cal-local-*`, `Provenance::Local`)
+/// have no backend to share with — the context menu renders the item
+/// disabled with the not-shareable hint, and the open path refuses them as a
+/// second layer.
+fn calendar_shareable(calendar: &Calendar) -> bool {
+    calendar.external_id.is_some() || matches!(calendar.provenance, Provenance::Google)
+}
+
+/// Simple invitee-email validation for the share row: non-empty, carries an
+/// `@`, no whitespace. Google does the authoritative check; this only catches
+/// obvious typos before a round-trip.
+fn valid_invite_email(email: &str) -> bool {
+    !email.is_empty() && email.contains('@') && !email.chars().any(char::is_whitespace)
+}
+
+/// One ACL operation the modal can run. These are LIVE API calls from the UI
+/// action path — ACL rules are not outbox-synced content, so there is no
+/// queue/pull side: the worker thread calls the client directly and the
+/// outcome lands in the modal's job slot.
+enum AclOp {
+    List,
+    Invite { email: String, role: gcalendar_google::AclRole },
+    Revoke { rule_id: String },
+}
+
+/// One completed ACL op. Error strings are already locale-formatted (the
+/// worker thread owns the i18n); see [`map_acl_error`] for the categories.
+enum AclJobOutcome {
+    /// The ACL list loaded.
+    List(Vec<gcalendar_google::CalendarAclRule>),
+    /// A rule changed: inserted (invite) or deleted (revoke, carries the id).
+    Changed(AclChange),
+    /// The account has no stored tokens (checked on open; a race lands here).
+    NoToken,
+    Failed(AclFailure),
+}
+
+enum AclChange {
+    Inserted(gcalendar_google::CalendarAclRule),
+    Deleted(String),
+}
+
+/// Failure categories (roadmap decision): 401 / dead grant → [`AclFailure::Reauth`]
+/// (the existing auth-failure path), transport → [`AclFailure::Network`]
+/// (status line), everything else (403/404/contract) →
+/// [`AclFailure::Api`] (inline modal error).
+enum AclFailure {
+    Reauth,
+    Network(String),
+    Api(String),
+}
+
+/// The Share modal's background-job slot (the migration-modal
+/// `Arc<Mutex<…>>` pattern): exactly one op in flight at a time.
+#[derive(Default)]
+struct AclJob {
+    busy: bool,
+    /// The in-flight op is the ACL list fetch — drives the inline fallback
+    /// for a network failure, so the modal never hangs on "Loading…".
+    is_list: bool,
+    outcome: Option<AclJobOutcome>,
+}
+
+/// Transient state for the Share-calendar modal — same egui-persisted
+/// pattern as [`CalendarFormModal`]. Opened from the calendar context menu
+/// for Google-backed calendars only.
+#[derive(Clone)]
+struct CalendarShareModal {
+    open: bool,
+    calendar_id: Option<String>,
+    calendar_name: String,
+    /// Account owning the calendar: token lookup + the "(you)" marker.
+    account_id: String,
+    account_email: String,
+    /// The Google calendar id for the ACL API (external id, else the row id —
+    /// the sync engine's rule for calendar-level calls).
+    google_calendar_id: String,
+    /// The loaded ACL rules (empty while loading).
+    entries: Vec<gcalendar_google::CalendarAclRule>,
+    /// Invite-row drafts.
+    invite_email: String,
+    invite_role: gcalendar_google::AclRole,
+    job: std::sync::Arc<std::sync::Mutex<AclJob>>,
+    /// Inline modal error (validation / 403 / 404 / auth / list network),
+    /// reset on a successful op.
+    error: Option<String>,
+}
+
+impl Default for CalendarShareModal {
+    fn default() -> Self {
+        Self {
+            open: false,
+            calendar_id: None,
+            calendar_name: String::new(),
+            account_id: String::new(),
+            account_email: String::new(),
+            google_calendar_id: String::new(),
+            entries: Vec::new(),
+            invite_email: String::new(),
+            invite_role: gcalendar_google::AclRole::Reader,
+            job: std::sync::Arc::new(std::sync::Mutex::new(AclJob::default())),
+            error: None,
+        }
+    }
+}
+
+impl CalendarShareModal {
+    /// Close and drop the target + drafts (Cancel / Esc / target gone).
+    fn close(&mut self) {
+        self.open = false;
+        self.calendar_id = None;
+        self.calendar_name.clear();
+        self.account_id.clear();
+        self.account_email.clear();
+        self.google_calendar_id.clear();
+        self.entries.clear();
+        self.invite_email.clear();
+        self.invite_role = gcalendar_google::AclRole::Reader;
+        self.error = None;
+    }
+}
+
+/// Unique ID for the share modal's persisted state.
+fn calendar_share_modal_id() -> egui::Id {
+    egui::Id::unique("calendar-share-modal")
+}
+
+/// The existing auth-failure path (the sync engine's `mark_status` rule): a
+/// 401/dead grant marks THIS account Reauth without touching the others —
+/// store + in-memory snapshot, so the auth banner reflects it.
+fn mark_account_reauth(app: &mut GCalendarApp, account_id: &str) {
+    if let Some(db) = app.db.as_ref()
+        && let Ok(list) = db.list_accounts()
+        && let Some(mut a) = list.into_iter().find(|a| a.id == account_id)
+    {
+        a.status = AccountStatus::Reauth;
+        let _ = db.upsert_account(&a);
+    }
+    if let Some(a) = app.accounts.iter_mut().find(|a| a.id == account_id) {
+        a.status = AccountStatus::Reauth;
+    }
+}
+
+/// Land an inserted rule: replace the existing rule with the same scope
+/// (Google re-shares in place), else append.
+fn upsert_acl_entry(
+    entries: &mut Vec<gcalendar_google::CalendarAclRule>,
+    rule: gcalendar_google::CalendarAclRule,
+) {
+    match entries.iter().position(|r| {
+        r.scope.scope_type == rule.scope.scope_type && r.scope.value == rule.scope.value
+    }) {
+        Some(i) => entries[i] = rule,
+        None => entries.push(rule),
+    }
+}
+
+/// Map a Google error onto the modal's failure categories (never panics):
+/// 401 / dead grant → Reauth, transport → Network, everything else → Api
+/// with the Google message wrapped in the localized
+/// `calendar.share.failed` template.
+fn map_acl_error(e: &gcalendar_google::client::GoogleError, locale: &str) -> AclFailure {
+    let tr = |k: &str| gcalendar_i18n::tr(locale, k).unwrap_or_else(|| k.to_string());
+    match e {
+        gcalendar_google::client::GoogleError::Reauth(_)
+        | gcalendar_google::client::GoogleError::Api { status: 401, .. } => AclFailure::Reauth,
+        gcalendar_google::client::GoogleError::Http(_) => {
+            AclFailure::Network(tr("calendar.share.network"))
+        }
+        other => {
+            let detail = match other {
+                gcalendar_google::client::GoogleError::Api { message, .. } => message.clone(),
+                gcalendar_google::client::GoogleError::Auth(m) => m.clone(),
+                gcalendar_google::client::GoogleError::Db(e) => e.to_string(),
+                other => other.to_string(),
+            };
+            AclFailure::Api(gcalendar_i18n::fmt_msg(&tr("calendar.share.failed"), &[&detail]))
+        }
+    }
+}
+
+/// Run one ACL operation (worker-thread side). The account's tokens are
+/// checked on open; a race between check and thread lands here as NoToken.
+fn run_acl_op(
+    account_id: &str,
+    google_calendar_id: &str,
+    locale: &str,
+    op: AclOp,
+) -> AclJobOutcome {
+    let Some(tokens) = crate::load_tokens(account_id) else {
+        return AclJobOutcome::NoToken;
+    };
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return AclJobOutcome::Failed(AclFailure::Network(
+            gcalendar_i18n::tr(locale, "calendar.share.network").unwrap_or_default(),
+        ));
+    };
+    let client = gcalendar_google::client::HttpGoogle::new();
+    match op {
+        AclOp::List => match rt.block_on(client.acl_list(&tokens, google_calendar_id)) {
+            Ok(rules) => AclJobOutcome::List(rules),
+            Err(e) => AclJobOutcome::Failed(map_acl_error(&e, locale)),
+        },
+        AclOp::Invite { email, role } => {
+            let payload = gcalendar_google::acl::acl_invite_payload(&email, role);
+            match rt.block_on(client.acl_insert(&tokens, google_calendar_id, payload)) {
+                Ok(rule) => AclJobOutcome::Changed(AclChange::Inserted(rule)),
+                Err(e) => AclJobOutcome::Failed(map_acl_error(&e, locale)),
+            }
+        }
+        AclOp::Revoke { rule_id } => {
+            match rt.block_on(client.acl_delete(&tokens, google_calendar_id, &rule_id)) {
+                Ok(()) => AclJobOutcome::Changed(AclChange::Deleted(rule_id)),
+                Err(e) => AclJobOutcome::Failed(map_acl_error(&e, locale)),
+            }
+        }
+    }
+}
+
+/// Spawn one ACL operation on a background thread (the migration-modal job
+/// pattern): mark the slot busy, run the live API call off the UI thread,
+/// post the outcome back and request a repaint.
+fn spawn_acl_job(
+    ctx: &egui::Context,
+    job: &std::sync::Arc<std::sync::Mutex<AclJob>>,
+    account_id: &str,
+    google_calendar_id: &str,
+    locale: &str,
+    op: AclOp,
+) {
+    {
+        let mut slot = job.lock().unwrap_or_else(|p| p.into_inner());
+        slot.busy = true;
+        slot.is_list = matches!(op, AclOp::List);
+        slot.outcome = None;
+    }
+    let job = std::sync::Arc::clone(job);
+    let repaint = ctx.clone();
+    let account_id = account_id.to_string();
+    let google_calendar_id = google_calendar_id.to_string();
+    let locale = locale.to_string();
+    std::thread::spawn(move || {
+        let outcome = run_acl_op(&account_id, &google_calendar_id, &locale, op);
+        let mut slot = job.lock().unwrap_or_else(|p| p.into_inner());
+        slot.outcome = Some(outcome);
+        slot.busy = false;
+        drop(slot);
+        repaint.request_repaint();
+    });
+}
+
+/// Open the Share modal for one calendar. Local calendars are refused (the
+/// menu renders the item disabled with the hint; this is the second layer).
+/// Stamps the target + account, then kicks the ACL list fetch as a live
+/// background call.
+fn open_calendar_share_modal(ctx: &egui::Context, app: &mut GCalendarApp, calendar: &Calendar) {
+    if !calendar_shareable(calendar) {
+        return;
+    }
+    let Some(account) = app.accounts.iter().find(|a| a.id == calendar.account_id) else {
+        return;
+    };
+    let google_calendar_id = calendar
+        .external_id
+        .clone()
+        .unwrap_or_else(|| calendar.id.clone());
+    let id = calendar_share_modal_id();
+    let job = std::sync::Arc::new(std::sync::Mutex::new(AclJob::default()));
+    ctx.data_mut(|d| {
+        d.insert_persisted(
+            id,
+            CalendarShareModal {
+                open: true,
+                calendar_id: Some(calendar.id.clone()),
+                calendar_name: calendar.summary.clone(),
+                account_id: account.id.clone(),
+                account_email: account.account_email.clone(),
+                google_calendar_id: google_calendar_id.clone(),
+                entries: Vec::new(),
+                invite_email: String::new(),
+                invite_role: gcalendar_google::AclRole::Reader,
+                job: std::sync::Arc::clone(&job),
+                error: None,
+            },
+        )
+    });
+    // No stored tokens → open with the sign-in hint instead of a doomed
+    // request (the worker's NoToken outcome covers the check/thread race).
+    if crate::load_tokens(&account.id).is_none() {
+        if let Some(mut modal) = ctx.data_mut(|d| d.get_persisted::<CalendarShareModal>(id)) {
+            modal.error = Some(
+                gcalendar_i18n::tr(&app.locale, "calendar.share.no_token")
+                    .unwrap_or_else(|| "calendar.share.no_token".into()),
+            );
+            ctx.data_mut(|d| d.insert_persisted(id, modal));
+        }
+        return;
+    }
+    spawn_acl_job(
+        ctx,
+        &job,
+        &account.id,
+        &google_calendar_id,
+        &app.locale,
+        AclOp::List,
+    );
+}
+
+/// Esc on the Share modal ≈ its Cancel pill: close and drop the target +
+/// drafts. Mirrors the cancel branch of `calendar_share_modal` exactly.
+pub fn close_calendar_share_modal(ctx: &egui::Context) {
+    let id = calendar_share_modal_id();
+    if let Some(mut modal) = ctx
+        .data_mut(|d| d.get_persisted::<CalendarShareModal>(id))
+        .filter(|m| m.open)
+    {
+        modal.close();
+        ctx.data_mut(|d| d.insert_persisted(id, modal));
+    }
+}
+
+/// The Share-calendar modal (roadmap 0.3 "Calendar ACL / sharing"): the live
+/// ACL list (subject + role + "(you)" marker + per-entry Revoke), an invite
+/// row (email field + role dropdown over the four grantable roles) and
+/// Share/Cancel pills. Mirrors the D33/D34 modal pattern (egui-persisted
+/// state, live snapshot, inline errors, status-line flashes). ACL ops run as
+/// direct live client calls on a background thread — not outbox-synced
+/// content (see [`spawn_acl_job`]).
+fn calendar_share_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
+    let id = calendar_share_modal_id();
+    let mut modal = ctx
+        .data_mut(|d| d.get_persisted::<CalendarShareModal>(id))
+        .unwrap_or_default();
+    if !modal.open {
+        return;
+    }
+    let locale = app.locale.clone();
+    let tr = |k: &str| gcalendar_i18n::tr(&locale, k).unwrap_or_else(|| k.to_string());
+
+    // Stale-target guard: a sync pull removed the calendar while the modal
+    // was open — nothing left to share (same live-snapshot rule as the
+    // delete dialog).
+    let target_gone = modal
+        .calendar_id
+        .as_deref()
+        .is_none_or(|cid| !app.calendars.iter().any(|c| c.id == cid));
+    if target_gone {
+        modal.close();
+        ctx.data_mut(|d| d.insert_persisted(id, modal));
+        return;
+    }
+
+    // Poll the background ACL job (migration-modal pattern): apply one
+    // completed outcome before rendering.
+    let (job_busy, outcome, was_list) = {
+        let mut slot = modal.job.lock().unwrap_or_else(|p| p.into_inner());
+        (slot.busy, slot.outcome.take(), slot.is_list)
+    };
+    let mut inserted_landed = false;
+    if let Some(outcome) = outcome {
+        match outcome {
+            AclJobOutcome::List(rules) => {
+                modal.entries = rules;
+                modal.error = None;
+            }
+            AclJobOutcome::Changed(AclChange::Inserted(rule)) => {
+                upsert_acl_entry(&mut modal.entries, rule);
+                modal.invite_email.clear();
+                modal.error = None;
+                inserted_landed = true;
+                app.status_line = tr("calendar.share.granted");
+            }
+            AclJobOutcome::Changed(AclChange::Deleted(rule_id)) => {
+                modal
+                    .entries
+                    .retain(|r| r.id.as_deref() != Some(rule_id.as_str()));
+                modal.error = None;
+                app.status_line = tr("calendar.share.revoked");
+            }
+            AclJobOutcome::NoToken => {
+                modal.error = Some(tr("calendar.share.no_token"));
+            }
+            AclJobOutcome::Failed(AclFailure::Reauth) => {
+                // 401 / dead grant → the existing auth-failure path.
+                modal.error = Some(tr("calendar.share.auth"));
+                let account_id = modal.account_id.clone();
+                mark_account_reauth(app, &account_id);
+            }
+            AclJobOutcome::Failed(AclFailure::Network(msg)) => {
+                // Network → status-line message (roadmap decision); also
+                // inline when it was the list fetch, so the modal never hangs.
+                app.status_line = msg.clone();
+                if was_list {
+                    modal.error = Some(msg);
+                }
+            }
+            AclJobOutcome::Failed(AclFailure::Api(msg)) => {
+                // 403/404/contract → inline modal error.
+                modal.error = Some(msg);
+            }
+        }
+    }
+
+    let mut cancel = false;
+    let mut invite = false;
+    let mut revoke_id: Option<String> = None;
+    // Draft buffers — moved out so the widgets can borrow them; written back
+    // below (the form modal's immediate-mode rule).
+    let mut invite_email = modal.invite_email.clone();
+    let mut invite_role = modal.invite_role;
+    let calendar_name = modal.calendar_name.clone();
+    let account_email = modal.account_email.clone();
+    let entries: Vec<gcalendar_google::CalendarAclRule> = modal.entries.clone();
+
+    egui::Window::new(tr("calendar.share.title"))
+        .id(egui::Id::unique("calendar-share-window"))
+        .default_pos([360.0, 180.0])
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            // max-w-md, min 320 px so short dialogs keep the pill row airy.
+            ui.set_min_width(320.0);
+            ui.set_max_width(CALENDAR_SHARE_MAX_W);
+            // Header: title + the calendar name.
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(strong(tr("calendar.share.title"), 14.0, t.text)));
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(txt(calendar_name.clone(), 12.0, t.muted)));
+            });
+            ui.add_space(8.0);
+            // People with access: the live ACL list.
+            ui.label(txt(tr("calendar.share.people"), 12.0, t.muted));
+            ui.add_space(2.0);
+            if job_busy {
+                ui.add(egui::Label::new(txt(tr("calendar.share.loading"), 11.0, t.muted)));
+            } else if entries.is_empty() {
+                ui.add(egui::Label::new(txt(tr("calendar.share.empty"), 11.0, t.muted)));
+            } else {
+                for rule in entries {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Label::new(txt(rule.subject(), 12.0, t.text)));
+                        if rule.is_self(&account_email) {
+                            ui.colored_label(
+                                t.muted,
+                                txt(tr("calendar.share.you"), 11.0, t.muted),
+                            );
+                        }
+                        // Role: parsed → i18n label; unknown wire value → raw.
+                        let role_text = rule
+                            .role()
+                            .map(|r| tr(r.label_key()))
+                            .unwrap_or_else(|| rule.role.clone());
+                        ui.colored_label(t.text2, txt(role_text, 11.0, t.text2));
+                        // Revoke: never for your own entry (Google refuses it)
+                        // and only when Google gave the rule an id.
+                        if !rule.is_self(&account_email)
+                            && let Some(rule_id) = rule.id.clone()
+                        {
+                            let revoke =
+                                egui::Button::new(txt(tr("calendar.share.revoke"), 11.0, t.danger))
+                                    .corner_radius(10.0);
+                            if ui.add_enabled(!job_busy, revoke).clicked() {
+                                revoke_id = Some(rule_id);
+                            }
+                        }
+                    });
+                }
+            }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+            // Invite row: email field + role dropdown.
+            ui.label(txt(tr("calendar.share.invite"), 12.0, t.muted));
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut invite_email)
+                        .hint_text(tr("calendar.share.email_placeholder"))
+                        .desired_width(180.0),
+                );
+                egui::ComboBox::from_id_salt("calendar-share-role")
+                    .selected_text(tr(invite_role.label_key()))
+                    .show_ui(ui, |ui| {
+                        for role in gcalendar_google::AclRole::GRANTABLE {
+                            ui.selectable_value(&mut invite_role, role, tr(role.label_key()));
+                        }
+                    });
+            });
+            // Inline error (validation / 403 / 404 / auth / list network).
+            if let Some(error) = &modal.error {
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(txt(error.clone(), 11.0, t.danger)).wrap());
+            }
+            ui.add_space(8.0);
+            // Pills, right-aligned: Share rightmost, Cancel to its left.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let share_pill =
+                    egui::Button::new(txt(tr("calendar.share.add"), 12.0, t.on_accent_container))
+                        .fill(t.accent)
+                        .corner_radius(14.0)
+                        .min_size(Vec2::new(76.0, 28.0));
+                if ui.add_enabled(!job_busy, share_pill).clicked() {
+                    invite = true;
+                }
+                let cancel_pill =
+                    egui::Button::new(txt(tr("calendars.form_cancel"), 12.0, t.text2))
+                        .corner_radius(14.0)
+                        .min_size(Vec2::new(76.0, 28.0));
+                if ui.add(cancel_pill).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    // Write the draft buffers back — unless a successful invite just cleared
+    // the email (the clear must survive into the next frame).
+    if !inserted_landed {
+        modal.invite_email = invite_email;
+    }
+    modal.invite_role = invite_role;
+
+    if cancel {
+        modal.close();
+    }
+    if invite && !job_busy {
+        let email = modal.invite_email.trim().to_string();
+        if !valid_invite_email(&email) {
+            modal.error = Some(tr("calendar.share.invalid_email"));
+        } else {
+            let role = modal.invite_role;
+            let account_id = modal.account_id.clone();
+            let gid = modal.google_calendar_id.clone();
+            let job = std::sync::Arc::clone(&modal.job);
+            spawn_acl_job(ctx, &job, &account_id, &gid, &locale, AclOp::Invite { email, role });
+            modal.error = None;
+        }
+    }
+    if let Some(rule_id) = revoke_id
+        && !job_busy
+    {
+        let account_id = modal.account_id.clone();
+        let gid = modal.google_calendar_id.clone();
+        let job = std::sync::Arc::clone(&modal.job);
+        spawn_acl_job(ctx, &job, &account_id, &gid, &locale, AclOp::Revoke { rule_id });
+        modal.error = None;
+    }
+    ctx.data_mut(|d| d.insert_persisted(id, modal));
 }
 
 // ------------------------------------------------------------------ header
@@ -4394,8 +4955,10 @@ fn draw_calendar_rows(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) -> 
 /// The anchored calendar context menu (`sidebar.calendar_menu`) with the
 /// options: `sidebar.add_calendar` (create a local sub-calendar),
 /// `detail.edit` (D33 form modal — edit this calendar's info),
-/// `reminder_editor.open` (open the reminder editor for this calendar) and
-/// `calendars.delete_action` (D34 delete dialog — non-primary calendars only).
+/// `reminder_editor.open` (open the reminder editor for this calendar),
+/// `calendar.share.menu` (Share modal — Google-backed calendars only;
+/// disabled with a hint on local ones) and `calendars.delete_action`
+/// (D34 delete dialog — non-primary calendars only).
 fn render_calendar_menu(
     ctx: &egui::Context,
     app: &mut GCalendarApp,
@@ -4420,11 +4983,20 @@ fn render_calendar_menu(
         gcalendar_i18n::tr(&app.locale, "reminder_editor.open").unwrap_or_default();
     let delete_label =
         gcalendar_i18n::tr(&app.locale, "calendars.delete_action").unwrap_or_default();
+    // Calendar ACL / sharing (roadmap 0.3): Google-backed calendars open the
+    // Share modal; local calendars have no Google backend, so the item
+    // renders disabled with the not-shareable hint.
+    let share_label =
+        gcalendar_i18n::tr(&app.locale, "calendar.share.menu").unwrap_or_default();
+    let share_hint =
+        gcalendar_i18n::tr(&app.locale, "calendar.share.local").unwrap_or_default();
+    let shareable = calendar_shareable(&cal);
     let is_primary = cal.is_primary;
 
     let mut add_calendar = false;
     let mut edit_info = false;
     let mut open_reminder = false;
+    let mut open_share = false;
     let mut delete_calendar = false;
     let menu_resp = egui::Area::new(egui::Id::unique("sidebar_calendar_menu"))
         .order(egui::Order::Foreground)
@@ -4461,6 +5033,28 @@ fn render_calendar_menu(
                     {
                         open_reminder = true;
                     }
+                    // Calendar ACL / sharing: a disabled egui widget gets no
+                    // hover of its own, so the not-shareable hint rides a
+                    // separate hover-only interaction on the same rect.
+                    if shareable {
+                        if ui.button(txt(share_label.clone(), 12.0, t.text)).clicked() {
+                            open_share = true;
+                        }
+                    } else {
+                        let disabled = ui.add_enabled(
+                            false,
+                            egui::Button::new(txt(share_label.clone(), 12.0, t.muted)),
+                        );
+                        ui.interact(
+                            disabled.rect,
+                            ui.make_persistent_id((
+                                "calendar_share_disabled_hint",
+                                cal_id.as_str(),
+                            )),
+                            Sense::hover(),
+                        )
+                        .on_hover_text(share_hint.clone());
+                    }
                     // D34: delete-dialog trigger. Non-primary calendars only —
                     // the primary calendar is blocked upstream, so a primary
                     // row's menu renders no delete item at all (the dialog's
@@ -4487,6 +5081,9 @@ fn render_calendar_menu(
     if open_reminder {
         open_reminder_editor_modal(ctx, cal_id.clone(), cal_name);
     }
+    if open_share {
+        open_calendar_share_modal(ctx, app, &cal);
+    }
     if delete_calendar {
         open_calendar_delete_modal(ctx, &cal);
     }
@@ -4500,7 +5097,7 @@ fn render_calendar_menu(
         }
     });
     let outside = calendar_menu_outside_click(menu_rect, click_pos);
-    if add_calendar || edit_info || open_reminder || delete_calendar || esc || (!opened_this_frame && outside) {
+    if add_calendar || edit_info || open_reminder || open_share || delete_calendar || esc || (!opened_this_frame && outside) {
         app.cal_menu = None;
     }
 }
@@ -13048,7 +13645,7 @@ mod calendar_delete_dialog_tests {
             .is_none());
         // Open dialog: Esc ≈ Cancel drops target + error and clears the flag.
         open_calendar_delete_modal(&ctx, &cal("team", false));
-        let (_, _, open, _) = persisted_modals_open(&ctx);
+        let (_, _, open, _, _) = persisted_modals_open(&ctx);
         assert!(open);
         close_calendar_delete_modal(&ctx);
         let got = ctx
@@ -13058,7 +13655,7 @@ mod calendar_delete_dialog_tests {
         assert!(got.calendar_id.is_none());
         assert!(got.calendar_name.is_empty());
         assert!(got.error.is_none());
-        let (_, _, open, _) = persisted_modals_open(&ctx);
+        let (_, _, open, _, _) = persisted_modals_open(&ctx);
         assert!(!open);
     }
 
@@ -13114,7 +13711,7 @@ mod calendar_delete_dialog_tests {
         assert_eq!(got.color_id, Some(4));
         assert_eq!(got.time_zone, "Europe/Kyiv");
         // The form slot reports open through the persisted-modals helper.
-        let (_, _, _, form_open) = persisted_modals_open(&ctx);
+        let (_, _, _, form_open, _) = persisted_modals_open(&ctx);
         assert!(form_open);
     }
 
@@ -13129,7 +13726,7 @@ mod calendar_delete_dialog_tests {
             .is_none());
         // Open modal: Esc ≈ Cancel drops target + drafts and clears the flag.
         open_calendar_form_modal(&ctx, Some(&cal("team", false)));
-        let (_, _, _, open) = persisted_modals_open(&ctx);
+        let (_, _, _, open, _) = persisted_modals_open(&ctx);
         assert!(open);
         close_calendar_form_modal(&ctx);
         let got = ctx
@@ -13142,8 +13739,101 @@ mod calendar_delete_dialog_tests {
         assert_eq!(got.color_id, None);
         assert!(got.time_zone.is_empty());
         assert!(got.error.is_none());
-        let (_, _, _, open) = persisted_modals_open(&ctx);
+        let (_, _, _, open, _) = persisted_modals_open(&ctx);
         assert!(!open);
+    }
+
+    // ---- task: Calendar ACL / sharing — the Share modal ----
+
+    fn acl_rule(scope_value: &str, role: &str) -> gcalendar_google::CalendarAclRule {
+        serde_json::from_value(serde_json::json!({
+            "id": format!("user:{scope_value}"),
+            "scope": { "type": "user", "value": scope_value },
+            "role": role
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn share_modal_close_mirrors_cancel() {
+        let ctx = egui::Context::default();
+        let id = calendar_share_modal_id();
+        // Nothing open: no-op.
+        close_calendar_share_modal(&ctx);
+        assert!(ctx
+            .data_mut(|d| d.get_persisted::<CalendarShareModal>(id))
+            .is_none());
+        // Open modal: Esc ≈ Cancel drops target + drafts and clears the flag.
+        ctx.data_mut(|d| {
+            d.insert_persisted(
+                id,
+                CalendarShareModal {
+                    open: true,
+                    calendar_id: Some("cal-x".into()),
+                    calendar_name: "Team".into(),
+                    account_id: "acc".into(),
+                    account_email: "u@e.c".into(),
+                    google_calendar_id: "g-cal-x".into(),
+                    entries: vec![acl_rule("a@b.c", "reader")],
+                    invite_email: "draft@example.com".into(),
+                    invite_role: gcalendar_google::AclRole::Writer,
+                    job: Default::default(),
+                    error: Some("boom".into()),
+                },
+            )
+        });
+        let (_, _, _, _, share_open) = persisted_modals_open(&ctx);
+        assert!(share_open);
+        close_calendar_share_modal(&ctx);
+        let got = ctx
+            .data_mut(|d| d.get_persisted::<CalendarShareModal>(id))
+            .expect("state kept but closed");
+        assert!(!got.open);
+        assert!(got.calendar_id.is_none());
+        assert!(got.calendar_name.is_empty());
+        assert!(got.entries.is_empty());
+        assert!(got.invite_email.is_empty());
+        assert_eq!(got.invite_role, gcalendar_google::AclRole::Reader);
+        assert!(got.error.is_none());
+        let (_, _, _, _, share_open) = persisted_modals_open(&ctx);
+        assert!(!share_open);
+    }
+
+    #[test]
+    fn shareable_rule_matches_the_d33_google_backed_badge() {
+        // Google-backed (external id or Google provenance) → shareable.
+        let mut c = cal("team", false);
+        assert!(calendar_shareable(&c), "cal() is Google provenance");
+        c.external_id = Some("g-team".into());
+        assert!(calendar_shareable(&c));
+        // Local calendar: no Google backend → not shareable.
+        let mut local = cal("cal-local-1", false);
+        local.provenance = Provenance::Local;
+        local.external_id = None;
+        assert!(!calendar_shareable(&local));
+    }
+
+    #[test]
+    fn invite_email_validation_catches_obvious_typos() {
+        assert!(valid_invite_email("alice@example.com"));
+        assert!(!valid_invite_email(""));
+        assert!(!valid_invite_email("alice"));
+        assert!(!valid_invite_email("alice example.com"));
+        assert!(!valid_invite_email("alice@example com"));
+    }
+
+    #[test]
+    fn upsert_acl_entry_replaces_same_scope_else_appends() {
+        let mut entries = vec![acl_rule("a@b.c", "reader")];
+        // Same scope (user a@b.c): the re-share replaces in place.
+        let updated = acl_rule("a@b.c", "writer");
+        upsert_acl_entry(&mut entries, updated);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].role, "writer");
+        // A different scope appends.
+        upsert_acl_entry(&mut entries, acl_rule("c@d.e", "owner"));
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].scope.value.as_deref(), Some("c@d.e"));
     }
 
     // ---- Quick-join: meeting URL detection from description/location ----

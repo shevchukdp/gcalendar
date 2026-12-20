@@ -53,6 +53,7 @@
 | Feat | #60 | Quick-join meeting links (Zoom/Meet/Teams detection + Join button) |
 | Fix | #62 | Calendar-defaults reminder editor: enforce 5-reminder cap |
 | Release | #56 | v0.2.0 tagged + published 2026-12-20 (win/linux/macos x64 assets + SHA256SUMS) |
+| Feature | #65 | Calendar ACL / sharing — Share calendar… modal from the calendar context menu: live Google calendarAcl list + invite (email + role dropdown: see free/busy, see all, edit, make owner) + per-entry Revoke; new `crates/google` acl module (delete/update address rule ids, per official Calendar API v3); local calendars not shareable; 401 → Reauth, 403/404 inline, network status line; 25 `calendar.share.*` keys ×4 locales + TS mirror (strictly additive); Esc cascade wiring; local commit `e0a97dc` |
 
 ---
 
@@ -64,12 +65,11 @@ NVIDIA free endpoints (unstable for long runs — see RESEARCH_PLAN.md knowledge
 
 The 0.2.0 rebuild queue is fully merged — all rows resolved in the Done table above
 (D25 #49, D13 #50, D27 #52, D11 #53, D33 #54, D26 #55) and D30 closed via C4. D35 shipped in #61 (0.3 roadmap).
-Remaining 0.3 work: Obsidian Phase 1 (`obsidian/phase1-vault`) and Calendar ACL (`feat/calendar-acl`) — in progress on agent branches, not yet merged.
+Remaining 0.3 work: Obsidian Phase 1 (`obsidian/phase1-vault`) — in progress on the agent branch, not yet merged. Calendar ACL shipped in #65 (this branch); see the Done table.
 
 | Task | Branch / PR | Status | Notes |
 |------|-------------|--------|-------|
 | Obsidian Phase 1 | `obsidian/phase1-vault` | `[~]` in progress | Read-only vault connector — not yet merged |
-| Calendar ACL / sharing | `feat/calendar-acl` | `[~]` in progress | GUI invite/revoke (Google calendarAcl API) — not yet merged |
 
 ---
 
@@ -78,7 +78,6 @@ Remaining 0.3 work: Obsidian Phase 1 (`obsidian/phase1-vault`) and Calendar ACL 
 | Task | Priority | Notes |
 |------|----------|-------|
 | Obsidian Phase 1 | High | Read-only vault connector: settings + FS walk + comrak parser + timeline merge with "vault" badge — in progress (`obsidian/phase1-vault`) |
-| Calendar ACL / sharing | Medium | GUI to invite people to calendars or revoke access (Google calendarAcl API) — in progress (`feat/calendar-acl`) |
 
 ---
 
