@@ -37,8 +37,23 @@
 | D32 | #46 | Responsive behavior (<720px sidebar collapse + TopBar breakpoints) |
 | D34 | #40 | Calendar delete dialog (pending-events + primary guards) |
 | C4 | — | Calendar reminders modal (shipped 0.1.2; closes D30) |
+| D25 | #49 | Micro-motion CSS set (hover micro-motion, `gm3-hover-surface` + event-row lift) |
+| D13 | #50 | Agenda scopes + count + today-jump + empty state |
+| D27 | #52 | Empty states (agenda/popover/tasks) |
+| D11 | #53 | Tasks right sidebar (264px) + detail-yield collapse rule |
+| D33 | #54 | Calendar form modal (fresh implementation; review fixes in 4d8231d) |
+| D26 | #55 | Reveal-on-hover action buttons + icon-button tooltips |
+| D35 | #61 | Per-event editable reminder rows (Bell row; useDefault OFF; outbox with `sendUpdates=none`; 5-row cap) |
 | Build | #43 | DGX cross-compile: eframe target-specific features (x11/wayland off Windows graph) + Windows GUI subsystem for eframe exe |
 | Docs | #44 | RESEARCH_PLAN.md living doc + DGX knowledge log |
+| Docs | #51 | REBUILD-PLAN + INSPIRATION-PLAN for 0.2.0 rebuild sprint |
+| Docs | #58 | ROADMAP-0.3 |
+| Docs | #57 | CHANGELOG entries rewritten user-first (Highlights before technical details) |
+| Security | #59 | OAuth keyring migration (tokens moved to OS keyring) |
+| Feat | #60 | Quick-join meeting links (Zoom/Meet/Teams detection + Join button) |
+| Fix | #62 | Calendar-defaults reminder editor: enforce 5-reminder cap |
+| Release | #56 | v0.2.0 tagged + published 2026-12-20 (win/linux/macos x64 assets + SHA256SUMS) |
+| Feature | #65 | Calendar ACL / sharing — Share calendar… modal from the calendar context menu: live Google calendarAcl list + invite (email + role dropdown: see free/busy, see all, edit, make owner) + per-entry Revoke; new `crates/google` acl module (delete/update address rule ids, per official Calendar API v3); local calendars not shareable; 401 → Reauth, 403/404 inline, network status line; 25 `calendar.share.*` keys ×4 locales + TS mirror (strictly additive); Esc cascade wiring; local commit `e0a97dc` |
 
 ---
 
@@ -48,16 +63,13 @@ Worktrees from the Windows machine are gone; DGX work happens in `~/opencode/wt-
 Subagent roster: spark01 local Qwen4-35B (:8083), spark02 DeepSeek-V4.1-Flash (:8888),
 NVIDIA free endpoints (unstable for long runs — see RESEARCH_PLAN.md knowledge log).
 
+The 0.2.0 rebuild queue is fully merged — all rows resolved in the Done table above
+(D25 #49, D13 #50, D27 #52, D11 #53, D33 #54, D26 #55) and D30 closed via C4. D35 shipped in #61 (0.3 roadmap).
+Remaining 0.3 work: Obsidian Phase 1 (`obsidian/phase1-vault`) — in progress on the agent branch, not yet merged. Calendar ACL shipped in #65 (this branch); see the Done table.
+
 | Task | Branch / PR | Status | Notes |
 |------|-------------|--------|-------|
-| D11 | — | `[ ]` rebuild | Tasks right sidebar (264px) — no pushed branch (lost with Windows machine); research plan in progress |
-| D13 | — | `[ ]` rebuild | Agenda scopes + count + today-jump + empty state — research plan in progress |
-| D25 | — | `[ ]` rebuild | Micro-motion CSS set — research plan in progress |
-| D26 | — | `[?]` verify | Reveal-on-hover + tooltip policy — marked done on Windows, never pushed; check if covered by merged work |
-| D27 | — | `[ ]` rebuild | Empty states (agenda/popover/tasks) — research plan in progress |
-| D30 | — | `[x]` done | Delivered via C4 reminder editor (0.1.2); per-event reminder rows deferred as future task D35 |
-| D33 | #47 CLOSED | `[ ]` rebuild | Calendar form modal — 18 dirty files never committed on Windows; branch tip had NO implementation (PR closed as empty catch-up). Needs fresh implementation |
-| D5/D9/D15/D16/D32/D34 | merged | `[x]` | See Done table above |
+| Obsidian Phase 1 | `obsidian/phase1-vault` | `[~]` in progress | Read-only vault connector — not yet merged |
 
 ---
 
@@ -65,38 +77,23 @@ NVIDIA free endpoints (unstable for long runs — see RESEARCH_PLAN.md knowledge
 
 | Task | Priority | Notes |
 |------|----------|-------|
-| D11 | High | Tasks right sidebar — depends on D5 sidebar |
-| D13 | High | Agenda view — build on N27 (already in main) |
-| D25 | Medium | CSS-only, no Rust changes |
-| D27 | Medium | Coordinate with N27 agenda/tasks empties |
-| D32 | Medium | Responsive — CSS + egui width detection |
-| C5 | High | Screenshots (7 frames) + release build |
-| C6 | High | 0.1.2 cut (already done), now 0.2.0 prep |
-| N24 | Medium | Sidebar Up-Next + mini-month (partially in D5) |
-| N27 | ✅ | Agenda scopes + empty states — **merged (#34)** |
-| Theme A1 | High | Toast dispatcher (B1) + scheduler host (S2) — done |
-| Theme B | High | Provider labels (B4), Join button (B5) — done |
-| Theme C1 | High | Win11 deskband — done, TODO: click→popover |
-| Theme D | Low | Swipe navigation (N9) |
-| D35 | ✅ | `[x]` done — Bell row editable per-event reminder rows (useDefault OFF), saves via outbox with `sendUpdates=none`, 5-row cap; parallel row editor reusing ReminderEditorModal pattern |
-| Obsidian Phase 1 | High | Read-only vault connector: settings + FS walk + comrak parser + timeline merge with "vault" badge |
-| Quick‑join links | `[x]` Done | Detect Zoom/Meet/Teams URLs in event description/location; surface Join button in event detail |
-| Calendar ACL / sharing | ✅ | `[x]` done — Share calendar… modal from the calendar context menu: live ACL list + invite (email + role dropdown: see free/busy, see all, edit, make owner) + per-entry Revoke; Google calendarAcl list/insert/delete via the new `crates/google` acl module (live calls, not outbox); local calendars not shareable; 401 → account Reauth, 403/404 inline, network status line |
-| OAuth keyring migration | Low | Move OAuth tokens from file to OS keyring (`keyring` crate); migrate on first launch after upgrade |
+| Obsidian Phase 1 | High | Read-only vault connector: settings + FS walk + comrak parser + timeline merge with "vault" badge — in progress (`obsidian/phase1-vault`) |
 
 ---
 
-## 🎯 0.2.0 Release Checklist
+## 🎯 0.2.0 Release Checklist — ✅ RELEASED 2026-12-20
 
-- [ ] All P1 design-copy items (D1–D34) merged
-- [ ] All N-items (N20–N38) merged
-- [ ] Version bump ×5: root `Cargo.toml`, `src-tauri/Cargo.toml`, `tauri.conf.json`, `package.json`, workspace
-- [ ] `Cargo.lock` updated
-- [ ] `CHANGELOG.md`: `[Unreleased]` → `[0.2.0]` with all entries
-- [ ] `craft.json`: `version: 13`, `note`, `last_reply`, `updated_ms`
-- [ ] `git tag -a v0.2.0 -m "0.2.0"`
-- [ ] `git push origin v0.2.0` (triggers release workflow)
-- [ ] RU release notes published
+All items done via PR #56 (release/0.2.0) + release workflow; `v0.2.0` tag pushed,
+GitHub Release published (win/linux/macos x64 assets + SHA256SUMS), RU release notes published.
+`craft.json` step dropped — the file never existed in the repo (Windows-machine-only artifact).
+
+- [x] All P1 design-copy items (D1–D34) merged
+- [x] All N-items (N20–N38) merged
+- [x] Version bump ×5: root `Cargo.toml`, `src-tauri/Cargo.toml`, `tauri.conf.json`, `package.json`, workspace
+- [x] `Cargo.lock` updated
+- [x] `CHANGELOG.md`: `[Unreleased]` → `[0.2.0]` with all entries
+- [x] `git tag -a v0.2.0 -m "0.2.0"` + `git push origin v0.2.0` (triggers release workflow)
+- [x] RU release notes published
 
 ---
 
