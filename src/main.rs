@@ -2294,12 +2294,17 @@ impl GCalendarApp {
 
     /// Snapshot of every overlay surface gcalendar can show, for
     /// [`next_esc_target`] and [`GCalendarApp::any_overlay_open`] (task D21).
-    /// The migration + reminder-editor modals keep their state in egui's
-    /// persisted data (ui.rs), so they are read back through
-    /// `ui::persisted_modals_open`.
+    /// The migration + reminder-editor + calendar delete + calendar form +
+    /// calendar share modals keep their state in egui's persisted data
+    /// (ui.rs), so they are read back through `ui::persisted_modals_open`.
     pub fn overlay_snapshot(&self, ctx: &egui::Context) -> OverlaySnapshot {
-        let (migration_modal, reminder_editor_modal, calendar_delete_modal, calendar_form_modal) =
-            ui::persisted_modals_open(ctx);
+        let (
+            migration_modal,
+            reminder_editor_modal,
+            calendar_delete_modal,
+            calendar_form_modal,
+            calendar_share_modal,
+        ) = ui::persisted_modals_open(ctx);
         OverlaySnapshot {
             grid_card_drag: self.grid_card_drag.is_some(),
             grid_drag: self.grid_drag.is_some(),
@@ -2308,6 +2313,7 @@ impl GCalendarApp {
             reminder_editor_modal,
             calendar_delete_modal,
             calendar_form_modal,
+            calendar_share_modal,
             ics_import_open: self.ics_import_open,
             palette_open: self.palette_open,
             quickadd_open: self.quickadd_open,
@@ -2328,15 +2334,20 @@ impl GCalendarApp {
     /// report): `palette_open`, `quickadd_open`, `editor_open || selected`
     /// (the detail panel), `ics_import_open`, `storage_prompt`,
     /// `oauth_wizard`, the migration modal, the reminder-editor modal, the
-    /// calendar delete dialog and the calendar form modal (four
-    /// egui-persisted), `grid_drag`, `grid_card_drag`.
+    /// calendar delete dialog, the calendar form modal and the Share-calendar
+    /// modal (five egui-persisted), `grid_drag`, `grid_card_drag`.
     ///
     /// Deliberately NOT included: reminder toasts — they are passive,
     /// non-modal cards with explicit dismiss/snooze buttons, and a stray
     /// keypress must not be able to dismiss a due reminder.
     fn any_overlay_open(&self, ctx: &egui::Context) -> bool {
-        let (migration_modal, reminder_editor_modal, calendar_delete_modal, calendar_form_modal) =
-            ui::persisted_modals_open(ctx);
+        let (
+            migration_modal,
+            reminder_editor_modal,
+            calendar_delete_modal,
+            calendar_form_modal,
+            calendar_share_modal,
+        ) = ui::persisted_modals_open(ctx);
         self.palette_open
             || self.quickadd_open
             || self.editor_open
@@ -2350,6 +2361,7 @@ impl GCalendarApp {
             || reminder_editor_modal
             || calendar_delete_modal
             || calendar_form_modal
+            || calendar_share_modal
             || self.month_overflow.is_some()
     }
 
@@ -2370,6 +2382,7 @@ impl GCalendarApp {
             EscTarget::ReminderEditor => ui::close_reminder_editor_modal(ctx),
             EscTarget::CalendarDelete => ui::close_calendar_delete_modal(ctx),
             EscTarget::CalendarForm => ui::close_calendar_form_modal(ctx),
+            EscTarget::CalendarShare => ui::close_calendar_share_modal(ctx),
             EscTarget::IcsImport => self.ics_import_open = false,
             EscTarget::Palette => self.palette_open = false,
             EscTarget::QuickAdd => {
@@ -2458,8 +2471,9 @@ impl GCalendarApp {
 /// | topbar menus                             | egui closes its own popups/menus on Esc internally (lowest slot) |
 ///
 /// gcalendar-only surfaces with no Tempora slot: the command palette
-/// (`palette_open`, the Ctrl+K search window), the .ics import window and
-/// the demo-migration modal — placed by modality: blocking dialogs first,
+/// (`palette_open`, the Ctrl+K search window), the .ics import window, the
+/// demo-migration modal and the Share-calendar modal (roadmap 0.3 Calendar
+/// ACL / sharing) — placed by modality: blocking dialogs first,
 /// then transient search, then the quick-create form, then the panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscTarget {
@@ -2478,6 +2492,10 @@ pub enum EscTarget {
     /// Close the calendar form modal (create/edit, task D33; ≈ its Cancel
     /// pill — drafts are dropped, nothing is saved).
     CalendarForm,
+    /// Close the Share-calendar modal (roadmap 0.3 Calendar ACL / sharing;
+    /// ≈ its Cancel pill — the ACL list and invite drafts are dropped; no
+    /// already-sent Google call is undone).
+    CalendarShare,
     /// Close the .ics import window (gcalendar-only).
     IcsImport,
     /// Close the command palette / search window (Ctrl+K surface).
@@ -2507,6 +2525,7 @@ pub struct OverlaySnapshot {
     pub reminder_editor_modal: bool,
     pub calendar_delete_modal: bool,
     pub calendar_form_modal: bool,
+    pub calendar_share_modal: bool,
     pub ics_import_open: bool,
     pub palette_open: bool,
     pub quickadd_open: bool,
@@ -2522,6 +2541,7 @@ pub fn next_esc_target(s: &OverlaySnapshot) -> EscTarget {
         (s.grid_card_drag, EscTarget::GridCardDrag),
         (s.grid_drag, EscTarget::GridDrag),
         (s.calendar_delete_modal, EscTarget::CalendarDelete),
+        (s.calendar_share_modal, EscTarget::CalendarShare),
         (s.calendar_form_modal, EscTarget::CalendarForm),
         (s.oauth_wizard, EscTarget::OauthWizard),
         (s.migration_modal, EscTarget::MigrationModal),
@@ -3695,11 +3715,12 @@ mod tests {
     fn esc_cascade_each_overlay_maps_to_its_target() {
         // One field open at a time → the matching target, for every surface
         // in the cascade (the full overlay list the app can show).
-        let fields: [(&str, fn(&mut OverlaySnapshot), EscTarget); 12] = [
+        let fields: [(&str, fn(&mut OverlaySnapshot), EscTarget); 13] = [
             ("grid_card_drag", |s| s.grid_card_drag = true, EscTarget::GridCardDrag),
             ("grid_drag", |s| s.grid_drag = true, EscTarget::GridDrag),
             ("calendar_delete_modal", |s| s.calendar_delete_modal = true, EscTarget::CalendarDelete),
             ("calendar_form_modal", |s| s.calendar_form_modal = true, EscTarget::CalendarForm),
+            ("calendar_share_modal", |s| s.calendar_share_modal = true, EscTarget::CalendarShare),
             ("oauth_wizard", |s| s.oauth_wizard = true, EscTarget::OauthWizard),
             ("migration_modal", |s| s.migration_modal = true, EscTarget::MigrationModal),
             ("reminder_editor_modal", |s| s.reminder_editor_modal = true, EscTarget::ReminderEditor),
@@ -3732,7 +3753,7 @@ mod tests {
         // Set the fields in reverse priority order (detail first, the card
         // drag last); after each addition the topmost open surface must win.
         // Pins the whole documented order in one test.
-        let steps: [(fn(&mut OverlaySnapshot), EscTarget); 12] = [
+        let steps: [(fn(&mut OverlaySnapshot), EscTarget); 13] = [
             (|s| s.detail_open = true, EscTarget::Detail),
             (|s| s.storage_prompt = true, EscTarget::StoragePrompt),
             (|s| s.quickadd_open = true, EscTarget::QuickAdd),
@@ -3742,6 +3763,7 @@ mod tests {
             (|s| s.migration_modal = true, EscTarget::MigrationModal),
             (|s| s.oauth_wizard = true, EscTarget::OauthWizard),
             (|s| s.calendar_form_modal = true, EscTarget::CalendarForm),
+            (|s| s.calendar_share_modal = true, EscTarget::CalendarShare),
             (|s| s.calendar_delete_modal = true, EscTarget::CalendarDelete),
             (|s| s.grid_drag = true, EscTarget::GridDrag),
             (|s| s.grid_card_drag = true, EscTarget::GridCardDrag),
