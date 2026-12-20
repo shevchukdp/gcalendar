@@ -1,6 +1,13 @@
 # HANDOFF_SPARK.md — DGX Spark Bootstrap Instructions
 
 > **TEMPORARY FILE FOR HANDOFF** — Delete after successful bootstrap on DGX Spark.
+>
+> **Status note (2026-12-20):** bootstrap is done. v0.2.0 is released (tag
+> `v0.2.0`, 2026-12-20) with win/linux/macos x64 assets + `SHA256SUMS`; main is
+> at `00f5d72` (or latest merged). The rebuild sprint is complete and merged;
+> see `AGENTS.md` → "Current State" and `docs/ROADMAP-0.3.md` for post-release
+> work (Obsidian Phase 1 vault connector and Calendar ACL/sharing in progress).
+> Instructions below are kept as bootstrap history; Linux/DGX parts still apply.
 
 ---
 
@@ -153,20 +160,24 @@ The project is at C:/_AI/CraftAny/gCal/app on Windows, now at ~/gcalendar on DGX
 Key context:
 - Cross-compiling to Windows x64 via cargo-xwin (primary target)
 - Native Linux/macOS builds also needed
-- Current version: 0.2.0 in development (0.1.2 released)
-- All workspace tests pass (600+ tests)
+- Current version: 0.2.0 RELEASED 2026-12-20 (tag v0.2.0; win/linux/macos x64 assets + SHA256SUMS)
+- Rebuild sprint complete and merged; post-release roadmap in docs/ROADMAP-0.3.md
+  (Obsidian Phase 1 vault connector, Calendar ACL/sharing in progress)
+- Workspace cargo tests ~960+ passed (grows per merged PR); vitest 105/105; svelte-check 0/0
 - Architecture: eframe/egui 0.38 + Tauri 2, SQLite (rusqlite bundled), 7 crates
 - C deps: SQLite (bundled, compiles via cargo-xwin), keyring, tauri (WinRT on Windows)
+- Main branch protection strict; serial merges via PUT /pulls/<n>/merge; CI = 3 required checks
 
 Read AGENTS.md and TASKS.md for full context.
 
 Immediate tasks:
 1. Verify cargo build --release --workspace --locked works natively
-2. Fix eframe features for Windows cross-compile (disable x11/wayland)
+2. Fix eframe features for Windows cross-compile (disable x11/wayland) if still needed
 3. Run cargo xwin build --release --target x86_64-pc-windows-msvc -p gcalendar
-4. Continue in-progress design-copy items (D5, D9, D11, D13, D15, D16, D25, D27, D32, D33, D34)
+4. Continue post-release roadmap items from docs/ROADMAP-0.3.md (Obsidian Phase 1
+   vault connector, Calendar ACL/sharing); D30 is closed (delivered via C4 in 0.1.2)
 
-Model roster available: local fleetml (Qwen), spark02 (DeepSeek), NVIDIA endpoints (ultra/glm/qwen4/minimax/deepseek-free). Stagger to avoid 429.
+Model roster available: spark01 (Qwen4-35B local), spark02 (DeepSeek-V4.1-Flash), opencode free models, NVIDIA Nemotron fleet (Lightning/Bolt/nano-omni; Ultra currently degraded, Bolt flaky). Stagger to avoid 429.
 ```
 
 ---
