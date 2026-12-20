@@ -280,12 +280,15 @@ fn is_markdown(path: &Path) -> bool {
 }
 
 /// Vault-relative path for display provenance (falls back to the full path
-/// when the entry is somehow outside the vault root).
+/// when the entry is somehow outside the vault root). Separators are
+/// normalised to `/` so the string is stable across platforms (Windows walkdir
+/// yields `\`, which would otherwise leak into the UI badge and break parity
+/// with the vault-relative `note_folder` setting that users type with `/`).
 fn relative_source(vault: &Path, path: &Path) -> String {
     path.strip_prefix(vault)
         .unwrap_or(path)
         .to_string_lossy()
-        .into_owned()
+        .replace(std::path::MAIN_SEPARATOR, "/")
 }
 
 #[cfg(test)]
