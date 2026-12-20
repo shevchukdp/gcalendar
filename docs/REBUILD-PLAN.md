@@ -3,7 +3,10 @@
 Rebuild queue for design-copy items lost with the decommissioned Windows machine.
 Full research citations: subagent report (spark01 Qwen4), re-verified against `a4e1fce`.
 
-**Order:** D25 → D27 → D13 → D11 → D33 → D30 → D26-verify → 0.2.0 checklist.
+**Status (2026-12-20):** rebuild queue complete — D25, D27, D13, D11, D33 and
+D26 are all merged; only the 0.2.0 release checklist remains.
+
+**Order:** D25 → D27 → D13 → D11 → D33 → D26-verify → 0.2.0 checklist.
 **Parallelism:** Wave 1 = D25 (frontend) + D13 (eframe ui.rs) — no file overlap.
 Wave 2 = D27 (after D25: both touch Popover.svelte). Wave 3 = D11 (after D13: ui.rs; after D27: i18n).
 
@@ -45,8 +48,10 @@ Files: `src/main.rs`, `src/ui.rs`, `crates/i18n/src/lib.rs`, `src/lib/i18n.ts`
 ## D33 — Calendar form modal (L · rebuild from scratch — 18 files lost, PR #47 closed)
 Needs own research/plan first. Likely ui.rs+main.rs+modal component. Sequence after ui.rs work lands.
 
-## D30 — Reminder editor rows (M) — backlog, needs plan.
-## D26 — reveal-on-hover + tooltip policy — verify if covered by merged D-items.
+## D30 — Reminder editor rows (M) — CLOSED 2026-12-20
+Closed 2026-12-20 — reminder editor rows shipped via C4 (0.1.2); no separate
+rebuild needed. Per-event reminder rows = future D35 candidate.
+## D26 — reveal-on-hover + tooltip policy — merged (#55).
 
 ---
 
