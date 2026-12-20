@@ -637,6 +637,11 @@
     }, 1000);
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("pointerdown", onPointerDown);
+    const onScrollOrResize = () => {
+      openMenu = null;
+    };
+    window.addEventListener("scroll", onScrollOrResize, true);
+    window.addEventListener("resize", onScrollOrResize);
 
     // D15 notification focus: `open_window` / the `gcal://event` deep link
     // emits `popover-shown` (clear stale focus) then `popover-focus` (apply
@@ -681,6 +686,8 @@
       window.clearInterval(timer);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("scroll", onScrollOrResize, true);
+      window.removeEventListener("resize", onScrollOrResize);
     };
   });
 </script>

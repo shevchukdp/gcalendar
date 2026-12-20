@@ -326,9 +326,16 @@
   onMount(() => {
     void loadLists();
     window.addEventListener("keydown", onKeyDown);
+    const onScrollOrResize = () => {
+      closeCard();
+    };
+    window.addEventListener("scroll", onScrollOrResize, true);
+    window.addEventListener("resize", onScrollOrResize);
     requestAnimationFrame(() => inputEl?.focus({ preventScroll: true }));
     return () => {
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("scroll", onScrollOrResize, true);
+      window.removeEventListener("resize", onScrollOrResize);
     };
   });
 </script>
