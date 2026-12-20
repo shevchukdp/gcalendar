@@ -3432,11 +3432,16 @@ mod tests {
     use eframe::egui;
 
     use super::{
-        DeleteCalendarOutcome, EscTarget, KeyAction, KeyGate, OverlaySnapshot,
-        event_reminders_op_payload, key_action, mask_secret, next_esc_target,
-        oauth_first_incomplete_step, oauth_step_complete, pending_events_for_calendar,
-        plan_calendar_delete, sidebar_auto_collapsed, SIDEBAR_AUTO_COLLAPSE_FLOOR_PX,
+        DeleteCalendarOutcome, EscTarget, GCalendarApp, KeyAction, KeyGate, MotionMode,
+        OAuthWizard, OverlaySnapshot, QuickAddMode, SystemClock, ViewMode,
+        data::{demo_accounts, demo_calendars, demo_events, demo_task_lists, demo_tasks},
+        demo_conflicts, draw_oauth_wizard, event_reminders_op_payload, key_action, mask_secret,
+        next_esc_target, oauth_first_incomplete_step, oauth_step_complete,
+        pending_events_for_calendar, plan_calendar_delete, sidebar_auto_collapsed, ui,
+        SIDEBAR_AUTO_COLLAPSE_FLOOR_PX,
     };
+    use crate::storage::DataLocation;
+    use gcalendar_core::Clock as _; // brings `SystemClock::now` into scope
     use gcalendar_core::models::{Reminder, ReminderMethod, ReminderUnit};
 
     // ---- task D34: the calendar delete gate ----
@@ -3955,5 +3960,290 @@ mod tests {
         assert_eq!(AgendaScope::from_stored("everything"), AgendaScope::TwentyOneDays);
         assert_eq!(AgendaScope::from_stored("ALL"), AgendaScope::TwentyOneDays);
         assert_eq!(AgendaScope::from_stored("21D"), AgendaScope::TwentyOneDays);
+    }
+
+    // ---- credentials-wizard input (user report: "input form do not take
+    // text"): headless egui passes over the REAL `draw_oauth_wizard`, with
+    // synthetic pointer + text events, asserting the two step-3 fields take
+    // keyboard input and the window does not flicker closed per frame. ----
+
+    /// A `GCalendarApp` shell safe for headless wizard passes: in-memory
+    /// demo store (no keyring / network / DB file touched by the wizard
+    /// render path), wizard open with empty drafts, nothing else selected.
+    fn wizard_test_app() -> GCalendarApp {
+        let now = SystemClock.now();
+        let db = gcalendar_db::Db::open_in_memory().ok();
+        GCalendarApp {
+            clock: SystemClock,
+            db,
+            locale: "en".into(),
+            dark: false,
+            view: ViewMode::Week,
+            anchor: gcalendar_core::policy::local_date(None, &now),
+            sidebar_open: true,
+            tasks_rail_open: true,
+            accounts: demo_accounts(),
+            selected_account: None,
+            calendars: demo_calendars(),
+            events: demo_events(),
+            task_lists: demo_task_lists(),
+            tasks: demo_tasks(),
+            conflicts: demo_conflicts(&now),
+            selected: None,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_hits: None,
+            quickadd_open: false,
+            quickadd_mode: QuickAddMode::TimeRange,
+            quickadd_text: String::new(),
+            quickadd_account: None,
+            quickadd_anchor: None,
+            quickadd_sections_open: [false; 6],
+            quickadd_draft: None,
+            quickadd_popover_drag: None,
+            quickadd_handoff_to_editor: false,
+            ics_import_open: false,
+            ics_import_path: String::new(),
+            quickadd_prefill: None,
+            grid_drag: None,
+            grid_card_drag: None,
+            editor_open: false,
+            status_line: String::new(),
+            snap_minutes: 15,
+            agenda_days: 21,
+            animation: MotionMode::Full,
+            display_tz: None,
+            default_account_id: None,
+            taskbar_enabled: true,
+            sync_policy: "incremental".into(),
+            frame: 0,
+            screenshot: None,
+            data_dir: None,
+            storage_prompt: false,
+            storage_pending: DataLocation::UserAppData,
+            snooze_counts: std::collections::HashMap::new(),
+            notifications: Vec::new(),
+            undo_toast: None,
+            last_reminder_tick: std::time::Instant::now(),
+            login_rx: None,
+            login_in_flight: false,
+            oauth_wizard: Some(OAuthWizard {
+                id_draft: String::new(),
+                secret_draft: String::new(),
+                stored: None,
+                from_env: false,
+                test_rx: None,
+                test_msg: None,
+                connected: false,
+            }),
+            sync_rx: None,
+            sync_in_flight: false,
+            has_tokens: false,
+            last_poll: std::time::Instant::now(),
+            last_sync_start: None,
+            grid_scroll_pending: false,
+            seen_view: None,
+            seen_anchor: None,
+            header_title: String::new(),
+            header_title_editing: false,
+            header_title_draft: String::new(),
+            density_compact: false,
+            month_overflow: None,
+            mini_month_first: None,
+            cal_menu: None,
+            agenda_scope: AgendaScope::from_stored("21d"),
+            settings_open: false,
+            settings_anim_at: None,
+            test_toast_at: None,
+        }
+    }
+
+    fn wizard_raw_input(screen: [f32; 2]) -> egui::RawInput {
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::Vec2::new(screen[0], screen[1]),
+        ));
+        raw.time = Some(0.0);
+        raw
+    }
+
+    fn wizard_screen_size() -> [f32; 2] {
+        [1180.0, 720.0]
+    }
+
+    /// One wizard frame: `ui::draw` (the main viewport) + the real
+    /// `draw_oauth_wizard`, exactly as `eframe::App::ui` runs them.
+    fn wizard_frame(app: &mut GCalendarApp, ctx: &egui::Context, raw: egui::RawInput) {
+        let mut out = ctx.run_pass(raw, |ctx| {
+            ctx.root_ui(|ui| {
+                ui::draw(ui, app);
+                if app.oauth_wizard.is_some() {
+                    draw_oauth_wizard(ctx, app);
+                }
+            });
+        });
+        // Headless: there is no GPU to upload the (re)generated font images,
+        // and epaint's `TexturesDelta` panics on drop if deltas are left
+        // unapplied. Nothing visual depends on them in a test pass.
+        out.textures_delta.clear();
+    }
+
+    /// The wizard window's on-screen rect, looked up the way egui derives a
+    /// `Window`'s id (from its title atoms). `None` when the window is not
+    /// shown — the tests use it so a geometry drift fails loudly instead of
+    /// clicking into the void.
+    fn wizard_window_rect(ctx: &egui::Context) -> Option<egui::Rect> {
+        let title = gcalendar_i18n::tr("en", "oauth.title").unwrap_or_default();
+        ctx.memory(|m| {
+            m.area_rect(egui::Id::unique(Some(std::borrow::Cow::Borrowed(
+                title.as_str(),
+            ))))
+        })
+    }
+
+    /// Click points verified empirically against the window laid out on a
+    /// 1180×720 screen: `default_pos [430,150]`, 512-wide content, a 348 px
+    /// tall window ending at y=498. The Client ID row spans y≈370-405, the
+    /// Client secret row y≈415-445. (An earlier revision of this harness
+    /// clicked at y=570 — below the window entirely — which made the repro
+    /// test fail for the wrong reason.)
+    fn wizard_client_id_click() -> egui::Pos2 {
+        egui::pos2(686.0, 385.0)
+    }
+    fn wizard_client_secret_click() -> egui::Pos2 {
+        egui::pos2(686.0, 430.0)
+    }
+
+    /// One frame with a full primary-button click at `at` (move + press +
+    /// release), plus the app's `logic()` chain — the same order eframe runs
+    /// it (`logic` before `ui` every frame).
+    fn wizard_click_frame(app: &mut GCalendarApp, ctx: &egui::Context, at: egui::Pos2) {
+        app.poll_login();
+        app.poll_sync();
+        app.poll_oauth_test();
+        app.tick_reminders();
+        app.handle_shortcuts(ctx);
+        app.maybe_auto_sync(ctx);
+        app.track_grid_scroll(ctx);
+        let mut raw = wizard_raw_input(wizard_screen_size());
+        raw.events.push(egui::Event::PointerMoved(at));
+        raw.events.push(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        });
+        raw.events.push(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        });
+        wizard_frame(app, ctx, raw);
+    }
+
+    /// One frame per character of `text` (a real keyboard delivers one
+    /// `Event::Text` per keystroke), again with the `logic()` chain first.
+    fn wizard_type(app: &mut GCalendarApp, ctx: &egui::Context, text: &str) {
+        for ch in text.chars() {
+            app.poll_login();
+            app.poll_sync();
+            app.poll_oauth_test();
+            app.tick_reminders();
+            app.handle_shortcuts(ctx);
+            app.maybe_auto_sync(ctx);
+            app.track_grid_scroll(ctx);
+            let mut raw = wizard_raw_input(wizard_screen_size());
+            raw.events.push(egui::Event::Text(ch.to_string()));
+            wizard_frame(app, ctx, raw);
+        }
+    }
+
+    #[test]
+    fn wizard_takes_typed_text_in_headless_passes() {
+        // Regression guard for the user report "not able to put google api
+        // credentials, input form do not take text" (0.2.0 Windows): a fresh
+        // wizard window (fresh `Context` — no stale persisted state) must
+        // accept a click + typing into BOTH step-3 fields, with the app's
+        // full per-frame `logic()` chain running between frames, exactly as
+        // eframe does.
+        let ctx = egui::Context::default();
+        ui::install(&ctx, false);
+        let mut app = wizard_test_app();
+
+        // Frame 1 is the window's sizing pass: egui deliberately keeps a
+        // brand-new window non-interactive for exactly one frame
+        // (egui-0.38 area.rs: `state.interactable = interactable &&
+        // !sizing_pass`) to hide first-frame position/size jitters. The real
+        // app's first user click always lands frames later, so the test
+        // starts from frame 2.
+        wizard_frame(&mut app, &ctx, wizard_raw_input(wizard_screen_size()));
+
+        // Geometry guard: the click points must be inside the window, or the
+        // assertions below would test nothing.
+        let rect = wizard_window_rect(&ctx).expect("wizard window not shown");
+        assert!(
+            rect.contains(wizard_client_id_click()),
+            "Client ID click point {:?} drifted outside the window {rect:?}",
+            wizard_client_id_click()
+        );
+        assert!(
+            rect.contains(wizard_client_secret_click()),
+            "Client secret click point {:?} drifted outside the window {rect:?}",
+            wizard_client_secret_click()
+        );
+
+        wizard_click_frame(&mut app, &ctx, wizard_client_id_click());
+        wizard_type(&mut app, &ctx, "abc");
+        let id_draft = app
+            .oauth_wizard
+            .as_ref()
+            .map(|w| w.id_draft.clone())
+            .unwrap_or_default();
+        assert_eq!(
+            id_draft, "abc",
+            "typed text did not land in the Client ID field (got {id_draft:?})"
+        );
+
+        wizard_click_frame(&mut app, &ctx, wizard_client_secret_click());
+        wizard_type(&mut app, &ctx, "xyz");
+        let secret_draft = app
+            .oauth_wizard
+            .as_ref()
+            .map(|w| w.secret_draft.clone())
+            .unwrap_or_default();
+        assert_eq!(
+            secret_draft, "xyz",
+            "typed text did not land in the Client secret field (got {secret_draft:?})"
+        );
+
+        assert!(
+            app.oauth_wizard.is_some(),
+            "wizard must stay open across frames"
+        );
+    }
+
+    #[test]
+    fn wizard_window_stays_open_across_frames() {
+        // `.open(&mut open)` is re-created every frame with `open = true`;
+        // a regression that flipped it (or a close-button path firing per
+        // frame) would destroy TextEdit focus every frame — the prime
+        // "form does not take text" suspect class. Five idle frames must
+        // leave the wizard open and unfocused.
+        let ctx = egui::Context::default();
+        ui::install(&ctx, false);
+        let mut app = wizard_test_app();
+        for _ in 0..5 {
+            wizard_frame(&mut app, &ctx, wizard_raw_input(wizard_screen_size()));
+        }
+        assert!(
+            app.oauth_wizard.is_some(),
+            "wizard closed itself with no input"
+        );
+        assert!(
+            ctx.memory(|m| m.focused()).is_none(),
+            "no phantom focus after idle frames"
+        );
     }
 }
