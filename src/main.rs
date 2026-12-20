@@ -4246,4 +4246,109 @@ mod tests {
             "no phantom focus after idle frames"
         );
     }
+
+    /// One frame carrying a single `Event::Paste` — the event egui-winit
+    /// pushes when the platform paste shortcut fires (Ctrl+V on Windows:
+    /// egui-winit-0.38.1 lib.rs:1148-1155 reads the OS clipboard and
+    /// pushes `Event::Paste`; the same happens for Cmd+V on macOS).
+    fn wizard_paste_frame(app: &mut GCalendarApp, ctx: &egui::Context, text: &str) {
+        app.poll_login();
+        app.poll_sync();
+        app.poll_oauth_test();
+        app.tick_reminders();
+        app.handle_shortcuts(ctx);
+        app.maybe_auto_sync(ctx);
+        app.track_grid_scroll(ctx);
+        let mut raw = wizard_raw_input(wizard_screen_size());
+        raw.events.push(egui::Event::Paste(text.to_string()));
+        wizard_frame(app, ctx, raw);
+    }
+
+    #[test]
+    fn wizard_paste_inserts_into_focused_fields() {
+        // Regression guard for the 0.2.0 Windows report "pasting does NOT
+        // work" (Ctrl+V inserts nothing into the Client ID / Client secret
+        // fields). The root cause was upstream of egui: the eframe
+        // dependency was declared with `default-features = false` without
+        // re-enabling eframe's `clipboard` feature, so egui-winit was built
+        // without arboard — its Clipboard fell back to an empty in-process
+        // buffer, Ctrl+V read "" and never pushed `Event::Paste` (see
+        // `eframe_dependency_keeps_the_clipboard_feature` below, which
+        // pins the actual root cause). This test guards the downstream
+        // half of the path: a delivered `Event::Paste` MUST insert into
+        // the focused wizard field — and nowhere else.
+        let ctx = egui::Context::default();
+        ui::install(&ctx, false);
+        let mut app = wizard_test_app();
+
+        // Frame 1 is the window's sizing pass (see the typing test above);
+        // the paste lands frames later, like a real Ctrl+V.
+        wizard_frame(&mut app, &ctx, wizard_raw_input(wizard_screen_size()));
+        wizard_click_frame(&mut app, &ctx, wizard_client_id_click());
+        wizard_paste_frame(&mut app, &ctx, "paste-id");
+
+        let id_draft = app
+            .oauth_wizard
+            .as_ref()
+            .map(|w| w.id_draft.clone())
+            .unwrap_or_default();
+        assert_eq!(
+            id_draft, "paste-id",
+            "pasted text did not land in the Client ID field (got {id_draft:?})"
+        );
+        let secret_draft = app
+            .oauth_wizard
+            .as_ref()
+            .map(|w| w.secret_draft.clone())
+            .unwrap_or_default();
+        assert!(
+            secret_draft.is_empty(),
+            "paste leaked into the unfocused Client secret field (got {secret_draft:?})"
+        );
+
+        // The secret field is `.password(true)` — paste must work there
+        // too (password only masks display and blocks copy-out).
+        wizard_click_frame(&mut app, &ctx, wizard_client_secret_click());
+        wizard_paste_frame(&mut app, &ctx, "paste-secret");
+        let secret_draft = app
+            .oauth_wizard
+            .as_ref()
+            .map(|w| w.secret_draft.clone())
+            .unwrap_or_default();
+        assert_eq!(
+            secret_draft, "paste-secret",
+            "pasted text did not land in the Client secret field (got {secret_draft:?})"
+        );
+    }
+
+    #[test]
+    fn eframe_dependency_keeps_the_clipboard_feature() {
+        // The paste root cause was a dependency-feature regression:
+        // `default-features = false` on the eframe dependency silently
+        // dropped eframe's `clipboard` feature (→ egui-winit/clipboard →
+        // arboard), removing the OS clipboard from every shipped binary
+        // while typing kept working. The headless paste test above cannot
+        // see that (it injects `Event::Paste` directly, bypassing the
+        // clipboard), so this test pins the feature on BOTH platform
+        // blocks of the manifest. If a future dependency tune drops it
+        // again, this fails here instead of in a user's hands.
+        let manifest = include_str!("../Cargo.toml");
+        let eframe_lines: Vec<&str> = manifest
+            .lines()
+            .filter(|l| l.trim_start().starts_with("eframe = {"))
+            .collect();
+        assert_eq!(
+            eframe_lines.len(),
+            2,
+            "expected the non-Windows + Windows eframe dependency lines in Cargo.toml"
+        );
+        for line in eframe_lines {
+            assert!(
+                line.contains("\"clipboard\""),
+                "eframe dependency dropped the `clipboard` feature — the OS \
+                 clipboard (Ctrl+V / Ctrl+C) would silently vanish from the \
+                 build: {line}"
+            );
+        }
+    }
 }
