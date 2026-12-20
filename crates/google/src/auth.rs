@@ -44,8 +44,9 @@ pub fn make_state() -> String {
     URL_SAFE_NO_PAD.encode(raw)
 }
 
-/// Tokens kept in the OS keyring — never in SQLite or logs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// Tokens kept in the OS keyring — never in SQLite or logs. `Debug` is
+/// manual so accidental `{:?}` logging cannot leak token material.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct OAuthTokens {
     pub access_token: String,
     #[serde(default)]
@@ -53,6 +54,16 @@ pub struct OAuthTokens {
     /// epoch seconds of expiry; 0 = unknown
     #[serde(default)]
     pub expires_at: i64,
+}
+
+impl std::fmt::Debug for OAuthTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthTokens")
+            .field("access_token", &"<redacted>")
+            .field("refresh_token", &self.refresh_token.as_ref().map(|_| "<redacted>"))
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 impl OAuthTokens {
@@ -91,6 +102,11 @@ pub const CLIENT_SECRET_PLACEHOLDER: &str = "GCAL_CLIENT_SECRET";
 /// under [`KEYRING_SERVICE`]). `None` = absent, unreadable or unparsable —
 /// callers fall through to the environment.
 pub fn load_keyring_client() -> Option<OAuthClientCreds> {
+    // Lazy first-touch migration of legacy plaintext token files: this path
+    // runs before any auth action in the shipped eframe shell (and the Tauri
+    // shell also runs it eagerly at startup), so upgrade users land in the
+    // keyring without a UI change.
+    crate::token_store::migrate_legacy_tokens_once();
     let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_OAUTH_CLIENT_KEY).ok()?;
     let raw = entry.get_password().ok()?;
     serde_json::from_str(&raw).ok()
