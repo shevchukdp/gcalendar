@@ -118,6 +118,24 @@ fn pending_events_for_calendar(pending: &[String], events: &[Event], calendar_id
         .len()
 }
 
+/// D35: the outbox op payload for a reminders-only event save (the detail
+/// panel's Bell row editor). Minimal PATCH body — Google `events.update`
+/// supports patch semantics, so only `reminders` changes remotely — carrying
+/// the per-event overrides with `useDefault=false`, plus the B9 `sendUpdates`
+/// control field set to `none`: reminder changes never notify attendees.
+/// `calendarId` rides along for the flush's calendar resolution and is
+/// stripped from the wire body by the outbox handler. Pure — unit-tested.
+fn event_reminders_op_payload(e: &Event) -> serde_json::Value {
+    serde_json::json!({
+        "calendarId": e.calendar_id,
+        "reminders": {
+            "useDefault": false,
+            "overrides": gcalendar_google::reminders_to_wire(&e.reminders),
+        },
+        "sendUpdates": "none",
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MotionMode {
     Full,
@@ -1834,6 +1852,32 @@ impl GCalendarApp {
         );
     }
 
+    /// Persists a reminders-only edit (task D35: the detail panel's Bell row
+    /// editor) and queues its `update` op. The op payload is a minimal PATCH
+    /// body carrying only the reminder overrides (Google `events.update`
+    /// supports patch semantics, so no other field is touched remotely) plus
+    /// the B9 `sendUpdates=none` control field: reminder changes never notify
+    /// attendees. The local row keeps the full event; `db.upsert_event` stores
+    /// `Event.reminders` in the existing `reminder_json` column.
+    pub fn persist_event_reminders(&mut self, e: &Event) {
+        let Some(db) = self.db.as_ref() else { return };
+        if db.upsert_event(e).is_err() {
+            return;
+        }
+        let payload = event_reminders_op_payload(e);
+        let key = format!("op-{}-reminders", e.id);
+        let _ = db.enqueue(
+            &e.account_id,
+            "event",
+            &e.id,
+            "update",
+            &key,
+            Some(&payload.to_string()),
+            None,
+            0,
+        );
+    }
+
     /// Google `start`/`end` object for an event (`date` for all-day, else
     /// `dateTime` + `timeZone`).
     fn google_time(e: &Event, start: bool) -> serde_json::Value {
@@ -3388,11 +3432,12 @@ mod tests {
     use eframe::egui;
 
     use super::{
-        DeleteCalendarOutcome, EscTarget, KeyAction, KeyGate, OverlaySnapshot, key_action,
-        mask_secret, next_esc_target, oauth_first_incomplete_step, oauth_step_complete,
-        pending_events_for_calendar, plan_calendar_delete, sidebar_auto_collapsed,
-        SIDEBAR_AUTO_COLLAPSE_FLOOR_PX,
+        DeleteCalendarOutcome, EscTarget, KeyAction, KeyGate, OverlaySnapshot,
+        event_reminders_op_payload, key_action, mask_secret, next_esc_target,
+        oauth_first_incomplete_step, oauth_step_complete, pending_events_for_calendar,
+        plan_calendar_delete, sidebar_auto_collapsed, SIDEBAR_AUTO_COLLAPSE_FLOOR_PX,
     };
+    use gcalendar_core::models::{Reminder, ReminderMethod, ReminderUnit};
 
     // ---- task D34: the calendar delete gate ----
 
@@ -3527,6 +3572,111 @@ mod tests {
         assert_eq!(pending_events_for_calendar(&pending, &events, "cal-x"), 2);
         // empty queue — never blocked
         assert_eq!(pending_events_for_calendar(&[], &events, "cal-x"), 0);
+    }
+
+    // ---- task D35: reminders-only saves ----
+
+    /// The op payload carries the per-event overrides (`useDefault=false` +
+    /// `overrides`) and the B9 `sendUpdates=none` control field, so a
+    /// reminder-only save never notifies attendees.
+    #[test]
+    fn d35_reminders_op_payload_carries_overrides_and_send_updates_none() {
+        let mut e = d34_ev("e1", "cal-x");
+        e.reminders = vec![
+            Reminder {
+                method: ReminderMethod::Popup,
+                amount: 10,
+                unit: ReminderUnit::Minute,
+            },
+            Reminder {
+                method: ReminderMethod::Email,
+                amount: 1,
+                unit: ReminderUnit::Day,
+            },
+        ];
+        let payload = event_reminders_op_payload(&e);
+        assert_eq!(payload["calendarId"], "cal-x");
+        assert_eq!(payload["reminders"]["useDefault"], false);
+        let overrides = payload["reminders"]["overrides"].as_array().unwrap();
+        assert_eq!(overrides.len(), 2);
+        assert_eq!(overrides[0]["method"], "popup");
+        assert_eq!(overrides[0]["minutes"], 10);
+        assert_eq!(overrides[1]["method"], "email");
+        // units fold into minutes on the wire (1 day = 1440)
+        assert_eq!(overrides[1]["minutes"], 1440);
+        assert_eq!(payload["sendUpdates"], "none");
+        // a minimal PATCH body: nothing but calendarId/reminders/sendUpdates
+        assert_eq!(payload.as_object().unwrap().len(), 3);
+    }
+
+    /// An emptied editor ("no reminders") serializes to empty overrides —
+    /// `useDefault=false` + `[]` is Google's "never remind" state.
+    #[test]
+    fn d35_reminders_op_payload_empty_overrides_when_no_reminders() {
+        let e = d34_ev("e1", "cal-x");
+        let payload = event_reminders_op_payload(&e);
+        assert_eq!(payload["reminders"]["useDefault"], false);
+        assert_eq!(payload["reminders"]["overrides"], serde_json::json!([]));
+        assert_eq!(payload["sendUpdates"], "none");
+    }
+
+    /// The reminder edit survives the store round-trip: `upsert_event` writes
+    /// `Event.reminders` (the `reminder_json` column) and `list_events` reads
+    /// them back; the queued op carries the same overrides to the flush.
+    #[test]
+    fn d35_reminder_edit_persist_round_trip() {
+        let db = gcalendar_db::Db::open_in_memory().unwrap();
+        db.upsert_account(&gcalendar_core::models::Account {
+            id: "acc".into(),
+            provider: "google".into(),
+            account_email: "u@e.c".into(),
+            display_name: None,
+            is_primary: true,
+            status: gcalendar_core::models::AccountStatus::Connected,
+            created_at: Utc.with_ymd_and_hms(2026, 12, 19, 9, 0, 0).unwrap(),
+            updated_at: Utc.with_ymd_and_hms(2026, 12, 19, 9, 0, 0).unwrap(),
+            revoked_at: None,
+        })
+        .unwrap();
+        let mut e = d34_ev("e1", "cal-x");
+        e.reminders = vec![Reminder {
+            method: ReminderMethod::Email,
+            amount: 30,
+            unit: ReminderUnit::Minute,
+        }];
+        db.upsert_event(&e).unwrap();
+        // the edit is durable …
+        let evs = db
+            .list_events(
+                Some(&["acc".to_string()]),
+                Utc.with_ymd_and_hms(2026, 12, 19, 0, 0, 0).unwrap(),
+                Utc.with_ymd_and_hms(2026, 12, 19, 23, 59, 59).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].reminders.len(), 1);
+        assert_eq!(evs[0].reminders[0].method, ReminderMethod::Email);
+        assert_eq!(evs[0].reminders[0].amount, 30);
+        // … and the queued op carries it (same shape the flush PATCHes).
+        let payload = event_reminders_op_payload(&e);
+        db.enqueue(
+            "acc",
+            "event",
+            "e1",
+            "update",
+            "op-e1-reminders",
+            Some(&payload.to_string()),
+            None,
+            0,
+        )
+        .unwrap();
+        let ops = db.pending_ops("acc").unwrap();
+        assert_eq!(ops.len(), 1);
+        let queued: serde_json::Value =
+            serde_json::from_str(ops[0].4.as_deref().unwrap()).unwrap();
+        assert_eq!(queued["reminders"]["overrides"][0]["method"], "email");
+        assert_eq!(queued["reminders"]["overrides"][0]["minutes"], 30);
+        assert_eq!(queued["sendUpdates"], "none");
     }
 
     // ---- task D21: the Esc cascade priority ----

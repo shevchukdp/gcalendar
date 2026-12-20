@@ -2604,6 +2604,51 @@ mod tests {
         assert_eq!(body.get("calendarId"), None);
     }
 
+    /// D35: a reminders-only update op (the detail panel's Bell row editor)
+    /// carries the reminder overrides through to the PATCH body verbatim, and
+    /// the organizer's explicit `sendUpdates=none` is honored over the All
+    /// default — reminder changes never notify attendees.
+    #[tokio::test]
+    async fn flush_reminders_only_op_carries_overrides_and_sends_none() {
+        let db = seeded();
+        db.upsert_calendar(&calendar_row("cal-a1-0", "a1", None)).unwrap();
+        let mut e = event_row("e1", "a1", "cal-a1-0", "Standup");
+        e.organizer = Some("u@e.c".into());
+        e.attendees = vec![gcalendar_core::models::Attendee {
+            email: "g@x.c".into(),
+            display_name: None,
+            response_status: None,
+            optional: false,
+        }];
+        db.upsert_event(&e).unwrap();
+        db.enqueue(
+            "a1",
+            "event",
+            "e1",
+            "update",
+            "k-reminders",
+            Some(r#"{"calendarId":"cal-a1-0","reminders":{"useDefault":false,"overrides":[{"method":"popup","minutes":10},{"method":"email","minutes":1440}]},"sendUpdates":"none"}"#),
+            None,
+            0,
+        )
+        .unwrap();
+        let fake = Fake::default();
+        SyncEngine::new(&db, &fake).flush_outbox("a1", &mut tokens("a", Some("r")), "cid", "sec").await.unwrap();
+        // the organizer's explicit none is honored over the All default
+        assert_eq!(fake.su_seen(), vec![Some(SendUpdates::None)]);
+        // control fields stripped; the reminders ride the PATCH body verbatim
+        let body = &fake.upsert_bodies()[0];
+        assert!(body.get("sendUpdates").is_none(), "{body}");
+        assert_eq!(body.get("calendarId"), None);
+        assert_eq!(body["reminders"]["useDefault"], false);
+        let overrides = body["reminders"]["overrides"].as_array().unwrap();
+        assert_eq!(overrides.len(), 2);
+        assert_eq!(overrides[0]["method"], "popup");
+        assert_eq!(overrides[0]["minutes"], 10);
+        assert_eq!(overrides[1]["method"], "email");
+        assert_eq!(overrides[1]["minutes"], 1440);
+    }
+
     /// A guest event on the user's own calendar (organizer = someone else) →
     /// the param is OMITTED even with an explicit `all` on the op payload
     /// (guest-safe: an explicit choice never upgrades a non-organizer to All).

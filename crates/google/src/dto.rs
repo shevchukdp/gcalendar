@@ -613,6 +613,38 @@ mod tests {
         assert_eq!(back[1].method, r[1].method);
     }
 
+    /// D35: the write direction — a `GEvent` carrying per-event reminders
+    /// serializes back to the Google wire shape (`useDefault` + `overrides`),
+    /// so the DTO carries reminders both ways: the read path maps overrides →
+    /// `Event.reminders`, and the reminders-only outbox save (task D35) writes
+    /// `reminders_to_wire` output back through this shape.
+    #[test]
+    fn gevent_reminders_serialize_carry_use_default_and_overrides() {
+        let e = GEvent {
+            id: Some("e1".into()),
+            reminders: Some(GReminders {
+                use_default: Some(false),
+                overrides: reminders_to_wire(&[
+                    Reminder { method: ReminderMethod::Popup, amount: 10, unit: ReminderUnit::Minute },
+                    Reminder { method: ReminderMethod::Email, amount: 1, unit: ReminderUnit::Day },
+                ]),
+            }),
+            ..Default::default()
+        };
+        let raw = serde_json::to_string(&e).unwrap();
+        assert!(raw.contains("\"useDefault\":false"), "{raw}");
+        assert!(raw.contains("\"overrides\""), "{raw}");
+        // and it parses back losslessly (the Google response shape)
+        let back: GEvent = serde_json::from_str(&raw).unwrap();
+        let rt = back.reminders.as_ref().unwrap();
+        assert_eq!(rt.use_default, Some(false));
+        assert_eq!(rt.overrides.len(), 2);
+        assert_eq!(rt.overrides[0].method, "popup");
+        assert_eq!(rt.overrides[0].minutes, 10);
+        assert_eq!(rt.overrides[1].method, "email");
+        assert_eq!(rt.overrides[1].minutes, 1440);
+    }
+
     // ---- B9: sendUpdates wire enum + calendarList accessRole ----
 
     #[test]
