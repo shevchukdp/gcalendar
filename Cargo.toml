@@ -28,11 +28,19 @@ uuid = { version = "1", features = ["v4"] }
 # only make sense) on Linux/Unix. Keeping them out of the Windows dep graph
 # lets `cargo xwin --target x86_64-pc-windows-msvc` skip the X11/Wayland
 # sys-crates entirely (see AGENTS.md "C Dependencies & Cross-Compilation").
+#
+# `clipboard` MUST stay enabled on every platform: it is part of eframe's
+# default feature set, and `default-features = false` above silently drops
+# it. Without it egui-winit is built without arboard, its Clipboard falls
+# back to an empty in-process buffer, and Ctrl+V/Ctrl+C never touch the OS
+# clipboard (0.2.0 regression: paste did nothing in the OAuth wizard).
+# arboard/clipboard-win are pure Rust + Win32 APIs — xwin-safe, unlike
+# x11/wayland.
 [target.'cfg(not(target_os = "windows"))'.dependencies]
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "clipboard"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "clipboard"] }
 
 [workspace]
 resolver = "2"
