@@ -7794,6 +7794,12 @@ fn detail(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut GCalendarApp, t: &To
         } else if use_default {
             ui.label(txt(tr("detail.using_calendar_default"), 10.5, t.muted));
         }
+        // D35: with the calendar defaults overridden (useDefault OFF) the
+        // reminder list becomes editable per-event rows; with it ON the
+        // read-only inherited display above stays as-is (no editing).
+        if !use_default {
+            event_reminders_editor(ctx, ui, app, t, ev);
+        }
     });
 
     // ---- description (pre-wrap) ----
@@ -8169,6 +8175,223 @@ fn effective_reminders(app: &GCalendarApp, ev: &Event, use_default: bool) -> Vec
         }
     }
     ev.reminders.clone()
+}
+
+/// D35: transient state for the event detail's inline reminder editor (the
+/// Bell row, useDefault OFF). egui-persisted per event id — the same pattern
+/// as the `use_default_reminders` flag in the Bell row. While `dirty` is
+/// false the rows mirror the stored `Event.reminders` every frame (an
+/// external change, e.g. a sync pull, stays visible); the first
+/// edit/add/remove flips `dirty` and the rows become the edit buffer until
+/// Save — after a successful save the mirror resumes on the new state.
+#[derive(Clone, Default)]
+struct EventReminderDrafts {
+    rows: Vec<ReminderDraft>,
+    dirty: bool,
+    error: Option<String>,
+    saved_flash: bool,
+}
+
+/// D35: the per-event reminder cap — the same bound `Event::validate`
+/// enforces (crates/core models.rs). Note: the calendar-defaults modal keeps
+/// its pre-existing (uncapped) add behavior; aligning it is a noted
+/// follow-up, out of D35's scope.
+const EVENT_REMINDER_MAX: usize = 5;
+
+/// D35: the save-path guard — convert the editor rows into the stored
+/// reminder list, enforcing the 5-row cap. `Err` carries the i18n key for
+/// the error line. Pure — unit-tested.
+fn plan_event_reminders_save(rows: &[ReminderDraft]) -> Result<Vec<Reminder>, &'static str> {
+    if rows.len() > EVENT_REMINDER_MAX {
+        return Err("validation.reminders_max");
+    }
+    Ok(rows
+        .iter()
+        .map(|d| Reminder {
+            method: d.method,
+            amount: d.amount,
+            unit: d.unit,
+        })
+        .collect())
+}
+
+/// D35: the inline per-event reminder editor under the Bell row (rendered
+/// only while the useDefault checkbox is OFF — per-event overrides). The
+/// rows reuse the `ReminderEditorModal` row pattern (amount + unit + method
+/// + remove, add button below) as a *parallel* editor: the calendar modal's
+/// rows are interleaved with its two-section modal chrome and staged-sync
+/// logic, so factoring a shared helper would mean refactoring D11/C4 code
+/// for no behavioral gain here (noted in the task report).
+///
+/// Save goes through the event's normal persist path with
+/// `sendUpdates=none` (see `GCalendarApp::persist_event_reminders`): the
+/// minimal PATCH body touches nothing but `reminders` remotely and never
+/// notifies attendees. The read-only list above stays the snooze surface
+/// for the stored reminders. Esc is the detail panel's own (inline editing —
+/// no new overlay slot in the Esc cascade).
+fn event_reminders_editor(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    app: &mut GCalendarApp,
+    t: &Tokens,
+    ev: &Event,
+) {
+    // cloned up front (the `detail()` pattern): the `tr` closure must not
+    // hold a borrow of `app` across the save block's mutable use below.
+    let locale = app.locale.clone();
+    let tr = |k: &str| {
+        gcalendar_i18n::tr(&locale, k).unwrap_or_else(|| k.to_string())
+    };
+    let id = egui::Id::unique(("event_reminder_drafts", ev.id.as_str()));
+    let mut drafts = ctx
+        .data_mut(|d| d.get_persisted::<EventReminderDrafts>(id))
+        .unwrap_or_default();
+    // Mirror the stored rows while untouched.
+    if !drafts.dirty {
+        drafts.rows = ev
+            .reminders
+            .iter()
+            .map(|r| ReminderDraft {
+                amount: r.amount,
+                unit: r.unit,
+                method: r.method,
+            })
+            .collect();
+        drafts.error = None;
+    }
+
+    ui.add_space(4.0);
+    let mut edited = false;
+    let mut remove_idx: Option<usize> = None;
+    for (i, draft) in drafts.rows.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            let mut amount_str = draft.amount.to_string();
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut amount_str)
+                        .desired_width(48.0)
+                        .hint_text("15"),
+                )
+                .changed()
+                && let Ok(v) = amount_str.parse::<i64>()
+                && (0..=40320).contains(&v)
+            {
+                draft.amount = v;
+                edited = true;
+            }
+            egui::ComboBox::from_id_salt(("event_reminder_unit", i))
+                .selected_text(unit_name(app, draft.unit))
+                .show_ui(ui, |ui| {
+                    for u in [
+                        ReminderUnit::Minute,
+                        ReminderUnit::Hour,
+                        ReminderUnit::Day,
+                        ReminderUnit::Week,
+                    ] {
+                        if ui.selectable_value(&mut draft.unit, u, unit_name(app, u)).changed() {
+                            edited = true;
+                        }
+                    }
+                });
+            egui::ComboBox::from_id_salt(("event_reminder_method", i))
+                .selected_text(
+                    if draft.method == gcalendar_core::models::ReminderMethod::Email {
+                        tr("reminder_editor.method_email")
+                    } else {
+                        tr("reminder_editor.method_popup")
+                    },
+                )
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_value(
+                            &mut draft.method,
+                            gcalendar_core::models::ReminderMethod::Popup,
+                            tr("reminder_editor.method_popup"),
+                        )
+                        .changed()
+                    {
+                        edited = true;
+                    }
+                    if ui
+                        .selectable_value(
+                            &mut draft.method,
+                            gcalendar_core::models::ReminderMethod::Email,
+                            tr("reminder_editor.method_email"),
+                        )
+                        .changed()
+                    {
+                        edited = true;
+                    }
+                });
+            if ui
+                .small_button(txt(tr("reminder_editor.remove"), 11.0, t.now))
+                .clicked()
+            {
+                remove_idx = Some(i);
+            }
+        });
+    }
+    if let Some(idx) = remove_idx {
+        drafts.rows.remove(idx);
+        edited = true;
+    }
+    if edited {
+        drafts.dirty = true;
+    }
+
+    // Add row — disabled at the 5-row cap (Event::validate's bound), with
+    // the bound surfaced instead of a dead button.
+    let at_cap = drafts.rows.len() >= EVENT_REMINDER_MAX;
+    if ui
+        .add_enabled(
+            !at_cap,
+            egui::Button::new(txt(tr("reminder_editor.add"), 11.0, t.accent)),
+        )
+        .clicked()
+    {
+        drafts.rows.push(ReminderDraft::default());
+        drafts.dirty = true;
+    }
+    if at_cap {
+        ui.add_space(2.0);
+        ui.add(
+            egui::Label::new(txt(tr("validation.reminders_max"), 10.5, t.muted)).wrap(),
+        );
+    }
+
+    // Save: enforce the cap once more (defense in depth), then the event's
+    // normal persist + outbox path with sendUpdates=none.
+    if ui
+        .button(txt(tr("reminder_editor.save"), 12.0, t.accent))
+        .clicked()
+    {
+        match plan_event_reminders_save(&drafts.rows) {
+            Err(key) => drafts.error = Some(tr(key)),
+            Ok(reminders) => {
+                if let Some(i) = app.events.iter().position(|e| e.id == ev.id) {
+                    app.events[i].reminders = reminders;
+                    let updated = app.events[i].clone();
+                    app.persist_event_reminders(&updated);
+                    drafts.dirty = false;
+                    drafts.error = None;
+                    drafts.saved_flash = true;
+                    app.status_line = gcalendar_i18n::tr(&app.locale, "reminder_editor.saved")
+                        .unwrap_or_default();
+                }
+            }
+        }
+    }
+
+    if let Some(error) = drafts.error.clone() {
+        ui.add_space(2.0);
+        ui.add(egui::Label::new(txt(error, 11.0, t.now)).wrap());
+    }
+    if drafts.saved_flash {
+        ui.label(txt(tr("reminder_editor.saved"), 11.0, t.accent));
+        drafts.saved_flash = false;
+    }
+
+    ctx.data_mut(|d| d.insert_persisted(id, drafts));
 }
 
 /// Tempora's schedule line (EventDetailDrawer.svelte:44-64): all-day spans show
@@ -11452,6 +11675,37 @@ pub fn settings_drawer(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- task D35: the per-event reminder editor's 5-row cap ----
+
+    #[test]
+    fn d35_event_reminder_cap_allows_up_to_five_rows() {
+        let rows = vec![ReminderDraft::default(); 5];
+        let saved = plan_event_reminders_save(&rows).expect("5 rows is within the cap");
+        assert_eq!(saved.len(), 5);
+        assert_eq!(
+            saved[0].method,
+            gcalendar_core::models::ReminderMethod::Popup
+        );
+        assert_eq!(saved[0].amount, 15);
+        assert_eq!(saved[0].unit, gcalendar_core::models::ReminderUnit::Minute);
+    }
+
+    #[test]
+    fn d35_event_reminder_cap_rejects_more_than_five() {
+        let rows = vec![ReminderDraft::default(); 6];
+        let err = plan_event_reminders_save(&rows).expect_err("6 rows exceed the cap");
+        assert_eq!(err, "validation.reminders_max");
+        assert_eq!(EVENT_REMINDER_MAX, 5);
+    }
+
+    #[test]
+    fn d35_event_reminder_cap_empty_rows_clear_reminders() {
+        // Removing every row is a valid save: the event switches to "no
+        // reminders" (useDefault=false + empty overrides on the wire).
+        let saved = plan_event_reminders_save(&[]).expect("0 rows is valid");
+        assert!(saved.is_empty());
+    }
 
     // ---- task D11: the tasks-rail / detail-panel collapse rule ----
     // The detail panel (selection-transient) yields to the persistent tasks
