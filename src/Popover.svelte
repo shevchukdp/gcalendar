@@ -702,7 +702,13 @@
       <span class="hdr-title">{L("popover.title")}</span>
     </div>
     <div class="hdr-right">
-      <button type="button" class="open-app-btn" onclick={() => void openInMain()}>
+      <button
+        type="button"
+        class="open-app-btn"
+        aria-label={L("popover.open_app")}
+        title={L("popover.open_app")}
+        onclick={() => void openInMain()}
+      >
         <span>{L("popover.open_app")}</span>
         <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
@@ -729,6 +735,8 @@
         class="acct-tab"
         class:active={selectedAccount === null}
         aria-pressed={selectedAccount === null}
+        aria-label={L("all_accounts")}
+        title={L("all_accounts")}
         onclick={() => selectAccount(null)}
       >
         {L("all_accounts")}
@@ -739,6 +747,7 @@
           class="acct-tab"
           class:active={selectedAccount === a.id}
           aria-pressed={selectedAccount === a.id}
+          aria-label={a.account_email}
           title={a.account_email}
           onclick={() => selectAccount(a.id)}
         >
@@ -755,7 +764,7 @@
         {@const live = isEventRunning(ev, nowMs)}
         {@const focused = isFocused(ev)}
         {@const action = primaryActionFor(ev)}
-        <section class="hero-card" class:focused>
+        <section class="hero-card gm3-reveal-actions" class:focused>
           <div class="hero-top">
             <span class="countdown" class:live>
               <svg class="ico xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -775,7 +784,13 @@
           </button>
 
           <div class="hero-actions">
-            <button type="button" class="primary-action" onclick={() => triggerPrimaryAction(ev)}>
+            <button
+              type="button"
+              class="primary-action"
+              aria-label={action.label}
+              title={action.label}
+              onclick={() => triggerPrimaryAction(ev)}
+            >
               {#if action.kind === "meeting"}
                 <svg class="ico sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="m22 8-6 4 6 4V8Z" />
@@ -795,7 +810,13 @@
             </button>
 
             {#if focused}
-              <button type="button" class="snooze-btn" onclick={() => snoozeFocused(ev)}>
+              <button
+                type="button"
+                class="snooze-btn"
+                aria-label={fmt(L("popover.snooze_btn"), snoozeMinutes)}
+                title={fmt(L("popover.snooze_btn"), snoozeMinutes)}
+                onclick={() => snoozeFocused(ev)}
+              >
                 <svg class="ico sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <circle cx="12" cy="13" r="8" />
                   <path d="M12 9v4l2 2M5 3 2 6M22 6l-3-3" />
@@ -817,7 +838,7 @@
               {@const live = isEventRunning(ev, nowMs)}
               {@const focused = isFocused(ev)}
               {@const action = primaryActionFor(ev)}
-              <div class="overlap-row" class:focused>
+              <div class="overlap-row gm3-reveal-actions" class:focused>
                 <span class="row-bar" style="background-color: {colorFor(ev.calendar)}"></span>
                 <div class="overlap-body">
                   <div class="overlap-top">
@@ -839,7 +860,13 @@
                       <span class="row-time nums">{eventTimeLabel(ev)}</span>
                     </button>
                     <div class="overlap-actions">
-                      <button type="button" class="primary-action compact" onclick={() => triggerPrimaryAction(ev)}>
+                      <button
+                        type="button"
+                        class="primary-action compact"
+                        aria-label={action.label}
+                        title={action.label}
+                        onclick={() => triggerPrimaryAction(ev)}
+                      >
                         {#if action.kind === "meeting"}
                           <svg class="ico xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                             <path d="m22 8-6 4 6 4V8Z" />
@@ -946,7 +973,7 @@
             </div>
             {#each grp.events as ev (ev.id)}
               {@const declined = isEventDeclined(ev)}
-              <div class="agenda-row" class:past-item={isPastItem(ev, grp.ymd)}>
+              <div class="agenda-row gm3-reveal-actions" class:past-item={isPastItem(ev, grp.ymd)}>
                 <button type="button" class="row-main" onclick={() => void openInMain()}>
                   <span class="dot" style="background-color: {colorFor(ev.calendar)}"></span>
                   <span class="row-text">
@@ -1109,6 +1136,7 @@
                   aria-controls="popover-calendar-listbox"
                   aria-expanded={openMenu === "calendar"}
                   aria-label={L("popover.target_calendar")}
+                  title={L("popover.target_calendar")}
                   onclick={() => (openMenu = openMenu === "calendar" ? null : "calendar")}
                 >
                   <span class="dot" style="background-color: {colorFor(effectiveCalendarId)}"></span>
@@ -1200,6 +1228,7 @@
                     aria-controls="popover-tasklist-listbox"
                     aria-expanded={openMenu === "tasklist"}
                     aria-label={L("popover.task_list")}
+                    title={L("popover.task_list")}
                     disabled={taskLists.length === 0}
                     onclick={() => (openMenu = openMenu === "tasklist" ? null : "tasklist")}
                   >

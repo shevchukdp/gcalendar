@@ -251,3 +251,29 @@ body {
     filter: brightness(0.98);
   }
 }
+
+/* D26 reveal-on-hover actions — parent row hover/focus-within reveals child action
+   buttons. Guarded by @media (hover:hover) so touch devices stay unaffected;
+   durations come from the token set so [data-motion] tiers and
+   [data-motion="off"] apply automatically. */
+.gm3-reveal-actions button.primary-action,
+.gm3-reveal-actions button.snooze-btn,
+.gm3-reveal-actions button.icon-pill,
+.gm3-reveal-actions button.row-chip {
+  opacity: 0;
+  transition: opacity var(--dur-press) var(--ease-out);
+}
+@media (hover: hover) {
+  .gm3-reveal-actions:hover button.primary-action,
+  .gm3-reveal-actions:hover button.snooze-btn,
+  .gm3-reveal-actions:hover button.icon-pill,
+  .gm3-reveal-actions:hover button.row-chip {
+    opacity: 1;
+  }
+}
+.gm3-reveal-actions:focus-within button.primary-action,
+.gm3-reveal-actions:focus-within button.snooze-btn,
+.gm3-reveal-actions:focus-within button.icon-pill,
+.gm3-reveal-actions:focus-within button.row-chip {
+  opacity: 1;
+}
