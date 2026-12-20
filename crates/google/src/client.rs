@@ -155,8 +155,10 @@ struct TokenResponse {
 }
 
 pub struct HttpGoogle {
-    http: reqwest::Client,
-    calendar: String,
+    // `pub(crate)`: the sibling `acl` module (calendar sharing, roadmap 0.3)
+    // builds its requests on the same client/bases. No external API change.
+    pub(crate) http: reqwest::Client,
+    pub(crate) calendar: String,
     tasks: String,
     token: String,
     revoke: String,
@@ -191,11 +193,11 @@ impl HttpGoogle {
         }
     }
 
-    fn bearer(&self, req: reqwest::RequestBuilder, t: &OAuthTokens) -> reqwest::RequestBuilder {
+    pub(crate) fn bearer(&self, req: reqwest::RequestBuilder, t: &OAuthTokens) -> reqwest::RequestBuilder {
         req.bearer_auth(&t.access_token)
     }
 
-    async fn check(resp: reqwest::Response) -> Result<reqwest::Response, GoogleError> {
+    pub(crate) async fn check(resp: reqwest::Response) -> Result<reqwest::Response, GoogleError> {
         let status = resp.status();
         let retry_after = resp
             .headers()
