@@ -80,7 +80,7 @@ NVIDIA free endpoints (unstable for long runs — see RESEARCH_PLAN.md knowledge
 | Theme D | Low | Swipe navigation (N9) |
 | D35 | ✅ | `[x]` done — Bell row editable per-event reminder rows (useDefault OFF), saves via outbox with `sendUpdates=none`, 5-row cap; parallel row editor reusing ReminderEditorModal pattern |
 | Obsidian Phase 1 | High | Read-only vault connector: settings + FS walk + comrak parser + timeline merge with "vault" badge |
-| Quick‑join links | Medium | Detect Zoom/Meet/Teams URLs in event description; surface Join button in event detail |
+| Quick‑join links | `[x]` Done | Detect Zoom/Meet/Teams URLs in event description/location; surface Join button in event detail |
 | Calendar ACL / sharing | Medium | GUI to invite people to calendars or revoke access (Google calendarAcl API) |
 | OAuth keyring migration | Low | Move OAuth tokens from file to OS keyring (`keyring` crate); migrate on first launch after upgrade |
 

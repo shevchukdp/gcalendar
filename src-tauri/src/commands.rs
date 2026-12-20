@@ -12,6 +12,7 @@ use gcalendar_core::nlp::{Confidence, NlpParse, RecurFreq};
 use gcalendar_db::Db;
 use gcalendar_google::auth::OAuthTokens;
 use gcalendar_google::client::HttpGoogle;
+use gcalendar_google::token_store;
 use gcalendar_sync::SyncEngine;
 
 pub const KEYRING_SERVICE: &str = "com.gcalendar.desktop";
@@ -21,6 +22,10 @@ pub const GOOGLE_CLIENT_SECRET: &str = "GCAL_CLIENT_SECRET";
 pub struct AppState {
     pub db: Db,
     pub locale: String,
+    /// Internal `login.keyring_failed` state flag: true when the last auth
+    /// keyring write/read failed (tokens lost, user must sign in again). No
+    /// UI contract change in 0.3.0 — `accounts_add` also returns `keyring_ok`.
+    pub keyring_failed: bool,
 }
 
 impl AppState {
@@ -30,7 +35,32 @@ impl AppState {
             .ok()
             .flatten()
             .unwrap_or_else(|| "en".into());
-        AppState { db, locale }
+        // First-launch-after-upgrade: migrate legacy plaintext token files
+        // sitting next to the database into the OS keyring, then zeroize/remove
+        // them (shared logic + tests in `gcalendar_google::token_store`).
+        let mut keyring_failed = false;
+        if let Some(dir) = db
+            .path()
+            .and_then(|p| std::path::Path::new(p).parent())
+            .map(|p| p.to_path_buf())
+        {
+            let report =
+                token_store::migrate_legacy_tokens_in_dirs(&token_store::KeyringBackend, &[dir]);
+            if !report.files_removed.is_empty() {
+                eprintln!(
+                    "gcalendar: migrated {} legacy OAuth account(s) to the OS keyring",
+                    report.migrated_accounts.len()
+                );
+            }
+            if !report.is_clean() {
+                eprintln!(
+                    "gcalendar: legacy OAuth token migration incomplete ({} issue(s)); will retry next launch",
+                    report.errors.len()
+                );
+            }
+            keyring_failed = !report.failed_accounts.is_empty();
+        }
+        AppState { db, locale, keyring_failed }
     }
 
     pub fn locale(&self) -> String {
@@ -93,21 +123,21 @@ fn client_creds() -> (String, String) {
 }
 
 // ---------- keyring (namespaced per account, spec §5.5) ----------
-
-fn entry(account_id: &str, suffix: &str) -> Option<keyring::Entry> {
-    keyring::Entry::new(KEYRING_SERVICE, &format!("account:{account_id}/{suffix}")).ok()
-}
+// Storage IO lives in `gcalendar_google::token_store` (shared with the eframe
+// shell and unit-tested against an in-memory backend); these wrappers keep the
+// commands' `Option`-based fallback shape: a keyring failure means "no tokens"
+// (prompt re-login), never a crash and never a plaintext fallback.
 
 fn load_tokens(account_id: &str) -> Option<OAuthTokens> {
-    let e = entry(account_id, "oauth_tokens")?;
-    let raw = e.get_password().ok()?;
-    serde_json::from_str(&raw).ok()
+    token_store::load_tokens_from_keyring(account_id).ok().flatten()
 }
 
 fn save_tokens(account_id: &str, t: &OAuthTokens) -> Option<()> {
-    let e = entry(account_id, "oauth_tokens")?;
-    e.set_password(&serde_json::to_string(t).ok()?).ok()?;
-    Some(())
+    token_store::save_tokens_to_keyring(account_id, t).ok()
+}
+
+fn delete_tokens(account_id: &str) {
+    let _ = token_store::delete_tokens_from_keyring(account_id);
 }
 
 // ---------- accounts ----------
@@ -202,7 +232,8 @@ pub async fn accounts_add(
     // push a re-sign-in. Success stays success either way — the account row
     // and profile are real; only the token store failed.
     let keyring_ok = save_tokens(&account.id, &tokens).is_some();
-    let st = state.lock().map_err(err)?;
+    let mut st = state.lock().map_err(err)?;
+    st.keyring_failed = !keyring_ok;
     st.db.upsert_account(&account).map_err(err)?;
     Ok(account_json(&account, keyring_ok))
 }
@@ -225,9 +256,7 @@ pub fn accounts_remove(state: State<'_, Mutex<AppState>>, id: String) -> Result<
             });
         }
     }
-    if let Some(e) = entry(&id, "oauth_tokens") {
-        let _ = e.delete_credential();
-    }
+    delete_tokens(&id);
     st.db.remove_account(&id).map_err(err)
 }
 
