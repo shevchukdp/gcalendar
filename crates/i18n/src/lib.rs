@@ -668,6 +668,22 @@ fn en() -> HashMap<&'static str, &'static str> {
         "settings.conflict_local" => "Local",
         "settings.conflict_remote" => "Remote",
         "settings.section_storage" => "Storage",
+        // Obsidian Phase 1 (ROADMAP-0.3): read-only vault connector.
+        "obsidian.section" => "Obsidian",
+        "obsidian.enable" => "Enable Obsidian vault",
+        "obsidian.vault_path" => "Vault path",
+        "obsidian.note_folder" => "Note folder (optional)",
+        "obsidian.rescan" => "Rescan",
+        "obsidian.badge" => "vault",
+        "obsidian.daily_note" => "Daily note",
+        "obsidian.daily_note_missing" => "No daily note for today",
+        "obsidian.no_daily_notes" => "No daily notes found in the vault",
+        "obsidian.scan_ok" => "Vault connected",
+        "obsidian.err_no_path" => "Enter a vault path first",
+        "obsidian.err_not_found" => "Path does not exist",
+        "obsidian.err_not_dir" => "Path is not a folder",
+        "obsidian.err_not_vault" => "Not an Obsidian vault — no .obsidian folder",
+        "obsidian.read_only" => "Read-only — gcalendar never writes to the vault",
     }
 }
 
@@ -1230,6 +1246,22 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "settings.conflict_local" => "Локально",
         "settings.conflict_remote" => "Удалённо",
         "settings.section_storage" => "Хранилище",
+        // Obsidian Phase 1 (ROADMAP-0.3): read-only vault connector.
+        "obsidian.section" => "Obsidian",
+        "obsidian.enable" => "Включить хранилище Obsidian",
+        "obsidian.vault_path" => "Путь к хранилищу",
+        "obsidian.note_folder" => "Папка заметок (необязательно)",
+        "obsidian.rescan" => "Пересканировать",
+        "obsidian.badge" => "vault",
+        "obsidian.daily_note" => "Ежедневная заметка",
+        "obsidian.daily_note_missing" => "Нет ежедневной заметки на сегодня",
+        "obsidian.no_daily_notes" => "В хранилище не найдено ежедневных заметок",
+        "obsidian.scan_ok" => "Хранилище подключено",
+        "obsidian.err_no_path" => "Сначала укажите путь к хранилищу",
+        "obsidian.err_not_found" => "Путь не существует",
+        "obsidian.err_not_dir" => "Путь — не папка",
+        "obsidian.err_not_vault" => "Это не хранилище Obsidian — нет папки .obsidian",
+        "obsidian.read_only" => "Только чтение — gcalendar никогда не записывает в хранилище",
     }
 }
 
@@ -1792,6 +1824,22 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "settings.conflict_local" => "Локально",
         "settings.conflict_remote" => "Віддалено",
         "settings.section_storage" => "Сховище",
+        // Obsidian Phase 1 (ROADMAP-0.3): read-only vault connector.
+        "obsidian.section" => "Obsidian",
+        "obsidian.enable" => "Увімкнути сховище Obsidian",
+        "obsidian.vault_path" => "Шлях до сховища",
+        "obsidian.note_folder" => "Папка нотаток (необов’язково)",
+        "obsidian.rescan" => "Пересканувати",
+        "obsidian.badge" => "vault",
+        "obsidian.daily_note" => "Щоденна нотатка",
+        "obsidian.daily_note_missing" => "Немає щоденної нотатки на сьогодні",
+        "obsidian.no_daily_notes" => "У сховищі не знайдено щоденних нотаток",
+        "obsidian.scan_ok" => "Сховище підключено",
+        "obsidian.err_no_path" => "Спочатку вкажіть шлях до сховища",
+        "obsidian.err_not_found" => "Шлях не існує",
+        "obsidian.err_not_dir" => "Шлях — не тека",
+        "obsidian.err_not_vault" => "Це не сховище Obsidian — немає теки .obsidian",
+        "obsidian.read_only" => "Лише читання — gcalendar ніколи не записує до сховища",
     }
 }
 
@@ -2441,6 +2489,22 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "settings.conflict_local" => "Lokal",
         "settings.conflict_remote" => "Remote",
         "settings.section_storage" => "Speicher",
+        // Obsidian Phase 1 (ROADMAP-0.3): read-only vault connector.
+        "obsidian.section" => "Obsidian",
+        "obsidian.enable" => "Obsidian-Tresor aktivieren",
+        "obsidian.vault_path" => "Tresor-Pfad",
+        "obsidian.note_folder" => "Notiz-Ordner (optional)",
+        "obsidian.rescan" => "Erneut scannen",
+        "obsidian.badge" => "vault",
+        "obsidian.daily_note" => "Tagesnotiz",
+        "obsidian.daily_note_missing" => "Keine Tagesnotiz für heute",
+        "obsidian.no_daily_notes" => "Keine Tagesnotizen im Tresor gefunden",
+        "obsidian.scan_ok" => "Tresor verbunden",
+        "obsidian.err_no_path" => "Zuerst einen Tresor-Pfad angeben",
+        "obsidian.err_not_found" => "Pfad existiert nicht",
+        "obsidian.err_not_dir" => "Pfad ist kein Ordner",
+        "obsidian.err_not_vault" => "Kein Obsidian-Tresor — der .obsidian-Ordner fehlt",
+        "obsidian.read_only" => "Schreibgeschützt — gcalendar schreibt nie in den Tresor",
     }
 }
 
@@ -3552,5 +3616,54 @@ mod tests {
         let d2 = chrono::NaiveDate::from_ymd_opt(2027, 1, 5).unwrap();
         assert_eq!(format_date("en", &d2), "5 Jan 2027");
         assert_eq!(format_date("de", &d2), "5. Januar 2027");
+    }
+
+    #[test]
+    fn obsidian_keys_are_catalogued_in_every_locale() {
+        // Obsidian Phase 1 (ROADMAP-0.3): every `obsidian.*` key the vault
+        // connector renders resolves in all four locales — never the raw key,
+        // never empty. `obsidian.badge` / `obsidian.section` are intentional
+        // proper-noun keys ("vault" / "Obsidian") and stay identical everywhere.
+        let keys = [
+            "obsidian.section",
+            "obsidian.enable",
+            "obsidian.vault_path",
+            "obsidian.note_folder",
+            "obsidian.rescan",
+            "obsidian.badge",
+            "obsidian.daily_note",
+            "obsidian.daily_note_missing",
+            "obsidian.no_daily_notes",
+            "obsidian.scan_ok",
+            "obsidian.err_no_path",
+            "obsidian.err_not_found",
+            "obsidian.err_not_dir",
+            "obsidian.err_not_vault",
+            "obsidian.read_only",
+        ];
+        for tag in ["en", "ru", "uk", "de"] {
+            for k in &keys {
+                let v = tr(tag, k).unwrap_or_else(|| panic!("{tag} missing {k}"));
+                assert!(!v.is_empty(), "{tag}: {k} is empty");
+                assert_ne!(&v, k, "{tag}: {k} fell back to the key");
+            }
+        }
+        // the proper-noun keys are identical across locales …
+        assert_eq!(tr("ru", "obsidian.badge").unwrap(), "vault");
+        assert_eq!(tr("uk", "obsidian.section").unwrap(), "Obsidian");
+        // … while the real sentences carry their own translations
+        for k in [
+            "obsidian.enable",
+            "obsidian.err_not_vault",
+            "obsidian.read_only",
+        ] {
+            for tag in ["ru", "uk", "de"] {
+                assert_ne!(
+                    tr(tag, k),
+                    tr("en", k),
+                    "{tag} did not translate {k}"
+                );
+            }
+        }
     }
 }

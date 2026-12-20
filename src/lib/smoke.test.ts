@@ -120,6 +120,11 @@ describe("i18n", () => {
     "create.drag_hint", "create.created",
     "err.no_port", "err.userinfo_failed", "err.id_required", "err.no_conflict",
     "err.no_account", "err.not_directory", "err.event_not_found", "err.network",
+    // Obsidian Phase 1 (ROADMAP-0.3): read-only vault connector
+    "obsidian.section", "obsidian.enable", "obsidian.vault_path", "obsidian.note_folder",
+    "obsidian.rescan", "obsidian.badge", "obsidian.daily_note", "obsidian.daily_note_missing",
+    "obsidian.no_daily_notes", "obsidian.scan_ok", "obsidian.err_no_path", "obsidian.err_not_found",
+    "obsidian.err_not_dir", "obsidian.err_not_vault", "obsidian.read_only",
   ];
 
   it("key-set parity across the four TS catalogs (single ID source, spec §5.7)", () => {

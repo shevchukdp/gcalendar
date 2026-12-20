@@ -484,6 +484,22 @@ export const EN: Cat = {
   "settings.conflict_local": "Local",
   "settings.conflict_remote": "Remote",
   "settings.section_storage": "Storage",
+  // Obsidian Phase 1 (ROADMAP-0.3): read-only vault connector.
+  "obsidian.section": "Obsidian",
+  "obsidian.enable": "Enable Obsidian vault",
+  "obsidian.vault_path": "Vault path",
+  "obsidian.note_folder": "Note folder (optional)",
+  "obsidian.rescan": "Rescan",
+  "obsidian.badge": "vault",
+  "obsidian.daily_note": "Daily note",
+  "obsidian.daily_note_missing": "No daily note for today",
+  "obsidian.no_daily_notes": "No daily notes found in the vault",
+  "obsidian.scan_ok": "Vault connected",
+  "obsidian.err_no_path": "Enter a vault path first",
+  "obsidian.err_not_found": "Path does not exist",
+  "obsidian.err_not_dir": "Path is not a folder",
+  "obsidian.err_not_vault": "Not an Obsidian vault — no .obsidian folder",
+  "obsidian.read_only": "Read-only — gcalendar never writes to the vault",
 };
 
 export const RU: Cat = {
@@ -960,6 +976,22 @@ export const RU: Cat = {
   "settings.conflict_local": "Локально",
   "settings.conflict_remote": "Удалённо",
   "settings.section_storage": "Хранилище",
+  // Obsidian Phase 1 (ROADMAP-0.3): read-only vault connector.
+  "obsidian.section": "Obsidian",
+  "obsidian.enable": "Включить хранилище Obsidian",
+  "obsidian.vault_path": "Путь к хранилищу",
+  "obsidian.note_folder": "Папка заметок (необязательно)",
+  "obsidian.rescan": "Пересканировать",
+  "obsidian.badge": "vault",
+  "obsidian.daily_note": "Ежедневная заметка",
+  "obsidian.daily_note_missing": "Нет ежедневной заметки на сегодня",
+  "obsidian.no_daily_notes": "В хранилище не найдено ежедневных заметок",
+  "obsidian.scan_ok": "Хранилище подключено",
+  "obsidian.err_no_path": "Сначала укажите путь к хранилищу",
+  "obsidian.err_not_found": "Путь не существует",
+  "obsidian.err_not_dir": "Путь — не папка",
+  "obsidian.err_not_vault": "Это не хранилище Obsidian — нет папки .obsidian",
+  "obsidian.read_only": "Только чтение — gcalendar никогда не записывает в хранилище",
 };
 
 export const UK: Cat = {
@@ -1436,6 +1468,22 @@ export const UK: Cat = {
   "settings.conflict_local": "Локально",
   "settings.conflict_remote": "Віддалено",
   "settings.section_storage": "Сховище",
+  // Obsidian Phase 1 (ROADMAP-0.3): read-only vault connector.
+  "obsidian.section": "Obsidian",
+  "obsidian.enable": "Увімкнути сховище Obsidian",
+  "obsidian.vault_path": "Шлях до сховища",
+  "obsidian.note_folder": "Папка нотаток (необов’язково)",
+  "obsidian.rescan": "Пересканувати",
+  "obsidian.badge": "vault",
+  "obsidian.daily_note": "Щоденна нотатка",
+  "obsidian.daily_note_missing": "Немає щоденної нотатки на сьогодні",
+  "obsidian.no_daily_notes": "У сховищі не знайдено щоденних нотаток",
+  "obsidian.scan_ok": "Сховище підключено",
+  "obsidian.err_no_path": "Спочатку вкажіть шлях до сховища",
+  "obsidian.err_not_found": "Шлях не існує",
+  "obsidian.err_not_dir": "Шлях — не тека",
+  "obsidian.err_not_vault": "Це не сховище Obsidian — немає теки .obsidian",
+  "obsidian.read_only": "Лише читання — gcalendar ніколи не записує до сховища",
 };
 
 // `de` covers the full en key set (100%), mirroring the Rust `de` catalog;
@@ -1918,6 +1966,22 @@ export const DE: Cat = {
   "settings.conflict_local": "Lokal",
   "settings.conflict_remote": "Remote",
   "settings.section_storage": "Speicher",
+  // Obsidian Phase 1 (ROADMAP-0.3): read-only vault connector.
+  "obsidian.section": "Obsidian",
+  "obsidian.enable": "Obsidian-Tresor aktivieren",
+  "obsidian.vault_path": "Tresor-Pfad",
+  "obsidian.note_folder": "Notiz-Ordner (optional)",
+  "obsidian.rescan": "Erneut scannen",
+  "obsidian.badge": "vault",
+  "obsidian.daily_note": "Tagesnotiz",
+  "obsidian.daily_note_missing": "Keine Tagesnotiz für heute",
+  "obsidian.no_daily_notes": "Keine Tagesnotizen im Tresor gefunden",
+  "obsidian.scan_ok": "Tresor verbunden",
+  "obsidian.err_no_path": "Zuerst einen Tresor-Pfad angeben",
+  "obsidian.err_not_found": "Pfad existiert nicht",
+  "obsidian.err_not_dir": "Pfad ist kein Ordner",
+  "obsidian.err_not_vault": "Kein Obsidian-Tresor — der .obsidian-Ordner fehlt",
+  "obsidian.read_only": "Schreibgeschützt — gcalendar schreibt nie in den Tresor",
 };
 
 const TABLES: Record<string, Cat> = { en: EN, ru: RU, uk: UK, de: DE };
