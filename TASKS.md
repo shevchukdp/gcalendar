@@ -78,7 +78,7 @@ NVIDIA free endpoints (unstable for long runs — see RESEARCH_PLAN.md knowledge
 | Theme B | High | Provider labels (B4), Join button (B5) — done |
 | Theme C1 | High | Win11 deskband — done, TODO: click→popover |
 | Theme D | Low | Swipe navigation (N9) |
-| D35 | High | Per-event custom reminder rows — Bell row editable, override calendar default; reuse ReminderEditorModal rows |
+| D35 | ✅ | `[x]` done — Bell row editable per-event reminder rows (useDefault OFF), saves via outbox with `sendUpdates=none`, 5-row cap; parallel row editor reusing ReminderEditorModal pattern |
 | Obsidian Phase 1 | High | Read-only vault connector: settings + FS walk + comrak parser + timeline merge with "vault" badge |
 | Quick‑join links | Medium | Detect Zoom/Meet/Teams URLs in event description; surface Join button in event detail |
 | Calendar ACL / sharing | Medium | GUI to invite people to calendars or revoke access (Google calendarAcl API) |
