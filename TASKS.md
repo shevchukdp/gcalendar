@@ -65,11 +65,11 @@ NVIDIA free endpoints (unstable for long runs — see RESEARCH_PLAN.md knowledge
 
 The 0.2.0 rebuild queue is fully merged — all rows resolved in the Done table above
 (D25 #49, D13 #50, D27 #52, D11 #53, D33 #54, D26 #55) and D30 closed via C4. D35 shipped in #61 (0.3 roadmap).
-Remaining 0.3 work: Obsidian Phase 1 (`obsidian/phase1-vault`) — in progress on the agent branch, not yet merged. Calendar ACL shipped in #65 (this branch); see the Done table.
+Remaining 0.3 work: Obsidian Phase 1 (`obsidian/phase1-vault`) — implemented on the agent branch (local commits, not yet merged). Calendar ACL shipped in #65 (this branch); see the Done table.
 
 | Task | Branch / PR | Status | Notes |
 |------|-------------|--------|-------|
-| Obsidian Phase 1 | `obsidian/phase1-vault` | `[~]` in progress | Read-only vault connector — not yet merged |
+| Obsidian Phase 1 | `obsidian/phase1-vault` | `[x]` done (local) | Read-only vault connector: `gcalendar-obsidian` crate (pure parser + `.obsidian/` guard + notify watch), settings section with enable gate, timeline/agenda merge with "vault" badge, read-only daily-note panel, 15 `obsidian.*` keys ×4 locales — local commits, not yet merged |
 
 ---
 
@@ -77,7 +77,7 @@ Remaining 0.3 work: Obsidian Phase 1 (`obsidian/phase1-vault`) — in progress o
 
 | Task | Priority | Notes |
 |------|----------|-------|
-| Obsidian Phase 1 | High | Read-only vault connector: settings + FS walk + comrak parser + timeline merge with "vault" badge — in progress (`obsidian/phase1-vault`) |
+| Obsidian Phase 1 | High | Read-only vault connector: settings + FS walk + comrak parser + timeline merge with "vault" badge — done on `obsidian/phase1-vault` (local commits, not yet merged) |
 
 ---
 
