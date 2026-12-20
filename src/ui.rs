@@ -619,6 +619,7 @@ fn undo_toast(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
     let shadow = t.shadow_lg.gamma_multiply(alpha);
     let message = gcalendar_i18n::tr(&app.locale, message_key).unwrap_or_default();
     let undo_label = gcalendar_i18n::tr(&app.locale, "common.undo").unwrap_or_default();
+    let close_label = gcalendar_i18n::tr(&app.locale, "popover.close").unwrap_or_default();
 
     let mut do_undo = false;
     let mut dismiss = false;
@@ -652,6 +653,7 @@ fn undo_toast(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                         }
                         if ui
                             .add(egui::Button::new(txt("✕", 12.0, fg)).frame(false))
+                            .on_hover_text(close_label.clone())
                             .clicked()
                         {
                             dismiss = true;
@@ -2243,6 +2245,7 @@ fn calendar_form_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) 
                     for slot in 1..=11u8 {
                         let swatch = GOOGLE_PALETTE[(slot - 1) as usize];
                         let (rect, resp) = ui.allocate_exact_size(Vec2::new(20.0, 20.0), Sense::click());
+                        let resp = resp.on_hover_text(color_name(&locale, slot));
                         ui.painter().rect_filled(rect, 5.0, swatch);
                         if color_id == Some(slot) {
                             // Selection ring in the text color (theme-aware).
@@ -4241,6 +4244,20 @@ fn draw_calendar_rows(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) -> 
         }
 
         let dots_rect = calendar_more_dots_rect(row_rect);
+        ui.interact(
+            swatch_rect,
+            ui.make_persistent_id(("calendar_row_swatch", cal_id.as_str())),
+            Sense::hover(),
+        )
+        .on_hover_text(color_name(&app.locale, (i % 11 + 1) as u8));
+        ui.interact(
+            dots_rect,
+            ui.make_persistent_id(("calendar_row_dots", cal_id.as_str())),
+            Sense::hover(),
+        )
+        .on_hover_text(
+            gcalendar_i18n::tr(&app.locale, "sidebar.calendar_menu").unwrap_or_default(),
+        );
         let badge_label = gcalendar_i18n::tr(&app.locale, "sidebar.primary_badge")
             .unwrap_or_default();
         let badge_font = FontId::proportional(10.0);
@@ -4470,6 +4487,12 @@ fn draw_account_rows(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                 Stroke::new(1.2_f32, t.accent),
             );
         }
+        ui.interact(
+            ring,
+            ui.make_persistent_id(("account_row_ring", i)),
+            Sense::hover(),
+        )
+        .on_hover_text(title.clone());
         let name_pos = Pos2::new(ring.right() + 6.0, row_rect.center().y);
         let name_max_w = (row_rect.right() - 4.0 - name_pos.x).max(10.0);
         paint_text_truncated(
@@ -6470,7 +6493,9 @@ fn month_view(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                             d.day().to_string()
                         };
 
-                        let resp = ui.allocate_rect(btn_rect, Sense::click());
+                        let resp = ui
+                            .allocate_rect(btn_rect, Sense::click())
+                            .on_hover_text(day_label.clone());
                         let painter = ui.painter();
 
                         // Paint circular background
@@ -6520,13 +6545,15 @@ fn month_view(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                             &more_tpl,
                             &[&overflow_count.to_string()],
                         );
+                        let more_hover = more_text.clone();
                         let resp = ui.add_sized(
                             [ui.available_width(), MONTH_CHIP_H],
                             egui::Button::new(txt(more_text, 10.0, t.accent))
                                 .frame(false)
                                 .min_size(Vec2::ZERO)
                                 .wrap_mode(egui::TextWrapMode::Truncate),
-                        ).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        ).on_hover_cursor(egui::CursorIcon::PointingHand)
+                         .on_hover_text(more_hover);
 
                         if resp.clicked() {
                             // Toggle popover: if already open for this date, close; else open
@@ -6672,7 +6699,9 @@ fn draw_month_chip(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: &E
         // x += repeat_galley.size().x + 2.0;
     }
 
-    let resp = ui.interact(chip_rect, ui.make_persistent_id(("month_chip", ev.id.as_str())), Sense::click());
+    let resp = ui
+        .interact(chip_rect, ui.make_persistent_id(("month_chip", ev.id.as_str())), Sense::click())
+        .on_hover_text(ev.summary.clone());
     if resp.clicked() {
         app.selected = Some(ev.id.clone());
         app.editor_open = true;
@@ -6729,7 +6758,13 @@ fn render_month_overflow_popover(
                 ui.horizontal(|ui| {
                     ui.label(strong(header, 12.0, t.text));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("✕").clicked() {
+                        if ui
+                            .small_button("✕")
+                            .on_hover_text(
+                                gcalendar_i18n::tr(&app.locale, "popover.close").unwrap_or_default(),
+                            )
+                            .clicked()
+                        {
                             app.month_overflow = None;
                         }
                     });
@@ -6992,9 +7027,11 @@ fn agenda_scope_seg(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
             // (`on_hover_cursor` consumes the response, so chain it.)
             let clicked0 = resp0
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(gcalendar_i18n::tr(&app.locale, "agenda.scope_21d").unwrap_or_default())
                 .clicked();
             let clicked1 = resp1
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(gcalendar_i18n::tr(&app.locale, "agenda.scope_all").unwrap_or_default())
                 .clicked();
             if clicked0 && old_idx != 0 {
                 set_agenda_scope(app, AgendaScope::TwentyOneDays);
@@ -9448,6 +9485,9 @@ fn quick_add(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                         } else if grip_resp.drag_stopped() {
                             app.quickadd_popover_drag = None;
                         }
+                        let grip_resp = grip_resp.on_hover_text(
+                            gcalendar_i18n::tr(&app.locale, "quickadd.title").unwrap_or_default(),
+                        );
                         ui.add_space(8.0);
                         // Grip visual
                         let painter = ui.painter();
@@ -9463,6 +9503,9 @@ fn quick_add(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
 
                         // Close button
                         let (close_rect, close_resp) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
+                        let close_resp = close_resp.on_hover_text(
+                            gcalendar_i18n::tr(&app.locale, "popover.close").unwrap_or_default(),
+                        );
                         if close_resp.clicked() {
                             app.quickadd_open = false;
                             app.quickadd_draft = None;
@@ -9804,7 +9847,14 @@ fn render_guests_section(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, 
                 status: gcalendar_core::models::AttendeeStatus::NeedsAction,
             });
         }
-        if ui.button("+").clicked() && !email.trim().is_empty() {
+        if ui
+            .button("+")
+            .on_hover_text(
+                gcalendar_i18n::tr(&app.locale, "quickadd.guests.add").unwrap_or_default(),
+            )
+            .clicked()
+            && !email.trim().is_empty()
+        {
             guests.attendees.push(QuickAddAttendee {
                 email: email.trim().to_string(),
                 name: None,
@@ -9836,7 +9886,11 @@ fn render_guests_section(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, 
                     chip_rect.right_top() - egui::vec2(24.0, 0.0),
                     egui::vec2(24.0, 28.0),
                 );
-                let x_resp = ui.allocate_rect(x_rect, egui::Sense::click());
+                let x_resp = ui
+                    .allocate_rect(x_rect, egui::Sense::click())
+                    .on_hover_text(
+                        gcalendar_i18n::tr(&app.locale, "reminder_editor.remove").unwrap_or_default(),
+                    );
                 if x_resp.clicked() {
                     to_remove = Some(idx);
                 }
