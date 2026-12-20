@@ -7497,6 +7497,45 @@ fn completed_section(
 /// slide-over (no slide animation — egui panels don't animate; accepted), but
 /// adopts Tempora's 392 px width, header action cluster, 20 px title with the
 /// declined line-through, pending outbox chips, read-only hint card, the Join
+/// Extract the first matching meeting provider URL from free-text fields.
+/// Tries description then location; returns (provider, url) or (Other, "").
+/// The returned URL has the scheme stripped (everything after "://", trimmed
+/// at the first delimiter). Classification reuses the shared provider
+/// classifier (crates/core/src/providers.rs::classify_meeting).
+fn first_meeting_url_from_text(description: &Option<String>, location: &Option<String>) -> (gcalendar_core::providers::MeetingProvider, String) {
+    // Collect candidate text sources: description first, then location.
+    let mut texts = Vec::new();
+    if let Some(desc) = description {
+        if !desc.trim().is_empty() {
+            texts.push(desc.as_str());
+        }
+    }
+    if let Some(loc) = location {
+        if !loc.trim().is_empty() {
+            texts.push(loc.as_str());
+        }
+    }
+    for text in &texts {
+        // Find all https?:// URLs in the text.
+        let mut pos = 0;
+        while let Some(idx) = text[pos..].find("://") {
+            let start = pos + idx;
+            let rest = &text[start + 3..];
+            let end = rest.find(|c: char| " \n\r<>)|:;,?#\"'".contains(c))
+                .unwrap_or(rest.len());
+            let url_candidate = &rest[..end.min(rest.len())];
+            // Try to classify this URL.
+            let provider = gcalendar_core::providers::classify_meeting(url_candidate, None);
+            if provider != gcalendar_core::providers::MeetingProvider::Other {
+                return (provider, url_candidate.to_string());
+            }
+            // Advance past this URL attempt.
+            pos = start + 3 + end.min(rest.len());
+        }
+    }
+    (gcalendar_core::providers::MeetingProvider::Other, String::new())
+}
+
 /// CTA row with the 1.8 s "Copied" pill, the icon info rows, the pre-wrapped
 /// description, the organizer/attendee block with RSVP chips, and the footer.
 ///
@@ -7609,42 +7648,6 @@ fn detail(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut GCalendarApp, t: &To
                 });
             });
     }
-
-    /// Extract the first matching meeting provider URL from free-text fields.
-/// Tries description then location; returns (provider, url) or (Other, "").
-fn first_meeting_url_from_text(description: &Option<String>, location: &Option<String>) -> (gcalendar_core::providers::MeetingProvider, String) {
-    // Collect candidate text sources: description first, then location.
-    let mut texts = Vec::new();
-    if let Some(desc) = description {
-        if !desc.trim().is_empty() {
-            texts.push(desc.as_str());
-        }
-    }
-    if let Some(loc) = location {
-        if !loc.trim().is_empty() {
-            texts.push(loc.as_str());
-        }
-    }
-    for text in &texts {
-        // Find all https?:// URLs in the text.
-        let mut pos = 0;
-        while let Some(idx) = text[pos..].find("://") {
-            let start = pos + idx;
-            let rest = &text[start + 3..];
-            let end = rest.find(|c: char| " \n\r<>)|:;,?#\"'".contains(c))
-                .unwrap_or(rest.len());
-            let url_candidate = &rest[..end.min(rest.len())];
-            // Try to classify this URL.
-            let provider = gcalendar_core::providers::classify_meeting(url_candidate, None);
-            if provider != gcalendar_core::providers::MeetingProvider::Other {
-                return (provider, url_candidate.to_string());
-            }
-            // Advance past this URL attempt.
-            pos = start + 3 + end.min(rest.len());
-        }
-    }
-    (gcalendar_core::providers::MeetingProvider::Other, String::new())
-}
 
 // ---- Join CTA row: flex-1 accent pill + copy-link border pill ----
     // First check conference data (existing behavior).
@@ -12598,5 +12601,130 @@ mod calendar_delete_dialog_tests {
         assert!(got.error.is_none());
         let (_, _, _, open) = persisted_modals_open(&ctx);
         assert!(!open);
+    }
+
+    // ---- Quick-join: meeting URL detection from description/location ----
+    // first_meeting_url_from_text scans description first, then location, for
+    // https?:// URLs and classifies them with the shared provider classifier
+    // (crates/core/src/providers.rs). The returned URL string has the scheme
+    // stripped (everything after "://", trimmed at the first delimiter).
+
+    fn jq_opt(s: &str) -> Option<String> {
+        Some(s.to_string())
+    }
+
+    #[test]
+    fn quickjoin_detects_zoom_meet_teams_urls() {
+        let (p, u) = first_meeting_url_from_text(
+            &jq_opt("Join https://zoom.us/j/123456789 now"),
+            &None,
+        );
+        assert!(matches!(
+            p,
+            gcalendar_core::providers::MeetingProvider::Zoom
+        ));
+        assert_eq!(u, "zoom.us/j/123456789");
+
+        let (p, u) =
+            first_meeting_url_from_text(&jq_opt("https://meet.google.com/abc-defg-hij"), &None);
+        assert!(matches!(
+            p,
+            gcalendar_core::providers::MeetingProvider::GoogleMeet
+        ));
+        assert_eq!(u, "meet.google.com/abc-defg-hij");
+
+        let (p, u) = first_meeting_url_from_text(
+            &jq_opt("https://teams.microsoft.com/l/meetup-join/19meeting"),
+            &None,
+        );
+        assert!(matches!(
+            p,
+            gcalendar_core::providers::MeetingProvider::MicrosoftTeams
+        ));
+        assert_eq!(u, "teams.microsoft.com/l/meetup-join/19meeting");
+    }
+
+    #[test]
+    fn quickjoin_ignores_lookalike_hosts_and_ordinary_text() {
+        // Lookalike attack: the host is evil.example, NOT zoom.us — the
+        // classifier's on_domain requires an exact or ".zoom.us" suffix match.
+        let (p, u) = first_meeting_url_from_text(
+            &jq_opt("https://zoom.us.evil.example/phish"),
+            &None,
+        );
+        assert!(matches!(
+            p,
+            gcalendar_core::providers::MeetingProvider::Other
+        ));
+        assert!(u.is_empty());
+
+        // Ordinary text with no URL → Other.
+        let (p, u) = first_meeting_url_from_text(&jq_opt("Let's discuss at the office."), &None);
+        assert!(matches!(
+            p,
+            gcalendar_core::providers::MeetingProvider::Other
+        ));
+        assert!(u.is_empty());
+    }
+
+    #[test]
+    fn quickjoin_description_wins_over_location() {
+        let (p, u) = first_meeting_url_from_text(
+            &jq_opt("https://meet.google.com/aaa-bbbb-ccc"),
+            &jq_opt("https://zoom.us/j/999"),
+        );
+        assert!(matches!(
+            p,
+            gcalendar_core::providers::MeetingProvider::GoogleMeet
+        ));
+        assert_eq!(u, "meet.google.com/aaa-bbbb-ccc");
+    }
+
+    #[test]
+    fn quickjoin_falls_back_to_location_when_description_empty() {
+        let (p, u) = first_meeting_url_from_text(&None, &jq_opt("Room link: https://zoom.us/j/555"));
+        assert!(matches!(
+            p,
+            gcalendar_core::providers::MeetingProvider::Zoom
+        ));
+        assert_eq!(u, "zoom.us/j/555");
+
+        // Whitespace-only description + empty location → nothing found.
+        let (p2, u2) = first_meeting_url_from_text(&jq_opt("   "), &jq_opt(""));
+        assert!(matches!(
+            p2,
+            gcalendar_core::providers::MeetingProvider::Other
+        ));
+        assert!(u2.is_empty());
+    }
+
+    #[test]
+    fn quickjoin_first_match_wins_and_stops_at_delimiters() {
+        // Multiple meeting URLs: the first one wins.
+        let (p, u) = first_meeting_url_from_text(
+            &jq_opt("Agenda https://zoom.us/j/1 then backup https://meet.google.com/xyz"),
+            &None,
+        );
+        assert!(matches!(
+            p,
+            gcalendar_core::providers::MeetingProvider::Zoom
+        ));
+        assert_eq!(u, "zoom.us/j/1");
+
+        // http:// scheme also detected; extraction stops at punctuation.
+        let (p2, u2) = first_meeting_url_from_text(&jq_opt("see http://zoom.us/j/2, ok"), &None);
+        assert!(matches!(
+            p2,
+            gcalendar_core::providers::MeetingProvider::Zoom
+        ));
+        assert_eq!(u2, "zoom.us/j/2");
+
+        // No inputs at all → Other.
+        let (p3, u3) = first_meeting_url_from_text(&None, &None);
+        assert!(matches!(
+            p3,
+            gcalendar_core::providers::MeetingProvider::Other
+        ));
+        assert!(u3.is_empty());
     }
 }
