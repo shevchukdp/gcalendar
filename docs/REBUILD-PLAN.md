@@ -4,7 +4,7 @@ Rebuild queue for design-copy items lost with the decommissioned Windows machine
 Full research citations: subagent report (spark01 Qwen4), re-verified against `a4e1fce`.
 
 **Status (2026-12-20):** rebuild queue complete — D25, D27, D13, D11, D33 and
-D26 are all merged; only the 0.2.0 release checklist remains.
+D26 are all merged; v0.2.0 is tagged and released (2026-12-20).
 
 **Order:** D25 → D27 → D13 → D11 → D33 → D26-verify → 0.2.0 checklist.
 **Parallelism:** Wave 1 = D25 (frontend) + D13 (eframe ui.rs) — no file overlap.
