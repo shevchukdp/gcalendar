@@ -366,14 +366,10 @@ fn calendar_save_in(
                 .into_iter()
                 .map(|c| c.id)
                 .collect();
-            let mut n = taken.len() as u32 + 1;
-            let new_id = loop {
-                let candidate = format!("cal-local-{n}");
-                if !taken.contains(&candidate) {
-                    break candidate;
-                }
-                n += 1;
-            };
+            // Review blocker: scan from 1 upward (shared pure helper), NOT
+            // from `taken.len() + 1` — with [c1, cal-local-1] present the
+            // free slot is cal-local-2, not cal-local-3.
+            let new_id = gcalendar_core::models::next_local_calendar_id(&taken);
             gcalendar_core::models::Calendar {
                 id: new_id,
                 account_id: account.id.clone(),

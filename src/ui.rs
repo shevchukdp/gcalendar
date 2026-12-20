@@ -6,7 +6,7 @@ use eframe::egui::{self, Color32, FontId, Frame, Pos2, Rect, RichText, Sense, St
 use uuid::Uuid;
 
 use gcalendar_core::grid::{AllDaySpanInput, DragKind, Window, naive_to_utc, PackedInput, pack_all_day_spans, pack_timed_events_default};
-use gcalendar_core::models::{AccountStatus, Attendee, Calendar, Event, EventStatus, Provenance, Reminder, ReminderUnit, Task, TaskStatus};
+use gcalendar_core::models::{AccountStatus, Attendee, Calendar, Event, EventStatus, next_local_calendar_id, Provenance, Reminder, ReminderUnit, Task, TaskStatus};
 use gcalendar_core::palette;
 use gcalendar_core::policy::{snooze_new_due, task_due_state, DueState};
 use gcalendar_core::Clock;
@@ -2171,7 +2171,8 @@ fn write_calendar_swatch_colors(app: &GCalendarApp, calendar_id: &str, color_id:
 /// delete-dialog pattern (egui-persisted state, live snapshot, success on
 /// the status line). Saving writes through the store like
 /// `add_local_subcalendar` + `persist_calendar_selection` do; create mode
-/// takes the next free `cal-local-{n}` id under the selected account.
+/// takes the next free `cal-local-{n}` id (shared `next_local_calendar_id`
+/// helper) under the primary, else first, account — the import_ics rule.
 fn calendar_form_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
     let id = calendar_form_modal_id();
     let mut modal = ctx
@@ -2295,16 +2296,30 @@ fn calendar_form_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) 
             });
         });
 
+    // Review blocker fix: immediate mode re-renders from the persisted
+    // struct every frame, so the draft buffers edited above (TextEdit text,
+    // swatch pick) must be written BACK into `modal` here — otherwise the
+    // next frame's clone discards them and typed text vanishes between
+    // frames. The Cancel / successful-Save paths close the modal right
+    // after (which clears the struct); the validation-failure path keeps
+    // the error AND the drafts so the next frame shows both.
+    modal.name = name;
+    modal.description = description;
+    modal.time_zone = time_zone;
+    modal.color_id = color_id;
+
     if cancel {
         modal.close();
     }
     if save {
-        let name_t = name.trim().to_string();
+        let name_t = modal.name.trim().to_string();
         if name_t.is_empty() {
+            // Invalid save: keep the modal open with the error; the drafts
+            // above are persisted, so nothing invalid is saved.
             modal.error = Some(tr("calendars.form_name_required"));
         } else {
-            let description_t = trimmed(description);
-            let time_zone_t = trimmed(time_zone);
+            let description_t = trimmed(modal.description.clone());
+            let time_zone_t = trimmed(modal.time_zone.clone());
             match modal.calendar_id.clone() {
                 Some(cid) => {
                     // Edit in place: the stored identity (external id,
@@ -2326,24 +2341,22 @@ fn calendar_form_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) 
                     }
                 }
                 None => {
-                    // Create: next free `cal-local-{n}` under the selected
-                    // account (else the first calendar's account). With no
-                    // account at all there is nothing to attach a calendar
-                    // to — defensive no-op close (the "+" entry point is
-                    // hidden in that state).
+                    // Create: next free `cal-local-{n}` (shared pure helper,
+                    // scans from 1) under the account chosen by the
+                    // documented import_ics rule — the primary account,
+                    // else the first (same expression as `calendar_save_in`).
+                    // With no accounts at all there is nothing to attach a
+                    // calendar to — defensive no-op close.
                     let account_id = app
-                        .selected_account
-                        .clone()
-                        .or_else(|| app.calendars.first().map(|c| c.account_id.clone()));
+                        .accounts
+                        .iter()
+                        .find(|a| a.is_primary)
+                        .or_else(|| app.accounts.first())
+                        .map(|a| a.id.clone());
                     if let Some(account_id) = account_id {
-                        let mut n = app.calendars.len() as u32 + 1;
-                        let new_id = loop {
-                            let candidate = format!("cal-local-{n}");
-                            if !app.calendars.iter().any(|c| c.id == candidate) {
-                                break candidate;
-                            }
-                            n += 1;
-                        };
+                        let taken: Vec<String> =
+                            app.calendars.iter().map(|c| c.id.clone()).collect();
+                        let new_id = next_local_calendar_id(&taken);
                         app.calendars.push(Calendar {
                             id: new_id.clone(),
                             account_id,
@@ -4162,10 +4175,11 @@ fn add_local_subcalendar(app: &mut GCalendarApp, account_id: &str) -> String {
 /// menu on this frame (used to avoid dismissing the freshly anchored menu on
 /// the same pointer click that opened it).
 fn draw_calendar_rows(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) -> bool {
-    // D33: the "+" create entry beside the section header. Hidden while no
-    // account exists to attach a calendar to (fresh start before login).
-    let has_account =
-        app.selected_account.is_some() || !app.calendars.is_empty();
+    // D33: the "+" create entry beside the section header. Shown exactly
+    // while an account exists to attach a calendar to (fresh start before
+    // login hides it) — the same "primary, else first" rule the save path
+    // uses, so the gate never offers a create that would no-op.
+    let has_account = !app.accounts.is_empty();
     let mut open_create_form = false;
     ui.horizontal(|ui| {
         ui.label(strong(

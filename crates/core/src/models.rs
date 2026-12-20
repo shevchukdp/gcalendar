@@ -76,6 +76,23 @@ impl Calendar {
     }
 }
 
+/// D33: the next free `cal-local-{n}` id for a new local calendar, given
+/// the already-taken ids. Scans n from 1 upward — NOT from the count of
+/// taken ids (with `[c1, cal-local-1]` present the free slot is 2, not
+/// `len + 1` = 3) — and returns the first `cal-local-{n}` absent from
+/// `taken`. Shared by the IPC `calendar_save` and the egui form modal so
+/// both paths allocate identically.
+pub fn next_local_calendar_id(taken: &[String]) -> String {
+    let mut n = 1u32;
+    loop {
+        let candidate = format!("cal-local-{n}");
+        if !taken.iter().any(|id| id == &candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReminderMethod {
@@ -514,5 +531,28 @@ mod tests {
             c.color_id = Some(n);
             assert!(c.validate().is_empty(), "slot {n}");
         }
+    }
+
+    #[test]
+    fn next_local_calendar_id_scans_from_one_not_from_the_count() {
+        // Nothing taken: the first slot.
+        assert_eq!(next_local_calendar_id(&[]), "cal-local-1");
+        // The review blocker: [c1, cal-local-1] has len 2, so the old
+        // `len + 1` start would allocate cal-local-3 — the free slot is 2.
+        let taken = vec!["c1".to_string(), "cal-local-1".to_string()];
+        assert_eq!(next_local_calendar_id(&taken), "cal-local-2");
+        // A contiguous run: 1..=3 taken → 4.
+        let taken = vec![
+            "cal-local-1".to_string(),
+            "cal-local-2".to_string(),
+            "cal-local-3".to_string(),
+        ];
+        assert_eq!(next_local_calendar_id(&taken), "cal-local-4");
+        // A sparse set: 1 and 3 taken → 2 is free (count-based starts miss it).
+        let taken = vec!["cal-local-1".to_string(), "cal-local-3".to_string()];
+        assert_eq!(next_local_calendar_id(&taken), "cal-local-2");
+        // Only the primary-style ids taken: still starts at 1.
+        let taken = vec!["primary".to_string()];
+        assert_eq!(next_local_calendar_id(&taken), "cal-local-1");
     }
 }
