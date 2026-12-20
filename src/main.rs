@@ -4292,6 +4292,15 @@ mod tests {
             settings_open: false,
             settings_anim_at: None,
             test_toast_at: None,
+            // Obsidian Phase 1 (merge reconciliation: this headless-wizard test
+            // helper predates the vault fields; disabled + empty = no vault).
+            obsidian_enabled: false,
+            obsidian_vault_path: String::new(),
+            obsidian_note_folder: String::new(),
+            vault: None,
+            vault_error: None,
+            vault_watcher: None,
+            vault_dirty_at: None,
         }
     }
 
