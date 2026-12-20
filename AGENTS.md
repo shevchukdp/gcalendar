@@ -6,6 +6,11 @@
 
 ### Architecture
 
+> **Current dev host note:** the tree below is structurally accurate, but the
+> current dev host is DGX Spark (Linux): repo at `~/gcalendar`, agent
+> worktrees at `~/opencode/wt-<task>`. The `C:\_AI\CraftAny\gCal\app` prefix is
+> the historical Windows layout.
+
 ```
 C:\_AI\CraftAny\gCal\app\
 ├── src/                    # Main eframe binary (shipped app)
@@ -100,18 +105,21 @@ cargo build --release --target aarch64-apple-darwin  # macOS ARM64
 ### Git Rules
 
 - **Main branch protected**: PR required, merge = `PUT /pulls/<n>/merge {"merge_method":"merge"}`.
-- **Worktrees**: Each agent gets `wt-<task>` at `C:\temp\opencode\wt-<task>`.
+- **Worktrees**: On DGX Spark each agent gets `wt-<task>` at `~/opencode/wt-<task>` (historical Windows path: `C:\temp\opencode\wt-<task>`). Per-worktree `CARGO_TARGET_DIR=/tmp/opencode/target-<task>`.
+- **Subagent conventions**: text-only prompts (never read image files), local-commit-only until orchestrator review, max 2 concurrent per model. Model fleet: spark01 (Qwen4-35B local), spark02 (DeepSeek-V4.1-Flash), opencode free models, NVIDIA Nemotron fleet (Lightning/Bolt/nano-omni; Ultra currently degraded, Bolt flaky).
 - **No `gh` CLI**: Use raw HTTPS with PAT: `git -c credential.helper= push https://$PAT@github.com/...`
 - **Subagents**: File-scoped exclusive ownership, ≤2 concurrent per model.
 
 ---
 
-## Current State (as of handoff)
+## Current State (as of 2026-12-20)
 
-- **Main branch**: `19079c6` (or latest merged)
-- **Version**: 0.1.2 released; 0.2.0 in development
-- **Test baseline**: All workspace tests pass (600+ tests)
-- **Open PRs**: D5, D9, D13, D15, D16, D24, D25, D26, D31, D32, D33, D34 (various stages)
+- **Main branch**: `00f5d72` (or latest merged)
+- **Version**: **0.2.0 RELEASED 2026-12-20** (tag `v0.2.0`; GitHub Release has win/linux/macos x64 assets + `SHA256SUMS`; release workflow on tag builds all 3 platforms)
+- **Rebuild sprint**: complete and merged — D25 (#49), D13 (#50), docs (#51), D27 (#52), D11 tasks rail (#53), D33 calendar form modal (#54), D26 reveal-on-hover (#55), release (#56), roadmap-0.3 docs (#58), keyring (#59), quick-join (#60), D35 per-event reminders (#61)
+- **Post-release roadmap** (`docs/ROADMAP-0.3.md`): Obsidian Phase 1 vault connector (in progress), Calendar ACL/sharing (in progress). Done: D30 closed (delivered via C4 in 0.1.2), quick-join, keyring, D35
+- **Test baseline**: workspace cargo tests ~960+ passed (grows per merged PR); vitest 105/105; svelte-check 0/0
+- **Open PRs**: none blocked; main branch protection strict, serial merges via `PUT /pulls/<n>/merge`; CI = 3 required checks (Rust workspace, Frontend mirror, Tauri shell)
 
 ---
 
