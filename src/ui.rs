@@ -485,6 +485,7 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
     migration_modal(&ctx, app, &t);
     reminder_editor_modal(&ctx, app, &t);
     calendar_delete_modal(&ctx, app, &t);
+    calendar_form_modal(&ctx, app, &t);
     if !app.notifications.is_empty() {
         reminder_toasts(&ctx, app, &t);
     }
@@ -1992,8 +1993,9 @@ fn calendar_delete_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
 /// `GCalendarApp`): the Esc cascade in `main.rs` reads and closes them
 /// through these helpers because the modal structs' fields are private to
 /// this module. Returns `(migration_modal_open, reminder_editor_modal_open,
-/// calendar_delete_modal_open)` for the current frame.
-pub fn persisted_modals_open(ctx: &egui::Context) -> (bool, bool, bool) {
+/// calendar_delete_modal_open, calendar_form_modal_open)` for the current
+/// frame.
+pub fn persisted_modals_open(ctx: &egui::Context) -> (bool, bool, bool, bool) {
     let migration = ctx
         .data_mut(|d| d.get_persisted::<MigrationModal>(migration_modal_id()))
         .is_some_and(|m| m.open);
@@ -2003,7 +2005,10 @@ pub fn persisted_modals_open(ctx: &egui::Context) -> (bool, bool, bool) {
     let calendar_delete = ctx
         .data_mut(|d| d.get_persisted::<CalendarDeleteModal>(calendar_delete_modal_id()))
         .is_some_and(|m| m.open);
-    (migration, reminders, calendar_delete)
+    let calendar_form = ctx
+        .data_mut(|d| d.get_persisted::<CalendarFormModal>(calendar_form_modal_id()))
+        .is_some_and(|m| m.open);
+    (migration, reminders, calendar_delete, calendar_form)
 }
 
 /// Esc on the demo-migration modal ≈ its "Later" button: dismiss without
@@ -2053,6 +2058,327 @@ pub fn close_calendar_delete_modal(ctx: &egui::Context) {
     {
         modal.close();
         ctx.data_mut(|d| d.insert_persisted(id, modal));
+    }
+}
+
+/// Esc on the D33 calendar form modal ≈ its Cancel pill: close and drop the
+/// target + drafts. Mirrors the cancel branch of `calendar_form_modal`
+/// exactly.
+pub fn close_calendar_form_modal(ctx: &egui::Context) {
+    let id = calendar_form_modal_id();
+    if let Some(mut modal) = ctx
+        .data_mut(|d| d.get_persisted::<CalendarFormModal>(id))
+        .filter(|m| m.open)
+    {
+        modal.close();
+        ctx.data_mut(|d| d.insert_persisted(id, modal));
+    }
+}
+
+// -------------------------------------------------- task D33: calendar form modal
+
+const CALENDAR_FORM_MAX_W: f32 = 448.0;
+
+/// D33: transient state for the calendar form modal (create/edit) — same
+/// egui-persisted pattern as [`CalendarDeleteModal`]. One modal for every
+/// calendar: `calendar_id` None = create mode, Some(id) = edit that
+/// calendar; the fields are re-stamped on each open.
+#[derive(Debug, Clone, Default)]
+struct CalendarFormModal {
+    open: bool,
+    /// None = create mode (a new local calendar); Some(id) = edit mode.
+    calendar_id: Option<String>,
+    /// Header badge: true = Google-backed, false = local (also create mode).
+    google_backed: bool,
+    name: String,
+    description: String,
+    /// Chosen palette slot 1..=11; None = no explicit color.
+    color_id: Option<u8>,
+    time_zone: String,
+    /// Localized inline validation message (name required), reset on open.
+    error: Option<String>,
+}
+
+impl CalendarFormModal {
+    /// Close and drop the target + drafts (Cancel / Esc / successful save).
+    fn close(&mut self) {
+        self.open = false;
+        self.calendar_id = None;
+        self.google_backed = false;
+        self.name.clear();
+        self.description.clear();
+        self.color_id = None;
+        self.time_zone.clear();
+        self.error = None;
+    }
+}
+
+/// Unique ID for the calendar form modal's persisted state.
+fn calendar_form_modal_id() -> egui::Id {
+    egui::Id::unique("calendar-form-modal")
+}
+
+/// D33: open the form modal. `calendar` None = create mode (empty form for
+/// a new local calendar); Some = edit mode, prefilled from the stored
+/// calendar.
+fn open_calendar_form_modal(ctx: &egui::Context, calendar: Option<&Calendar>) {
+    let (calendar_id, google_backed, name, description, color_id, time_zone) = match calendar {
+        Some(c) => (
+            Some(c.id.clone()),
+            c.external_id.is_some() || matches!(c.provenance, Provenance::Google),
+            c.summary.clone(),
+            c.description.clone().unwrap_or_default(),
+            c.color_id,
+            c.time_zone.clone().unwrap_or_default(),
+        ),
+        None => (None, false, String::new(), String::new(), None, String::new()),
+    };
+    let id = calendar_form_modal_id();
+    ctx.data_mut(|d| {
+        d.insert_persisted(
+            id,
+            CalendarFormModal {
+                open: true,
+                calendar_id,
+                google_backed,
+                name,
+                description,
+                color_id,
+                time_zone,
+                error: None,
+            },
+        )
+    });
+}
+
+/// D33: write the swatch pair of a calendar — background = the chosen
+/// palette hex, foreground = the 0.35-luminance WCAG pick
+/// ([`palette::calendar_foreground`]). No-op without a store or without a
+/// color (the bg/fg columns keep their values/defaults).
+fn write_calendar_swatch_colors(app: &GCalendarApp, calendar_id: &str, color_id: Option<u8>) {
+    let Some(db) = app.db.as_ref() else { return };
+    let Some(slot) = color_id.filter(|n| (1..=11).contains(n)) else {
+        return;
+    };
+    let bg = palette::EVENT_HEXES[(slot - 1) as usize];
+    let fg = palette::calendar_foreground(bg);
+    let _ = db.set_calendar_colors(calendar_id, bg, fg);
+}
+
+/// D33: the calendar form modal (create/edit): name + description +
+/// 11-color swatch grid + timezone, with a Local/Google source badge, the
+/// name-required inline validation and Save/Cancel pills. Mirrors the D34
+/// delete-dialog pattern (egui-persisted state, live snapshot, success on
+/// the status line). Saving writes through the store like
+/// `add_local_subcalendar` + `persist_calendar_selection` do; create mode
+/// takes the next free `cal-local-{n}` id under the selected account.
+fn calendar_form_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
+    let id = calendar_form_modal_id();
+    let mut modal = ctx
+        .data_mut(|d| d.get_persisted::<CalendarFormModal>(id))
+        .unwrap_or_default();
+    if !modal.open {
+        return;
+    }
+    let locale = app.locale.clone();
+    let tr = |k: &str| gcalendar_i18n::tr(&locale, k).unwrap_or_else(|| k.to_string());
+
+    let mut save = false;
+    let mut cancel = false;
+    // Editable draft buffers — moved out so the TextEdits can borrow them.
+    let mut name = modal.name.clone();
+    let mut description = modal.description.clone();
+    let mut time_zone = modal.time_zone.clone();
+    let mut color_id = modal.color_id;
+
+    egui::Window::new(tr("calendars.form_title"))
+        .id(egui::Id::unique("calendar-form-window"))
+        .default_pos([360.0, 160.0])
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            // max-w-md, min 320 px so short forms keep the pill row airy.
+            ui.set_min_width(320.0);
+            ui.set_max_width(CALENDAR_FORM_MAX_W);
+            // Header: title + source badge (Google-backed vs local).
+            let badge_key = if modal.google_backed {
+                "calendars.form_google"
+            } else {
+                "calendars.form_local"
+            };
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(strong(tr("calendars.form_title"), 14.0, t.text)));
+                ui.add_space(6.0);
+                ui.colored_label(t.muted, txt(tr(badge_key), 11.0, t.muted));
+            });
+            ui.add_space(8.0);
+            // Name (required — the Save gate below mirrors the model rule).
+            ui.label(txt(tr("calendars.form_name"), 12.0, t.muted));
+            ui.add(
+                egui::TextEdit::singleline(&mut name)
+                    .hint_text(tr("calendars.form_name_placeholder"))
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(6.0);
+            // Description (owner-editable, optional).
+            ui.label(txt(tr("calendars.form_description"), 12.0, t.muted));
+            ui.add(
+                egui::TextEdit::multiline(&mut description)
+                    .hint_text(tr("calendars.form_description_placeholder"))
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(6.0);
+            // Color: the 11-swatch grid (slots 1..=11, same palette as the
+            // event dots). No ring = no explicit color (the model's None).
+            ui.label(txt(tr("calendars.form_color"), 12.0, t.muted));
+            ui.add_space(2.0);
+            let grid_id = egui::Id::unique("calendar-form-swatches");
+            let mut picked: Option<u8> = None;
+            egui::Grid::new(grid_id)
+                .num_columns(11)
+                .spacing([6.0, 6.0])
+                .show(ui, |ui| {
+                    for slot in 1..=11u8 {
+                        let swatch = GOOGLE_PALETTE[(slot - 1) as usize];
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(20.0, 20.0), Sense::click());
+                        ui.painter().rect_filled(rect, 5.0, swatch);
+                        if color_id == Some(slot) {
+                            // Selection ring in the text color (theme-aware).
+                            ui.painter().rect_stroke(
+                                rect.expand(2.0),
+                                7.0,
+                                Stroke::new(2.0, t.text),
+                                egui::StrokeKind::Outside,
+                            );
+                        }
+                        if resp.clicked() {
+                            picked = Some(slot);
+                        }
+                    }
+                });
+            if picked.is_some() {
+                color_id = picked;
+            }
+            ui.add_space(6.0);
+            // Timezone: free-text IANA name (same input as Quick Add).
+            ui.label(txt(tr("calendars.form_timezone"), 12.0, t.muted));
+            ui.add(
+                egui::TextEdit::singleline(&mut time_zone)
+                    .hint_text("Europe/Kyiv")
+                    .desired_width(f32::INFINITY),
+            );
+            // Inline validation (name required), same slot as the delete
+            // dialog's error line.
+            if let Some(error) = &modal.error {
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(txt(error.clone(), 11.0, t.danger)).wrap());
+            }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+            // Pills, right-aligned: Save rightmost, Cancel to its left.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let save_pill = egui::Button::new(txt(tr("calendars.form_save"), 12.0, t.on_accent_container))
+                    .fill(t.accent)
+                    .corner_radius(14.0)
+                    .min_size(Vec2::new(76.0, 28.0));
+                if ui.add(save_pill).clicked() {
+                    save = true;
+                }
+                let cancel_pill = egui::Button::new(txt(tr("calendars.form_cancel"), 12.0, t.text2))
+                    .corner_radius(14.0)
+                    .min_size(Vec2::new(76.0, 28.0));
+                if ui.add(cancel_pill).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if cancel {
+        modal.close();
+    }
+    if save {
+        let name_t = name.trim().to_string();
+        if name_t.is_empty() {
+            modal.error = Some(tr("calendars.form_name_required"));
+        } else {
+            let description_t = trimmed(description);
+            let time_zone_t = trimmed(time_zone);
+            match modal.calendar_id.clone() {
+                Some(cid) => {
+                    // Edit in place: the stored identity (external id,
+                    // provenance, primary/selection flags) stays untouched.
+                    match app.calendars.iter_mut().find(|c| c.id == cid) {
+                        Some(c) => {
+                            c.summary = name_t;
+                            c.description = description_t;
+                            c.color_id = color_id;
+                            c.time_zone = time_zone_t;
+                            app.persist_calendar_selection();
+                            write_calendar_swatch_colors(app, &cid, color_id);
+                            app.status_line = tr("calendars.form_updated");
+                            modal.close();
+                        }
+                        // The target is gone (e.g. a sync pull removed it
+                        // while the form was open) — nothing left to edit.
+                        None => modal.close(),
+                    }
+                }
+                None => {
+                    // Create: next free `cal-local-{n}` under the selected
+                    // account (else the first calendar's account). With no
+                    // account at all there is nothing to attach a calendar
+                    // to — defensive no-op close (the "+" entry point is
+                    // hidden in that state).
+                    let account_id = app
+                        .selected_account
+                        .clone()
+                        .or_else(|| app.calendars.first().map(|c| c.account_id.clone()));
+                    if let Some(account_id) = account_id {
+                        let mut n = app.calendars.len() as u32 + 1;
+                        let new_id = loop {
+                            let candidate = format!("cal-local-{n}");
+                            if !app.calendars.iter().any(|c| c.id == candidate) {
+                                break candidate;
+                            }
+                            n += 1;
+                        };
+                        app.calendars.push(Calendar {
+                            id: new_id.clone(),
+                            account_id,
+                            external_id: None,
+                            summary: name_t,
+                            description: description_t,
+                            time_zone: time_zone_t,
+                            color_id,
+                            is_primary: false,
+                            is_selected: true,
+                            provenance: Provenance::Local,
+                            sync_token: None,
+                            etag: None,
+                            deleted_at: None,
+                        });
+                        app.persist_calendar_selection();
+                        write_calendar_swatch_colors(app, &new_id, color_id);
+                        app.status_line = tr("calendars.form_created");
+                    }
+                    modal.close();
+                }
+            }
+        }
+    }
+    ctx.data_mut(|d| d.insert_persisted(id, modal));
+}
+
+/// D33 helper: trim to None when empty (the model stores empty optional
+/// fields as None, mirroring the IPC command's `trimmed_non_empty`).
+fn trimmed(s: String) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
     }
 }
 
@@ -3836,11 +4162,34 @@ fn add_local_subcalendar(app: &mut GCalendarApp, account_id: &str) -> String {
 /// menu on this frame (used to avoid dismissing the freshly anchored menu on
 /// the same pointer click that opened it).
 fn draw_calendar_rows(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) -> bool {
-    ui.label(strong(
-        gcalendar_i18n::tr(&app.locale, "sidebar.my_calendars").unwrap_or_default(),
-        12.0,
-        t.text,
-    ));
+    // D33: the "+" create entry beside the section header. Hidden while no
+    // account exists to attach a calendar to (fresh start before login).
+    let has_account =
+        app.selected_account.is_some() || !app.calendars.is_empty();
+    let mut open_create_form = false;
+    ui.horizontal(|ui| {
+        ui.label(strong(
+            gcalendar_i18n::tr(&app.locale, "sidebar.my_calendars").unwrap_or_default(),
+            12.0,
+            t.text,
+        ));
+        if has_account {
+            let add_btn = ui.add(
+                egui::Button::new(txt("+", 13.0, t.text))
+                    .frame(false)
+                    .min_size(Vec2::new(20.0, 20.0)),
+            );
+            if add_btn.clicked() {
+                open_create_form = true;
+            }
+            add_btn.on_hover_text(
+                gcalendar_i18n::tr(&app.locale, "sidebar.add_calendar").unwrap_or_default(),
+            );
+        }
+    });
+    if open_create_form {
+        open_calendar_form_modal(ui.ctx(), None);
+    }
     ui.add_space(2.0);
     let mut menu_opened = false;
     let idx: Vec<usize> = app.calendars.iter().enumerate().map(|(i, _)| i).collect();
@@ -3947,8 +4296,9 @@ fn draw_calendar_rows(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) -> 
     menu_opened
 }
 
-/// The anchored calendar context menu (`sidebar.calendar_menu`) with the three
+/// The anchored calendar context menu (`sidebar.calendar_menu`) with the
 /// options: `sidebar.add_calendar` (create a local sub-calendar),
+/// `detail.edit` (D33 form modal — edit this calendar's info),
 /// `reminder_editor.open` (open the reminder editor for this calendar) and
 /// `calendars.delete_action` (D34 delete dialog — non-primary calendars only).
 fn render_calendar_menu(
@@ -3969,6 +4319,8 @@ fn render_calendar_menu(
     let title = gcalendar_i18n::tr(&app.locale, "sidebar.calendar_menu").unwrap_or_default();
     let add_label =
         gcalendar_i18n::tr(&app.locale, "sidebar.add_calendar").unwrap_or_default();
+    let edit_label =
+        gcalendar_i18n::tr(&app.locale, "detail.edit").unwrap_or_default();
     let reminder_label =
         gcalendar_i18n::tr(&app.locale, "reminder_editor.open").unwrap_or_default();
     let delete_label =
@@ -3976,6 +4328,7 @@ fn render_calendar_menu(
     let is_primary = cal.is_primary;
 
     let mut add_calendar = false;
+    let mut edit_info = false;
     let mut open_reminder = false;
     let mut delete_calendar = false;
     let menu_resp = egui::Area::new(egui::Id::unique("sidebar_calendar_menu"))
@@ -4000,6 +4353,12 @@ fn render_calendar_menu(
                     ui.add_space(4.0);
                     if ui.button(txt(add_label.clone(), 12.0, t.text)).clicked() {
                         add_calendar = true;
+                    }
+                    // D33: open the calendar form modal for THIS calendar
+                    // (edit mode). Reuses `detail.edit` — the 14-key D33
+                    // catalog adds no dedicated menu label.
+                    if ui.button(txt(edit_label.clone(), 12.0, t.text)).clicked() {
+                        edit_info = true;
                     }
                     if ui
                         .button(txt(reminder_label.clone(), 12.0, t.text))
@@ -4027,6 +4386,9 @@ fn render_calendar_menu(
     if add_calendar {
         add_local_subcalendar(app, &cal_account);
     }
+    if edit_info {
+        open_calendar_form_modal(ctx, Some(&cal));
+    }
     if open_reminder {
         open_reminder_editor_modal(ctx, cal_id.clone(), cal_name);
     }
@@ -4043,7 +4405,7 @@ fn render_calendar_menu(
         }
     });
     let outside = calendar_menu_outside_click(menu_rect, click_pos);
-    if add_calendar || open_reminder || delete_calendar || esc || (!opened_this_frame && outside) {
+    if add_calendar || edit_info || open_reminder || delete_calendar || esc || (!opened_this_frame && outside) {
         app.cal_menu = None;
     }
 }
@@ -11949,7 +12311,7 @@ mod calendar_delete_dialog_tests {
             .is_none());
         // Open dialog: Esc ≈ Cancel drops target + error and clears the flag.
         open_calendar_delete_modal(&ctx, &cal("team", false));
-        let (_, _, open) = persisted_modals_open(&ctx);
+        let (_, _, open, _) = persisted_modals_open(&ctx);
         assert!(open);
         close_calendar_delete_modal(&ctx);
         let got = ctx
@@ -11959,7 +12321,7 @@ mod calendar_delete_dialog_tests {
         assert!(got.calendar_id.is_none());
         assert!(got.calendar_name.is_empty());
         assert!(got.error.is_none());
-        let (_, _, open) = persisted_modals_open(&ctx);
+        let (_, _, open, _) = persisted_modals_open(&ctx);
         assert!(!open);
     }
 
@@ -11979,5 +12341,71 @@ mod calendar_delete_dialog_tests {
         assert_eq!(got.calendar_id.as_deref(), Some("team"));
         assert_eq!(got.calendar_name, "cal team");
         assert!(got.error.is_none());
+    }
+
+    #[test]
+    fn open_calendar_form_modal_stamps_create_and_edit() {
+        let ctx = egui::Context::default();
+        let id = calendar_form_modal_id();
+        // Create mode: no target, empty drafts, local badge.
+        open_calendar_form_modal(&ctx, None);
+        let got = ctx
+            .data_mut(|d| d.get_persisted::<CalendarFormModal>(id))
+            .expect("modal persisted");
+        assert!(got.open);
+        assert!(got.calendar_id.is_none());
+        assert!(!got.google_backed);
+        assert!(got.name.is_empty());
+        assert!(got.description.is_empty());
+        assert_eq!(got.color_id, None);
+        assert!(got.time_zone.is_empty());
+        assert!(got.error.is_none());
+        // Edit mode: stamped from the stored calendar.
+        let mut c = cal("team", false);
+        c.description = Some("team work".into());
+        c.color_id = Some(4);
+        c.time_zone = Some("Europe/Kyiv".into());
+        open_calendar_form_modal(&ctx, Some(&c));
+        let got = ctx
+            .data_mut(|d| d.get_persisted::<CalendarFormModal>(id))
+            .expect("modal persisted");
+        assert!(got.open);
+        assert_eq!(got.calendar_id.as_deref(), Some("team"));
+        assert!(got.google_backed, "external_id present → Google badge");
+        assert_eq!(got.name, "cal team");
+        assert_eq!(got.description, "team work");
+        assert_eq!(got.color_id, Some(4));
+        assert_eq!(got.time_zone, "Europe/Kyiv");
+        // The form slot reports open through the persisted-modals helper.
+        let (_, _, _, form_open) = persisted_modals_open(&ctx);
+        assert!(form_open);
+    }
+
+    #[test]
+    fn close_calendar_form_modal_mirrors_cancel() {
+        let ctx = egui::Context::default();
+        let id = calendar_form_modal_id();
+        // Nothing open: no-op.
+        close_calendar_form_modal(&ctx);
+        assert!(ctx
+            .data_mut(|d| d.get_persisted::<CalendarFormModal>(id))
+            .is_none());
+        // Open modal: Esc ≈ Cancel drops target + drafts and clears the flag.
+        open_calendar_form_modal(&ctx, Some(&cal("team", false)));
+        let (_, _, _, open) = persisted_modals_open(&ctx);
+        assert!(open);
+        close_calendar_form_modal(&ctx);
+        let got = ctx
+            .data_mut(|d| d.get_persisted::<CalendarFormModal>(id))
+            .expect("state kept but closed");
+        assert!(!got.open);
+        assert!(got.calendar_id.is_none());
+        assert!(got.name.is_empty());
+        assert!(got.description.is_empty());
+        assert_eq!(got.color_id, None);
+        assert!(got.time_zone.is_empty());
+        assert!(got.error.is_none());
+        let (_, _, _, open) = persisted_modals_open(&ctx);
+        assert!(!open);
     }
 }
