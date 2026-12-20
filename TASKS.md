@@ -36,6 +36,7 @@
 | D16 | #41 | Quick-Add standalone window (540×360, two-step, NL receive) |
 | D32 | #46 | Responsive behavior (<720px sidebar collapse + TopBar breakpoints) |
 | D34 | #40 | Calendar delete dialog (pending-events + primary guards) |
+| C4 | — | Calendar reminders modal (shipped 0.1.2; closes D30) |
 | Build | #43 | DGX cross-compile: eframe target-specific features (x11/wayland off Windows graph) + Windows GUI subsystem for eframe exe |
 | Docs | #44 | RESEARCH_PLAN.md living doc + DGX knowledge log |
 
@@ -54,7 +55,7 @@ NVIDIA free endpoints (unstable for long runs — see RESEARCH_PLAN.md knowledge
 | D25 | — | `[ ]` rebuild | Micro-motion CSS set — research plan in progress |
 | D26 | — | `[?]` verify | Reveal-on-hover + tooltip policy — marked done on Windows, never pushed; check if covered by merged work |
 | D27 | — | `[ ]` rebuild | Empty states (agenda/popover/tasks) — research plan in progress |
-| D30 | — | `[ ]` backlog | Reminder editor rows (reference for C4) |
+| D30 | — | `[x]` done | Delivered via C4 reminder editor (0.1.2); per-event reminder rows deferred as future task D35 |
 | D33 | #47 CLOSED | `[ ]` rebuild | Calendar form modal — 18 dirty files never committed on Windows; branch tip had NO implementation (PR closed as empty catch-up). Needs fresh implementation |
 | D5/D9/D15/D16/D32/D34 | merged | `[x]` | See Done table above |
 
@@ -68,9 +69,7 @@ NVIDIA free endpoints (unstable for long runs — see RESEARCH_PLAN.md knowledge
 | D13 | High | Agenda view — build on N27 (already in main) |
 | D25 | Medium | CSS-only, no Rust changes |
 | D27 | Medium | Coordinate with N27 agenda/tasks empties |
-| D30 | Low | Fold into C4 calendar reminders |
 | D32 | Medium | Responsive — CSS + egui width detection |
-| C4 | High | Calendar reminders modal (blocked on D30) |
 | C5 | High | Screenshots (7 frames) + release build |
 | C6 | High | 0.1.2 cut (already done), now 0.2.0 prep |
 | N24 | Medium | Sidebar Up-Next + mini-month (partially in D5) |

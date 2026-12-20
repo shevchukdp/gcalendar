@@ -6,7 +6,7 @@ Windows packaging and (future) auto-updater setup for gcalendar.
 
 | File | Purpose |
 |---|---|
-| `packaging/installer.iss` | InnoSetup 6 script. Installs the three staged files (`gcalendar.exe`, `README.md`, `LICENSE`) into the Program Files folder, creates a **Start Menu** shortcut "gcalendar", offers an **optional Desktop icon** (task on the wizard), installs a per-user uninstaller, and displays as **gcalendar** (publisher **gcalendar**, version **0.1.0**). |
+| `packaging/installer.iss` | InnoSetup 6 script. Installs the three staged files (`gcalendar.exe`, `README.md`, `LICENSE`) into the Program Files folder, creates a **Start Menu** shortcut "gcalendar", offers an **optional Desktop icon** (task on the wizard), installs a per-user uninstaller, and displays as **gcalendar** (publisher **gcalendar**, version **0.2.0**). |
 | `scripts/build-installer.ps1` | Driver script: resolves the version (root `Cargo.toml`, same logic as `package.ps1`), locates the staged folder, finds `ISCC.exe` on `PATH` (clear error if missing), compiles the installer, and writes `release\gcalendar-<version>-win-x64-setup.exe`. It never builds the release binary - it consumes what `scripts/package.ps1` staged. |
 | `src-tauri/tauri.conf.json` → `plugins.updater` | Tauri v2 updater endpoint + public key, **wired but inactive** (see below). Note: in Tauri v2 the updater config lives under the top-level `plugins` map (the updater is a plugin); there is no `bundle.updater` field - the build rejects it. |
 
@@ -22,17 +22,17 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 ```
 
-Result: `release\gcalendar-0.1.0-win-x64-setup.exe`.
+Result: `release\gcalendar-0.2.0-win-x64-setup.exe`.
 
 Manual (no script):
 
 ```powershell
-ISCC /DStagedir=release\gcalendar-0.1.0-win-x64 packaging\installer.iss
+ISCC /DStagedir=release\gcalendar-0.2.0-win-x64 packaging\installer.iss
 ```
 
 `/DStagedir` is the `#define` placeholder the script reads; without it the
 script falls back to the default repo-root path
-`release\gcalendar-0.1.0-win-x64`.
+`release\gcalendar-0.2.0-win-x64`.
 
 Notes:
 
