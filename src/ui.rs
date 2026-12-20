@@ -1,7 +1,7 @@
 //! GM3 “Operate” surface: tokens, header, sidebar, the four views, the
 //! slide-over detail/editor, Quick Add and the command palette.
 
-use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeZone, Timelike, Utc};
 use eframe::egui::{self, Color32, FontId, Frame, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use uuid::Uuid;
 
@@ -7754,6 +7754,33 @@ fn agenda_scope_seg(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
 fn agenda_view(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
     let (from, to) = range(app);
     let occ = app.occurrences(from, to);
+    // Obsidian Phase 1: merge the vault events into the same list. The window
+    // is the agenda's local-date span; vault rows are read-only (no click →
+    // editor) and carry the "vault" source badge. `from_d`/`to_d` are Copy,
+    // so the scroll closure below can reuse them without borrowing `app`.
+    let tz = app.display_tz.as_deref();
+    let from_d = gcalendar_core::policy::local_date(tz, &from);
+    let to_d = gcalendar_core::policy::local_date(tz, &to);
+    let vault_events: Vec<gcalendar_obsidian::VaultEvent> = if app.obsidian_enabled {
+        app.vault
+            .as_ref()
+            .map(|s| {
+                gcalendar_obsidian::events_in_window(&s.events, from_d, to_d)
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut rows: Vec<AgendaRow> = occ
+        .iter()
+        .cloned()
+        .map(|(ev, st)| AgendaRow::Google(ev, st))
+        .collect();
+    rows.extend(vault_events.iter().cloned().map(AgendaRow::Vault));
+    rows.sort_by(|a, b| a.sort_key(tz).cmp(&b.sort_key(tz)));
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         // ---- N27/D13 strip: scope segmented control + count chip + today-jump ----
         ui.horizontal(|ui| {
@@ -7796,7 +7823,10 @@ fn agenda_view(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
 
         // ---- events ----
         ui.label(strong(gcalendar_i18n::tr(&app.locale, "events").unwrap_or_default(), 12.0, t.accent));
-        if agenda_has_no_events(&occ) {
+        // N35 empty-state: shown only when the *whole* merged list is empty —
+        // no Google occurrences (the N27 predicate, unchanged) *and* no vault
+        // rows (Obsidian Phase 1 merge).
+        if agenda_has_no_events(&occ) && vault_events.is_empty() {
             // N35: centered empty-state card (scope-aware title + hint + CTA).
             let title = if app.agenda_scope == AgendaScope::All {
                 gcalendar_i18n::tr(&app.locale, "agenda.empty_all").unwrap_or_default()
@@ -7813,8 +7843,16 @@ fn agenda_view(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
             );
         } else {
             let mut last: Option<NaiveDate> = None;
-            for (ev, st) in occ {
-                let d = gcalendar_core::policy::local_date(app.display_tz.as_deref(), &st);
+            for row in rows {
+                // Obsidian Phase 1: the day header now covers vault rows too —
+                // the merged list is sorted by (local date, time), so the
+                // header logic is unchanged, just fed by both sources.
+                let d = match &row {
+                    AgendaRow::Google(_, st) => {
+                        gcalendar_core::policy::local_date(app.display_tz.as_deref(), st)
+                    }
+                    AgendaRow::Vault(ev) => ev.date,
+                };
                 if last != Some(d) {
                     // D13: day header as an accent-container chip (GM3 chip
                     // rhythm; same semibold text, chip-filled).
@@ -7827,32 +7865,92 @@ fn agenda_view(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                     });
                     last = Some(d);
                 }
-                let fill = palette_color(ev.color_id, t);
-                // D13: D2 soft card — surface fill, 8 px radius; the click →
-                // selected/editor_open behaviour is unchanged.
-                let card = egui::Frame::default()
-                    .fill(t.surface)
-                    .corner_radius(8.0)
-                    .inner_margin(egui::Margin::symmetric(8, 2));
-                card.show(ui, |ui| {
-                    let (rect, resp) = ui.allocate_at_least(
-                        Vec2::new(ui.available_width(), 18.0),
-                        Sense::click(),
-                    );
-                    if resp.clicked() {
-                        app.selected = Some(ev.id.clone());
-                        app.editor_open = true;
+                match row {
+                    AgendaRow::Google(ev, st) => {
+                        let fill = palette_color(ev.color_id, t);
+                        // D13: D2 soft card — surface fill, 8 px radius; the
+                        // click → selected/editor_open behaviour is unchanged.
+                        let card = egui::Frame::default()
+                            .fill(t.surface)
+                            .corner_radius(8.0)
+                            .inner_margin(egui::Margin::symmetric(8, 2));
+                        card.show(ui, |ui| {
+                            let (rect, resp) = ui.allocate_at_least(
+                                Vec2::new(ui.available_width(), 18.0),
+                                Sense::click(),
+                            );
+                            if resp.clicked() {
+                                app.selected = Some(ev.id.clone());
+                                app.editor_open = true;
+                            }
+                            let p = ui.painter();
+                            p.circle_filled(
+                                Pos2::new(rect.left() + 5.0, rect.center().y),
+                                3.0,
+                                fill,
+                            );
+                            p.text(
+                                Pos2::new(rect.left() + 14.0, rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                format!(
+                                    "{}  {} · {}",
+                                    app.hm(&st),
+                                    ev.summary,
+                                    duration_label(app, &ev)
+                                ),
+                                FontId::proportional(12.0),
+                                t.text,
+                            );
+                        });
                     }
-                    let p = ui.painter();
-                    p.circle_filled(Pos2::new(rect.left() + 5.0, rect.center().y), 3.0, fill);
-                    p.text(
-                        Pos2::new(rect.left() + 14.0, rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        format!("{}  {} · {}", app.hm(&st), ev.summary, duration_label(app, &ev)),
-                        FontId::proportional(12.0),
-                        t.text,
-                    );
-                });
+                    AgendaRow::Vault(ev) => {
+                        // Obsidian Phase 1: read-only vault row — the same
+                        // card recipe as the Google rows, but no click →
+                        // editor behaviour (display-only until Phase 2) and
+                        // the "vault" source badge on the right (D5 badge
+                        // recipe: accent-container fill, 3 px radius, 10 px
+                        // on-accent-container text, 14 px tall).
+                        let card = egui::Frame::default()
+                            .fill(t.surface)
+                            .corner_radius(8.0)
+                            .inner_margin(egui::Margin::symmetric(8, 2));
+                        card.show(ui, |ui| {
+                            let (rect, _) = ui.allocate_at_least(
+                                Vec2::new(ui.available_width(), 18.0),
+                                Sense::hover(),
+                            );
+                            let p = ui.painter();
+                            // Vault rows carry no calendar palette colour —
+                            // the accent dot marks them at a glance.
+                            p.circle_filled(
+                                Pos2::new(rect.left() + 5.0, rect.center().y),
+                                3.0,
+                                t.accent,
+                            );
+                            let label = match ev.start {
+                                Some(s) => format!("{}  {}", vault_hm(app, s), ev.title),
+                                None => ev.title.clone(),
+                            };
+                            let badge = set_tr(app, "obsidian.badge");
+                            let badge_w = badge_width(p, t, &badge);
+                            paint_text_truncated(
+                                p,
+                                Pos2::new(rect.left() + 14.0, rect.center().y),
+                                &label,
+                                12.0,
+                                t.text,
+                                (rect.right() - rect.left() - badge_w - 22.0).max(10.0),
+                            );
+                            paint_vault_badge(
+                                p,
+                                t,
+                                rect.right() - badge_w - 4.0,
+                                rect.center().y,
+                                &badge,
+                            );
+                        });
+                    }
+                }
             }
         }
         ui.add_space(6.0);
@@ -7877,10 +7975,29 @@ fn agenda_view(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
             })
             .cloned()
             .collect();
-        if items.is_empty() {
+        // Obsidian Phase 1: open vault tasks follow the same rule as the
+        // Google list above (due inside the window **or** already overdue;
+        // tasks without a due date have no date to place and stay out of the
+        // timeline) — read-only rows with the vault badge.
+        let vault_tasks: Vec<gcalendar_obsidian::VaultTask> = if app.obsidian_enabled {
+            app.vault
+                .as_ref()
+                .map(|s| {
+                    let today = gcalendar_core::policy::local_date(tz, &now);
+                    gcalendar_obsidian::open_tasks_in_window(&s.tasks, from_d, to_d, today)
+                        .into_iter()
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if items.is_empty() && vault_tasks.is_empty() {
             // N35: the tasks list can render empty — a minimal localized
             // "no tasks" line (no card, to stay out of the way of the events
-            // empty-state above).
+            // empty-state above). Obsidian Phase 1: shown only when *both*
+            // the Google and the vault lists are empty.
             ui.label(txt(
                 gcalendar_i18n::tr(&app.locale, "tasks.empty").unwrap_or_default(),
                 12.0,
@@ -7893,7 +8010,256 @@ fn agenda_view(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                 task_due_badge(ui, app, t, &task);
             });
         }
+        for task in vault_tasks {
+            ui.horizontal(|ui| {
+                ui.label(txt(format!("☐ {}", task.title), 12.0, t.text2));
+                if let Some(due) = task.due {
+                    ui.add_space(6.0);
+                    ui.label(txt(gcalendar_i18n::format_date(&app.locale, &due), 11.0, t.muted));
+                }
+                ui.add_space(6.0);
+                vault_badge_chip(ui, t, &set_tr(app, "obsidian.badge"));
+            });
+        }
+
+        // ---- Obsidian Phase 1: read-only daily-note panel ----
+        if app.obsidian_enabled {
+            ui.add_space(10.0);
+            daily_note_panel(ui, app, t);
+        }
     });
+}
+
+/// Obsidian Phase 1: one row of the merged agenda list — a Google event
+/// occurrence or a read-only Obsidian vault event (ROADMAP-0.3 Phase 1).
+/// Both sort by (local date, wall-clock time); a vault event without a time
+/// sorts first within its day (`NaiveTime::MIN`).
+enum AgendaRow {
+    Google(Event, DateTime<Utc>),
+    Vault(gcalendar_obsidian::VaultEvent),
+}
+
+impl AgendaRow {
+    /// The (local date, wall-clock time) the merged list is sorted by. The
+    /// Google side resolves through the display zone (`local_naive`); the
+    /// vault side reads the note's own date + naive `HH:MM` (notes carry no
+    /// time zone — their times are display-zone wall clock).
+    fn sort_key(&self, tz: Option<&str>) -> (NaiveDate, NaiveTime) {
+        match self {
+            AgendaRow::Google(_, st) => (
+                gcalendar_core::policy::local_date(tz, st),
+                gcalendar_core::policy::local_naive(tz, st).time(),
+            ),
+            AgendaRow::Vault(ev) => (ev.date, ev.start.unwrap_or(NaiveTime::MIN)),
+        }
+    }
+}
+
+/// Obsidian Phase 1: wall-clock time of a vault event under the locale's
+/// 12/24 h preference — [`GCalendarApp::hm`] for a note's naive `HH:MM`.
+fn vault_hm(app: &GCalendarApp, tm: NaiveTime) -> String {
+    let (h, m) = (tm.hour(), tm.minute());
+    if gcalendar_i18n::prefers_24h(&app.locale) {
+        format!("{h:02}:{m:02}")
+    } else {
+        let mer = if h >= 12 { "PM" } else { "AM" };
+        let h12 = if h % 12 == 0 { 12 } else { h % 12 };
+        format!("{h12}:{m:02} {mer}")
+    }
+}
+
+/// Obsidian Phase 1: width of the "vault" badge label (D5 badge recipe:
+/// 10 px on-accent-container text + 3 px padding per side).
+fn badge_width(p: &egui::Painter, t: &Tokens, label: &str) -> f32 {
+    p.layout_no_wrap(label.to_string(), FontId::proportional(10.0), t.on_accent_container)
+        .size()
+        .x
+        + 6.0
+}
+
+/// Obsidian Phase 1: paint the "vault" source badge — the D5 calendar-row
+/// badge recipe verbatim (accent-container fill, 3 px radius, 10 px
+/// on-accent-container text, 14 px tall).
+fn paint_vault_badge(p: &egui::Painter, t: &Tokens, left: f32, center_y: f32, label: &str) {
+    let w = badge_width(p, t, label);
+    let rect = Rect::from_min_size(Pos2::new(left, center_y - 7.0), Vec2::new(w, 14.0));
+    p.rect_filled(rect, 3.0, t.accent_container);
+    p.text(
+        Pos2::new(rect.left() + 3.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label.to_string(),
+        FontId::proportional(10.0),
+        t.on_accent_container,
+    );
+}
+
+/// Obsidian Phase 1: the "vault" badge as a chip for horizontal layouts
+/// (task rows, daily-note header) — same tokens/recipe as
+/// [`paint_vault_badge`].
+fn vault_badge_chip(ui: &mut egui::Ui, t: &Tokens, label: &str) {
+    egui::Frame::default()
+        .fill(t.accent_container)
+        .corner_radius(3.0)
+        .inner_margin(egui::Margin::symmetric(3, 1))
+        .show(ui, |ui| {
+            ui.label(txt(label.to_string(), 10.0, t.on_accent_container));
+        });
+}
+
+/// How the daily-note panel renders one body line (pure — [`classify_note_line`]
+/// is unit-tested below; the panel is the only consumer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoteLineClass {
+    /// `#`…`######` heading (1–6).
+    Heading(u32),
+    /// `- [ ]` / `- [x]` checklist item.
+    Task { done: bool },
+    /// `- ` / `* ` / `+ ` bullet.
+    Bullet,
+    /// `> ` blockquote.
+    Quote,
+    Plain,
+}
+
+/// Classify one trimmed daily-note body line for the read-only panel. Pure:
+/// heading level, task checked-state, bullet/quote/plain — no FS, no state.
+fn classify_note_line(line: &str) -> NoteLineClass {
+    let trimmed = line.trim_start();
+    // headings: 1–6 `#` followed by whitespace + content
+    let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+    if (1..=6).contains(&hashes) {
+        let rest = &trimmed[hashes..];
+        if rest.starts_with(char::is_whitespace) && !rest.trim().is_empty() {
+            return NoteLineClass::Heading(hashes as u32);
+        }
+    }
+    // list items: `- ` / `* ` / `+ ` prefixes; `[ ]`/`[x]` marks a task
+    if let Some(rest) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "))
+    {
+        let rest = rest.trim_start();
+        if let Some(stripped) = rest.strip_prefix('[')
+            && let Some(close) = stripped.find(']')
+        {
+            let mark = stripped[..close].trim();
+            let after = stripped[close + 1..].trim_start();
+            if !after.is_empty() {
+                if mark.is_empty() {
+                    return NoteLineClass::Task { done: false };
+                }
+                if mark.eq_ignore_ascii_case("x") {
+                    return NoteLineClass::Task { done: true };
+                }
+            }
+        }
+        return NoteLineClass::Bullet;
+    }
+    if trimmed.starts_with('>') {
+        return NoteLineClass::Quote;
+    }
+    NoteLineClass::Plain
+}
+
+/// Obsidian Phase 1: the read-only daily-note panel — today's note
+/// (`YYYY-MM-DD.md` from the vault / note folder) rendered as plain text
+/// with wikilinks/markdown links resolved to display text. Display-only:
+/// Phase 1 has no edit path (ROADMAP-0.3 acceptance: read-only, local-only).
+fn daily_note_panel(ui: &mut egui::Ui, app: &GCalendarApp, t: &Tokens) {
+    ui.horizontal(|ui| {
+        ui.label(strong(set_tr(app, "obsidian.daily_note"), 12.0, t.accent));
+        ui.add_space(6.0);
+        vault_badge_chip(ui, t, &set_tr(app, "obsidian.badge"));
+    });
+    ui.add_space(4.0);
+    let snap = app.vault.as_ref();
+    match snap.and_then(|s| s.daily_note.as_ref()) {
+        Some(note) => {
+            let card = egui::Frame::default()
+                .fill(t.surface)
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::symmetric(10, 6));
+            card.show(ui, |ui| {
+                ui.label(txt(gcalendar_i18n::format_date(&app.locale, &note.date), 11.0, t.muted));
+                ui.add_space(4.0);
+                for line in note.body.lines() {
+                    let line = line.trim_end();
+                    if line.trim().is_empty() {
+                        ui.add_space(3.0);
+                        continue;
+                    }
+                    match classify_note_line(line) {
+                        NoteLineClass::Heading(level) => {
+                            ui.add_space(4.0);
+                            let text = gcalendar_obsidian::clean_inline_links(
+                                line.trim_start_matches('#').trim(),
+                            );
+                            ui.label(strong(text, (13.5 - level as f32 * 0.5).max(11.5), t.text));
+                        }
+                        NoteLineClass::Task { done } => {
+                            // strip the `- [ ]` / `- [x]` marker; the rest of
+                            // the line (incl. any Obsidian-Tasks emoji dates)
+                            // is the note's own text.
+                            let rest = line
+                                .trim_start()
+                                .trim_start_matches(['-', '*', '+'])
+                                .trim_start();
+                            let rest = rest
+                                .strip_prefix('[')
+                                .and_then(|r| r.split_once(']'))
+                                .map(|(_, after)| after.trim_start())
+                                .unwrap_or(rest);
+                            let text = gcalendar_obsidian::clean_inline_links(rest);
+                            let (mark, color) = if done {
+                                ("☑ ", t.muted)
+                            } else {
+                                ("☐ ", t.text2)
+                            };
+                            ui.label(txt(format!("{mark}{text}"), 12.0, color));
+                        }
+                        NoteLineClass::Bullet => {
+                            let rest = line
+                                .trim_start()
+                                .trim_start_matches(['-', '*', '+'])
+                                .trim_start();
+                            ui.label(txt(
+                                format!("• {}", gcalendar_obsidian::clean_inline_links(rest)),
+                                12.0,
+                                t.text2,
+                            ));
+                        }
+                        NoteLineClass::Quote => {
+                            let rest = line.trim_start().trim_start_matches('>').trim_start();
+                            ui.label(txt(
+                                format!("│ {}", gcalendar_obsidian::clean_inline_links(rest)),
+                                12.0,
+                                t.muted,
+                            ));
+                        }
+                        NoteLineClass::Plain => {
+                            ui.label(txt(gcalendar_obsidian::clean_inline_links(line), 12.0, t.text));
+                        }
+                    }
+                }
+            });
+        }
+        None => {
+            // No today-note: the guard error (if any) wins, then the
+            // "no daily notes at all" state, then the plain missing-note line.
+            let (msg, color) = if let Some(err) = app.vault_error {
+                (set_tr(app, err), t.danger)
+            } else if snap.map(|s| s.daily_notes_scanned == 0).unwrap_or(true) {
+                (set_tr(app, "obsidian.no_daily_notes"), t.muted)
+            } else {
+                (set_tr(app, "obsidian.daily_note_missing"), t.muted)
+            };
+            ui.label(txt(msg, 12.0, color));
+        }
+    }
+    ui.add_space(4.0);
+    // Privacy hint (ROADMAP-0.3 acceptance: read-only + local-only).
+    ui.label(txt(set_tr(app, "obsidian.read_only"), 10.5, t.muted));
 }
 
 fn duration_label(app: &GCalendarApp, ev: &Event) -> String {
@@ -12384,6 +12750,95 @@ fn section_desktop(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
     });
 }
 
+/// Obsidian Phase 1 (ROADMAP-0.3): the read-only vault connector section —
+/// enable gate (the vault shape is validated *before* the connector turns on),
+/// vault-path + note-folder fields, Rescan, the inline guard error and the
+/// read-only/local-only privacy hint. Everything here is display-only: no
+/// control ever writes to the vault.
+fn section_obsidian(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
+    settings_section(
+        ui,
+        t,
+        "◈",
+        t.accent,
+        &set_tr(app, "obsidian.section"),
+    );
+    // Enable checkbox — the ROADMAP acceptance gate: turning it on runs
+    // `apply_obsidian`, which validates the vault shape (`.obsidian/`
+    // present) and, on rejection, reverts the flag + shows the inline error
+    // below. Turning it off tears the watch + snapshot down.
+    if let Some(v) = settings_checkbox(
+        ui,
+        t,
+        app.obsidian_enabled,
+        &set_tr(app, "obsidian.enable"),
+    ) {
+        app.obsidian_enabled = v;
+        app.apply_obsidian();
+    }
+    // Inline guard error (the acceptance criterion: inline error, connector
+    // stays off) — rendered in the danger colour like the other validation
+    // messages.
+    if let Some(err) = app.vault_error {
+        ui.add_space(4.0);
+        ui.label(txt(set_tr(app, err), 11.5, t.danger));
+    }
+    ui.add_space(8.0);
+    // Vault path — committed per keystroke (the drawer's live-apply pattern,
+    // same as `shortcut:global` above). While the connector is on every edit
+    // re-runs the gate + rescan; while it is off the raw value is persisted
+    // and validated when the user flips the checkbox.
+    settings_field_label(ui, t, &set_tr(app, "obsidian.vault_path"));
+    let mut path = app.obsidian_vault_path.clone();
+    if ui
+        .add(egui::TextEdit::singleline(&mut path).desired_width(260.0))
+        .changed()
+    {
+        app.obsidian_vault_path = path.clone();
+        if app.obsidian_enabled {
+            app.apply_obsidian();
+        } else {
+            db_set(app, "obsidian_vault_path", &path);
+        }
+    }
+    ui.add_space(8.0);
+    // Note folder (optional) — vault-relative subfolder holding the daily
+    // notes (e.g. "Daily"); empty scans the whole vault.
+    settings_field_label(ui, t, &set_tr(app, "obsidian.note_folder"));
+    let mut folder = app.obsidian_note_folder.clone();
+    if ui
+        .add(egui::TextEdit::singleline(&mut folder).desired_width(160.0))
+        .changed()
+    {
+        app.obsidian_note_folder = folder.clone();
+        if app.obsidian_enabled {
+            app.apply_obsidian();
+        } else {
+            db_set(app, "obsidian_note_folder", &folder);
+        }
+    }
+    ui.add_space(8.0);
+    // Rescan + connection status. The FS watcher already rescans on change
+    // (debounced); the pill is the manual fallback for the rare case the
+    // watch could not start.
+    ui.horizontal(|ui| {
+        if settings_pill(ui, t, &set_tr(app, "obsidian.rescan"), t.text, t.border) {
+            app.rescan_vault();
+            ui.ctx().request_repaint();
+        }
+        if app.obsidian_enabled && app.vault.is_some() && app.vault_error.is_none() {
+            ui.label(txt(
+                format!("✓ {}", set_tr(app, "obsidian.scan_ok")),
+                11.5,
+                t.success,
+            ));
+        }
+    });
+    ui.add_space(6.0);
+    // Privacy hint (ROADMAP-0.3 acceptance: read-only + local-only).
+    ui.label(txt(set_tr(app, "obsidian.read_only"), 10.5, t.muted));
+}
+
 /// Task D8 §⑤: Sync Conflicts — warning-bordered cards with local-vs-remote
 /// snapshot rows + Dismiss / Restore (RotateCcw).
 fn section_conflicts(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
@@ -12567,6 +13022,8 @@ pub fn settings_drawer(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) 
                             section_calendar(ui, app, t);
                             settings_divider(ui, t);
                             section_desktop(ui, app, t);
+                            settings_divider(ui, t);
+                            section_obsidian(ui, app, t);
                             settings_divider(ui, t);
                             section_conflicts(ui, app, t);
                             settings_divider(ui, t);
@@ -13545,6 +14002,8 @@ mod card_tests {
                 "settings.section_appearance",
                 "settings.section_calendar",
                 "settings.section_desktop",
+                // Obsidian Phase 1: the vault connector is a drawer section too.
+                "obsidian.section",
                 "settings.section_conflicts",
                 "settings.section_storage",
             ];
@@ -13554,6 +14013,72 @@ mod card_tests {
                 assert_ne!(&v, key, "{loc}: {key} fell back to the key");
             }
         }
+    }
+
+    // ---- Obsidian Phase 1: the agenda merge's pure pieces ----
+
+    #[test]
+    fn classify_note_line_recognises_the_daily_note_shapes() {
+        // headings (1–6 `#` + whitespace + content)
+        assert_eq!(classify_note_line("# Title"), NoteLineClass::Heading(1));
+        assert_eq!(
+            classify_note_line("## 14:00 Standup"),
+            NoteLineClass::Heading(2)
+        );
+        assert_eq!(classify_note_line("###### deep"), NoteLineClass::Heading(6));
+        // 7 hashes is not a heading; no space after the hashes is not either
+        assert_eq!(classify_note_line("####### too deep"), NoteLineClass::Plain);
+        assert_eq!(classify_note_line("#nospace"), NoteLineClass::Plain);
+        // tasks: `- [ ]` open, `- [x]` / `- [X]` done, other bullets fall back
+        assert_eq!(classify_note_line("- [ ] buy milk"), NoteLineClass::Task { done: false });
+        assert_eq!(classify_note_line("- [x] done thing"), NoteLineClass::Task { done: true });
+        assert_eq!(classify_note_line("* [X] upper X"), NoteLineClass::Task { done: true });
+        assert_eq!(classify_note_line("+ [ ] plus bullet"), NoteLineClass::Task { done: false });
+        assert_eq!(classify_note_line("- plain bullet"), NoteLineClass::Bullet);
+        assert_eq!(classify_note_line("- * [x] nested-looking"), NoteLineClass::Bullet);
+        // a marker with no text after it is not a task
+        assert_eq!(
+            classify_note_line("- [ ]"),
+            NoteLineClass::Bullet
+        );
+        // quotes + plain
+        assert_eq!(classify_note_line("> quoted"), NoteLineClass::Quote);
+        assert_eq!(classify_note_line("just text"), NoteLineClass::Plain);
+    }
+
+    #[test]
+    fn agenda_rows_sort_by_local_date_then_time() {
+        let tz = None; // UTC — the sort key resolves through the display zone
+        let at = |day: u32, h: u32, m: u32| -> DateTime<Utc> {
+            DateTime::<Utc>::from_timestamp(
+                (day as i64 - 1) * 86400 + h as i64 * 3600 + m as i64 * 60,
+                0,
+            )
+            .unwrap()
+        };
+        let ev = data::demo_events()[0].clone();
+        let d2 = NaiveDate::from_ymd_opt(1970, 1, 2).unwrap();
+        let vault = |title: &str, start: Option<NaiveTime>| AgendaRow::Vault(
+            gcalendar_obsidian::VaultEvent {
+                date: d2,
+                title: title.into(),
+                start,
+                source: "a.md".into(),
+            },
+        );
+        let mut rows = vec![
+            AgendaRow::Google(ev.clone(), at(2, 14, 0)),
+            vault("timed", NaiveTime::from_hms_opt(9, 0, 0)),
+            vault("untimed", None),
+            AgendaRow::Google(ev, at(2, 9, 30)),
+        ];
+        rows.sort_by(|a, b| a.sort_key(tz).cmp(&b.sort_key(tz)));
+        // an untimed vault event sorts first within its day …
+        assert_eq!(rows[0].sort_key(tz).1, NaiveTime::MIN);
+        // … then the 09:00 vault event, the 09:30 Google event, the 14:00 one
+        assert_eq!(rows[1].sort_key(tz).1, NaiveTime::from_hms_opt(9, 0, 0).unwrap());
+        assert_eq!(rows[2].sort_key(tz).1, NaiveTime::from_hms_opt(9, 30, 0).unwrap());
+        assert_eq!(rows[3].sort_key(tz).1, NaiveTime::from_hms_opt(14, 0, 0).unwrap());
     }
 }
 

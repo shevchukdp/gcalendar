@@ -22,7 +22,7 @@ pub use parser::{
     strip_front_matter_for_body,
 };
 pub use vault::{
-    events_in_window, open_tasks_in_window, scan_vault, validate_vault, DailyNote,
-    VaultEvent, VaultGuardError, VaultSnapshot, MAX_DAILY_NOTES,
+    events_in_window, open_tasks_in_window, scan_vault, validate_vault, DailyNote, VaultEvent,
+    VaultGuardError, VaultSnapshot, VaultTask, MAX_DAILY_NOTES,
 };
 pub use watch::VaultWatcher;
