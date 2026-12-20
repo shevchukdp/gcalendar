@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.2.0] - 2026-12-20
 
+### Highlights
+
+- **Your tasks now live in their own panel.** A dedicated right-hand tasks
+  panel: tick tasks off, add a new one in a click, see due dates, snooze, and
+  a collapsible "Completed" section. Toggle it from the top bar.
+- **Create and edit calendars.** Give a calendar a name, description and
+  timezone, and pick a color from 11 swatches — via the "+" button next to
+  "My Calendars" or "Edit" in the calendar menu. Your edits and colors now
+  survive Google sync.
+- **A friendlier, clearer interface.** Action buttons appear when you hover
+  over a row, every icon button explains itself with a tooltip, menus close
+  when you scroll or resize, and helpful empty states tell you when there is
+  nothing to show.
+- **Smoother, more polished feel.** Subtle hover animations, refined agenda
+  spacing, and a cleaner overall look.
+
+<details>
+<summary>Technical details</summary>
+
 ### Added
 
 - Tasks right rail (264px): dedicated tasks panel with per-list sections,
@@ -35,6 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   calendar count (D33 review fix).
 - Calendar form draft buffers persist across frames; save reads current edits
   (D33 review fix).
+
+</details>
 
 ## [0.1.2] - 2026-12-17
 
