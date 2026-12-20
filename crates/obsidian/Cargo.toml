@@ -1,0 +1,13 @@
+[package]
+name = "gcalendar-obsidian"
+description = "Read-only Obsidian vault connector: pure markdown parser, vault guard, FS scan + watch (ROADMAP-0.3 Phase 1)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+comrak.workspace = true
+notify.workspace = true
+serde_yaml.workspace = true
+walkdir.workspace = true
