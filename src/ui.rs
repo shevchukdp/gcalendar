@@ -3310,7 +3310,7 @@ fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                     if ui
                         .add(egui::Label::new(txt("⌕", 13.0, t.muted)).sense(Sense::click()))
                         .on_hover_text(
-                            gcalendar_i18n::tr(&locale, "search").unwrap_or_default(),
+                            gcalendar_i18n::tr(&locale, "search.hint").unwrap_or_default(),
                         )
                         .clicked()
                     {
@@ -3322,7 +3322,7 @@ fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                             .frame(Frame::NONE)
                             .font(FontId::proportional(12.5))
                             .hint_text(
-                                gcalendar_i18n::tr(&locale, "search").unwrap_or_default(),
+                                gcalendar_i18n::tr(&locale, "search.hint").unwrap_or_default(),
                             )
                             .desired_width(search_w),
                     );
@@ -3337,7 +3337,7 @@ fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                                     .corner_radius(10.0),
                             )
                             .on_hover_text(
-                                gcalendar_i18n::tr(&locale, "search").unwrap_or_default(),
+                                gcalendar_i18n::tr(&locale, "search.hint").unwrap_or_default(),
                             )
                             .clicked()
                     {
@@ -3349,7 +3349,7 @@ fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                                 .sense(Sense::click()),
                         )
                         .on_hover_text(
-                            gcalendar_i18n::tr(&locale, "search").unwrap_or_default(),
+                            gcalendar_i18n::tr(&locale, "search.hint").unwrap_or_default(),
                         )
                         .clicked()
                     {
@@ -4622,10 +4622,10 @@ mod sidebar_tests {
     #[test]
     fn calendar_row_colors_cycle_the_11_palette_ids() {
         let t = tokens(false);
-        assert_eq!(calendar_row_color(0, &t), palette_color(Some(1), &t));
-        assert_eq!(calendar_row_color(10, &t), palette_color(Some(11), &t));
-        assert_eq!(calendar_row_color(11, &t), palette_color(Some(1), &t));
-        assert_eq!(calendar_row_color(21, &t), palette_color(Some(11), &t));
+        assert_eq!(calendar_row_color(0, None, &t), palette_color(Some(1), &t));
+        assert_eq!(calendar_row_color(10, None, &t), palette_color(Some(11), &t));
+        assert_eq!(calendar_row_color(11, None, &t), palette_color(Some(1), &t));
+        assert_eq!(calendar_row_color(21, None, &t), palette_color(Some(11), &t));
     }
 
     #[test]
@@ -4694,8 +4694,16 @@ mod sidebar_tests {
 
 /// Swatch colour for sidebar row `index`: palette colour ids cycle 1..=11
 /// exactly like the month chips and event dots.
-fn calendar_row_color(index: usize, t: &Tokens) -> Color32 {
-    palette_color(Some((index % 11 + 1) as u8), t)
+fn calendar_row_color(index: usize, color_id: Option<u8>, t: &Tokens) -> Color32 {
+    // Prefer the explicitly chosen color_id, fall back to index cycling.
+    if let Some(cid) = color_id {
+        if (1..=11).contains(&cid) {
+            return palette_color(Some(cid), t);
+        }
+    }
+    // Fallback: cycle through the 11-color Google palette based on index.
+    // (This legacy path is kept for calendars created before color_id was added.)
+    palette_color(Some(((index % 11) + 1) as u8), t)
 }
 
 /// Contrast-safe foreground for the painted check inside a filled swatch
@@ -4895,7 +4903,7 @@ fn draw_calendar_rows(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) -> 
         let is_primary = app.calendars[i].is_primary;
         let selected = app.calendars[i].is_selected;
         let staged = has_staged_reminders(app, &cal_id);
-        let dot = calendar_row_color(i, t);
+        let dot = calendar_row_color(i, app.calendars[i].color_id, t);
 
         let row_w = ui.available_width();
         let (row_rect, resp) =
@@ -5027,7 +5035,9 @@ fn render_calendar_menu(
         gcalendar_i18n::tr(&app.locale, "sidebar.add_calendar").unwrap_or_default();
     let edit_label =
         gcalendar_i18n::tr(&app.locale, "detail.edit").unwrap_or_default();
-    let reminder_label =
+    let reminder_label = gcalendar_i18n::tr(&app.locale, "reminder_editor.open").unwrap_or_default();
+let import_ics_label = gcalendar_i18n::tr(&app.locale, "import_ics").unwrap_or_default();
+let export_ics_label = gcalendar_i18n::tr(&app.locale, "export_ics").unwrap_or_default();
         gcalendar_i18n::tr(&app.locale, "reminder_editor.open").unwrap_or_default();
     let delete_label =
         gcalendar_i18n::tr(&app.locale, "calendars.delete_action").unwrap_or_default();
@@ -5046,6 +5056,7 @@ fn render_calendar_menu(
     let mut open_reminder = false;
     let mut open_share = false;
     let mut delete_calendar = false;
+    let mut import_ics = false;
     let menu_resp = egui::Area::new(egui::Id::unique("sidebar_calendar_menu"))
         .order(egui::Order::Foreground)
         .fixed_pos(anchor)
