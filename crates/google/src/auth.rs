@@ -201,24 +201,47 @@ fn urlenc(s: &str) -> String {
     out
 }
 
-/// Parse the loopback callback query (`?code=..&state=..`).
-pub fn parse_redirect(query: &str) -> Option<(String, String)> {
+/// One loopback redirect the browser sent back (RFC 8252 §7.3): a success
+/// (`code` + `state`) or a rejection (`error` + `state`, e.g.
+/// `access_denied` when the OAuth client is in Testing status and the
+/// account is not a registered test user).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Redirect {
+    /// Authorization code — only on success.
+    pub code: Option<String>,
+    /// The echoed `state` — present on success and on rejections alike.
+    pub state: Option<String>,
+    /// The OAuth error code (`access_denied`, `invalid_request`, …) —
+    /// only on rejection.
+    pub error: Option<String>,
+}
+
+/// Parse the loopback callback query (`?code=..&state=..`, or
+/// `?error=..&state=..` on a rejection).
+pub fn parse_redirect(query: &str) -> Option<Redirect> {
     let q = query.trim_start_matches('?');
     let mut code = None;
     let mut state = None;
+    let mut error = None;
     for pair in q.split('&') {
         let (k, v) = pair.split_once('=')?;
         match k {
             "code" => code = Some(v.to_string()),
             "state" => state = Some(v.to_string()),
+            "error" => error = Some(v.to_string()),
             _ => {}
         }
     }
-    Some((code?, state?))
+    // A redirect carrying none of the three parameters is not a usable
+    // loopback response (the old behaviour returned None for it too).
+    if code.is_none() && state.is_none() && error.is_none() {
+        return None;
+    }
+    Some(Redirect { code, state, error })
 }
 
 /// Blocking loopback listener: waits for one GET on the ephemeral port.
-pub fn wait_loopback(port: u16, timeout_ms: u64) -> Option<(String, String)> {
+pub fn wait_loopback(port: u16, timeout_ms: u64) -> Option<Redirect> {
     let addr = format!("127.0.0.1:{port}");
     let listener = std::net::TcpListener::bind(&addr).ok()?;
     listener.set_nonblocking(false).ok()?;
@@ -338,10 +361,27 @@ mod tests {
 
     #[test]
     fn redirect_parse() {
-        let (code, state) = parse_redirect("?code=4%2Fabc&state=xyz").unwrap();
-        assert_eq!(code, "4%2Fabc");
-        assert_eq!(state, "xyz");
-        assert!(parse_redirect("state=1").is_none());
+        let r = parse_redirect("?code=4%2Fabc&state=xyz").unwrap();
+        assert_eq!(r.code.as_deref(), Some("4%2Fabc"));
+        assert_eq!(r.state.as_deref(), Some("xyz"));
+        assert!(r.error.is_none());
+        // A state-only query is a (malformed) redirect, not "no redirect".
+        let r = parse_redirect("state=1").unwrap();
+        assert_eq!(r.state.as_deref(), Some("1"));
+        assert!(r.code.is_none() && r.error.is_none());
+        // An empty query still means "no usable loopback response".
+        assert!(parse_redirect("").is_none());
+    }
+
+    #[test]
+    fn redirect_parse_rejection() {
+        // What the consent screen bounces back with when the client is in
+        // Testing status and the account is not a test user (the 403
+        // access_denied the user saw on Windows).
+        let r = parse_redirect("?error=access_denied&state=xyz").unwrap();
+        assert_eq!(r.error.as_deref(), Some("access_denied"));
+        assert!(r.code.is_none());
+        assert_eq!(r.state.as_deref(), Some("xyz"));
     }
 
     #[test]
@@ -360,9 +400,10 @@ mod tests {
                 "GET /?code=4%2Fabc&state=xyz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
             );
         });
-        let (code, state) = wait_loopback(port, 3_000).unwrap();
-        assert_eq!(code, "4%2Fabc");
-        assert_eq!(state, "xyz");
+        let r = wait_loopback(port, 3_000).unwrap();
+        assert_eq!(r.code.as_deref(), Some("4%2Fabc"));
+        assert_eq!(r.state.as_deref(), Some("xyz"));
+        assert!(r.error.is_none());
     }
 
     #[test]

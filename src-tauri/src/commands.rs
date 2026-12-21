@@ -190,13 +190,23 @@ pub async fn accounts_add(
     if let Some(w) = app_open_url(&url) {
         let _ = w;
     }
-    let (code, st) = tokio::task::spawn_blocking(move || {
+    let r = tokio::task::spawn_blocking(move || {
         gcalendar_google::auth::wait_loopback(port, 120_000)
     })
     .await
     .map_err(|e| err(e))?
     .ok_or("no OAuth callback")?;
-    if st != req_state {
+    // A rejection (`?error=...`) bounces back before any code is issued —
+    // surface the fix steps instead of a bare "state mismatch".
+    if let Some(e) = &r.error {
+        return Err(if e == "access_denied" {
+            tr_msg(&locale, "login.access_denied", &[])
+        } else {
+            tr_msg(&locale, "login.oauth_error", &[e.as_str()])
+        });
+    }
+    let code = r.code.ok_or("no OAuth callback")?;
+    if r.state.as_deref() != Some(req_state.as_str()) {
         return Err("state mismatch".into());
     }
     let (cid, sec) = client_creds();
