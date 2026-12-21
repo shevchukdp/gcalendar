@@ -88,6 +88,49 @@ one set:
 they come out byte-identical. Both are captured so the docs tree stays
 consistent as a set.
 
+## Feature screenshots (0.3.0)
+
+The standard seven frames show the four views; the 0.3.0 feature set (Obsidian
+vault connector, Calendar ACL sharing, quick-join, per-event reminders) lives
+in feature states the `--screenshot` CLI cannot reach — they are only
+reachable through the interactive UI. Those frames come from a headless
+**test harness** instead: `feature_shots` in `src/main.rs`. Each test seeds
+one feature state on the demo snapshot, rasterizes it through the same
+software capture path the binary uses (`snap::capture_with_setup` — no
+window, no GL, no X server) and writes the PNG into `$GCAL_SHOTS_DIR`.
+
+```bash
+# The five feature frames (default outdir: docs/)
+./scripts/screenshot.sh features                # -> docs/screenshot-*.png
+./scripts/screenshot.sh features /tmp/shots     # -> somewhere else
+
+# …or directly:
+GCAL_SHOTS_DIR=/tmp/shots cargo test --bin gcalendar feature_shots
+```
+
+Without `GCAL_SHOTS_DIR` every `feature_shots` test is a fast no-op pass, so
+`cargo test` never dirties the tree and CI stays green. The harness needs no
+binary and no `xvfb-run` — it runs anywhere `cargo test` runs (Linux, macOS,
+Windows).
+
+| File | Scene | What it shows |
+| --- | --- | --- |
+| `docs/screenshot-obsidian.png` | agenda | Vault events/tasks merged into the agenda with the "vault" source badge + the read-only daily-note panel |
+| `docs/screenshot-obsidian-settings.png` | settings drawer | The Obsidian section: enable toggle, vault path, note folder, rescan |
+| `docs/screenshot-share.png` | Share modal | The ACL list (subject + role + "(you)" + Revoke) and the invite row, seeded with demo rules |
+| `docs/screenshot-detail-join.png` | event detail | The Join CTA (accent pill + copy-link) for a Google Meet event, plus its reminder row |
+| `docs/screenshot-reminder.png` | reminder toasts | The "Up next" card with open / join / snooze / dismiss actions |
+
+Frame notes: the four standard-size frames are 1180×720 like the set above;
+`screenshot-obsidian-settings.png` is a deliberately tall 1180×2200 frame so
+all seven settings sections (Obsidian included, the fifth) fit without
+scrolling the drawer. The Share modal is seeded through
+`ui::open_share_modal_for_capture` (demo ACL rules, no network, no token
+check), because the live modal state lives in egui's persisted data, which
+the capture context starts empty. The capture context also reports the
+frame size as the monitor size, so monitor-anchored widgets (the settings
+drawer) land inside the shot.
+
 Direct invocation (no script), matching the README's command list:
 
 ```powershell

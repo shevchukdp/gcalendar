@@ -72,6 +72,18 @@ a durable outbox that keeps working when the network doesn't.
 | --- | --- | --- |
 | ![Agenda view](docs/screenshot-agenda.png) | ![Russian locale](docs/screenshot-ru.png) | ![German locale](docs/screenshot-de.png) |
 
+New in 0.3.0 — the feature states, captured headlessly by the `feature_shots`
+test harness (no binary, no X server; see
+[docs/screenshots.md](docs/screenshots.md)):
+
+| Obsidian vault agenda | Share calendar (ACL) |
+| --- | --- |
+| ![Obsidian vault agenda](docs/screenshot-obsidian.png) | ![Share calendar modal](docs/screenshot-share.png) |
+
+| Event detail — quick-join | Reminder notifications |
+| --- | --- |
+| ![Event detail with the Join button](docs/screenshot-detail-join.png) | ![Reminder notifications](docs/screenshot-reminder.png) |
+
 <!-- screenshot-de added in 0.1.1 work -->
 
 All screenshots are rendered headlessly by the release binary itself:

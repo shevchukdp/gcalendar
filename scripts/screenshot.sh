@@ -16,6 +16,12 @@
 #                             [--locale <en|ru|uk|de>] [--out <path.png>]
 #       Capture a single frame.
 #
+#   scripts/screenshot.sh features [outdir]
+#       Capture the 0.3.0 feature-state shots (Obsidian agenda + settings,
+#       Share modal, detail Join CTA, reminder toasts) into <outdir>
+#       (default: docs/) via the headless `feature_shots` test harness —
+#       no binary, no X server needed.
+#
 # Options (accepted in any position):
 #   --bin <path>        gcalendar binary
 #                       (default: $GCALENDAR_BIN, else <repo>/target/release/gcalendar)
@@ -47,10 +53,21 @@ FRAMES=(
   "screenshot-de.png|month|de"
 )
 
+# Feature-state frames (0.3.0): written by the headless `feature_shots`
+# test harness (GCAL_SHOTS_DIR=<outdir> cargo test --bin gcalendar
+# feature_shots), not by the binary — no X server needed.
+FEATURE_FRAMES=(
+  screenshot-obsidian.png
+  screenshot-obsidian-settings.png
+  screenshot-share.png
+  screenshot-detail-join.png
+  screenshot-reminder.png
+)
+
 die() { echo "screenshot.sh: $*" >&2; exit 2; }
 
 usage() {
-  sed -n '3,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '3,31p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
   exit 2
 }
 
@@ -150,6 +167,36 @@ main() {
       *)         positional+=("$1"); shift ;;
     esac
   done
+
+  # `features` runs the headless test harness — it needs neither xvfb-run
+  # nor a built binary, so it returns before those checks.
+  if [[ "$cmd" == "features" ]]; then
+    outdir="${positional[0]:-$REPO_ROOT/docs}"
+    mkdir -p "$outdir"
+    echo "capturing feature shots into $outdir (headless harness) ..." >&2
+    if ! GCAL_SHOTS_DIR="$outdir" cargo test --manifest-path "$REPO_ROOT/Cargo.toml" \
+          --bin gcalendar feature_shots -- --nocapture --test-threads=1 >&2; then
+      die "feature-shot harness failed (see output above)"
+    fi
+    local ftotal=0 fFAILED=0 fname fpath freason
+    for fname in "${FEATURE_FRAMES[@]}"; do
+      fpath="$outdir/$fname"
+      ftotal=$((ftotal + 1))
+      if freason=$(check_png "$fpath"); then
+        printf '%-34s %8s  ok\n' "$fname" "$(human_size "$(stat -c%s "$fpath")")"
+      else
+        printf '%-34s %8s  FAIL (%s)\n' "$fname" "-" "$freason"
+        fFAILED=$((fFAILED + 1))
+      fi
+    done
+    echo
+    if (( fFAILED > 0 )); then
+      echo "$((ftotal - fFAILED))/$ftotal feature shots ok." >&2
+      exit 1
+    fi
+    echo "$ftotal/$ftotal feature shots ok."
+    exit 0
+  fi
 
   command -v xvfb-run >/dev/null 2>&1 \
     || die "xvfb-run not found — install xvfb (e.g. 'apt install xvfb') or run on a machine with an X display"
