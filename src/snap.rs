@@ -18,14 +18,30 @@ struct Tex {
     h: usize,
 }
 
-/// Rasterize the current UI into RGBA8 bytes of `size` (points, 1 pt = 1 px).
-pub fn capture(app: &mut GCalendarApp, size: [f32; 2]) -> Vec<u8> {
+/// Rasterize the current UI into RGBA8 bytes of `size` (points, 1 pt = 1 px),
+/// handing the fresh context to `setup` before the single pass runs. The
+/// documentation-screenshot harness (`feature_shots` in main.rs) uses it to
+/// seed egui-persisted modal state — the Share-calendar modal lives in the
+/// context's persisted data, which a plain [`capture`] cannot reach.
+pub fn capture_with_setup(
+    app: &mut GCalendarApp,
+    size: [f32; 2],
+    setup: &dyn Fn(&egui::Context),
+) -> Vec<u8> {
     let ctx = egui::Context::default();
     ui::install(&ctx, app.dark);
+    setup(&ctx);
 
     let mut raw = egui::RawInput::default();
     raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(size[0], size[1])));
     raw.time = Some(0.0);
+    // The capture window IS the monitor for this frame: widgets anchored to
+    // `viewport().monitor_size` (the settings drawer) land inside the shot
+    // instead of the 1920×1080 unknown-monitor fallback.
+    raw.viewports
+        .entry(raw.viewport_id)
+        .or_default()
+        .monitor_size = Some(egui::Vec2::new(size[0], size[1]));
 
     let mut out = ctx.run_ui(raw, |ui| ui::draw(ui, app));
     let ppp = out.pixels_per_point.max(0.1);
@@ -126,6 +142,11 @@ pub fn capture(app: &mut GCalendarApp, size: [f32; 2]) -> Vec<u8> {
         rgba.extend_from_slice(&c.to_array());
     }
     rgba
+}
+
+/// Rasterize the current UI into RGBA8 bytes of `size` (points, 1 pt = 1 px).
+pub fn capture(app: &mut GCalendarApp, size: [f32; 2]) -> Vec<u8> {
+    capture_with_setup(app, size, &|_| {})
 }
 
 fn clamp(r: &Rect, w: usize, h: usize) -> (i32, i32, i32, i32) {

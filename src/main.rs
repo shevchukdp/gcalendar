@@ -4304,6 +4304,189 @@ mod tests {
         }
     }
 
+    // ---- 0.3.0 feature screenshots (headless capture harness) ----
+
+    /// Documentation screenshots for the 0.3.0 feature set. Each test seeds
+    /// one feature state on the demo snapshot, rasterizes it through the
+    /// software capture path ([`crate::snap::capture_with_setup`] — no
+    /// window, no GL) and writes the PNG into `$GCAL_SHOTS_DIR`. Without
+    /// that env var every test is a fast no-op pass, so `cargo test` never
+    /// dirties the tree; regenerate the set with
+    /// `scripts/screenshot.sh features docs/` (see docs/screenshots.md).
+    mod feature_shots {
+        use super::*;
+        use crate::snap;
+        use crate::ReminderNotification;
+        use chrono::{NaiveDate, NaiveTime};
+
+        /// Standard documentation frame size (docs/screenshots.md).
+        const SHOT: [f32; 2] = [1180.0, 720.0];
+        /// Tall frame for the settings drawer: at 2200 px every section —
+        /// Obsidian included, the fifth of seven — fits without scrolling.
+        const SETTINGS_SHOT: [f32; 2] = [1180.0, 2200.0];
+
+        fn shots_dir() -> Option<std::path::PathBuf> {
+            std::env::var_os("GCAL_SHOTS_DIR").map(std::path::PathBuf::from)
+        }
+
+        /// Capture `app` at `size` and write `<dir>/screenshot-<name>.png`.
+        fn write_shot(
+            name: &str,
+            size: [f32; 2],
+            app: &mut GCalendarApp,
+            setup: &dyn Fn(&egui::Context),
+        ) {
+            let dir = shots_dir().expect("GCAL_SHOTS_DIR must be set to write shots");
+            std::fs::create_dir_all(&dir).expect("create shots dir");
+            let rgba = snap::capture_with_setup(app, size, setup);
+            assert!(!rgba.is_empty(), "{name}: capture produced no pixels");
+            let png =
+                snap::encode_png(size[0] as usize, size[1] as usize, &rgba).expect("png encode");
+            let path = dir.join(format!("screenshot-{name}.png"));
+            std::fs::write(&path, png).unwrap_or_else(|e| panic!("write {path:?}: {e}"));
+            eprintln!("shot written: {}", path.display());
+        }
+
+        /// One demo daily note stamped on `today`, plus the events/tasks the
+        /// agenda merges from it: vault rows with the source badge, the
+        /// read-only daily-note panel and the settings-drawer status.
+        fn demo_vault(today: NaiveDate) -> gcalendar_obsidian::VaultSnapshot {
+            let stamp = today.format("%Y-%m-%d").to_string();
+            let source = format!("Daily/{stamp}.md");
+            let body = "## Plan\n\
+                        - 09:00 Standup with the team\n\
+                        - [ ] Draft the release notes\n\
+                        - [x] Ship 0.3.0\n\
+                        > Focus: docs + screenshots\n";
+            let tomorrow = today + chrono::Duration::days(1);
+            gcalendar_obsidian::VaultSnapshot {
+                events: vec![
+                    gcalendar_obsidian::VaultEvent {
+                        date: today,
+                        title: "Deep work: release notes".into(),
+                        start: NaiveTime::from_hms_opt(14, 0, 0),
+                        source: source.clone(),
+                    },
+                    gcalendar_obsidian::VaultEvent {
+                        date: tomorrow,
+                        title: "Vault review".into(),
+                        start: NaiveTime::from_hms_opt(16, 30, 0),
+                        source: format!("Daily/{}.md", tomorrow.format("%Y-%m-%d")),
+                    },
+                ],
+                tasks: vec![gcalendar_obsidian::VaultTask {
+                    title: "Draft the release notes".into(),
+                    done: false,
+                    due: Some(today),
+                    source: source.clone(),
+                }],
+                daily_note: Some(gcalendar_obsidian::DailyNote {
+                    date: today,
+                    source,
+                    doc: gcalendar_obsidian::parse_note(body),
+                    body: body.to_string(),
+                }),
+                daily_notes_scanned: 7,
+            }
+        }
+
+        #[test]
+        fn shot_obsidian_agenda() {
+            if shots_dir().is_none() {
+                return;
+            }
+            let mut app = wizard_test_app();
+            app.view = ViewMode::Agenda;
+            app.obsidian_enabled = true;
+            app.obsidian_vault_path = "/home/demo/Vault".into();
+            app.obsidian_note_folder = "Daily".into();
+            app.vault = Some(demo_vault(app.anchor));
+            write_shot("obsidian", SHOT, &mut app, &|_| {});
+        }
+
+        #[test]
+        fn shot_obsidian_settings() {
+            if shots_dir().is_none() {
+                return;
+            }
+            let mut app = wizard_test_app();
+            app.settings_open = true;
+            app.obsidian_enabled = true;
+            app.obsidian_vault_path = "/home/demo/Vault".into();
+            app.obsidian_note_folder = "Daily".into();
+            app.vault = Some(demo_vault(app.anchor));
+            write_shot("obsidian-settings", SETTINGS_SHOT, &mut app, &|_| {});
+        }
+
+        #[test]
+        fn shot_share_modal() {
+            if shots_dir().is_none() {
+                return;
+            }
+            let mut app = wizard_test_app();
+            let cal = app
+                .calendars
+                .iter()
+                .find(|c| c.id == "cal-event")
+                .cloned()
+                .expect("demo calendar cal-event");
+            let email = app
+                .accounts
+                .iter()
+                .find(|a| a.id == cal.account_id)
+                .map(|a| a.account_email.clone())
+                .unwrap_or_default();
+            write_shot("share", SHOT, &mut app, &|ctx| {
+                ui::open_share_modal_for_capture(ctx, &cal, &email);
+            });
+        }
+
+        #[test]
+        fn shot_event_detail_join() {
+            if shots_dir().is_none() {
+                return;
+            }
+            let mut app = wizard_test_app();
+            // The tasks rail would make the detail panel yield at 1180 px
+            // (detail_yields_to_tasks_rail); close it so the panel shows.
+            app.tasks_rail_open = false;
+            app.selected = Some("ev-lecture".into());
+            write_shot("detail-join", SHOT, &mut app, &|_| {});
+        }
+
+        #[test]
+        fn shot_reminder_toasts() {
+            if shots_dir().is_none() {
+                return;
+            }
+            let mut app = wizard_test_app();
+            let now = Utc::now();
+            app.notifications = vec![
+                ReminderNotification {
+                    event_id: "ev-lecture".into(),
+                    dedupe_key: "ev-lecture:r0".into(),
+                    title: "Algorithms lecture".into(),
+                    when: now + chrono::Duration::minutes(5),
+                    all_day: false,
+                    join_url: Some("https://meet.google.com/abc-defg-hij".into()),
+                    join_label: Some("Google Meet".into()),
+                    popup: true,
+                },
+                ReminderNotification {
+                    event_id: "ev-lunch".into(),
+                    dedupe_key: "ev-lunch:r0".into(),
+                    title: "Lunch with team".into(),
+                    when: now + chrono::Duration::minutes(25),
+                    all_day: false,
+                    join_url: None,
+                    join_label: None,
+                    popup: true,
+                },
+            ];
+            write_shot("reminder", SHOT, &mut app, &|_| {});
+        }
+    }
+
     fn wizard_raw_input(screen: [f32; 2]) -> egui::RawInput {
         let mut raw = egui::RawInput::default();
         raw.screen_rect = Some(egui::Rect::from_min_size(

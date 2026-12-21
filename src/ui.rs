@@ -2783,6 +2783,54 @@ fn open_calendar_share_modal(ctx: &egui::Context, app: &mut GCalendarApp, calend
     );
 }
 
+/// Capture-only (documentation screenshots — the `feature_shots` harness in
+/// main.rs): open the Share modal seeded with demo ACL rules, no token check
+/// and no network job, so a headless capture shows a populated "People with
+/// access" list. Mirrors the persisted state [`open_calendar_share_modal`]
+/// inserts; the live open path above is untouched.
+pub fn open_share_modal_for_capture(
+    ctx: &egui::Context,
+    calendar: &Calendar,
+    account_email: &str,
+) {
+    let rule = |who: &str, role: &str| gcalendar_google::CalendarAclRule {
+        kind: "calendarAcl".into(),
+        etag: None,
+        id: Some(format!("user:{who}")),
+        role: role.into(),
+        scope: gcalendar_google::AclScope {
+            scope_type: "user".into(),
+            value: Some(who.into()),
+        },
+    };
+    let id = calendar_share_modal_id();
+    ctx.data_mut(|d| {
+        d.insert_persisted(
+            id,
+            CalendarShareModal {
+                open: true,
+                calendar_id: Some(calendar.id.clone()),
+                calendar_name: calendar.summary.clone(),
+                account_id: calendar.account_id.clone(),
+                account_email: account_email.into(),
+                google_calendar_id: calendar
+                    .external_id
+                    .clone()
+                    .unwrap_or_else(|| calendar.id.clone()),
+                entries: vec![
+                    rule(account_email, "owner"),
+                    rule("ana@gcalendar.local", "writer"),
+                    rule("team@example.com", "reader"),
+                ],
+                invite_email: String::new(),
+                invite_role: gcalendar_google::AclRole::Reader,
+                job: Default::default(),
+                error: None,
+            },
+        )
+    });
+}
+
 /// Esc on the Share modal ≈ its Cancel pill: close and drop the target +
 /// drafts. Mirrors the cancel branch of `calendar_share_modal` exactly.
 pub fn close_calendar_share_modal(ctx: &egui::Context) {
