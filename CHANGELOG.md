@@ -5,6 +5,81 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-21
+
+### Highlights
+
+- **Paste works again.** Copy and paste were silently broken in every text
+  box — the Google sign-in wizard, search, and the event and task fields.
+  Ctrl+V (and Copy / Cut) now work everywhere. If text "would not take"
+  before, it does now.
+- **Your Obsidian notes show up in your calendar.** Turn on the Obsidian
+  bridge in Settings and point it at a vault: today's daily note, plus any
+  timed events and tasks written in your notes, appear in the agenda with a
+  "vault" badge. It is strictly read-only and stays entirely on your machine
+  — nothing is uploaded and nothing is ever edited.
+- **Share your calendars.** A new Share dialog lets you give other people
+  access to a calendar and set their role (see, comment, or edit), and manage
+  or revoke access.
+- **Reminders, your way.** Add and edit custom reminders right on an event,
+  and set custom reminder presets in Quick-Add. (A calendar can still carry
+  up to 5 reminders.)
+- **Jump straight into meetings.** Events whose description or location holds
+  a Zoom, Google Meet or Teams link now show a one-click Join button.
+- **Safer sign-in.** Your Google sign-in tokens are moved out of plain text
+  and into your operating system's secure keyring (Windows Credential
+  Manager and the platform equivalent).
+
+<details>
+<summary>Technical details</summary>
+
+### Added
+
+- Obsidian Phase 1 — read-only vault connector (#68). New `crates/obsidian`:
+  a pure `parse_note(&str) -> NoteDoc` over a comrak CommonMark AST extracts
+  events (`## 14:00`, `- 14:00`, `> [!event]`), tasks (`- [ ]` / `- [x]`,
+  Obsidian-Tasks emoji dates), wikilinks and YAML frontmatter; a vault guard
+  requires an existing path containing `.obsidian/`; a `notify` file-system
+  watch (with a Rescan fallback) re-parses on change. Vault events and tasks
+  merge into the agenda and task rail with a distinct "vault" badge (D5
+  recipe), and a read-only daily-note panel shows today's `YYYY-MM-DD.md`.
+  15 `obsidian.*` i18n keys × 4 locales + TS mirror. The vault is strictly
+  read-only and local-only (no writes, no network).
+- Calendar sharing / ACL (#65). `calendarAcl` Google module (list / insert /
+  update / delete + role mapping), a Share calendar modal, and
+  `calendar.share.*` i18n keys × 4 locales.
+- Quick-join meeting links (#60): Zoom / Google Meet / Teams URLs are
+  extracted from an event's description or location into a Join button.
+- Per-event reminders (D35, #61): editable reminder rows on the event's Bell
+  row, plus a reminders-only event save path.
+- Quick-Add custom reminders (#66): editable reminder presets in the popover
+  calendar settings.
+
+### Fixed
+
+- Clipboard (#67): the `eframe` dependency was declared with
+  `default-features = false` without re-enabling `clipboard`, so `arboard`
+  was compiled out of every binary and Ctrl+V read an empty clipboard (no
+  `Event::Paste`). Re-enabling the feature restores paste, Copy and Cut.
+  (User report: text fields "do not take text".)
+- Reminder cap (#62): the 5-reminder limit is now enforced in the
+  calendar-defaults reminder editor.
+- Vault source paths (#68): provenance strings are normalised to `/`
+  separators so they are stable across platforms (Windows `walkdir` yields
+  `\`).
+
+### Security
+
+- OAuth keyring migration (#59): legacy plain-text OAuth tokens are migrated
+  into the OS keyring (Windows Credential Manager / platform keyring).
+
+### Documentation
+
+- Roadmap 0.3 planning (#58), TASKS.md cleanup (#64), sync handoff state
+  (#63), and the user-facing Highlights convention (#57).
+
+</details>
+
 ## [0.2.0] - 2026-12-20
 
 ### Highlights

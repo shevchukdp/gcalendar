@@ -1,7 +1,7 @@
 # gcalendar
 
 [Repository](https://github.com/shevchukdp/gcalendar) ·
-[Release v0.2.0](https://github.com/shevchukdp/gcalendar/releases/tag/v0.2.0) ·
+[Release v0.3.0](https://github.com/shevchukdp/gcalendar/releases/tag/v0.3.0) ·
 Docs: [USER-GUIDE](docs/USER-GUIDE.md) · [SECURITY](SECURITY.md) ·
 [LIVE-OAUTH](docs/LIVE-OAUTH.md)
 
@@ -97,7 +97,7 @@ Grab the latest Windows x64 build from
 [**Releases**](https://github.com/shevchukdp/gcalendar/releases/latest):
 
 ```
-gcalendar-0.2.0-win-x64.zip
+gcalendar-0.3.0-win-x64.zip
 ├── gcalendar.exe
 ├── README.md
 └── LICENSE
@@ -250,9 +250,9 @@ frontend tests, type-check and build.
 powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 ```
 
-Builds the release binary and stages `release\gcalendar-0.2.0-win-x64\`
+Builds the release binary and stages `release\gcalendar-0.3.0-win-x64\`
 (`gcalendar.exe`, `README.md`, `LICENSE`) plus
-`release\gcalendar-0.2.0-win-x64.zip`. Pass `-SkipBuild` to reuse an existing
+`release\gcalendar-0.3.0-win-x64.zip`. Pass `-SkipBuild` to reuse an existing
 `target\release\gcalendar.exe`. Release artifacts are uploaded to GitHub
 Releases; they are not committed to the repository.
 
@@ -262,7 +262,7 @@ gcalendar follows [Semantic Versioning](https://semver.org/) and
 [Keep a Changelog](https://keepachangelog.com/). All packages in the repository
 — the root `gcalendar` crate, every `gcalendar-*` workspace crate, the Tauri
 shell (`src-tauri/Cargo.toml`, `tauri.conf.json`) and `package.json` — share
-the same version, currently **0.2.0**.
+the same version, currently **0.3.0**.
 
 | Change | Version bump |
 | --- | --- |
