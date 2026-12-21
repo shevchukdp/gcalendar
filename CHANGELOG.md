@@ -5,13 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.1] - 2026-12-21
+
+### Highlights
+
+- **Your events come back when one calendar is broken.** If you saw
+  "calendar labels, but no events" and a `404 Not Found` in the status
+  line: a single dead calendar (deleted or suspended on the Google side,
+  or a local calendar that never finished being created) used to make the
+  WHOLE sync for your account fail — so no events from any calendar were
+  stored. Now that one dead calendar is skipped/dropped and all the rest
+  of your calendars sync normally.
 
 ### Fixed
 
 - Sync resilience: a calendar that is gone on the remote (a suspended or
-  deleted shared calendar, or a locally created calendar whose remote insert
-  has not landed) no longer aborts the whole account's sync with
+  deleted shared calendar, or a locally created calendar whose remote
+  insert has not landed) no longer aborts the whole account's sync with
   `404 Not Found` — that single error used to hide **every** other
   calendar's events ("labels visible, but no events"). The dead calendar's
   row is dropped locally (or the not-yet-pushed local calendar is skipped)
