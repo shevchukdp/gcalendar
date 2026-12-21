@@ -5,13 +5,23 @@ name: Release
 # GitHub Release.
 #
 # Trigger behaviour:
-#   * push of a v* tag         -> build + package + artifact + publish Release
+#   * push of a v* tag         -> build + package + (SignPath) sign + publish
+#                                  Release
 #   * workflow_dispatch w/tag  -> same (the `tag` input must already exist on
 #                                the remote; re-running is safe, assets are
 #                                uploaded with --clobber)
 #   * workflow_dispatch        -> DRY-RUN: build + package + artifact upload
 #                                only; no GitHub Release is created or touched,
 #                                so maintainers can test packaging safely.
+#
+# Code signing (see docs/CODE_SIGNING.md): the Windows package is submitted
+# to SignPath when the repository has the SignPath configuration — secret
+# SIGNPATH_API_TOKEN plus the variables SIGNPATH_ORGANIZATION_ID,
+# SIGNPATH_PROJECT_SLUG and SIGNPATH_SIGNING_POLICY_SLUG. Until those are
+# set, the `sign-windows` job skips the submission and the release ships
+# unsigned (current behaviour). Every job up to the signing request runs on
+# GitHub-hosted runners, as the SignPath OSS pipeline policy requires.
+# The publish step runs in the `release` environment (required reviewer).
 
 on:
   push:
@@ -24,15 +34,18 @@ on:
         required: false
         type: string
 
+# `actions: write` for the artifact steps (upload/download), `contents: write`
+# for creating the release and uploading its assets. Kept deliberately small.
 permissions:
+  actions: write
   contents: write
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  package-and-release:
-    name: Package Windows x64 (and publish release)
+  package-windows:
+    name: Package Windows x64 (unsigned)
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -62,6 +75,96 @@ jobs:
         # maintainer would run locally. -SkipBuild avoids building twice.
         run: powershell -ExecutionPolicy Bypass -File scripts/package.ps1 -SkipBuild
 
+      # The unsigned zip goes to the SignPath job; SHA256SUMS is computed
+      # there over the final (possibly signed) package, so the sums never
+      # describe a stale, unsigned file.
+      - name: Upload unsigned package artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gcalendar-windows-x64-unsigned
+          path: release/gcalendar-*-win-x64.zip
+          if-no-files-found: error
+
+      - name: Package summary
+        run: |
+          Write-Host "Unsigned Windows package uploaded as artifact 'gcalendar-windows-x64-unsigned'."
+          Write-Host "Signing and publishing happen in the sign-windows / publish-release jobs."
+
+  sign-windows:
+    # GitHub-hosted on purpose: the SignPath OSS pipeline policy requires that
+    # every job leading up to the signing request runs on a GitHub-hosted
+    # runner. Any OS works — the action only shuttles the artifact through
+    # SignPath's signing service.
+    name: Sign Windows x64 (SignPath)
+    needs: package-windows
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download unsigned package
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: gcalendar-windows-x64-unsigned
+          path: unsigned
+
+      - name: Upload package for signing
+        id: sign-upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gcalendar-windows-x64-signing
+          path: |
+            unsigned/release/gcalendar-*-win-x64.zip
+          if-no-files-found: error
+
+      # Activates only once the repository is configured for SignPath
+      # (secret SIGNPATH_API_TOKEN + the three variables). Until then the
+      # release ships unsigned exactly as before, and this job still runs.
+      - name: Submit signing request (SignPath)
+        if: vars.SIGNPATH_ORGANIZATION_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_SIGNING_POLICY_SLUG != ''
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.sign-upload.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+
+      - name: Pick the final package and recompute checksums
+        # Files are never modified after signing: we only copy the signed
+        # package into release/ and compute SHA256SUMS.txt over it.
+        shell: bash
+        run: |
+          set -euo pipefail
+          unsigned_zip="$(find unsigned -name 'gcalendar-*-win-x64.zip' -print -quit)"
+          if [ -n "$(find signed -name 'gcalendar-*-win-x64.zip' -print -quit 2>/dev/null)" ]; then
+            final_zip="$(find signed -name 'gcalendar-*-win-x64.zip' -print -quit)"
+            echo "Signed package ready: $final_zip"
+          else
+            final_zip="$unsigned_zip"
+            echo "SignPath variables not configured - publishing the unsigned package."
+          fi
+          mkdir -p release
+          cp "$final_zip" release/
+          ( cd release && sha256sum "$(basename "$final_zip")" > SHA256SUMS.txt )
+
+      - name: Upload final package artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gcalendar-windows-x64
+          path: |
+            release/gcalendar-*-win-x64.zip
+            release/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish-release:
+    # The single, human-confirmed publish step: the `release` environment has
+    # a required reviewer, so a tag push or a workflow_dispatch pauses here
+    # until a maintainer approves the release in the Actions UI.
+    name: Publish GitHub Release
+    needs: [sign-windows, build-other-platforms]
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
       - name: Resolve release tag
         id: meta
         shell: bash
@@ -90,14 +193,26 @@ jobs:
             echo "No tag given - dry-run: packaging only, no GitHub Release will be touched."
           fi
 
-      - name: Upload package artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      # The final, post-signing artifacts only — the intermediate
+      # `gcalendar-windows-x64-unsigned` / `gcalendar-windows-x64-signing`
+      # artifacts carry the pre-sign package and must not reach the release.
+      - name: Download Windows package
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: gcalendar-windows-x64
-          path: |
-            release/gcalendar-*-win-x64.zip
-            release/SHA256SUMS.txt
-          if-no-files-found: error
+          path: release-artifacts/windows
+
+      - name: Download Linux package
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: gcalendar-ubuntu-latest-x64
+          path: release-artifacts/linux
+
+      - name: Download macOS package
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: gcalendar-macos-latest-x64
+          path: release-artifacts/macos
 
       - name: Create or update GitHub Release
         if: steps.meta.outputs.tag != ''
@@ -107,16 +222,15 @@ jobs:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
-          # Discover the zip with a glob instead of hard-coding the version.
-          shopt -s nullglob
-          zips=(release/gcalendar-*-win-x64.zip)
-          if [ "${#zips[@]}" -eq 0 ]; then
-            echo "::error::No release zip found matching release/gcalendar-*-win-x64.zip"
+          # Collect every package + checksum file from the downloaded
+          # artifacts (Windows signed-or-unsigned, Linux, macOS).
+          assets=()
+          while IFS= read -r f; do
+            assets+=("$f")
+          done < <(find release-artifacts -type f \( -name 'gcalendar-*.zip' -o -name 'SHA256SUMS*.txt' \) | sort)
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "::error::No release assets found in the downloaded artifacts"
             exit 1
-          fi
-          assets=("${zips[@]}")
-          if [ -f release/SHA256SUMS.txt ]; then
-            assets+=(release/SHA256SUMS.txt)
           fi
           # Refuse to publish against a tag that does not exist on the remote;
           # this protects workflow_dispatch typos from creating phantom
@@ -135,18 +249,18 @@ jobs:
       - name: Dry-run summary
         if: steps.meta.outputs.tag == ''
         run: |
-          Write-Host "Dry run complete (workflow_dispatch without a 'tag' input)."
-          Write-Host "Artifact 'gcalendar-windows-x64' contains the packaged zip + SHA256SUMS.txt."
-          Write-Host "No GitHub Release was created or modified."
+          echo "Dry run complete (workflow_dispatch without a 'tag' input)."
+          echo "Artifacts gcalendar-windows-x64 / gcalendar-ubuntu-latest-x64 / gcalendar-macos-latest-x64 contain the packaged zips + SHA256SUMS."
+          echo "No GitHub Release was created or modified."
 
   build-other-platforms:
     name: Build ${{ matrix.os }} ${{ matrix.arch }}
     # Plain binaries for the platforms without a dedicated packaging script:
     # root workspace only (src-tauri is a standalone workspace and stays out),
     # binary + LICENSE + README.md zipped the way scripts/package.ps1 names
-    # the Windows zip. Both legs upload into the same GitHub Release the
-    # windows job creates or updates (with --clobber, so re-runs are safe);
-    # on dry-run dispatches they are stored as artifacts instead.
+    # the Windows zip. The legs only produce artifacts; the publish-release
+    # job collects all of them (Windows, Linux, macOS) and is the single
+    # place that creates or updates the GitHub Release.
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -182,6 +296,8 @@ jobs:
       - name: Build release
         run: cargo build --release --locked
 
+      # Tag resolution for the package name only (publishing moved to the
+      # publish-release job, which owns the full guard and the release step).
       - name: Resolve release tag
         id: meta
         shell: bash
@@ -194,21 +310,9 @@ jobs:
           if [ "$EVENT_NAME" = "push" ]; then
             tag="$REF_NAME"
           else
-            # Tag names never contain whitespace; strip anything accidental
-            # around the dispatch input.
             tag="$(printf '%s' "$INPUT_TAG" | tr -d '[:space:]')"
           fi
-          # Guard against garbage (and GITHUB_OUTPUT injection via newlines).
-          if [ -n "$tag" ] && ! printf '%s' "$tag" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/+~-]*$'; then
-            echo "::error::Invalid tag '$tag' (allowed: alphanumerics and . _ / + ~ -)"
-            exit 1
-          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          if [ -n "$tag" ]; then
-            echo "Publishing release for tag: $tag"
-          else
-            echo "No tag given - dry-run: packaging only, no GitHub Release will be touched."
-          fi
 
       - name: Stage release package
         id: stage
@@ -278,36 +382,10 @@ jobs:
             ${{ steps.stage.outputs.sums }}
           if-no-files-found: error
 
-      - name: Create or update GitHub Release
-        if: steps.meta.outputs.tag != ''
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+      # Publishing is centralized in the publish-release job (single
+      # human-confirmed step in the `release` environment); this job only
+      # produces the artifact that that job collects.
+      - name: Build summary
         run: |
-          set -euo pipefail
-          assets=("${{ steps.stage.outputs.zip }}")
-          sums="${{ steps.stage.outputs.sums }}"
-          if [ -n "$sums" ] && [ -f "$sums" ]; then
-            assets+=("$sums")
-          fi
-          # Refuse to publish against a tag that does not exist on the remote;
-          # this protects workflow_dispatch typos from creating phantom
-          # releases (gh would otherwise create the tag at the default branch).
-          if ! git ls-remote --exit-code --tags origin "refs/tags/$RELEASE_TAG" >/dev/null 2>&1; then
-            echo "::error::Tag '$RELEASE_TAG' does not exist on origin - create and push it first."
-            exit 1
-          fi
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo "Release $RELEASE_TAG already exists - uploading assets."
-            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
-          else
-            gh release create "$RELEASE_TAG" "${assets[@]}" --generate-notes
-          fi
-
-      - name: Dry-run summary
-        if: steps.meta.outputs.tag == ''
-        run: |
-          Write-Host "Dry run complete (workflow_dispatch without a 'tag' input)."
-          Write-Host "Artifact 'gcalendar-${{ matrix.os }}-${{ matrix.arch }}' contains the packaged zip + SHA256SUMS."
-          Write-Host "No GitHub Release was created or modified."
+          Write-Host "Packaged ${{ steps.stage.outputs.zip }} (artifact 'gcalendar-${{ matrix.os }}-${{ matrix.arch }}')."
+          Write-Host "Publishing happens in the publish-release job."

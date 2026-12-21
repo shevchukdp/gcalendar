@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   project to Personal mode / Published) instead of a generic "timed
   out"; other rejection codes point at the redirect URIs.
 
+- Windows releases will be Authenticode-signed through SignPath
+  (open-source path, SignPath Foundation) so SmartScreen stops
+  warning "unknown publisher". The release pipeline now signs the
+  Windows package and publishes releases through a single
+  human-confirmed step; until the repository's SignPath credentials are
+  configured it ships exactly as before (unsigned). See
+  `docs/CODE_SIGNING.md`.
+
 ## [0.3.1] - 2026-12-21
 
 ### Highlights
