@@ -572,18 +572,39 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
             .filter(|c| c.is_selected)
             .collect();
         for cal in selected {
-            let ext = cal.external_id.clone().unwrap_or_else(|| cal.id.clone());
+            let Some(ext) = cal.external_id.clone() else {
+                // A local calendar whose remote insert has not landed yet:
+                // nothing exists on the remote to pull (a GET on the local
+                // id would 404), and the push direction creates it.
+                continue;
+            };
             let outcome = self.client.events_list(t, &ext, cal.sync_token.as_deref()).await?;
             match outcome {
                 PullOutcome::Gone => {
                     self.db.set_calendar_sync_token(&cal.id, None)?;
-                    let full = self.client.events_list(t, &ext, None).await?;
-                    // the resync hands out a fresh cursor — store it, or the
-                    // calendar would full-re-pull on every pass
-                    if let Some(tok) = sync_token_of(&full) {
-                        self.db.set_calendar_sync_token(&cal.id, Some(tok))?;
+                    match self.client.events_list(t, &ext, None).await {
+                        // Even the cursor-less full resync cannot find the
+                        // calendar: it is gone on the remote (deleted or
+                        // suspended). Drop the local row — its events and
+                        // outbox ops with it — so it 404s no more, and keep
+                        // syncing the rest of the account's calendars. One
+                        // dead calendar used to abort the whole pull and
+                        // hide every other calendar's events. (This arm must
+                        // come BEFORE `Ok(full)` or the catch-all would
+                        // swallow the Gone outcome.)
+                        Ok(PullOutcome::Gone) => {
+                            self.db.remove_calendar(&cal.id)?;
+                        }
+                        Ok(full) => {
+                            // the resync hands out a fresh cursor — store it,
+                            // or the calendar would full-re-pull on every pass
+                            if let Some(tok) = sync_token_of(&full) {
+                                self.db.set_calendar_sync_token(&cal.id, Some(tok))?;
+                            }
+                            self.apply_events(account_id, &cal.id, full, prev_sync);
+                        }
+                        Err(e) => return Err(e),
                     }
-                    self.apply_events(account_id, &cal.id, full, prev_sync);
                 }
                 other => {
                     if let Some(tok) = sync_token_of(&other) {
@@ -996,6 +1017,9 @@ mod tests {
     /// pull, and remembers every sync token it was asked for.
     struct Fake {
         gone_on_second_pull: bool,
+        /// calendar ids whose `events_list` answers Gone (the calendar is
+        /// gone on the remote — the 404/410 shape), both cursor'd and full
+        gone_cals: Vec<String>,
         events: std::sync::Mutex<Vec<GEvent>>,
         next_sync_token: std::sync::Mutex<Option<String>>,
         incremental_with_cursor: bool,
@@ -1035,6 +1059,7 @@ mod tests {
         fn default() -> Self {
             Fake {
                 gone_on_second_pull: false,
+                gone_cals: vec![],
                 events: std::sync::Mutex::new(vec![]),
                 next_sync_token: std::sync::Mutex::new(Some("ST1".into())),
                 incremental_with_cursor: false,
@@ -1115,6 +1140,9 @@ mod tests {
             sync: Option<&str>,
         ) -> Result<PullOutcome, GoogleError> {
             self.seen_sync_tokens.lock().unwrap().push(sync.map(str::to_string));
+            if self.gone_cals.iter().any(|c| c == _cal) {
+                return Ok(PullOutcome::Gone);
+            }
             if self.gone_on_second_pull && sync.is_some() {
                 return Ok(PullOutcome::Gone);
             }
@@ -1399,6 +1427,113 @@ mod tests {
         let cal = db.list_calendars(Some(&["a1".into()])).unwrap().remove(0);
         // after 410 → token reset, then full pull stored ST1
         assert_eq!(cal.sync_token.as_deref(), Some("ST1"));
+    }
+
+    #[tokio::test]
+    async fn pull_404_calendar_is_dropped_and_other_calendars_keep_syncing() {
+        // A calendar that is gone on the remote (a suspended/deleted shared
+        // calendar answers events.list with 404 → Gone, cursor'd and full
+        // alike) used to abort the WHOLE account pull — so no events at all
+        // were stored ("labels visible, no events"). Now: drop the dead row
+        // and keep syncing the rest of the account.
+        let db = seeded();
+        db.upsert_calendar(&gcalendar_core::models::Calendar {
+            id: "cal-a1-0".into(),
+            account_id: "a1".into(),
+            external_id: Some("primary".into()),
+            summary: "Primary".into(),
+            description: None,
+            time_zone: None,
+            color_id: None,
+            is_primary: true,
+            is_selected: true,
+            provenance: gcalendar_core::models::Provenance::Google,
+            sync_token: Some("OLD".into()),
+            etag: None,
+            deleted_at: None,
+        })
+        .unwrap();
+        db.upsert_calendar(&gcalendar_core::models::Calendar {
+            id: "cal-a1-1".into(),
+            account_id: "a1".into(),
+            external_id: Some("gone-gcal".into()),
+            summary: "Gone shared".into(),
+            description: None,
+            time_zone: None,
+            color_id: None,
+            is_primary: false,
+            is_selected: true,
+            provenance: gcalendar_core::models::Provenance::Google,
+            sync_token: Some("OLD2".into()),
+            etag: None,
+            deleted_at: None,
+        })
+        .unwrap();
+        let fake = Fake { gone_cals: vec!["gone-gcal".into()], ..Default::default() };
+        let engine = SyncEngine::new(&db, &fake);
+        let mut t = OAuthTokens { access_token: "a".into(), refresh_token: None, expires_at: 0 };
+        engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+        let cals = db.list_calendars(Some(&["a1".into()])).unwrap();
+        assert!(
+            cals.iter().all(|c| c.id != "cal-a1-1"),
+            "the gone calendar row must be dropped, got: {:?}",
+            cals.iter().map(|c| c.id.as_str()).collect::<Vec<_>>()
+        );
+        // …but the live calendar's events were still pulled
+        let evs = all_events(&db, "a1");
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].summary, "Remote");
+        assert_eq!(evs[0].calendar_id, "cal-a1-0");
+    }
+
+    #[tokio::test]
+    async fn pull_skips_local_calendar_without_external_id() {
+        // A locally created calendar whose remote insert has not landed yet
+        // has no external id: pulling it would GET a local id and 404, so
+        // the pull skips it (the push direction creates it on the remote).
+        let db = seeded();
+        db.upsert_calendar(&gcalendar_core::models::Calendar {
+            id: "cal-a1-0".into(),
+            account_id: "a1".into(),
+            external_id: Some("primary".into()),
+            summary: "Primary".into(),
+            description: None,
+            time_zone: None,
+            color_id: None,
+            is_primary: true,
+            is_selected: true,
+            provenance: gcalendar_core::models::Provenance::Google,
+            sync_token: Some("OLD".into()),
+            etag: None,
+            deleted_at: None,
+        })
+        .unwrap();
+        db.upsert_calendar(&gcalendar_core::models::Calendar {
+            id: "cal-a1-2".into(),
+            account_id: "a1".into(),
+            external_id: None,
+            summary: "My local calendar".into(),
+            description: None,
+            time_zone: None,
+            color_id: None,
+            is_primary: false,
+            is_selected: true,
+            provenance: gcalendar_core::models::Provenance::Local,
+            sync_token: None,
+            etag: None,
+            deleted_at: None,
+        })
+        .unwrap();
+        let fake = Fake::default();
+        let engine = SyncEngine::new(&db, &fake);
+        let mut t = OAuthTokens { access_token: "a".into(), refresh_token: None, expires_at: 0 };
+        engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+        // exactly one events_list call — for "primary" only; the local
+        // calendar (no external id) was not queried and was not dropped
+        assert_eq!(fake.seen(), vec![Some("OLD".into())]);
+        let cals = db.list_calendars(Some(&["a1".into()])).unwrap();
+        assert!(cals.iter().any(|c| c.id == "cal-a1-2"));
+        assert_eq!(all_events(&db, "a1").len(), 1);
     }
 
     #[tokio::test]
