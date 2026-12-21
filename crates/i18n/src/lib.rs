@@ -2066,7 +2066,7 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "login.timeout" => "Anmeldung abgelaufen oder abgebrochen",
         "login.csrf" => "state-Nichtübereinstimmung (erwartet {}, erhalten {}) — möglicher CSRF, bitte erneut anmelden",
         "login.exchange_failed" => "Tokenaustausch fehlgeschlagen: {}",
-        "login.access_denied" => "Google hat die Anmeldung abgelehnt (access_denied). Der OAuth-Client der App ist wahrscheinlich im Status Testing: Fügen Sie Ihr Google-Konto unter dem OAuth-Consent-Screen den Testnutzern hinzu (oder stellen Sie das Projekt auf Personal Mode / Published um) und melden Sie sich erneut an.",
+        "login.access_denied" => "Google hat die Anmeldung abgelehnt (access_denied). Der OAuth-Client der App ist wahrscheinlich im Status Testing: Fügen Sie Ihr Google-Konto auf der OAuth-Consent-Screen-Seite zu den Testnutzern hinzu (oder stellen Sie das Projekt auf Personal Mode / Published um) und melden Sie sich erneut an.",
         "login.oauth_error" => "Google hat die Anmeldeanfrage abgelehnt ({}). Prüfen Sie die Redirect-URIs des OAuth-Client (Desktop-App, http://localhost) in der Google Cloud Console und melden Sie sich erneut an.",
         "login.userinfo_failed" => "anmeldeprofil konnte nicht aufgelöst werden: {}",
         "login.store_busy" => "Anmeldung ok, aber Speicher ist beschäftigt: {}",
