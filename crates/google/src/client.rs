@@ -48,7 +48,10 @@ impl GoogleError {
 pub enum PullOutcome {
     Full { items: Vec<GEvent>, next_sync_token: Option<String> },
     Incremental { items: Vec<GEvent>, next_sync_token: Option<String> },
-    /// 410 Gone → clear the cursor and do a full resync (spec §5.6).
+    /// 410 Gone (stale cursor) or 404 Not Found (calendar itself no longer
+    /// exists on the remote) → clear the cursor and do a full resync
+    /// (spec §5.6); if the resync also comes back gone, the calendar is
+    /// dropped locally and the rest of the account keeps syncing.
     Gone,
 }
 
@@ -274,7 +277,11 @@ impl GoogleApi for HttpGoogle {
             Err(e) => return Err(GoogleError::Http(e)),
         };
         let status = resp.status().as_u16();
-        if status == 410 {
+        if status == 410 || status == 404 {
+            // 410: stale cursor → full resync (spec §5.6). 404: the calendar
+            // itself is gone on the remote (a suspended/deleted shared
+            // calendar, or a local row whose insert never landed) — same
+            // "resync without a cursor" path decides what to do next.
             return Ok(PullOutcome::Gone);
         }
         let resp = Self::check(resp).await?;

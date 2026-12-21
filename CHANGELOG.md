@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Sync resilience: a calendar that is gone on the remote (a suspended or
+  deleted shared calendar, or a locally created calendar whose remote insert
+  has not landed) no longer aborts the whole account's sync with
+  `404 Not Found` — that single error used to hide **every** other
+  calendar's events ("labels visible, but no events"). The dead calendar's
+  row is dropped locally (or the not-yet-pushed local calendar is skipped)
+  and the rest of the account keeps syncing.
+
 ### Added
 
 - Documentation screenshots for the 0.3.0 feature set — Obsidian vault
