@@ -5,7 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.2] - 2026-12-21
+
+### Highlights
+
+- **Google's rejections are now explained.** When the sign-in was
+  rejected (the 403 access_denied you saw with the OAuth client in
+  *Testing* status), the app used to say "sign-in timed out or was
+  cancelled". Now you see exactly what happened and the fix: add the
+  account to the client's *Test users* (or switch the project to
+  *Personal* mode / *Published*), in English, Russian, Ukrainian and
+  German.
+- **Windows builds are getting a signature.** The release pipeline now
+  signs the Windows package through SignPath (open-source path,
+  SignPath Foundation) and publishes releases through a single
+  human-confirmed step — so SmartScreen's "unknown publisher" warning
+  goes away once the signing credentials are configured. Until then,
+  releases ship exactly as before.
+- **The user guide answers the two most-asked questions**: what to do
+  about the SmartScreen warning, and what the access_denied message
+  means.
 
 ### Added
 
@@ -14,14 +33,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   steps (add your account to the client's Test users, or switch the
   project to Personal mode / Published) instead of a generic "timed
   out"; other rejection codes point at the redirect URIs.
-
 - Windows releases will be Authenticode-signed through SignPath
   (open-source path, SignPath Foundation) so SmartScreen stops
   warning "unknown publisher". The release pipeline now signs the
   Windows package and publishes releases through a single
   human-confirmed step; until the repository's SignPath credentials are
-  configured it ships exactly as before (unsigned). See
-  `docs/CODE_SIGNING.md`.
+  configured it ships exactly as before. See `docs/CODE_SIGNING.md`.
+- User-guide troubleshooting entries: the SmartScreen workaround
+  (More info → Run / allow-list) and the access_denied fix steps.
 
 ## [0.3.1] - 2026-12-21
 

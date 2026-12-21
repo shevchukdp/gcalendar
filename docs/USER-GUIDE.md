@@ -233,6 +233,21 @@ chooser (`GCAL_DATA_DIR` does the same from the environment). An invalid
   environment variables, then click **Add account** again.
 - **`sign-in timed out or was cancelled`** — finish the consent page in the
   browser within 5 minutes, or click Add account to retry.
+- **`Google rejected the sign-in (access_denied)`** — the OAuth client is
+  most likely still in *Testing* status and the Google account you signed in
+  with is not one of its *Test users*. In the Google Cloud Console, add the
+  account to the OAuth consent screen's *Test users* (or switch the project
+  to *Personal* mode / *Published*), then sign in again.
+- **`Google rejected the sign-in request (…)`** — another OAuth rejection
+  code; check the client's registered redirect URIs (desktop app,
+  `http://localhost`) in the Google Cloud Console, then sign in again.
+- **Windows SmartScreen: "Windows has protected your PC / unknown
+  publisher"** — the release executable is not code-signed yet. Click
+  **More info → Run**; to stop the warning from that path, add the exe to
+  *Windows Security → App & browser control → SmartScreen → Manage
+  SmartScreen → Allow an app you know*. Windows builds will be
+  Authenticode-signed via [SignPath](https://signpath.io) (open-source
+  path) — see [CODE_SIGNING.md](CODE_SIGNING.md).
 - **`state mismatch … possible CSRF`** — the redirect did not match; sign in
   again.
 - **`sign-in ok but the store is busy`** — the account row was not written;
