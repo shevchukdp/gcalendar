@@ -105,13 +105,16 @@ jobs:
           name: gcalendar-windows-x64-unsigned
           path: unsigned
 
+      # upload-artifact v4 stores a single matched file at the artifact root
+      # (the common ancestor becomes the root), so the download extracts it
+      # directly into unsigned/, not into unsigned/release/.
       - name: Upload package for signing
         id: sign-upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: gcalendar-windows-x64-signing
           path: |
-            unsigned/release/gcalendar-*-win-x64.zip
+            unsigned/gcalendar-*-win-x64.zip
           if-no-files-found: error
 
       # Activates only once the repository is configured for SignPath
@@ -384,8 +387,10 @@ jobs:
 
       # Publishing is centralized in the publish-release job (single
       # human-confirmed step in the `release` environment); this job only
-      # produces the artifact that that job collects.
+      # produces the artifact that that job collects. Both legs run on
+      # Linux/macOS runners, so plain echo (no PowerShell here).
       - name: Build summary
+        shell: bash
         run: |
-          Write-Host "Packaged ${{ steps.stage.outputs.zip }} (artifact 'gcalendar-${{ matrix.os }}-${{ matrix.arch }}')."
-          Write-Host "Publishing happens in the publish-release job."
+          echo "Packaged ${{ steps.stage.outputs.zip }} (artifact 'gcalendar-${{ matrix.os }}-${{ matrix.arch }}')."
+          echo "Publishing happens in the publish-release job."
