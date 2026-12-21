@@ -125,8 +125,13 @@ choice in the pointer file `%APPDATA%\gcalendar\location.json`. `--data-dir
 <dir>` (CLI) and `GCAL_DATA_DIR` (environment) override the chooser. Fresh
 stores are seeded with the demo snapshot.
 
-> The executable is not code-signed, so Windows SmartScreen may show a warning
-> on first launch ("More info" → "Run anyway").
+> The executable is not code-signed yet, so Windows SmartScreen may show a
+> warning on first launch ("More info" → "Run anyway"). Windows release
+> builds will be Authenticode-signed via [SignPath](https://signpath.io)
+> (open-source path, SignPath Foundation) — the pipeline is in place and
+> activates once the repository's SignPath variables are configured; see
+> [`docs/CODE_SIGNING.md`](docs/CODE_SIGNING.md) for the policy and the
+> eligibility checklist.
 
 ## Connect your Google account
 
