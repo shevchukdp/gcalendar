@@ -183,7 +183,8 @@ main() {
       fpath="$outdir/$fname"
       ftotal=$((ftotal + 1))
       if freason=$(check_png "$fpath"); then
-        printf '%-34s %8s  ok\n' "$fname" "$(human_size "$(stat -c%s "$fpath")")"
+        # `wc -c` (not `stat -c%s`) — the size fallback works on macOS too.
+        printf '%-34s %8s  ok\n' "$fname" "$(human_size "$(wc -c < "$fpath" | tr -d '[:space:]')")"
       else
         printf '%-34s %8s  FAIL (%s)\n' "$fname" "-" "$freason"
         fFAILED=$((fFAILED + 1))

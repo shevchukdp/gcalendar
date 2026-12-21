@@ -86,7 +86,8 @@ test harness (no binary, no X server; see
 
 <!-- screenshot-de added in 0.1.1 work -->
 
-All screenshots are rendered headlessly by the release binary itself:
+The standard seven frames (the tables above) are rendered headlessly by the
+release binary itself:
 
 ```powershell
 .\target\release\gcalendar.exe --screenshot docs\screenshot.png --view week --locale en
