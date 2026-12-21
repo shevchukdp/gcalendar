@@ -1467,7 +1467,18 @@ impl GCalendarApp {
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         std::thread::spawn(move || {
             let msg = match gcalendar_google::auth::wait_loopback(port, 5 * 60_000) {
-                Some((code, st)) if st == state => {
+                // The consent screen bounced us back with a rejection.
+                // `access_denied` is the one the user actually sees when the
+                // OAuth client is in Testing status and the signed-in account
+                // is not a registered test user — give the fix steps.
+                Some(r) if r.error.as_deref() == Some("access_denied") => {
+                    tf("login.access_denied", &[])
+                }
+                Some(r) if r.error.is_some() => {
+                    tf("login.oauth_error", &[r.error.as_deref().unwrap_or("unknown")])
+                }
+                Some(r) if r.code.is_some() && r.state.as_deref() == Some(state.as_str()) => {
+                    let code = r.code.clone().unwrap();
                     match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                         Ok(rt) => {
                             let http = reqwest::Client::builder()
@@ -1523,7 +1534,10 @@ impl GCalendarApp {
                         Err(e) => tf("sync.runtime_error", &[&e.to_string()]),
                     }
                 }
-                Some((_, st)) => tf("login.csrf", &[&state, &st]),
+                Some(r) => tf(
+                    "login.csrf",
+                    &[&state, &r.state.clone().unwrap_or_default()],
+                ),
                 None => tf("login.timeout", &[]),
             };
             let _ = tx.send(msg);

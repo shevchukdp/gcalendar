@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- A friendly status message when Google rejects the sign-in: with the
+  OAuth client in Testing status (`access_denied`) you now get the fix
+  steps (add your account to the client's Test users, or switch the
+  project to Personal mode / Published) instead of a generic "timed
+  out"; other rejection codes point at the redirect URIs.
+
 ## [0.3.1] - 2026-12-21
 
 ### Highlights

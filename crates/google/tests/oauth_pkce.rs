@@ -147,36 +147,50 @@ fn authorize_url_encodes_client_id_and_state_reserved_chars() {
 #[test]
 fn parse_redirect_extracts_code_and_state_with_or_without_leading_question_mark() {
     for q in ["?code=abc&state=xyz", "code=abc&state=xyz", "??code=abc&state=xyz"] {
-        assert_eq!(parse_redirect(q), Some(("abc".to_string(), "xyz".to_string())), "query {q:?}");
+        let r = parse_redirect(q).unwrap_or_else(|| panic!("query {q:?}"));
+        assert_eq!(r.code.as_deref(), Some("abc"), "query {q:?}");
+        assert_eq!(r.state.as_deref(), Some("xyz"), "query {q:?}");
+        assert!(r.error.is_none(), "query {q:?}");
     }
 }
 
 #[test]
 fn parse_redirect_allows_extra_params_in_any_order() {
-    assert_eq!(
-        parse_redirect("?state=xyz&scope=calendar+tasks&code=4%2F0A&prompt=consent"),
-        Some(("4%2F0A".to_string(), "xyz".to_string()))
-    );
-    assert_eq!(
-        parse_redirect("?code=1&state=2&code=3&state=4"),
-        Some(("3".to_string(), "4".to_string())),
-        "later duplicate parameters win"
-    );
+    let r = parse_redirect("?state=xyz&scope=calendar+tasks&code=4%2F0A&prompt=consent").unwrap();
+    assert_eq!(r.code.as_deref(), Some("4%2F0A"));
+    assert_eq!(r.state.as_deref(), Some("xyz"));
+    // Later duplicate parameters win.
+    let r = parse_redirect("?code=1&state=2&code=3&state=4").unwrap();
+    assert_eq!(r.code.as_deref(), Some("3"));
+    assert_eq!(r.state.as_deref(), Some("4"));
     // Values are returned verbatim (percent-encoded) — caller decodes if needed.
-    assert_eq!(
-        parse_redirect("?code=a%2Fb%3D&state=s%20t"),
-        Some(("a%2Fb%3D".to_string(), "s%20t".to_string()))
-    );
+    let r = parse_redirect("?code=a%2Fb%3D&state=s%20t").unwrap();
+    assert_eq!(r.code.as_deref(), Some("a%2Fb%3D"));
+    assert_eq!(r.state.as_deref(), Some("s%20t"));
+}
+
+#[test]
+fn parse_redirect_surfaces_rejections() {
+    // Google bounces the loopback with `?error=...` (e.g. `access_denied`
+    // when the OAuth client is in Testing status and the account is not a
+    // registered test user) — the app must show the fix steps, not a
+    // generic timeout.
+    let r = parse_redirect("?error=access_denied&state=xyz").unwrap();
+    assert_eq!(r.error.as_deref(), Some("access_denied"));
+    assert_eq!(r.state.as_deref(), Some("xyz"));
+    assert!(r.code.is_none());
 }
 
 #[test]
 fn parse_redirect_returns_none_on_missing_or_malformed_parts() {
     assert_eq!(parse_redirect(""), None);
     assert_eq!(parse_redirect("?"), None);
-    assert_eq!(parse_redirect("state=xyz"), None);
-    assert_eq!(parse_redirect("code=abc"), None);
-    assert_eq!(parse_redirect("?error=access_denied&state=xyz"), None);
-    assert_eq!(parse_redirect("?code=abc&state="), Some(("abc".into(), String::new())));
+    // A state-only or code-only query is a (partial) redirect now, not
+    // "no usable response" — the caller decides (the csrf branch).
+    let r = parse_redirect("state=xyz").unwrap();
+    assert!(r.code.is_none() && r.error.is_none());
+    assert_eq!(parse_redirect("code=abc").unwrap().code.as_deref(), Some("abc"));
+    assert_eq!(parse_redirect("?code=abc&state=").unwrap().code.as_deref(), Some("abc"));
     // A parameter without '=' aborts parsing and yields None.
     assert_eq!(parse_redirect("?code=abc&state=xyz&flag"), None);
 }
