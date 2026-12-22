@@ -1637,6 +1637,28 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
         rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// Newest-first reader with a cap (0.4.1 conflicts panel): same rows as
+    /// [`Db::list_conflicts`], ordered by `created_at` DESC and limited.
+    pub fn list_conflicts_limit(&self, limit: usize) -> Result<Vec<gcalendar_core::policy::ConflictRecord>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, account_id, entity, reason, local_json, remote_json, created_at, expires_at
+             FROM sync_conflicts ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = st.query_map([limit as i64], |r| {
+            Ok(gcalendar_core::policy::ConflictRecord {
+                id: r.get(0)?,
+                account_id: r.get(1)?,
+                entity: r.get(2)?,
+                reason: r.get(3)?,
+                local_json: r.get(4)?,
+                remote_json: r.get(5)?,
+                created_at: parse(&r.get::<_, String>(6)?),
+                expires_at: parse(&r.get::<_, String>(7)?),
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     pub fn delete_conflict(&self, id: &str) -> Result<usize> {
         Ok(self
             .conn
@@ -2258,6 +2280,30 @@ mod tests {
         assert_eq!(db.list_conflicts(Some("a1")).unwrap().len(), 1);
         assert_eq!(db.prune_conflicts(dt(10, 0)).unwrap(), 0); // not expired yet
         assert_eq!(db.prune_conflicts(dt(9, 0) + chrono::Duration::days(31)).unwrap(), 1);
+    }
+
+    #[test]
+    fn conflict_list_limit_returns_newest_first() {
+        let db = open();
+        for (id, day) in [("k1", 1), ("k2", 5), ("k3", 3)] {
+            let rec = gcalendar_core::policy::ConflictRecord {
+                id: id.into(),
+                account_id: "a1".into(),
+                entity: format!("event:{id}"),
+                reason: "both changed".into(),
+                local_json: "{}".into(),
+                remote_json: "{}".into(),
+                created_at: dt(day, 0),
+                expires_at: dt(day, 0) + chrono::Duration::days(30),
+            };
+            db.put_conflict(&rec).unwrap();
+        }
+        let all = db.list_conflicts(None).unwrap();
+        assert_eq!(all.len(), 3);
+        let top2 = db.list_conflicts_limit(2).unwrap();
+        assert_eq!(top2.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["k2", "k3"]);
+        assert_eq!(db.list_conflicts_limit(0).unwrap().len(), 0);
+        assert_eq!(db.list_conflicts_limit(99).unwrap().len(), 3);
     }
 
     #[test]
