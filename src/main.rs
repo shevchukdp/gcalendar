@@ -2583,6 +2583,7 @@ impl GCalendarApp {
             calendar_form_modal,
             calendar_share_modal,
             ics_import_open: self.ics_import_open,
+            conflicts_modal: ui::conflicts_modal_open(ctx),
             palette_open: self.palette_open,
             quickadd_open: self.quickadd_open,
             storage_prompt: self.storage_prompt,
@@ -2603,7 +2604,8 @@ impl GCalendarApp {
     /// (the detail panel), `ics_import_open`, `storage_prompt`,
     /// `oauth_wizard`, the migration modal, the reminder-editor modal, the
     /// calendar delete dialog, the calendar form modal and the Share-calendar
-    /// modal (five egui-persisted), `grid_drag`, `grid_card_drag`.
+    /// modal (five egui-persisted), the 0.4.1 conflicts modal (sixth
+    /// egui-persisted), `grid_drag`, `grid_card_drag`.
     ///
     /// Deliberately NOT included: reminder toasts — they are passive,
     /// non-modal cards with explicit dismiss/snooze buttons, and a stray
@@ -2621,6 +2623,7 @@ impl GCalendarApp {
             || self.editor_open
             || self.selected.is_some()
             || self.ics_import_open
+            || ui::conflicts_modal_open(ctx)
             || self.storage_prompt
             || self.oauth_wizard.is_some()
             || self.grid_drag.is_some()
@@ -2652,6 +2655,7 @@ impl GCalendarApp {
             EscTarget::CalendarForm => ui::close_calendar_form_modal(ctx),
             EscTarget::CalendarShare => ui::close_calendar_share_modal(ctx),
             EscTarget::IcsImport => self.ics_import_open = false,
+            EscTarget::ConflictsModal => ui::close_conflicts_modal(ctx),
             EscTarget::Palette => self.palette_open = false,
             EscTarget::QuickAdd => {
                 self.quickadd_open = false;
@@ -2766,6 +2770,9 @@ pub enum EscTarget {
     CalendarShare,
     /// Close the .ics import window (gcalendar-only).
     IcsImport,
+    /// Close the conflicts modal (0.4.1: dismiss without resolving; the
+    /// ⚠ topbar chip reopens it).
+    ConflictsModal,
     /// Close the command palette / search window (Ctrl+K surface).
     Palette,
     /// Close Quick Add (≈ quick-create); also drops a stale grid prefill.
@@ -2795,6 +2802,8 @@ pub struct OverlaySnapshot {
     pub calendar_form_modal: bool,
     pub calendar_share_modal: bool,
     pub ics_import_open: bool,
+    /// 0.4.1 conflicts modal (egui-persisted; closed by its ✕ / Esc).
+    pub conflicts_modal: bool,
     pub palette_open: bool,
     pub quickadd_open: bool,
     pub storage_prompt: bool,
@@ -2814,6 +2823,7 @@ pub fn next_esc_target(s: &OverlaySnapshot) -> EscTarget {
         (s.oauth_wizard, EscTarget::OauthWizard),
         (s.migration_modal, EscTarget::MigrationModal),
         (s.reminder_editor_modal, EscTarget::ReminderEditor),
+        (s.conflicts_modal, EscTarget::ConflictsModal),
         (s.ics_import_open, EscTarget::IcsImport),
         (s.palette_open, EscTarget::Palette),
         (s.quickadd_open, EscTarget::QuickAdd),
@@ -4014,7 +4024,7 @@ mod tests {
     fn esc_cascade_each_overlay_maps_to_its_target() {
         // One field open at a time → the matching target, for every surface
         // in the cascade (the full overlay list the app can show).
-        let fields: [(&str, fn(&mut OverlaySnapshot), EscTarget); 13] = [
+        let fields: [(&str, fn(&mut OverlaySnapshot), EscTarget); 14] = [
             ("grid_card_drag", |s| s.grid_card_drag = true, EscTarget::GridCardDrag),
             ("grid_drag", |s| s.grid_drag = true, EscTarget::GridDrag),
             ("calendar_delete_modal", |s| s.calendar_delete_modal = true, EscTarget::CalendarDelete),
@@ -4023,6 +4033,7 @@ mod tests {
             ("oauth_wizard", |s| s.oauth_wizard = true, EscTarget::OauthWizard),
             ("migration_modal", |s| s.migration_modal = true, EscTarget::MigrationModal),
             ("reminder_editor_modal", |s| s.reminder_editor_modal = true, EscTarget::ReminderEditor),
+            ("conflicts_modal", |s| s.conflicts_modal = true, EscTarget::ConflictsModal),
             ("ics_import_open", |s| s.ics_import_open = true, EscTarget::IcsImport),
             ("palette_open", |s| s.palette_open = true, EscTarget::Palette),
             ("quickadd_open", |s| s.quickadd_open = true, EscTarget::QuickAdd),

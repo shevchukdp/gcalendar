@@ -13000,6 +13000,22 @@ fn conflicts_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
         .show(ctx, |ui| {
             ui.set_min_width(360.0);
             ui.set_max_width(480.0);
+            // The window is non-collapsible (no title-bar X), so the explicit
+            // ✕ is the only in-surface dismiss affordance (Esc mirrors it).
+            ui.horizontal(|ui| {
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        if ui
+                            .small_button(txt("✕", 10.0, t.muted))
+                            .on_hover_text(tr("popover.close"))
+                            .clicked()
+                        {
+                            close_conflicts_modal(ctx);
+                        }
+                    },
+                );
+            });
             let open_count = app
                 .conflict_summaries
                 .iter()
@@ -13141,6 +13157,19 @@ fn conflicts_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
 /// 0.4.1: open the conflicts modal (topbar ⚠ chip).
 fn open_conflicts_modal(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_persisted(egui::Id::unique("conflicts-modal"), true));
+}
+
+/// Whether the 0.4.1 conflicts modal is open (egui-persisted flag).
+pub fn conflicts_modal_open(ctx: &egui::Context) -> bool {
+    ctx
+        .data_mut(|d| d.get_persisted::<bool>(egui::Id::unique("conflicts-modal")))
+        .unwrap_or(false)
+}
+
+/// Esc on the conflicts modal: dismiss without resolving (mirrors the ✕
+/// button; no resolution action is taken on the rows).
+pub fn close_conflicts_modal(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_persisted(egui::Id::unique("conflicts-modal"), false));
 }
 
 /// Task D8 §⑥: Storage — gcal's storage-profile section (Tempora lacks it):

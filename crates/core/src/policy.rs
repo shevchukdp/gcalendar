@@ -376,6 +376,7 @@ mod tests {
 
     /// Test label parser: `{"l":"<id>"}` / `{"r":"<id>"}` → label = id,
     /// time = created + 1h.
+    #[allow(dead_code)]
     fn test_labels(r: &ConflictRecord) -> Option<(String, DateTime<Utc>)> {
         let v: serde_json::Value = serde_json::from_str(&r.local_json).ok()?;
         let id = v.get("l")?.as_str()?;
@@ -383,6 +384,7 @@ mod tests {
     }
 
     /// Remote-side variant of [`test_labels`].
+    #[allow(dead_code)]
     fn test_labels_remote(r: &ConflictRecord) -> Option<(String, DateTime<Utc>)> {
         let v: serde_json::Value = serde_json::from_str(&r.remote_json).ok()?;
         let id = v.get("r")?.as_str()?;
