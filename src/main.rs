@@ -148,6 +148,86 @@ pub enum MotionMode {
     Off,
 }
 
+impl MotionMode {
+    /// The value stored in the `animation_mode` settings row.
+    pub const fn key(self) -> &'static str {
+        match self {
+            MotionMode::Full => "full",
+            MotionMode::Minimal => "minimal",
+            MotionMode::Off => "off",
+        }
+    }
+
+    /// Resolve a stored settings row; anything else falls back to `Full`.
+    pub fn from_stored(stored: &str) -> Self {
+        match stored {
+            "minimal" => MotionMode::Minimal,
+            "off" => MotionMode::Off,
+            _ => MotionMode::Full,
+        }
+    }
+
+    /// 0.4.2 animation scale: 1.0 full, 0.5 minimal, 0.0 off (instant).
+    pub fn scale(self) -> f32 {
+        match self {
+            MotionMode::Full => 1.0,
+            MotionMode::Minimal => 0.5,
+            MotionMode::Off => 0.0,
+        }
+    }
+}
+
+/// 0.4.2 appearance: theme selection persisted in the `theme_mode` settings
+/// row. `System` follows the OS light/dark preference (eframe
+/// `ThemePreference::System`), resolved per frame via
+/// [`resolve_theme`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeMode {
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    /// The value stored in the `theme_mode` settings row.
+    pub const fn key(self) -> &'static str {
+        match self {
+            ThemeMode::System => "system",
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
+        }
+    }
+
+    /// Resolve a stored settings row; anything else falls back to `System`.
+    pub fn from_stored(stored: &str) -> Self {
+        match stored {
+            "light" => ThemeMode::Light,
+            "dark" => ThemeMode::Dark,
+            _ => ThemeMode::System,
+        }
+    }
+
+    /// The egui theme preference for the native window.
+    pub fn preference(self) -> egui::ThemePreference {
+        match self {
+            ThemeMode::System => egui::ThemePreference::System,
+            ThemeMode::Light => egui::ThemePreference::Light,
+            ThemeMode::Dark => egui::ThemePreference::Dark,
+        }
+    }
+}
+
+/// 0.4.2: resolve the effective dark flag from the theme mode and the OS
+/// preference (`system_dark` = the OS is in dark mode). `System` follows the
+/// OS; explicit Light/Dark win. Pure — unit-tested.
+pub fn resolve_theme(mode: ThemeMode, system_dark: bool) -> bool {
+    match mode {
+        ThemeMode::System => system_dark,
+        ThemeMode::Light => false,
+        ThemeMode::Dark => true,
+    }
+}
+
 /// Agenda scope (design-copy N27): "21 days" (the existing 21-day window,
 /// default) or "all" (±5 years around the anchor). The choice persists in
 /// the `agenda_scope` settings row (the `shortcut:global`/`sync_policy`
@@ -438,6 +518,10 @@ pub struct GCalendarApp {
     /// Agenda scope in days (21-day scope).
     agenda_days: i64,
     animation: MotionMode,
+    /// 0.4.2 appearance: theme selection (persisted `theme_mode` row).
+    theme_mode: ThemeMode,
+    /// 0.4.2: the OS dark preference last resolved into `dark`.
+    last_system_dark: bool,
 
     /// §5.4 settings: display zone, default Quick Add target, taskbar flag,
     /// sync policy. Day columns and all-day rows follow `display_tz`.
@@ -590,7 +674,7 @@ impl GCalendarApp {
     ) -> Self {
         let now = SystemClock.now();
         // "System" theme: follow the Windows light/dark preference (spec §5.3).
-        let dark = cc.egui_ctx.system_theme() == Some(egui::Theme::Dark);
+        let system_dark = cc.egui_ctx.system_theme() == Some(egui::Theme::Dark);
         // Where the store lives: `--data-dir` > `GCAL_DATA_DIR` > the remembered
         // pointer > ask the user (first run). Screenshot mode always uses an
         // in-memory demo store so captures never touch real data.
@@ -657,6 +741,19 @@ impl GCalendarApp {
             .as_ref()
             .and_then(|d| d.setting("sync_policy").ok().flatten())
             .unwrap_or_else(|| "incremental".into());
+        // 0.4.2 appearance: theme mode + animation tier (the `sync_policy`
+        // settings-row pattern; missing/corrupted rows fall back to defaults).
+        let theme_mode = db
+            .as_ref()
+            .and_then(|d| d.setting("theme_mode").ok().flatten())
+            .map(|v| ThemeMode::from_stored(&v))
+            .unwrap_or(ThemeMode::System);
+        let dark = resolve_theme(theme_mode, system_dark);
+        let animation = db
+            .as_ref()
+            .and_then(|d| d.setting("animation_mode").ok().flatten())
+            .map(|v| MotionMode::from_stored(&v))
+            .unwrap_or(MotionMode::Full);
         // Topbar (task D4): editable title + density preference.
         let header_title = db
             .as_ref()
@@ -739,7 +836,9 @@ impl GCalendarApp {
             status_line: String::new(),
             snap_minutes: 15,
             agenda_days: 21,
-            animation: MotionMode::Full,
+            animation,
+            theme_mode,
+            last_system_dark: system_dark,
             display_tz,
             default_account_id,
             taskbar_enabled,
@@ -789,6 +888,7 @@ impl GCalendarApp {
             vault_watcher: None,
             vault_dirty_at: None,
         };
+        cc.egui_ctx.set_theme(app.theme_mode.preference());
         ui::install(&cc.egui_ctx, app.dark);
         if let Some(d) = app.db.as_ref() {
             // Crash recovery: ops left `in_flight` by a previous run are handed
@@ -817,6 +917,8 @@ impl GCalendarApp {
                     if app.taskbar_enabled { "1" } else { "0" }.to_string(),
                 ),
                 ("sync_policy", app.sync_policy.clone()),
+                ("theme_mode", app.theme_mode.key().to_string()),
+                ("animation_mode", app.animation.key().to_string()),
                 // N27: the agenda scope row is self-describing too.
                 ("agenda_scope", app.agenda_scope.key().to_string()),
                 // Obsidian Phase 1: the vault connector rows too (empty path/
@@ -3523,6 +3625,17 @@ impl eframe::App for GCalendarApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame += 1;
+        // 0.4.2: follow OS theme changes live while the mode is `System`.
+        // Re-resolve per frame; an explicit Light/Dark choice wins.
+        let system_dark = ui.ctx().system_theme() == Some(egui::Theme::Dark);
+        if system_dark != self.last_system_dark || self.theme_mode != ThemeMode::System {
+            self.last_system_dark = system_dark;
+            let dark = resolve_theme(self.theme_mode, system_dark);
+            if dark != self.dark {
+                self.dark = dark;
+                ui::install(ui.ctx(), dark);
+            }
+        }
         ui::draw(ui, self);
         // task B7: the credentials wizard floats above every view, drawn
         // from the login plumbing (ui.rs stays untouched for the other
@@ -3681,8 +3794,8 @@ mod tests {
     use eframe::egui;
 
     use super::{
-        DeleteCalendarOutcome, EscTarget, GCalendarApp, KeyAction, KeyGate, MotionMode,
-        OAuthWizard, OverlaySnapshot, QuickAddMode, SystemClock, ViewMode,
+        resolve_theme, DeleteCalendarOutcome, EscTarget, GCalendarApp, KeyAction, KeyGate,
+        MotionMode, OAuthWizard, OverlaySnapshot, QuickAddMode, SystemClock, ThemeMode, ViewMode,
         data::{demo_accounts, demo_calendars, demo_events, demo_task_lists, demo_tasks},
         demo_conflicts, draw_oauth_wizard, event_reminders_op_payload, key_action, mask_secret,
         next_esc_target, oauth_first_incomplete_step, oauth_step_complete,
@@ -3692,6 +3805,34 @@ mod tests {
     use crate::storage::DataLocation;
     use gcalendar_core::Clock as _; // brings `SystemClock::now` into scope
     use gcalendar_core::models::{Reminder, ReminderMethod, ReminderUnit};
+
+    // ---- 0.4.2 appearance: theme resolution + animation scale ----
+
+    #[test]
+    fn resolve_theme_follows_system_only_in_system_mode() {
+        assert!(resolve_theme(ThemeMode::System, true));
+        assert!(!resolve_theme(ThemeMode::System, false));
+        assert!(!resolve_theme(ThemeMode::Light, true));
+        assert!(!resolve_theme(ThemeMode::Light, false));
+        assert!(resolve_theme(ThemeMode::Dark, false));
+        assert!(resolve_theme(ThemeMode::Dark, true));
+        assert_eq!(ThemeMode::from_stored("dark"), ThemeMode::Dark);
+        assert_eq!(ThemeMode::from_stored("light"), ThemeMode::Light);
+        assert_eq!(ThemeMode::from_stored("system"), ThemeMode::System);
+        assert_eq!(ThemeMode::from_stored("garbage"), ThemeMode::System);
+        assert_eq!(ThemeMode::Dark.key(), "dark");
+    }
+
+    #[test]
+    fn animation_scale_maps_tiers_to_one_half_zero() {
+        assert_eq!(MotionMode::Full.scale(), 1.0);
+        assert_eq!(MotionMode::Minimal.scale(), 0.5);
+        assert_eq!(MotionMode::Off.scale(), 0.0);
+        assert_eq!(MotionMode::from_stored("off"), MotionMode::Off);
+        assert_eq!(MotionMode::from_stored("minimal"), MotionMode::Minimal);
+        assert_eq!(MotionMode::from_stored("nope"), MotionMode::Full);
+        assert_eq!(MotionMode::Minimal.key(), "minimal");
+    }
 
     // ---- task D34: the calendar delete gate ----
 
@@ -4263,6 +4404,8 @@ mod tests {
             snap_minutes: 15,
             agenda_days: 21,
             animation: MotionMode::Full,
+            theme_mode: ThemeMode::System,
+            last_system_dark: false,
             display_tz: None,
             default_account_id: None,
             taskbar_enabled: true,
