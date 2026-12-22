@@ -125,6 +125,9 @@ describe("i18n", () => {
     "obsidian.rescan", "obsidian.badge", "obsidian.daily_note", "obsidian.daily_note_missing",
     "obsidian.no_daily_notes", "obsidian.scan_ok", "obsidian.err_no_path", "obsidian.err_not_found",
     "obsidian.err_not_dir", "obsidian.err_not_vault", "obsidian.read_only",
+    // 0.5.2 ICS import (modal + status-line summary)
+    "ics.import", "ics.title", "ics.path_hint", "ics.cancel", "ics.path_required",
+    "ics.parse_error", "ics.no_events", "ics.imported", "ics.skipped", "ics.failed",
   ];
 
   it("key-set parity across the four TS catalogs (single ID source, spec §5.7)", () => {

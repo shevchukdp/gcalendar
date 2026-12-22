@@ -12237,30 +12237,45 @@ fn submit_quick_add(app: &mut GCalendarApp) {
 /// longer checks Escape locally — a higher-priority overlay must not be
 /// closed by the same press).
 fn ics_import_window(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
-    egui::Window::new(gcalendar_i18n::tr(&app.locale, "ics.import").unwrap_or_default())
+    let mut open = app.ics_import_open;
+    egui::Window::new(gcalendar_i18n::tr(&app.locale, "ics.title").unwrap_or_default())
+        .open(&mut open)
         .default_pos([380.0, 140.0])
         .resizable(false)
         .show(ctx, |ui| {
-            ui.add(
+            ui.label(txt(
+                gcalendar_i18n::tr(&app.locale, "ics.path_hint").unwrap_or_default(),
+                11.0,
+                t.muted,
+            ));
+            let resp = ui.add(
                 egui::TextEdit::singleline(&mut app.ics_import_path)
                     .hint_text("C:\\path\\to\\events.ics")
                     .desired_width(300.0),
             );
-            if ui
-                .button(txt(gcalendar_i18n::tr(&app.locale, "ics.import").unwrap_or_default(), 12.0, t.accent))
-                .clicked()
-            {
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 app.submit_ics_import();
             }
-            ui.label(txt(
-                gcalendar_i18n::fmt_msg(
-                    &gcalendar_i18n::tr(&app.locale, "sync.pending").unwrap_or_default(),
-                    &[&app.events.iter().filter(|e| e.deleted_at.is_none() && e.external_id.is_none()).count().to_string()],
-                ),
-                11.0,
-                t.muted,
-            ));
+            ui.horizontal(|ui| {
+                if ui
+                    .button(txt(gcalendar_i18n::tr(&app.locale, "ics.import").unwrap_or_default(), 12.0, t.accent))
+                    .clicked()
+                {
+                    app.submit_ics_import();
+                }
+                if ui
+                    .button(txt(gcalendar_i18n::tr(&app.locale, "ics.cancel").unwrap_or_default(), 12.0, t.text))
+                    .clicked()
+                {
+                    app.ics_import_open = false;
+                }
+            });
         });
+    // The window's own X (`.open`) closes it; the Esc cascade in `main.rs`
+    // closes it through `EscTarget::IcsImport`. Either way never re-open it.
+    if !open {
+        app.ics_import_open = false;
+    }
 }
 
 /// Maps `core::models::Event::validate` messages onto the locale catalog.
