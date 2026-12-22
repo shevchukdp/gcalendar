@@ -10987,6 +10987,79 @@ fn palette(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                 }
             });
 
+            // ---- 0.7.0: colour chips — multi-select OR over the 11 palette
+            //     slots. A swatch toggles its slot id (1..=11) in
+            //     `search_filter.color_ids`; an empty list = no colour
+            //     restriction. Swatches render the *active* event palette
+            //     (canonical or the `color_preset` row) via
+            //     `active_event_colors`, so the chips match what the grid
+            //     shows.
+            let cols = active_event_colors(app);
+            let color_on = !app.search_filter.color_ids.is_empty();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(txt(
+                    gcalendar_i18n::tr(&app.locale, "search.filter.color")
+                        .unwrap_or_default(),
+                    10.5,
+                    t.muted,
+                ));
+                // "All colours" chip: active while no slot is picked;
+                // clicking it clears the pick (mirrors the date-range
+                // "All" chip).
+                if ui
+                    .add(
+                        egui::Button::new(txt(
+                            gcalendar_i18n::tr(&app.locale, "search.filter.color_all")
+                                .unwrap_or_default(),
+                            10.5,
+                            if color_on { t.muted } else { t.accent },
+                        ))
+                        .fill(if color_on { t.surface } else { t.accent_container })
+                        .corner_radius(10.0),
+                    )
+                    .clicked()
+                {
+                    if color_on {
+                        app.search_filter.color_ids.clear();
+                        app.palette_hits = None;
+                    }
+                }
+                for (i, hex) in cols.iter().enumerate() {
+                    let n = (i + 1) as u8;
+                    let picked = app.search_filter.color_ids.iter().any(|c| *c == n);
+                    let sw = hex_color(hex, t.accent);
+                    if ui
+                        .add(
+                            egui::Button::new(txt(
+                                color_name(&app.locale, n),
+                                10.5,
+                                if picked { t.accent } else { t.text2 },
+                            ))
+                            .fill(sw.gamma_multiply(0.25))
+                            .stroke(Stroke::new(if picked { 2.0 } else { 1.0 }, sw))
+                            .corner_radius(10.0),
+                        )
+                        .clicked()
+                    {
+                        let ids = &mut app.search_filter.color_ids;
+                        match ids.iter().position(|c| *c == n) {
+                            Some(pos) => {
+                                ids.remove(pos);
+                                // Reaching the empty state is a filter
+                                // change too — drop the cached hits.
+                                if ids.is_empty() {
+                                    app.palette_hits = None;
+                                }
+                            }
+                            None => {
+                                ids.push(n);
+                                app.palette_hits = None;
+                            }
+                        }
+                    }
+                }
+            });
+
             // Saved searches: click reloads the (query, filter), ✕ deletes.
             if app.saved_searches.is_empty() {
                 ui.label(txt(

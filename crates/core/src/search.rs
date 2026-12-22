@@ -13,7 +13,12 @@ use serde::{Deserialize, Serialize};
 /// Post-filter over full-text search hits (0.4.0). Pure data — the same
 /// struct is serialized into the `saved_searches.filter_json` column, so
 /// this serde shape is part of the persistence contract.
+/// `#[serde(default)]` (0.7.0): a filter row written before a dimension
+/// existed (no `color_ids` key) still parses — the missing field falls
+/// back to `Default` (an empty list = "no restriction" for that
+/// dimension), so saved searches keep working across schema growth.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SearchFilter {
     /// Non-empty = keep only hits owned by one of these calendars.
     pub calendar_ids: Vec<String>,
@@ -279,5 +284,44 @@ mod tests {
             out.iter().map(|x| x.cal.as_deref()).collect::<Vec<_>>(),
             vec![Some("c1"), Some("c2")]
         );
+    }
+
+    /// 0.7.0: filter rows written before a dimension existed (no `color_ids`
+    /// key) must still parse — the field defaults to empty, which is the
+    /// "no colour restriction" shape.
+    #[test]
+    fn legacy_filter_json_without_color_ids_deserializes() {
+        let f: SearchFilter =
+            serde_json::from_str(r#"{"calendar_ids":["c1"],"from":"2026-12-22T09:00:00Z","to":null}"#)
+                .unwrap();
+        assert_eq!(f.calendar_ids, vec!["c1".to_string()]);
+        assert_eq!(f.from, Some(t(9)));
+        assert!(f.to.is_none());
+        assert!(f.color_ids.is_empty());
+        // An empty colour list is the pass-through: only the calendar
+        // dimension above is active.
+        let hits = vec![
+            h(Some("c1"), Some(t(9)), Some(3)), // any colour survives
+            h(Some("c2"), Some(t(9)), None),     // wrong calendar — out
+        ];
+        assert_eq!(filter_hits(&hits, &f, view).len(), 1);
+    }
+
+    /// 0.7.0: the colour dimension round-trips through the persisted JSON
+    /// shape (saved searches).
+    #[test]
+    fn color_ids_round_trip_through_json() {
+        let f = SearchFilter {
+            color_ids: vec![7, 1],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&f).unwrap();
+        assert!(json.contains("\"color_ids\":[7,1]"));
+        let back: SearchFilter = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, f);
+        // Explicit empty list also parses (the UI clears with `[]`, not by
+        // omitting the key).
+        let none: SearchFilter = serde_json::from_str(r#"{"color_ids":[]}"#).unwrap();
+        assert!(none.is_empty());
     }
 }

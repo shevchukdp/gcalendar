@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-22
+
+### Highlights
+
+- **Filter your searches by colour.** The search window now has a row of colour chips: click any swatch (you can pick several — results match any of the picked colours) to narrow results to events, tasks and calendars in those colours. "All colors" clears the pick, and the swatches follow your current colour preset, so they match what the calendar grid shows.
+- **Saved searches remember your colours.** Saving a search now stores the picked colours with it, and saved searches written before colours existed still open correctly.
+
+### Added
+
+- `src/ui.rs`: colour chip row in the palette search (multi-select OR over `SearchFilter.color_ids`, slots 1–11, "All colors" clear chip); swatch colours come from `active_event_colors` — the 0.4.2 preset-aware palette helper is now wired into the UI instead of being dead code
+- `crates/core/src/search.rs`: `#[serde(default)]` on `SearchFilter` so `saved_searches.filter_json` rows without a `color_ids` key parse as "no colour restriction"; new tests: legacy-JSON deserialization + `color_ids` round-trip
+- i18n: `search.filter.color_all` in en/ru/uk/de + TS mirror (all four records); key added to `NEW_KEYS` in `src/lib/smoke.test.ts`
+
+### Changed
+
+- Version 0.6.0 → 0.7.0 (workspace, Tauri, npm, installer, both lockfiles)
+
 ## [0.6.0] - 2026-12-22
 
 ### Highlights

@@ -139,6 +139,8 @@ describe("i18n", () => {
     // 0.5.1 + 0.6.0 event templates (save/apply/delete in Quick Add)
     "templates.title", "templates.save", "templates.apply", "templates.empty",
     "templates.name_prompt", "templates.delete",
+    // 0.7.0 search colour chips (multi-select OR over SearchFilter.color_ids)
+    "search.filter.color_all",
   ];
 
   it("key-set parity across the four TS catalogs (single ID source, spec §5.7)", () => {
