@@ -2751,6 +2751,39 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_event_produces_an_independent_copy() {
+        let db = open();
+        db.upsert_calendar(&cal()).unwrap();
+        let src = Event {
+            rrule: Some("FREQ=WEEKLY;BYDAY=MO".into()),
+            ..ev("e1", "c1", "a1")
+        };
+        db.upsert_event(&src).unwrap();
+
+        let copy = gcalendar_core::recurrence::duplicate_event(&src, "local-copy-1", "(copy)");
+        db.upsert_event(&copy).unwrap();
+
+        // both rows exist; the copy is shifted by one week (weekly rule),
+        // the original is untouched
+        let from = Utc.with_ymd_and_hms(2026, 12, 15, 0, 0, 0).unwrap();
+        let to = Utc.with_ymd_and_hms(2026, 12, 22, 23, 59, 0).unwrap();
+        let both = db.list_events(Some(&["a1".to_string()]), from, to).unwrap();
+        assert_eq!(both.len(), 2);
+        let orig = both.iter().find(|e| e.id == "e1").unwrap();
+        let dup = both.iter().find(|e| e.id == "local-copy-1").unwrap();
+        assert_eq!(dup.summary, "Ee1 (copy)");
+        assert!(dup.external_id.is_none());
+        assert_eq!(dup.rrule, Some("FREQ=WEEKLY;BYDAY=MO".into()));
+        assert_eq!(dup.start, src.start + chrono::Duration::days(7));
+        assert_eq!(dup.end - dup.start, src.end - src.start);
+        assert_eq!(dup.reminders.len(), 1);
+        assert_eq!(dup.reminders[0].amount, 5);
+        assert_eq!(orig.start, src.start);
+        assert_eq!(orig.summary, "Ee1");
+        assert_eq!(orig.external_id.as_deref(), Some("g-e1"));
+    }
+
+    #[test]
     fn export_and_backup_snapshot() {
         let db = open();
         db.upsert_calendar(&cal()).unwrap();

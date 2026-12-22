@@ -566,6 +566,9 @@ fn en() -> HashMap<&'static str, &'static str> {
         "detail.edit" => "Edit",
         "detail.delete" => "Delete",
         "detail.close" => "Close",
+        // 0.10.0 duplicate action (detail panel copy glyph + title suffix)
+        "event.duplicate" => "Duplicate",
+        "event.duplicate_suffix" => "(copy)",
         // calendar delete confirm dialog (task D34): plural-safe count line
         // picked by `gcalendar_i18n::plural` (one/few/many/other)
         "calendars.delete_title" => "Delete calendar",
@@ -1225,6 +1228,9 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "detail.edit" => "Изменить",
         "detail.delete" => "Удалить",
         "detail.close" => "Закрыть",
+        // 0.10.0 duplicate action
+        "event.duplicate" => "Дублировать",
+        "event.duplicate_suffix" => "(копия)",
         // calendar delete confirm dialog (task D34)
         "calendars.delete_title" => "Удалить календарь",
         "calendars.delete_confirm" => "Удалить «{}»? Это действие нельзя отменить.",
@@ -1879,6 +1885,9 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "detail.edit" => "Змінити",
         "detail.delete" => "Видалити",
         "detail.close" => "Закрити",
+        // 0.10.0 duplicate action
+        "event.duplicate" => "Дублювати",
+        "event.duplicate_suffix" => "(копія)",
         // calendar delete confirm dialog (task D34)
         "calendars.delete_title" => "Видалити календар",
         "calendars.delete_confirm" => "Видалити «{}»? Цю дію не можна скасувати.",
@@ -2619,6 +2628,9 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "detail.edit" => "Bearbeiten",
         "detail.delete" => "Löschen",
         "detail.close" => "Schließen",
+        // 0.10.0 duplicate action
+        "event.duplicate" => "Duplizieren",
+        "event.duplicate_suffix" => "(Kopie)",
         // calendar delete confirm dialog (task D34)
         "calendars.delete_title" => "Kalender löschen",
         "calendars.delete_confirm" => "„{}“ löschen? Dies kann nicht rückgängig gemacht werden.",

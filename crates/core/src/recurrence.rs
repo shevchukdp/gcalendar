@@ -4,7 +4,7 @@
 //! EXDATE removes occurrences, RDATE adds them. “This and following” splits
 //! are expressed as new masters with `UNTIL` — see [`split_this_and_following`].
 
-use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Months, NaiveDateTime, TimeZone, Utc};
 use rrule::{RRule, RRuleSet, Tz, Unvalidated};
 
 use crate::models::Event;
@@ -166,6 +166,59 @@ pub fn split_this_and_following(
     SplitResult { this, new_master, old_until: until }
 }
 
+/// 0.10.0 Duplicate: the start shift for the copy of an event. One unit of
+/// the event's recurrence: `FREQ=WEEKLY` → +7 days, `FREQ=MONTHLY` → +1
+/// month (the day is clamped to the target month's last day — Jan 31 →
+/// Feb 28/29 via chrono's clamping `Months` arithmetic), `FREQ=DAILY` → +1 day,
+/// `FREQ=YEARLY` → +1 year. Non-recurring or unparseable rules: +1 day.
+pub fn duplicate_shift(start: DateTime<Utc>, rrule: Option<&str>) -> DateTime<Utc> {
+    let freq = rrule
+        .filter(|s| !s.trim().is_empty())
+        .map(parse_rrule)
+        .and_then(|parts| parts.freq);
+    match freq {
+        Some(RecurrenceFreq::Daily) | None => start + chrono::Duration::days(1),
+        Some(RecurrenceFreq::Weekly) => start + chrono::Duration::days(7),
+        Some(RecurrenceFreq::Monthly) => (start.naive_utc() + Months::new(1)).and_utc(),
+        Some(RecurrenceFreq::Yearly) => (start.naive_utc() + Months::new(12)).and_utc(),
+    }
+}
+
+/// 0.10.0 Duplicate: build the independent copy of `ev` under the fresh
+/// local `new_id`. Every field is copied (location, description, color,
+/// calendar, reminders, RRULE/EXDATE/RDATE); the title gains `title_suffix`
+/// (the localized "(copy)" marker, a leading space added here unless the
+/// original title is empty), `start` moves to [`duplicate_shift`] and the
+/// original duration is preserved. Identity fields reset so the copy is a
+/// brand-new local event (no Google id / etag / series linkage) — it is
+/// persisted and queued for insert exactly like a Quick-Add event, and
+/// `ev` stays untouched.
+pub fn duplicate_event(ev: &Event, new_id: &str, title_suffix: &str) -> Event {
+    let start = duplicate_shift(ev.start, ev.rrule.as_deref());
+    let dur = ev.end.signed_duration_since(ev.start).num_minutes().max(0);
+    let summary = if ev.summary.trim().is_empty() {
+        title_suffix.to_string()
+    } else {
+        format!("{} {}", ev.summary, title_suffix)
+    };
+    Event {
+        id: new_id.to_string(),
+        external_id: None,
+        source_key: None,
+        summary,
+        start,
+        end: start + chrono::Duration::minutes(dur),
+        rrule: ev.rrule.clone(),
+        exdates: ev.exdates.clone(),
+        rdates: ev.rdates.clone(),
+        recurring_event_id: None,
+        original_start_time: None,
+        etag: None,
+        deleted_at: None,
+        ..ev.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,6 +334,98 @@ mod tests {
         let starts = expand_occurrences(&m, from, to);
         assert_eq!(starts.len(), 5);
         assert_eq!(m.reminders[0].minutes_before(), 5);
+    }
+
+    // ---- 0.10.0 duplicate: next-occurrence shift ----
+
+    #[test]
+    fn duplicate_shift_follows_the_recurrence_unit() {
+        let start = Utc.with_ymd_and_hms(2026, 12, 20, 9, 0, 0).unwrap();
+        // weekly → +7 days
+        assert_eq!(
+            duplicate_shift(start, Some("FREQ=WEEKLY;BYDAY=MO")),
+            start + chrono::Duration::days(7)
+        );
+        // daily → +1 day; no rule → +1 day; unparseable rule → +1 day
+        assert_eq!(duplicate_shift(start, Some("FREQ=DAILY")), start + chrono::Duration::days(1));
+        assert_eq!(duplicate_shift(start, None), start + chrono::Duration::days(1));
+        assert_eq!(duplicate_shift(start, Some("NOT-A-RULE")), start + chrono::Duration::days(1));
+        assert_eq!(duplicate_shift(start, Some("  ")), start + chrono::Duration::days(1));
+        // yearly → +1 year (month-end clamp applies, see below)
+        let jan31 = Utc.with_ymd_and_hms(2027, 1, 31, 9, 0, 0).unwrap();
+        assert_eq!(
+            duplicate_shift(jan31, Some("FREQ=YEARLY")),
+            (jan31.naive_utc() + chrono::Months::new(12)).and_utc()
+        );
+    }
+
+    #[test]
+    fn duplicate_shift_month_overflow_clamps_to_last_day() {
+        // Jan 31 2027 + 1 month → Feb 28 2027 (not a leap year)
+        let jan31 = Utc.with_ymd_and_hms(2027, 1, 31, 10, 30, 0).unwrap();
+        let shifted = duplicate_shift(jan31, Some("FREQ=MONTHLY"));
+        assert_eq!(shifted, Utc.with_ymd_and_hms(2027, 2, 28, 10, 30, 0).unwrap());
+        // Jan 31 2028 + 1 month → Feb 29 2028 (leap year)
+        let jan31_28 = Utc.with_ymd_and_hms(2028, 1, 31, 10, 30, 0).unwrap();
+        assert_eq!(
+            duplicate_shift(jan31_28, Some("FREQ=MONTHLY")),
+            Utc.with_ymd_and_hms(2028, 2, 29, 10, 30, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn duplicate_event_copies_fields_resets_identity_and_keeps_original() {
+        let src = Event {
+            id: "m1".into(),
+            external_id: Some("g-m1".into()),
+            summary: "Standup".into(),
+            start: Utc.with_ymd_and_hms(2027, 1, 31, 9, 0, 0).unwrap(),
+            end: Utc.with_ymd_and_hms(2027, 1, 31, 9, 30, 0).unwrap(),
+            rrule: Some("FREQ=MONTHLY".into()),
+            exdates: vec!["20270228T090000Z".into()],
+            rdates: vec!["20270315T090000Z".into()],
+            color_id: Some(3),
+            etag: Some("etag-1".into()),
+            recurring_event_id: Some("m0".into()),
+            original_start_time: Some("20270131T090000Z".into()),
+            ..master()
+        };
+        let copy = duplicate_event(&src, "local-1", "(copy)");
+        // identity reset: a fresh local event
+        assert_eq!(copy.id, "local-1");
+        assert!(copy.external_id.is_none());
+        assert!(copy.source_key.is_none());
+        assert!(copy.etag.is_none());
+        assert!(copy.recurring_event_id.is_none());
+        assert!(copy.original_start_time.is_none());
+        assert!(copy.deleted_at.is_none());
+        // title gains the suffix; start clamps to Feb 28; duration kept
+        assert_eq!(copy.summary, "Standup (copy)");
+        assert_eq!(copy.start, Utc.with_ymd_and_hms(2027, 2, 28, 9, 0, 0).unwrap());
+        assert_eq!(copy.end - copy.start, chrono::Duration::minutes(30));
+        // everything else copied
+        assert_eq!(copy.rrule, Some("FREQ=MONTHLY".into()));
+        assert_eq!(copy.exdates, src.exdates);
+        assert_eq!(copy.rdates, src.rdates);
+        assert_eq!(copy.reminders, src.reminders);
+        assert_eq!(copy.color_id, Some(3));
+        assert_eq!(copy.calendar_id, "c1");
+        // original untouched
+        assert_eq!(src.id, "m1");
+        assert_eq!(src.external_id.as_deref(), Some("g-m1"));
+        assert_eq!(src.summary, "Standup");
+    }
+
+    #[test]
+    fn duplicate_event_empty_title_uses_suffix_without_leading_space() {
+        let src = Event {
+            id: "m1".into(),
+            summary: "   ".into(),
+            rrule: None,
+            ..master()
+        };
+        let copy = duplicate_event(&src, "local-2", "(copy)");
+        assert_eq!(copy.summary, "(copy)");
     }
 }
 

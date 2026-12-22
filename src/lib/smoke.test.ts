@@ -143,6 +143,8 @@ describe("i18n", () => {
     "search.filter.color_all",
     // 0.8.0 colour filter chip label (was missing from the smoke list)
     "search.filter.color",
+    // 0.10.0 duplicate action (detail panel copy glyph + title suffix)
+    "event.duplicate", "event.duplicate_suffix",
   ];
 
   it("key-set parity across the four TS catalogs (single ID source, spec §5.7)", () => {
@@ -200,6 +202,15 @@ describe("i18n", () => {
     expect(tr("ru", "err.network")).toBe("ошибка сети: {}");
     expect(tr("uk", "err.id_required")).toBe("потрібен ідентифікатор");
     expect(tr("de", "err.event_not_found")).toBe("Termin nicht gefunden");
+    // 0.10.0 duplicate action values
+    expect(tr("en", "event.duplicate")).toBe("Duplicate");
+    expect(tr("ru", "event.duplicate")).toBe("Дублировать");
+    expect(tr("uk", "event.duplicate")).toBe("Дублювати");
+    expect(tr("de", "event.duplicate")).toBe("Duplizieren");
+    expect(tr("en", "event.duplicate_suffix")).toBe("(copy)");
+    expect(tr("ru", "event.duplicate_suffix")).toBe("(копия)");
+    expect(tr("uk", "event.duplicate_suffix")).toBe("(копія)");
+    expect(tr("de", "event.duplicate_suffix")).toBe("(Kopie)");
   });
 
   it("status.line has exactly 13 positional placeholders in every locale", () => {
