@@ -5036,9 +5036,11 @@ fn render_calendar_menu(
     let edit_label =
         gcalendar_i18n::tr(&app.locale, "detail.edit").unwrap_or_default();
     let reminder_label = gcalendar_i18n::tr(&app.locale, "reminder_editor.open").unwrap_or_default();
-let import_ics_label = gcalendar_i18n::tr(&app.locale, "import_ics").unwrap_or_default();
-let export_ics_label = gcalendar_i18n::tr(&app.locale, "export_ics").unwrap_or_default();
-        gcalendar_i18n::tr(&app.locale, "reminder_editor.open").unwrap_or_default();
+    // ICS: reuse the gear-menu flow (the typed-path import window + the
+    // current-range export) — the context menu only opens the same actions.
+    let import_ics_label = gcalendar_i18n::tr(&app.locale, "ics.import").unwrap_or_default();
+    let export_ics_label =
+        gcalendar_i18n::tr(&app.locale, "ics.export_range").unwrap_or_default();
     let delete_label =
         gcalendar_i18n::tr(&app.locale, "calendars.delete_action").unwrap_or_default();
     // Calendar ACL / sharing (roadmap 0.3): Google-backed calendars open the
@@ -5057,6 +5059,7 @@ let export_ics_label = gcalendar_i18n::tr(&app.locale, "export_ics").unwrap_or_d
     let mut open_share = false;
     let mut delete_calendar = false;
     let mut import_ics = false;
+    let mut export_ics = false;
     let menu_resp = egui::Area::new(egui::Id::unique("sidebar_calendar_menu"))
         .order(egui::Order::Foreground)
         .fixed_pos(anchor)
@@ -5091,6 +5094,18 @@ let export_ics_label = gcalendar_i18n::tr(&app.locale, "export_ics").unwrap_or_d
                         .clicked()
                     {
                         open_reminder = true;
+                    }
+                    if ui
+                        .button(txt(import_ics_label.clone(), 12.0, t.text))
+                        .clicked()
+                    {
+                        import_ics = true;
+                    }
+                    if ui
+                        .button(txt(export_ics_label.clone(), 12.0, t.text))
+                        .clicked()
+                    {
+                        export_ics = true;
                     }
                     // Calendar ACL / sharing: a disabled egui widget gets no
                     // hover of its own, so the not-shareable hint rides a
@@ -5140,6 +5155,16 @@ let export_ics_label = gcalendar_i18n::tr(&app.locale, "export_ics").unwrap_or_d
     if open_reminder {
         open_reminder_editor_modal(ctx, cal_id.clone(), cal_name);
     }
+    if import_ics {
+        // The same typed-path import window the gear menu opens.
+        app.ics_import_path.clear();
+        app.ics_import_open = true;
+    }
+    if export_ics {
+        // Materialises the visible range as an expanded .ics (same pure path
+        // the gear menu uses); a toast reports the written file.
+        app.export_ics_range();
+    }
     if open_share {
         open_calendar_share_modal(ctx, app, &cal);
     }
@@ -5156,7 +5181,7 @@ let export_ics_label = gcalendar_i18n::tr(&app.locale, "export_ics").unwrap_or_d
         }
     });
     let outside = calendar_menu_outside_click(menu_rect, click_pos);
-    if add_calendar || edit_info || open_reminder || open_share || delete_calendar || esc || (!opened_this_frame && outside) {
+    if add_calendar || edit_info || open_reminder || open_share || delete_calendar || import_ics || export_ics || esc || (!opened_this_frame && outside) {
         app.cal_menu = None;
     }
 }
