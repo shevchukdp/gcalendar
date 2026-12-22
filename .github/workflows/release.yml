@@ -168,6 +168,14 @@ jobs:
     runs-on: ubuntu-latest
     environment: release
     steps:
+      # The tag-exists guard below runs `git ls-remote origin` — the job has
+      # no checkout of its own, so `origin` is not configured and the guard
+      # always failed (0.3.2/0.3.3 publish failures). The default ref is
+      # correct for both triggers: tag pushes check out the tag,
+      # workflow_dispatch checks out main.
+      - name: Checkout (tag guard needs a git remote)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
       - name: Resolve release tag
         id: meta
         shell: bash
