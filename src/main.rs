@@ -491,6 +491,11 @@ pub struct GCalendarApp {
     /// 0.4.0: in-memory saved-search list; the store is the source of
     /// truth and [`GCalendarApp::reload_saved_searches`] refreshes it.
     saved_searches: Vec<gcalendar_db::SavedSearch>,
+    /// 0.5.1: in-memory event-template list; the store is the source of
+    /// truth and [`GCalendarApp::reload_event_templates`] refreshes it.
+    event_templates: Vec<gcalendar_core::templates::EventTemplate>,
+    /// 0.5.1: the name draft of the Quick Add "save as template" row.
+    quickadd_template_name: String,
     quickadd_open: bool,
     quickadd_mode: QuickAddMode,
     quickadd_text: String,
@@ -850,6 +855,8 @@ impl GCalendarApp {
             palette_hits: None,
             search_filter: SearchFilter::default(),
             saved_searches: vec![],
+            event_templates: vec![],
+            quickadd_template_name: String::new(),
             quickadd_open: false,
             quickadd_mode: QuickAddMode::TimeRange,
             quickadd_text: String::new(),
@@ -1945,6 +1952,96 @@ impl GCalendarApp {
         self.palette_query = row.query.clone();
         self.search_filter = serde_json::from_str(&row.filter_json).unwrap_or_default();
         self.palette_hits = None;
+    }
+
+    /// 0.5.1: refresh the in-memory event-template list from the store
+    /// (best-effort — mirrors [`GCalendarApp::reload_saved_searches`]; the
+    /// Quick Add popover reloads on every open).
+    pub fn reload_event_templates(&mut self) {
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        self.event_templates = db.list_event_templates().unwrap_or_default();
+    }
+
+    /// 0.5.1: snapshot the current Quick Add form as a named template:
+    /// title/description/location, the `[start, end)` duration in minutes
+    /// (30-min default when the draft has no range yet), the calendar
+    /// settings' colour/calendar id, the recurrence rule and the custom
+    /// reminders (calendar defaults are stored as `None`). Persists through
+    /// the store and refreshes the list; a blank name is refused.
+    pub fn save_current_event_template(&mut self, name: &str) {
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        let Some(draft) = self.quickadd_draft.as_ref() else {
+            return;
+        };
+        if name.trim().is_empty() {
+            return;
+        }
+        let duration = match (draft.schedule.start, draft.schedule.end) {
+            (Some(s), Some(e)) => (e - s).num_minutes().max(0),
+            _ => 30,
+        };
+        let reminders_json = if draft.calendar_settings.reminders_use_default {
+            None
+        } else {
+            serde_json::to_string(&draft.calendar_settings.reminders_custom).ok()
+        };
+        let t = gcalendar_core::templates::EventTemplate {
+            id: String::new(),
+            name: name.trim().to_string(),
+            title: draft.title.clone(),
+            description: draft.description.clone(),
+            location: draft.location.clone(),
+            duration_minutes: duration,
+            color_id: draft.calendar_settings.color_id,
+            calendar_id: draft.calendar_settings.calendar_id.clone(),
+            recurrence: draft.schedule.rrule.clone(),
+            reminders_json,
+        };
+        if db.add_event_template(&t).is_ok() {
+            self.reload_event_templates();
+            self.quickadd_template_name.clear();
+        }
+    }
+
+    /// 0.5.1: drop a template by id and refresh the list (no-op without a
+    /// store or for an unknown id).
+    pub fn remove_event_template(&mut self, id: &str) {
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        if db.delete_event_template(id).is_ok() {
+            self.reload_event_templates();
+        }
+    }
+
+    /// 0.5.1: prefill the open Quick Add draft from a saved template. The
+    /// pure half is [`gcalendar_core::templates::apply_template`]; the
+    /// start anchors on the draft's current start (the grid prefill, or
+    /// now) and the stored duration recomputes the end. Malformed
+    /// reminder JSON falls back to the calendar defaults.
+    pub fn apply_event_template(&mut self, row: &gcalendar_core::templates::EventTemplate) {
+        let Some(draft) = self.quickadd_draft.as_mut() else {
+            return;
+        };
+        let start = draft.schedule.start.unwrap_or_else(Utc::now);
+        let p = gcalendar_core::templates::apply_template(row, start);
+        draft.title = p.title;
+        draft.description = p.description;
+        draft.location = p.location;
+        draft.schedule.start = Some(p.start);
+        draft.schedule.end = Some(p.end);
+        draft.schedule.rrule = p.recurrence;
+        draft.calendar_settings.color_id = p.color_id;
+        draft.calendar_settings.calendar_id = p.calendar_id;
+        draft.calendar_settings.reminders_use_default = p.reminders_json.is_none();
+        draft.calendar_settings.reminders_custom = p
+            .reminders_json
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
     }
 
     /// Human-readable current data folder (sidebar / status line).
@@ -4782,6 +4879,8 @@ mod tests {
             palette_hits: None,
             search_filter: SearchFilter::default(),
             saved_searches: vec![],
+            event_templates: vec![],
+            quickadd_template_name: String::new(),
             quickadd_open: false,
             quickadd_mode: QuickAddMode::TimeRange,
             quickadd_text: String::new(),

@@ -11136,6 +11136,10 @@ fn quick_add(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
         });
         // Initialize sections as collapsed by default
         app.quickadd_sections_open = [false; 6];
+        // 0.5.1: refresh the template picker's list on every open (the
+        // store is the source of truth; saves/deletes reload through the
+        // same method).
+        app.reload_event_templates();
     }
 
     // Compute anchored position
@@ -11596,6 +11600,63 @@ fn render_schedule_section(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens
         }
         schedule.recurrence_phrase = phrase;
     });
+
+    // Templates (0.5.1): a picker over the saved templates — selecting a
+    // name prefills the current draft (the pure half is
+    // gcalendar_core::templates::apply_template) — plus the "save as
+    // template" name field. The list is reloaded on every popover open.
+    {
+        let templates = app.event_templates.clone();
+        ui.horizontal(|ui| {
+            ui.add_space(40.0);
+            ui.label(txt(
+                gcalendar_i18n::tr(&app.locale, "templates.title").unwrap_or_default(),
+                13.0,
+                t.muted,
+            ));
+            ui.add_space(8.0);
+            if templates.is_empty() {
+                ui.label(txt(
+                    gcalendar_i18n::tr(&app.locale, "templates.empty").unwrap_or_default(),
+                    11.0,
+                    t.muted,
+                ));
+            } else {
+                egui::ComboBox::from_id_salt("quickadd_template")
+                    .selected_text(
+                        gcalendar_i18n::tr(&app.locale, "templates.apply").unwrap_or_default(),
+                    )
+                    .show_ui(ui, |ui| {
+                        for tmpl in &templates {
+                            let name = tmpl.name.clone();
+                            if ui.button(txt(name, 12.0, t.text)).clicked() {
+                                app.apply_event_template(tmpl);
+                            }
+                        }
+                    });
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(40.0);
+            let prompt =
+                gcalendar_i18n::tr(&app.locale, "templates.name_prompt").unwrap_or_default();
+            ui.add(
+                egui::TextEdit::singleline(&mut app.quickadd_template_name)
+                    .hint_text(prompt)
+                    .desired_width(width - 180.0),
+            );
+            let save_label =
+                gcalendar_i18n::tr(&app.locale, "templates.save").unwrap_or_default();
+            let save_resp = ui.add_enabled(
+                !app.quickadd_template_name.trim().is_empty(),
+                egui::Button::new(txt(save_label, 11.0, t.accent)).corner_radius(10.0),
+            );
+            if save_resp.clicked() {
+                let name = app.quickadd_template_name.clone();
+                app.save_current_event_template(&name);
+            }
+        });
+    }
 }
 
 fn render_guests_section(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, width: f32) {

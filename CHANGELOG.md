@@ -9,9 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 The 0.5 series (in development, will be merged and released in order):
 
-- **0.5.1 — Event templates**: save/apply Quick Add forms as named templates
 - **0.5.2 — ICS import**: parser + modal + UID dedup
 - **0.5.3 — Backup & restore**: full JSON export/restore with version checking
+
+## [0.5.1] - 2026-12-22
+
+### Highlights
+
+- **One-click event setups.** Save the current Quick Add form (title, duration, calendar, color, repeat, reminders, location, notes) as a named template, then apply it in one click from the new **Templates** row in Quick Add — the form is prefilled for you. Handy for recurring habits ("Standup", "Dentist every 6 months", "Gym").
+
+### Added
+
+- `crates/core/src/templates.rs`: `EventTemplate` + pure `apply_template` (Option defaults covered by tests)
+- `crates/db`: `event_templates` table on every migration path (the v5→v6 step carries the union of `reminder_notifications` + `event_templates`, following the V4→V5 saved_searches pattern) + list/add/delete APIs
+- `src/ui.rs`: Templates row in the Quick Add schedule area (picker + "Save as template" name field + localized empty state), existing egui style, esc/overlay behavior untouched
+- i18n: 5 `templates.*` keys in en/ru/uk/de + TS mirror (all four records)
+
+### Changed
+
+- Version 0.5.0 → 0.5.1 (workspace, Tauri, npm, installer, both lockfiles)
 
 ## [0.5.0] - 2026-12-22
 
