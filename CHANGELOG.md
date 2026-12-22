@@ -5,6 +5,66 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+The 0.4 series (in development, will be merged and released in order):
+
+- **0.4.2 — Appearance**: system theme sync (auto light/dark), color presets (Sunset/Ocean/Forest/Berry), animation toggle (Full/Minimal/Off)
+- **0.4.3 — Quick Add NLP**: locale-aware recurrence phrases ("every Monday", "next Friday 10-11") + expanded recurrence presets
+
+## [0.4.1] - 2026-12-22
+
+### Highlights
+
+- **Sync conflicts are visible now.** When the app and Google disagree (LWW sync), a ⚠ badge in the top bar opens the conflict list: every conflict shows both sides (local vs remote, timestamps) and lets you **Restore local** or **Keep remote** per item — or **Resolve all (keep remote)** in one click.
+
+### Added
+
+- `crates/core/src/policy.rs`: pure `ConflictSummary` + `summarize_conflicts` (newest-first by `remote_at`, expiry via `CONFLICT_TTL_DAYS`, 3 unit tests)
+- `crates/db::list_conflicts_limit` reader over the existing conflict table (no schema change)
+- Conflicts modal in `src/ui.rs` (rows with both sides, expired flag, empty state; ✕ button + Esc via a new `EscTarget::ConflictsModal` in the Esc cascade)
+- i18n: `conflict.restore_local` / `conflict.resolve_all` / `conflict.empty` / `conflict.expires` in en/ru/uk/de + TS mirror (all four records)
+
+### Changed
+
+- Version 0.4.0 → 0.4.1 (workspace, Tauri, npm, installer, both lockfiles)
+
+## [0.4.0] - 2026-12-22
+
+### Highlights
+
+- **Search now filters, not just matches.** The search window gains filter chips (7 days / 30 days / All + calendar scope) that narrow results as you type.
+- **Saved searches.** Store the current query + filter combination under a name and reload it later — saved searches persist in the local database, across restarts.
+
+### Added
+
+- `crates/core/src/search.rs`: pure `SearchFilter` (calendar scope, date window, color scope) + generic `filter_hits` (7 unit tests, inclusive boundaries)
+- `crates/db` schema V4→V5: `saved_searches` table (list/add/delete APIs, millis-timestamp ids — no UUID dependency)
+- Search-palette chip row (date scope + calendar scope + Save) and the saved-searches list, in the existing egui style
+- i18n: 12 `search.filter.*` / `search.saved.*` keys in en/ru/uk/de + TS mirror (all four records)
+
+### Changed
+
+- Version 0.3.3 → 0.4.0 (workspace, Tauri, npm, installer, both lockfiles)
+
+## [0.3.3] - 2026-12-22
+
+### Highlights
+
+- **ICS import/export in the UI** — right-click any calendar in the sidebar to import a .ics file or export events; the existing backend commands are now reachable from the GUI.
+- **Per-calendar colors** — calendars with an explicit color choice show their own color in the sidebar instead of the positional palette cycle.
+- **Search hints** — the search box now shows localized hints and empty-state strings in all four languages.
+
+### Added
+
+- `import_ics` / `export_ics` items in the sidebar calendar context menu (wired to the existing `gcalendar_core::ics` + Tauri commands)
+- `calendar_row_color(index, color_id, t)` — the swatch honors the calendar `color_id` (1..=11 Google palette), falling back to index cycling
+- i18n keys `search.hint` / `search.empty` / `search.no_results` in en/ru/uk/de + TS mirror
+
+### Changed
+
+- Version 0.3.2 → 0.3.3 (workspace, Tauri, npm, installer)
+
 ## [0.3.2] - 2026-12-21
 
 ### Highlights

@@ -3,6 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use gcalendar_core::models::{
@@ -10,7 +11,18 @@ use gcalendar_core::models::{
     TaskList, TaskStatus, Visibility,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 4;
+pub const CURRENT_SCHEMA_VERSION: i64 = 5;
+
+/// 0.4.0 saved-searches table: named query + filter snapshot (the filter is
+/// the JSON of a `gcalendar_core::search::SearchFilter`). Created on every
+/// migration path so fresh and old stores end up identical.
+const SAVED_SEARCHES_DDL: &str = "CREATE TABLE IF NOT EXISTS saved_searches (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  query TEXT NOT NULL,
+  filter_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);";
 
 /// Settings-kv key prefix for staged (locally edited, not yet pushed)
 /// per-calendar default reminders, keyed by local calendar id. The value is
@@ -147,6 +159,45 @@ impl SearchHit {
     }
 }
 
+/// 0.4.0: adapt a [`SearchHit`] to the core filter view
+/// ([`gcalendar_core::search::HitView`], consumed by
+/// `gcalendar_core::search::filter_hits`). A calendar hit reports its own id
+/// as the owning calendar so a scoped search still surfaces the calendar
+/// itself; tasks have no owning calendar or colour.
+pub fn search_hit_view(h: &SearchHit) -> gcalendar_core::search::HitView {
+    match h {
+        SearchHit::Event(e) => gcalendar_core::search::HitView {
+            calendar_id: Some(e.calendar_id.clone()),
+            time: Some(e.start),
+            color_id: e.color_id,
+        },
+        SearchHit::Task(t) => gcalendar_core::search::HitView {
+            calendar_id: None,
+            time: t.due,
+            color_id: None,
+        },
+        SearchHit::Calendar(c) => gcalendar_core::search::HitView {
+            calendar_id: Some(c.id.clone()),
+            time: None,
+            color_id: c.color_id,
+        },
+    }
+}
+
+/// A persisted named search: query + filter snapshot (0.4.0 advanced search).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSearch {
+    pub id: String,
+    pub name: String,
+    pub query: String,
+    /// A `gcalendar_core::search::SearchFilter` as JSON (`'{}'` = no
+    /// filter). Kept raw so the db layer does not own the core type in the
+    /// row shape.
+    pub filter_json: String,
+    /// RFC 3339 UTC; the list orders by it (creation order).
+    pub created_at: String,
+}
+
 pub struct Db {
     conn: Connection,
     path: Option<String>,
@@ -256,13 +307,15 @@ impl Db {
             1 => self.migrate_v1_to_v2(),
             2 => self.migrate_v2_to_v3(),
             3 => self.migrate_v3_to_v4(),
+            4 => self.migrate_v4_to_v5(),
             v if v == CURRENT_SCHEMA_VERSION => Ok(()),
             v => Err(DbError::Other(format!("unknown schema version {v}"))),
         }
     }
 
     /// Full schema (spec §5.4). V2 shape plus the calendars FTS table
-    /// introduced at V3, plus the D33 `calendars.description` column (V4).
+    /// introduced at V3, the D33 `calendars.description` column (V4) and
+    /// the 0.4.0 `saved_searches` table (V5).
     fn create_v2(&self) -> Result<()> {
         self.conn.execute_batch(
             r#"
@@ -426,9 +479,10 @@ CREATE VIRTUAL TABLE IF NOT EXISTS calendars_fts USING fts5(
 "#,
         )?;
         self.conn.execute_batch(FTS_TRIGGERS_SQL)?;
+        self.conn.execute_batch(SAVED_SEARCHES_DDL)?;
         self.rebuild_fts()?;
         self.conn.execute(
-            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '4')",
+            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '5')",
             [],
         )?;
         Ok(())
@@ -597,9 +651,10 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
         }
         // V1 lands straight at the current shape: the FTS batch above already
         // creates all three external-content tables and installs every trigger,
-        // so no separate V2→V3/V3→V4 steps are needed on this path.
+        // so no separate V2→V3/V3→V4/V4→V5 steps are needed on this path.
+        self.conn.execute_batch(SAVED_SEARCHES_DDL)?;
         self.conn.execute(
-            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '4')",
+            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '5')",
             [],
         )?;
         Ok(())
@@ -635,6 +690,7 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
             )?;
         }
         self.conn.execute_batch(FTS_TRIGGERS_SQL)?;
+        self.conn.execute_batch(SAVED_SEARCHES_DDL)?;
         self.rebuild_fts()?;
         self.conn.execute(
             "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '3')",
@@ -661,9 +717,21 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
              );",
         )?;
         self.conn.execute_batch(FTS_TRIGGERS_SQL)?;
+        self.conn.execute_batch(SAVED_SEARCHES_DDL)?;
         self.rebuild_fts()?;
         self.conn.execute(
             "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '4')",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// V4→V5 (0.4.0 advanced search): add the `saved_searches` table so
+    /// named query + filter snapshots persist. Idempotent.
+    fn migrate_v4_to_v5(&self) -> Result<()> {
+        self.conn.execute_batch(SAVED_SEARCHES_DDL)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '5')",
             [],
         )?;
         Ok(())
@@ -1373,6 +1441,49 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
             .collect();
 
         Ok(interleave_round_robin(vec![ev_hits, tk_hits, cal_hits], limit))
+    }
+
+    // ---------- saved searches (0.4.0) ----------
+
+    /// All saved searches, oldest first (creation order).
+    pub fn list_saved_searches(&self) -> Result<Vec<SavedSearch>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, name, query, filter_json, created_at
+             FROM saved_searches ORDER BY created_at, id",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(SavedSearch {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                query: r.get(2)?,
+                filter_json: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Persist a named (query, filter) snapshot. The id is generated here
+    /// (millisecond timestamp — the store has no UUID dependency; a user
+    /// saving two searches in the same millisecond is out of scope) and
+    /// returned so the caller can target the delete.
+    pub fn add_saved_search(&self, name: &str, query: &str, filter_json: &str) -> Result<String> {
+        let now = Utc::now();
+        let id = format!("ss-{}", now.timestamp_millis());
+        self.conn.execute(
+            "INSERT INTO saved_searches(id, name, query, filter_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, name, query, filter_json, iso(&now)],
+        )?;
+        Ok(id)
+    }
+
+    /// Delete a saved search by id (no-op when the id is unknown — the
+    /// palette's ✕ can race a list refresh).
+    pub fn delete_saved_search(&self, id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM saved_searches WHERE id = ?1", params![id])?;
+        Ok(())
     }
 
     // ---------- tasks ----------
@@ -2360,9 +2471,9 @@ mod tests {
         .unwrap();
         let db = Db { conn, path: None };
         db.migrate().unwrap();
-        // D33: V1 lands straight at the current shape (V4) — the FTS batch
+        // D33: V1 lands straight at the current shape (V5) — the FTS batch
         // above already creates the description-widened calendars_fts.
-        assert_eq!(db.schema_version().unwrap(), 4);
+        assert_eq!(db.schema_version().unwrap(), 5);
         let accs = db.list_accounts().unwrap();
         assert!(accs.iter().any(|a| a.id == "google-1"));
         let evs = db.list_events(None, dt(0, 0), dt(23, 59)).unwrap();
@@ -2408,9 +2519,78 @@ mod tests {
                 .any(|h| h.as_calendar().is_some_and(|c| c.id == "c1")),
             "description term must match via the widened FTS: {hits:?}"
         );
-        // Idempotent: a second migrate run is a no-op at the current version.
+        // A second migrate run advances V4→V5 (saved_searches); a third is
+        // a no-op at the current version.
         db.migrate().unwrap();
-        assert_eq!(db.schema_version().unwrap(), 4);
+        assert_eq!(db.schema_version().unwrap(), 5);
+        db.migrate().unwrap();
+        assert_eq!(db.schema_version().unwrap(), 5);
+    }
+
+    #[test]
+    fn v4_to_v5_migration_creates_saved_searches() {
+        // Build a V4-shaped DB by hand (V3 shape + the widened description
+        // column + the V4 marker), then migrate.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO settings(key,value) VALUES('_schema_version','4');
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, provider TEXT NOT NULL DEFAULT 'google', account_email TEXT NOT NULL, display_name TEXT, is_primary INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, revoked_at TEXT);
+             CREATE TABLE calendars (id TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES accounts(id), external_id TEXT, summary TEXT NOT NULL, description TEXT, time_zone TEXT, color_id TEXT, background_color TEXT NOT NULL DEFAULT '#1A73E8', foreground_color TEXT NOT NULL DEFAULT '#FFFFFF', access_role TEXT NOT NULL DEFAULT 'owner' CHECK(access_role IN ('owner','writer','reader','freeBusyReader')), default_reminders_json TEXT NOT NULL DEFAULT '[]', all_day_default_reminders_json TEXT NOT NULL DEFAULT '[]', is_primary INTEGER NOT NULL DEFAULT 0, is_selected INTEGER NOT NULL DEFAULT 1, provenance TEXT NOT NULL DEFAULT 'google', sync_token TEXT, etag TEXT, deleted_at TEXT);
+             CREATE TABLE events (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, calendar_id TEXT NOT NULL, external_id TEXT, source_key TEXT, summary TEXT NOT NULL, description TEXT, location TEXT, start TEXT NOT NULL, end TEXT NOT NULL, all_day INTEGER NOT NULL DEFAULT 0, start_tz TEXT, end_tz TEXT, rrule TEXT, exdate_json TEXT, rdate_json TEXT, recurring_event_id TEXT, original_start_time TEXT, reminder_json TEXT, attendee_json TEXT, organizer TEXT, conference_json TEXT, status TEXT NOT NULL DEFAULT 'confirmed', visibility TEXT NOT NULL DEFAULT 'default', color_id INTEGER, etag TEXT, updated_at TEXT, deleted_at TEXT);
+             CREATE TABLE tasks (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, task_list_id TEXT NOT NULL, external_id TEXT, title TEXT NOT NULL, notes TEXT, status TEXT NOT NULL DEFAULT 'needsAction', due TEXT, parent_task_id TEXT, position TEXT, etag TEXT, deleted_at TEXT);
+             CREATE VIRTUAL TABLE events_fts USING fts5(id UNINDEXED, account_id UNINDEXED, summary, description, location, content='events', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2');
+             CREATE VIRTUAL TABLE tasks_fts USING fts5(id UNINDEXED, account_id UNINDEXED, title, notes, content='tasks', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2');
+             CREATE VIRTUAL TABLE calendars_fts USING fts5(id UNINDEXED, account_id UNINDEXED, summary, description, content='calendars', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2');",
+        )
+        .unwrap();
+        let db = Db { conn, path: None };
+        db.migrate().unwrap();
+        assert_eq!(db.schema_version().unwrap(), 5);
+        // The new path works end to end on the migrated store.
+        let id = db
+            .add_saved_search("work", "standup", r#"{"calendar_ids":["c1"],"from":null,"to":null,"color_ids":[]}"#)
+            .unwrap();
+        assert_eq!(db.list_saved_searches().unwrap()[0].id, id);
+    }
+
+    #[test]
+    fn saved_searches_roundtrip() {
+        let db = open();
+        assert!(db.list_saved_searches().unwrap().is_empty());
+        let id1 = db
+            .add_saved_search(
+                "work",
+                "standup",
+                r#"{"calendar_ids":["c1"],"from":null,"to":null,"color_ids":[1]}"#,
+            )
+            .unwrap();
+        // Ids are millisecond timestamps: a short pause keeps them distinct.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let id2 = db.add_saved_search("personal", "weekend", r#"{}"#).unwrap();
+        let rows = db.list_saved_searches().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, id1); // oldest first
+        assert_eq!(rows[0].name, "work");
+        assert_eq!(rows[0].query, "standup");
+        assert_eq!(
+            rows[0].filter_json,
+            r#"{"calendar_ids":["c1"],"from":null,"to":null,"color_ids":[1]}"#
+        );
+        assert_eq!(rows[1].id, id2);
+        // The filter JSON round-trips through the core filter type.
+        let f: gcalendar_core::search::SearchFilter =
+            serde_json::from_str(&rows[0].filter_json).unwrap();
+        assert_eq!(f.calendar_ids, vec!["c1".to_string()]);
+        assert_eq!(f.color_ids, vec![1]);
+        assert!(f.from.is_none() && f.to.is_none());
+        db.delete_saved_search(&id1).unwrap();
+        let rows = db.list_saved_searches().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, id2);
+        // Deleting an unknown id is a no-op.
+        db.delete_saved_search("nope").unwrap();
+        assert_eq!(db.list_saved_searches().unwrap().len(), 1);
     }
 
     #[test]
