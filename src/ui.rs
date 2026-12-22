@@ -3315,6 +3315,7 @@ fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                         .clicked()
                     {
                         app.palette_open = true;
+                        app.reload_saved_searches();
                     }
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut app.palette_query)
@@ -3328,6 +3329,7 @@ fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                     );
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         app.palette_open = true;
+                        app.reload_saved_searches();
                     }
                     if !app.palette_query.is_empty()
                         && ui
@@ -3354,6 +3356,7 @@ fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                         .clicked()
                     {
                         app.palette_open = true;
+                        app.reload_saved_searches();
                     }
                 });
             });
@@ -10762,6 +10765,154 @@ fn palette(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                 .partition(|h| matches!(h, gcalendar_db::SearchHit::Event(_)));
             let (tasks, calendars): (Vec<_>, Vec<_>) =
                 rest.into_iter().partition(|h| matches!(h, gcalendar_db::SearchHit::Task(_)));
+
+            // ---- 0.4.0: filter chips + saved searches (above the results) ----
+            ui.horizontal(|ui| {
+                // Date-range chips: 7d/30d open an open-ended window over the
+                // hit's time (event start / task due); All clears it. Active
+                // state is derived from `from` so it is stable across frames.
+                let now = app.clock.now();
+                for (key, days) in [("search.filter.range7d", 7), ("search.filter.range30d", 30)] {
+                    let active = app.search_filter
+                        .from
+                        .is_some_and(|f| now.signed_duration_since(f).num_days() == days);
+                    if ui
+                        .add(
+                            egui::Button::new(txt(
+                                gcalendar_i18n::tr(&app.locale, key).unwrap_or_default(),
+                                11.0,
+                                if active { t.accent } else { t.muted },
+                            ))
+                            .fill(if active { t.accent_container } else { t.surface })
+                            .corner_radius(10.0),
+                        )
+                        .clicked()
+                    {
+                        app.search_filter.from =
+                            if active { None } else { Some(now - chrono::Duration::days(days)) };
+                        app.search_filter.to = None;
+                        app.palette_hits = None;
+                    }
+                }
+                let all_active =
+                    app.search_filter.from.is_none() && app.search_filter.to.is_none();
+                if ui
+                    .add(
+                        egui::Button::new(txt(
+                            gcalendar_i18n::tr(&app.locale, "search.filter.all")
+                                .unwrap_or_default(),
+                            11.0,
+                            if all_active { t.accent } else { t.muted },
+                        ))
+                        .fill(if all_active { t.accent_container } else { t.surface })
+                        .corner_radius(10.0),
+                    )
+                    .clicked()
+                {
+                    app.search_filter.from = None;
+                    app.search_filter.to = None;
+                    app.palette_hits = None;
+                }
+                // Calendar-scope chip: cycles all → cal 0 → … → all; the
+                // label shows the current scope.
+                let n = app.calendars.len();
+                let pos = app.search_filter
+                    .calendar_ids
+                    .first()
+                    .and_then(|id| app.calendars.iter().position(|c| &c.id == id));
+                let scope_label = match pos {
+                    Some(i) => app.calendars[i].summary.clone(),
+                    None => gcalendar_i18n::tr(&app.locale, "search.filter.calendar_all")
+                        .unwrap_or_default(),
+                };
+                if ui
+                    .add(
+                        egui::Button::new(txt(scope_label, 11.0, t.muted))
+                            .fill(t.surface)
+                            .corner_radius(10.0),
+                    )
+                    .on_hover_text(
+                        gcalendar_i18n::tr(&app.locale, "search.filter.calendar")
+                            .unwrap_or_default(),
+                    )
+                    .clicked()
+                {
+                    // pos None → next 0 (first calendar or "all" when there
+                    // are none); last index wraps to `n` = "all".
+                    let next = pos.map(|i| (i + 1) % (n + 1)).unwrap_or(0);
+                    app.search_filter.calendar_ids = match next {
+                        i if i < n => vec![app.calendars[i].id.clone()],
+                        _ => vec![],
+                    };
+                    app.palette_hits = None;
+                }
+                // Save the current (query, filter) snapshot; needs a query.
+                let can_save = !app.palette_query.trim().is_empty();
+                let save = ui.add_enabled(
+                    can_save,
+                    egui::Button::new(txt(
+                        gcalendar_i18n::tr(&app.locale, "search.saved.save").unwrap_or_default(),
+                        11.0,
+                        if can_save { t.accent } else { t.muted },
+                    ))
+                    .fill(t.surface)
+                    .corner_radius(10.0),
+                );
+                let save = if can_save {
+                    save
+                } else {
+                    save.on_hover_text(
+                        gcalendar_i18n::tr(&app.locale, "search.saved.need_query")
+                            .unwrap_or_default(),
+                    )
+                };
+                if save.clicked() {
+                    app.save_current_search();
+                }
+            });
+
+            // Saved searches: click reloads the (query, filter), ✕ deletes.
+            if app.saved_searches.is_empty() {
+                ui.label(txt(
+                    gcalendar_i18n::tr(&app.locale, "search.saved.empty").unwrap_or_default(),
+                    11.0,
+                    t.muted,
+                ));
+            } else {
+                ui.label(strong(
+                    gcalendar_i18n::tr(&app.locale, "search.saved.title").unwrap_or_default(),
+                    11.0,
+                    t.accent,
+                ));
+                let saved: Vec<gcalendar_db::SavedSearch> =
+                    app.saved_searches.iter().take(5).cloned().collect();
+                for s in &saved {
+                    let label = if s.query.trim().is_empty() {
+                        s.name.clone()
+                    } else {
+                        s.query.clone()
+                    };
+                    ui.horizontal(|ui| {
+                        if ui.button(txt(label, 12.0, t.text)).clicked() {
+                            app.apply_saved_search(s);
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(txt("✕", 11.0, t.muted))
+                                    .frame(false)
+                                    .corner_radius(8.0),
+                            )
+                            .on_hover_text(
+                                gcalendar_i18n::tr(&app.locale, "search.saved.delete")
+                                    .unwrap_or_default(),
+                            )
+                            .clicked()
+                        {
+                            app.remove_saved_search(&s.id);
+                        }
+                    });
+                }
+            }
 
             // Events (open in the editor, as before).
             if !events.is_empty() {
