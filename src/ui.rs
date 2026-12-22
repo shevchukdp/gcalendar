@@ -11,8 +11,8 @@ use gcalendar_core::palette;
 use gcalendar_core::policy::{snooze_new_due, task_due_state, DueState};
 use gcalendar_core::Clock;
 use gcalendar_core::recurrence::{
-    parse_rrule, preset_monthly_nth, preset_weekdays, rrule_from_builder, RecurrenceConfig,
-    RecurrenceFreq, RecurrenceParts, PRESET_DAILY, PRESET_WEEKLY, PRESET_YEARLY,
+    parse_rrule, preset_monthly_day, preset_monthly_nth, preset_weekdays, rrule_from_builder,
+    RecurrenceConfig, RecurrenceFreq, RecurrenceParts, PRESET_DAILY, PRESET_WEEKLY, PRESET_YEARLY,
 };
 
 use crate::data;
@@ -527,6 +527,15 @@ fn undo_toast_ease(elapsed_ms: f32) -> f32 {
     1.0 - (1.0 - p).powi(3)
 }
 
+/// 0.4.2: the undo-toast enter progress with the animation tier applied
+/// (`Off` → 1.0 instant, `Minimal` → half the ramp duration). Pure.
+fn undo_toast_ease_scaled(elapsed_ms: f32, scale: f32) -> f32 {
+    if scale <= 0.0 {
+        return 1.0;
+    }
+    undo_toast_ease(elapsed_ms / scale)
+}
+
 /// Replaces the single undo-toast slot with a fresh message + revert closure.
 fn push_undo_toast(
     app: &mut GCalendarApp,
@@ -605,7 +614,7 @@ fn undo_toast(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
         return;
     }
     let lifetime = std::time::Duration::from_millis(UNDO_TOAST_MS);
-    let eased = undo_toast_ease(elapsed.as_secs_f32() * 1000.0);
+    let eased = undo_toast_ease_scaled(elapsed.as_secs_f32() * 1000.0, anim_scale(app));
     let alpha = eased;
     let slide_y = (1.0 - eased) * UNDO_TOAST_SLIDE_PX;
 
@@ -2332,6 +2341,11 @@ fn calendar_form_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) 
                 });
             if picked.is_some() {
                 color_id = picked;
+            }
+            // 0.4.2: presets row — clicking fills the control with the
+            // preset's primary colour (slot 0 → swatch slot 1).
+            if presets_row(ui, app, t).is_some() {
+                color_id = Some(1);
             }
             ui.add_space(6.0);
             // Timezone: free-text IANA name (same input as Quick Add).
@@ -5433,6 +5447,44 @@ fn sidebar(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
     });
 }
 
+/// 0.4.2: the 11 slots of the working palette — the canonical
+/// [`palette::EVENT_HEXES`] or the `color_preset` settings row's preset
+/// (unknown/unset falls back to the canonical table).
+fn active_event_colors(app: &GCalendarApp) -> [String; 11] {
+    match db_setting(app, "color_preset") {
+        Some(name) if name != "default" => palette::preset_event_colors(&name),
+        _ => palette::EVENT_HEXES.map(str::to_string),
+    }
+}
+
+/// 0.4.2: the "Presets" row — one swatch group per [`palette::PRESET_NAMES`]
+/// entry (a chip of the preset's primary colour + its name). Returns the
+/// preset name when clicked so the caller fills the edited control with the
+/// preset's primary colour (slot 0).
+fn presets_row(ui: &mut egui::Ui, app: &GCalendarApp, t: &Tokens) -> Option<&'static str> {
+    let mut picked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(txt(gcalendar_i18n::tr(&app.locale, "settings.presets").unwrap_or_default(), 10.5, t.muted));
+        for name in palette::PRESET_NAMES {
+            let cols = palette::preset_event_colors(name);
+            let primary = hex_color(&cols[0], t.accent);
+            let label = gcalendar_i18n::tr(&app.locale, &format!("preset.{name}")).unwrap_or_else(|| name.to_string());
+            let resp = ui
+                .add(
+                    egui::Button::new(txt(label, 10.5, t.text2))
+                        .fill(primary.gamma_multiply(0.22))
+                        .stroke(Stroke::new(1.0, primary))
+                        .corner_radius(10.0),
+                )
+                .on_hover_text(&cols[..5].join(" · "));
+            if resp.clicked() {
+                picked = Some(name);
+            }
+        }
+    });
+    picked
+}
+
 fn palette_color(id: Option<u8>, t: &Tokens) -> Color32 {
     match id {
         Some(n) if (1..=11).contains(&n) => GOOGLE_PALETTE[(n - 1) as usize],
@@ -7804,10 +7856,11 @@ fn agenda_scope_seg(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
             }
             let new_idx = agenda_scope_seg_index(app.agenda_scope);
             let anim: Option<AgendaSegAnim> = ctx.data(|d| d.get_temp(anim_id));
+            let scale = anim_scale(app);
             let (raw, from_idx) = anim
                 .map(|a| {
                     (
-                        a.at.elapsed().as_millis() as f32 / t.view_ms.max(1) as f32,
+                        anim_progress(a.at.elapsed().as_millis() as f32, t.view_ms, scale),
                         a.from,
                     )
                 })
@@ -9115,6 +9168,13 @@ fn detail(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut GCalendarApp, t: &To
                 }
             }
         });
+        // 0.4.2: presets row — a click fills the edited slot with the preset's
+        // primary colour (slot 0 → palette slot 1).
+        if presets_row(ui, app, t).is_some() {
+            app.events[i].color_id = Some(1);
+            let updated = app.events[i].clone();
+            app.persist_event_update(&updated);
+        }
         // The recurrence builder (task B6): presets + custom + raw hatch over
         // the same `Event.rrule` field and commit path as before.
         recurrence_editor(ui, app, t, ev);
@@ -10077,23 +10137,27 @@ fn parse_builder_date(s: &str) -> Option<NaiveDate> {
 /// The preset dropdown's entries (task D31 parity with the reference RRULE
 /// builder: None / Daily / Weekly-anchor / Monthly-by-Nth / Yearly /
 /// Weekdays + Custom).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum RecurrencePreset {
     None,
     Daily,
     Weekly,
+    Every2Weeks,
     MonthlyNth,
+    MonthlyDay1,
     Yearly,
     Weekdays,
     Custom,
 }
 
 impl RecurrencePreset {
-    const ALL: [RecurrencePreset; 7] = [
+    const ALL: [RecurrencePreset; 9] = [
         Self::None,
         Self::Daily,
         Self::Weekly,
+        Self::Every2Weeks,
         Self::MonthlyNth,
+        Self::MonthlyDay1,
         Self::Yearly,
         Self::Weekdays,
         Self::Custom,
@@ -10104,10 +10168,30 @@ impl RecurrencePreset {
             Self::None => "rec.preset.none",
             Self::Daily => "rec.preset.daily",
             Self::Weekly => "rec.preset.weekly",
+            Self::Every2Weeks => "rec.preset.every_2_weeks",
             Self::MonthlyNth => "rec.preset.monthly_nth",
+            Self::MonthlyDay1 => "rec.preset.monthly_day_1",
             Self::Yearly => "rec.preset.yearly",
             Self::Weekdays => "rec.preset.weekdays",
             Self::Custom => "rec.custom",
+        }
+    }
+
+    /// Canonical NLP phrase for a preset (0.4.3): selecting a preset in the
+    /// Quick-Add picker fills the recurrence phrase field with it, and the
+    /// phrase round-trips back to the same canonical rule through
+    /// [`gcalendar_core::recur_nlp::parse_recurrence_phrase`]. `None`/`Custom`
+    /// clear the field (no fixed phrase).
+    fn phrase_for(self) -> Option<&'static str> {
+        match self {
+            Self::Daily => Some("every day"),
+            Self::Weekly => Some("every week"),
+            Self::Every2Weeks => Some("every 2 weeks"),
+            Self::MonthlyDay1 => Some("every month on the 1st"),
+            Self::MonthlyNth => Some("every first monday"),
+            Self::Yearly => Some("every year"),
+            Self::Weekdays => Some("weekdays"),
+            Self::None | Self::Custom => None,
         }
     }
 
@@ -10138,6 +10222,22 @@ impl RecurrencePreset {
                 } else {
                     Self::Custom
                 }
+            }
+            Some(RecurrenceFreq::Weekly)
+                if parts.interval == Some(2)
+                    && parts.byday.is_empty()
+                    && parts.bymonthday.is_none()
+                    && parts.byday_nth.is_none() =>
+            {
+                Self::Every2Weeks
+            }
+            Some(RecurrenceFreq::Monthly)
+                if every
+                    && parts.byday.is_empty()
+                    && parts.byday_nth.is_none()
+                    && parts.bymonthday == Some(1) =>
+            {
+                Self::MonthlyDay1
             }
             Some(RecurrenceFreq::Monthly)
                 if every && parts.byday_nth.is_some() && parts.bymonthday.is_none() =>
@@ -10431,6 +10531,18 @@ fn recurrence_editor(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: 
                 }
                 RecurrencePreset::Weekly => {
                     draft.apply_config(&PRESET_WEEKLY);
+                    dirty = true;
+                }
+                RecurrencePreset::Every2Weeks => {
+                    let cfg = RecurrenceConfig {
+                        interval: 2,
+                        ..PRESET_WEEKLY
+                    };
+                    draft.apply_config(&cfg);
+                    dirty = true;
+                }
+                RecurrencePreset::MonthlyDay1 => {
+                    draft.apply_config(&preset_monthly_day(1));
                     dirty = true;
                 }
                 RecurrencePreset::MonthlyNth => {
@@ -11007,6 +11119,7 @@ fn quick_add(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                 all_day,
                 timezone: display_tz.clone(),
                 rrule: None,
+                recurrence_phrase: String::new(),
             },
             guests: QuickAddGuestsDraft::default(),
             meet: QuickAddMeetDraft::default(),
@@ -11340,10 +11453,10 @@ fn quick_add(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_space(16.0);
                             let save_label = gcalendar_i18n::tr(&app.locale, "quickadd.save").unwrap_or_default();
-                            let draft = app.quickadd_draft.as_ref().unwrap();
-                            let disabled = draft.title.trim().is_empty();
-                            let save_resp = ui.add_enabled(
-                                !disabled,
+                            // Always enabled: an empty title saves with a localized
+                            // default title (see submit_quick_add_popover), so a
+                            // dragged grid span is never lost behind a dead button.
+                            let save_resp = ui.add(
                                 egui::Button::new(txt(save_label, 13.0, t.on_accent_container))
                                     .fill(t.accent)
                                     .corner_radius(egui::CornerRadius::same(20))
@@ -11396,6 +11509,13 @@ fn quick_add(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
 fn render_schedule_section(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, width: f32) {
     let draft = app.quickadd_draft.as_mut().unwrap();
     let schedule = &mut draft.schedule;
+    // Keep the selection while the user edits fields; the phrase text is the
+    // source of truth for the rule, so the derived preset is only for display.
+    let preset_id = egui::Id::new("quickadd_rec_preset");
+    let mut preset: RecurrencePreset = ui
+        .ctx()
+        .data_mut(|d| d.get_persisted::<RecurrencePreset>(preset_id))
+        .unwrap_or(RecurrencePreset::None);
 
     ui.horizontal(|ui| {
         ui.add_space(40.0);
@@ -11427,17 +11547,54 @@ fn render_schedule_section(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens
         ui.add_space(8.0);
         ui.text_edit_singleline(&mut schedule.timezone);
     });
-    // Recurrence (RruleBuilder - stub for now)
+    // Recurrence preset picker: selecting a preset fills the phrase field
+    // below with its canonical NLP phrase (0.4.3); the phrase is parsed on
+    // save into the RRULE.
     ui.horizontal(|ui| {
         ui.add_space(40.0);
-        ui.label(txt(gcalendar_i18n::tr(&app.locale, "quickadd.schedule.recurrence").unwrap_or_default(), 13.0, t.muted));
+        ui.label(txt(gcalendar_i18n::tr(&app.locale, "rec.label").unwrap_or_default(), 13.0, t.muted));
         ui.add_space(8.0);
-        if let Some(rrule) = &schedule.rrule {
-            ui.label(txt(rrule.clone(), 13.0, t.text));
-        } else {
-            ui.label(txt(gcalendar_i18n::tr(&app.locale, "rec.custom").unwrap_or_default(), 13.0, t.muted));
+        egui::ComboBox::from_id_salt("quickadd_rec_preset")
+            .selected_text(gcalendar_i18n::tr(&app.locale, preset.label_key()).unwrap_or_default())
+            .show_ui(ui, |ui| {
+                for p in RecurrencePreset::ALL {
+                    ui.selectable_value(
+                        &mut preset,
+                        p,
+                        txt(gcalendar_i18n::tr(&app.locale, p.label_key()).unwrap_or_default(), 13.0, t.text),
+                    );
+                }
+            });
+        if let Some(phrase) = preset.phrase_for() {
+            schedule.recurrence_phrase = phrase.to_string();
         }
-        // TODO: Wire RruleBuilder
+        ui.ctx().data_mut(|d| d.insert_persisted(preset_id, preset));
+    });
+    // 0.4.3 NLP recurrence: free-text phrase, parsed on save (empty → untouched)
+    ui.horizontal(|ui| {
+        ui.add_space(40.0);
+        let mut phrase = std::mem::take(&mut schedule.recurrence_phrase);
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut phrase)
+                .id(egui::Id::new("quickadd_recurrence_phrase"))
+                .font(egui::FontId::proportional(13.0))
+                .text_color(t.text)
+                .hint_text(gcalendar_i18n::tr(&app.locale, "quickadd.schedule.recurrence_hint").unwrap_or_default())
+                .desired_width(width - 100.0),
+        );
+        // Keep one canonical rule in both places: a valid typed phrase
+        // updates the schedule's rrule; an empty/unparseable phrase leaves
+        // the preset's rule untouched.
+        if resp.changed() {
+            if let Some(parsed) = gcalendar_core::recur_nlp::parse_recurrence_phrase(
+                phrase.trim(),
+                &app.locale,
+                Utc::now(),
+            ) {
+                schedule.rrule = Some(parsed.rrule);
+            }
+        }
+        schedule.recurrence_phrase = phrase;
     });
 }
 
@@ -11826,14 +11983,30 @@ fn plan_quickadd_reminders_save(
 }
 
 // Submit from the new popover
+/// The localized default title a Quick Add save gets when the user left the
+/// title empty: a dragged grid span is stored with the mode's default title
+/// instead of being discarded (drag-to-create regression, user report).
+fn default_quickadd_title(mode: &QuickAddMode, locale: &str) -> String {
+    let key = match mode {
+        QuickAddMode::Task => "quickadd.default_task_title",
+        _ => "quickadd.default_title",
+    };
+    gcalendar_i18n::tr(locale, key).unwrap_or_default()
+}
+
 fn submit_quick_add_popover(app: &mut GCalendarApp) {
     let draft = app.quickadd_draft.take().unwrap();
-    let text = draft.title.trim().to_string();
-    if text.is_empty() {
-        app.quickadd_open = false;
-        app.quickadd_prefill = None;
-        return;
-    }
+    // An empty title no longer discards a dragged grid span (user report:
+    // drag establishes a visible range, but nothing is ever stored). The
+    // range is kept and a localized default title per mode fills in.
+    let text = {
+        let t = draft.title.trim().to_string();
+        if t.is_empty() {
+            default_quickadd_title(&app.quickadd_mode, &app.locale)
+        } else {
+            t
+        }
+    };
     let acc = app
         .quickadd_account
         .clone()
@@ -11850,7 +12023,41 @@ fn submit_quick_add_popover(app: &mut GCalendarApp) {
     if let Some(s) = draft.schedule.start { start = s; }
     if let Some(e) = draft.schedule.end { end = e; }
     all_day = draft.schedule.all_day;
-    let rrule = draft.schedule.rrule.clone();
+    // 0.4.3: an NLP recurrence phrase overrides the rrule when it parses;
+    // its time anchor (e.g. "at 9") is applied to the start/end wall clock.
+    let phrase = draft.schedule.recurrence_phrase.trim();
+    let mut rrule = draft.schedule.rrule.clone();
+    if !phrase.is_empty() {
+        if let Some(parsed) =
+            gcalendar_core::recur_nlp::parse_recurrence_phrase(phrase, &app.locale, now)
+        {
+            rrule = Some(parsed.rrule);
+            if !all_day {
+                if let Some(at) = &parsed.at {
+                    if let (Some(hh), Some(mm)) = (
+                        at.get(0..2).and_then(|s| s.parse::<u32>().ok()),
+                        at.get(3..5).and_then(|s| s.parse::<u32>().ok()),
+                    ) {
+                        if (0..=23).contains(&hh) && (0..=59).contains(&mm) {
+                            let dur = end.signed_duration_since(start);
+                            let local_start = start.with_timezone(&chrono::Local);
+                            let date = local_start.date_naive();
+                            let new_start = date
+                                .and_time(
+                                    NaiveTime::from_hms_opt(hh, mm, 0).unwrap_or_default(),
+                                )
+                                .and_local_timezone(chrono::Local)
+                                .single();
+                            if let Some(ns) = new_start {
+                                start = ns.with_timezone(&Utc);
+                                end = start + dur.max(chrono::Duration::minutes(1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let location = if draft.location.is_empty() { None } else { Some(draft.location.clone()) };
     let description = if draft.description.is_empty() { None } else { Some(draft.description.clone()) };
     let description_for_task = description.clone();
@@ -12244,6 +12451,22 @@ const SETTINGS_TOAST_SENT_MS: u128 = 2500;
 fn settings_ease(p: f32) -> f32 {
     let p = p.clamp(0.0, 1.0);
     1.0 - (1.0 - p).powi(3)
+}
+
+/// 0.4.2: animation scale for the current [`MotionMode`] (1.0 full / 0.5
+/// minimal / 0.0 off). Consumed at the drawer + agenda-segment + undo-toast
+/// easing sites; a 0.0 scale collapses the ease to its instant end state.
+fn anim_scale(app: &GCalendarApp) -> f32 {
+    app.animation.scale()
+}
+
+/// 0.4.2: progress of a timed ease over `duration_ms` scaled by the
+/// animation tier. `scale == 0.0` (Off) → instant completion (1.0). Pure.
+fn anim_progress(elapsed_ms: f32, duration_ms: u32, scale: f32) -> f32 {
+    if scale <= 0.0 {
+        return 1.0;
+    }
+    (elapsed_ms / (duration_ms.max(1) as f32 * scale)).clamp(0.0, 1.0)
 }
 
 /// Task D8: the taskbar-host badge state. Derived from the two settings the
@@ -12665,17 +12888,18 @@ fn section_appearance(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                 "settings_theme",
                 &cur,
                 &[
-                    ("system", &set_tr(app, "settings.theme_system")),
-                    ("light", &set_tr(app, "settings.theme_light")),
-                    ("dark", &set_tr(app, "settings.theme_dark")),
+                    ("system", &set_tr(app, "settings.theme.system")),
+                    ("light", &set_tr(app, "settings.theme.light")),
+                    ("dark", &set_tr(app, "settings.theme.dark")),
                 ],
             ) {
-                let dark = match picked.as_str() {
-                    "light" => false,
-                    "dark" => true,
-                    _ => ui.ctx().system_theme() == Some(egui::Theme::Dark),
-                };
+                let mode = crate::ThemeMode::from_stored(&picked);
+                let system_dark = ui.ctx().system_theme() == Some(egui::Theme::Dark);
+                let dark = crate::resolve_theme(mode, system_dark);
+                app.theme_mode = mode;
+                app.last_system_dark = system_dark;
                 app.dark = dark;
+                ui.ctx().set_theme(mode.preference());
                 install(ui.ctx(), dark);
                 db_set(app, "theme_mode", &picked);
             }
@@ -12691,17 +12915,45 @@ fn section_appearance(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
         "settings_animation",
         &cur,
         &[
-            ("full", &set_tr(app, "settings.animation_full")),
-            ("minimal", &set_tr(app, "settings.animation_minimal")),
-            ("off", &set_tr(app, "settings.animation_off")),
+            ("full", &set_tr(app, "settings.animation.full")),
+            ("minimal", &set_tr(app, "settings.animation.minimal")),
+            ("off", &set_tr(app, "settings.animation.off")),
         ],
     ) {
-        app.animation = match picked.as_str() {
-            "minimal" => crate::MotionMode::Minimal,
-            "off" => crate::MotionMode::Off,
-            _ => crate::MotionMode::Full,
-        };
+        app.animation = crate::MotionMode::from_stored(&picked);
         db_set(app, "animation_mode", &picked);
+    }
+    ui.add_space(8.0);
+    // 0.4.2: Color presets — each preset row fills the working palette slots
+    // (`color_preset` settings row, read by the event + calendar pickers).
+    settings_field_label(ui, t, &set_tr(app, "settings.presets"));
+    let cur = db_setting(app, "color_preset").unwrap_or_else(|| "default".into());
+    let preset = ui.horizontal(|ui| {
+        let mut picked = None;
+        for name in palette::PRESET_NAMES {
+            let label = set_tr(app, &format!("preset.{name}"));
+            let cols = palette::preset_event_colors(name);
+            let primary = hex_color(&cols[0], t.accent);
+            let selected = cur == name;
+            let resp = ui
+                .add(
+                    egui::Button::new(txt(label, 11.5, t.text))
+                        .fill(if selected { t.accent_container } else { t.surface })
+                        .stroke(Stroke::new(1.0, if selected { t.accent } else { t.border }))
+                        .corner_radius(12.0),
+                )
+                .on_hover_text(cols[..5].join(" · "));
+            let dot = egui::pos2(resp.rect.left() + 10.0, resp.rect.center().y);
+            ui.painter().circle_filled(dot, 4.0, primary);
+            if resp.clicked() {
+                picked = Some(name.to_string());
+            }
+        }
+        picked
+    }).inner;
+    if let Some(picked) = preset {
+        db_set(app, "color_preset", &picked);
+        app.status_line = app.build_status_line();
     }
 }
 
@@ -13405,12 +13657,15 @@ fn section_storage(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
 /// action; closed by the X (the Esc cascade in `main.rs` owns Esc).
 pub fn settings_drawer(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
     // slide-in animation (gm3-drawer-right, 240 ms): width eases 0 → 460.
+    let scale = anim_scale(app);
     let anim_p = app
         .settings_anim_at
         .map(|at| {
-            settings_ease(
-                at.elapsed().as_millis() as f32 / t.drawer_ms.max(1) as f32,
-            )
+            settings_ease(anim_progress(
+                at.elapsed().as_millis() as f32,
+                t.drawer_ms,
+                scale,
+            ))
         })
         .unwrap_or(1.0);
     if anim_p < 1.0 {
@@ -13485,6 +13740,19 @@ pub fn settings_drawer(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- 0.4.2 appearance: animation scale at the easing sites ----
+
+    #[test]
+    fn anim_progress_scales_with_the_motion_tier() {
+        // Off (0.0) → instant completion regardless of elapsed time, even at 0 ms.
+        assert_eq!(anim_progress(0.0, 240, 0.0), 1.0);
+        assert_eq!(undo_toast_ease_scaled(0.0, 0.0), 1.0);
+        // Minimal (0.5) reaches the end state in half the full duration.
+        assert_eq!(anim_progress(120.0, 240, 0.5), 1.0);
+        assert_eq!(anim_progress(60.0, 240, 1.0), 0.25);
+        assert!(undo_toast_ease_scaled(90.0, 0.5) > undo_toast_ease_scaled(90.0, 1.0));
+    }
 
     // ---- task D35: the per-event reminder editor's 5-row cap ----
 
@@ -13940,9 +14208,26 @@ mod tests {
             RecurrencePreset::of_parts(&prule("FREQ=MONTHLY;BYMONTHDAY=15")),
             RecurrencePreset::Custom
         );
+        // 0.4.3: every-2-weeks and monthly-on-day-1 are recognised presets
+        assert_eq!(
+            RecurrencePreset::of_parts(&prule("FREQ=WEEKLY;INTERVAL=2")),
+            RecurrencePreset::Every2Weeks
+        );
+        assert_eq!(
+            RecurrencePreset::of_parts(&prule("FREQ=MONTHLY;BYMONTHDAY=1")),
+            RecurrencePreset::MonthlyDay1
+        );
         for (cfg, want) in [
             (PRESET_DAILY, RecurrencePreset::Daily),
             (PRESET_WEEKLY, RecurrencePreset::Weekly),
+            (
+                RecurrenceConfig {
+                    interval: 2,
+                    ..PRESET_WEEKLY
+                },
+                RecurrencePreset::Every2Weeks,
+            ),
+            (preset_monthly_day(1), RecurrencePreset::MonthlyDay1),
             (preset_monthly_nth(1, 5), RecurrencePreset::MonthlyNth),
             (PRESET_YEARLY, RecurrencePreset::Yearly),
             (preset_weekdays(), RecurrencePreset::Weekdays),
@@ -13963,6 +14248,36 @@ mod tests {
         d.ends = EndsMode::Never;
         d.until.clear();
         assert_eq!(d.to_rrule().as_deref(), Some("FREQ=DAILY"));
+    }
+
+    #[test]
+    fn quickadd_preset_phrase_round_trips_to_its_rrule() {
+        // 0.4.3 review round 1: selecting a preset fills the phrase field
+        // with `phrase_for`; that phrase parses to the same canonical rule
+        // the preset builds. None/Custom clear the phrase.
+        let now = chrono::Utc::now();
+        for (cfg, preset) in [
+            (PRESET_DAILY, RecurrencePreset::Daily),
+            (PRESET_WEEKLY, RecurrencePreset::Weekly),
+            (
+                RecurrenceConfig {
+                    interval: 2,
+                    ..PRESET_WEEKLY
+                },
+                RecurrencePreset::Every2Weeks,
+            ),
+            (preset_monthly_day(1), RecurrencePreset::MonthlyDay1),
+            (preset_monthly_nth(1, 1), RecurrencePreset::MonthlyNth),
+            (PRESET_YEARLY, RecurrencePreset::Yearly),
+            (preset_weekdays(), RecurrencePreset::Weekdays),
+        ] {
+            let phrase = preset.phrase_for().expect("preset has a phrase");
+            let parsed = gcalendar_core::recur_nlp::parse_recurrence_phrase(phrase, "en", now)
+                .unwrap_or_else(|| panic!("phrase {phrase:?} must parse"));
+            assert_eq!(parsed.rrule, rrule_from_builder(cfg), "{phrase}");
+        }
+        assert_eq!(RecurrencePreset::None.phrase_for(), None);
+        assert_eq!(RecurrencePreset::Custom.phrase_for(), None);
     }
 
     #[test]
@@ -14932,5 +15247,33 @@ mod calendar_delete_dialog_tests {
             gcalendar_core::providers::MeetingProvider::Other
         ));
         assert!(u3.is_empty());
+    }
+
+    // ---- drag-to-create: an empty title stores the span, never discards it ----
+
+    #[test]
+    fn default_quickadd_title_is_localized_per_mode() {
+        assert_eq!(
+            default_quickadd_title(&QuickAddMode::TimeRange, "en"),
+            "New event"
+        );
+        assert_eq!(default_quickadd_title(&QuickAddMode::Task, "en"), "New task");
+        assert_eq!(
+            default_quickadd_title(&QuickAddMode::Task, "ru"),
+            "Новая задача"
+        );
+        assert_eq!(
+            default_quickadd_title(&QuickAddMode::AllDay, "uk"),
+            "Нова подія"
+        );
+        assert_eq!(
+            default_quickadd_title(&QuickAddMode::TimeRange, "de"),
+            "Neuer Termin"
+        );
+        // Every launch locale returns a non-empty title (a regression here
+        // would re-introduce the "dragged span is lost" failure).
+        for loc in ["en", "ru", "uk"] {
+            assert!(!default_quickadd_title(&QuickAddMode::TimeRange, loc).is_empty());
+        }
     }
 }

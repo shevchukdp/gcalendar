@@ -13,6 +13,7 @@ pub mod migration;
 pub mod nlp;
 pub mod policy;
 pub mod providers;
+pub mod recur_nlp;
 pub mod recurrence;
 pub mod reminder_due;
 
