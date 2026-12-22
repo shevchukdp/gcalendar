@@ -117,7 +117,7 @@ describe("i18n", () => {
     "validation.reminder_amount", "validation.color",
     // Tauri command errors and the Svelte mirror labels
     "conflict.keep_remote", "login.keyring_failed",
-    "create.drag_hint", "create.created",
+    "create.drag_hint", "create.created", "quickadd.default_title", "quickadd.default_task_title",
     "err.no_port", "err.userinfo_failed", "err.id_required", "err.no_conflict",
     "err.no_account", "err.not_directory", "err.event_not_found", "err.network",
     // Obsidian Phase 1 (ROADMAP-0.3): read-only vault connector
@@ -128,7 +128,9 @@ describe("i18n", () => {
     // 0.5.2 ICS import (modal + status-line summary)
     "ics.import", "ics.title", "ics.path_hint", "ics.cancel", "ics.path_required",
     "ics.parse_error", "ics.no_events", "ics.imported", "ics.skipped", "ics.failed",
-  ];
+    // 0.4.3 Quick-Add NLP recurrence + expanded presets
+    "quickadd.schedule.recurrence_hint",
+    "rec.preset.every_2_weeks", "rec.preset.monthly_day_1",  ];
 
   it("key-set parity across the four TS catalogs (single ID source, spec §5.7)", () => {
     const enKeys = Object.keys(EN).sort();

@@ -7,9 +7,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-The 0.4 series (in development, will be merged and released in order):
+The 0.5 series (in development, will be merged and released in order):
 
-- **0.4.3 — Quick Add NLP**: locale-aware recurrence phrases ("every Monday", "next Friday 10-11") + expanded recurrence presets
+- **0.5.3 — Backup & restore**: full JSON export/restore with version checking
+
+## [0.5.2] - 2026-12-22
+
+### Highlights
+
+- **Import your calendar files.** Open an .ics file (Outlook, Apple, others) and its events appear in gcalendar — with recurrence, all-day events, and tentative/cancelled status. Re-importing the same file doesn't duplicate (dedup by UID).
+
+### Added
+
+- `crates/core/src/ics.rs`: strict `parse_ics_in` (account/calendar stamped, unparseable DTSTART → error) + `dedup_by_uid` + STATUS mapping; 10 unit tests
+- `src/main.rs`: `import_ics_file` with a localized import summary; Google outbox queued only for google accounts
+- `src/ui.rs`: Import .ics modal (path + Import/Cancel, Enter submits, Esc/X close) wired into the esc-cascade
+- i18n: 9 `ics.*` keys in en/ru/uk/de + TS mirror (all four records)
+
+### Changed
+
+- Version 0.5.1 → 0.5.2 (workspace, Tauri, npm, installer, both lockfiles)
+
+## [0.5.1] - 2026-12-22
+
+### Highlights
+
+- **One-click event setups.** Save the current Quick Add form (title, duration, calendar, color, repeat, reminders, location, notes) as a named template, then apply it in one click from the new **Templates** row in Quick Add — the form is prefilled for you. Handy for recurring habits ("Standup", "Dentist every 6 months", "Gym").
+
+### Added
+
+- `crates/core/src/templates.rs`: `EventTemplate` + pure `apply_template` (Option defaults covered by tests)
+- `crates/db`: `event_templates` table on every migration path (the v5→v6 step carries the union of `reminder_notifications` + `event_templates`, following the V4→V5 saved_searches pattern) + list/add/delete APIs
+- `src/ui.rs`: Templates row in the Quick Add schedule area (picker + "Save as template" name field + localized empty state), existing egui style, esc/overlay behavior untouched
+- i18n: 5 `templates.*` keys in en/ru/uk/de + TS mirror (all four records)
+
+### Changed
+
+- Version 0.5.0 → 0.5.1 (workspace, Tauri, npm, installer, both lockfiles)
+
+## [0.5.0] - 2026-12-22
+
+### Highlights
+
+- **Your reminders finally ring.** Events with reminders now show an in-app notification when they come due — with **Snooze** and **Dismiss**. The app remembers what it has already shown, so a restart doesn't re-notify you, and snoozes re-fire when the snooze window elapses.
+- **Turn it off any time**: a new Reminders toggle in the settings drawer.
+
+### Added
+
+- `crates/core/src/reminder_due.rs`: pure due-reminder scan (`scan_due` / `skip_reason`, injectable clock) — 8 unit tests covering the boundaries (exactly-due, not-yet, overdue in/out of window, shown/snooze states)
+- `crates/db`: schema V6 `reminder_notifications` (shown/snoozed state) on every migration path + reader/writer APIs + migration test
+- `src/main.rs`: per-second gated tick feeds candidates + persisted state through the pure scan; settings toggle `reminders_enabled` (default on)
+- `src/ui.rs`: Reminders checkbox in the settings drawer; toasts gated on the toggle
+- i18n: 5 `reminders.*` keys in en/ru/uk/de + TS mirror (all four records)
+
+### Changed
+
+- Version 0.4.3 → 0.5.0 (workspace, Tauri, npm, installer, both lockfiles)
+
+## [0.4.3] - 2026-12-22
+
+### Highlights
+
+- **Type a recurrence instead of picking it.** In Quick Add's Repeat row you can now type natural phrases — "every Monday", "every 2 weeks", "next Friday 10-11" (and the Russian/Ukrainian equivalents) — and the app builds the correct recurring rule for you.
+- **More repeat presets**: "Every workday", "Every 2 weeks", "Monthly on day 1", "Yearly" join the preset picker.
+
+### Added
+
+- `crates/core/src/recur_nlp.rs`: pure `parse_recurrence_phrase(phrase, locale, now)` for en/ru/uk (unparseable → `None`, never panics) + expanded recurrence preset data
+- Quick-Add free-text recurrence field (parses on save/blur; empty keeps the existing behavior)
+- i18n: new `quickadd.*` / `recurrence.*` keys in en/ru/uk/de + TS mirror (all four records)
+
+### Fixed
+
+- **Drag-to-create now stores the event.** Dragging a range on the week/day grid and leaving the Quick Add title empty no longer throws the span away — the event is saved with a localized default title ("New event" / "Новое событие" / "Нова подія" / "Neuer Termin"); the Save button is no longer disabled on an empty title (user report: "drag the grid — not working").
+
+### Changed
+
+- Version 0.4.2 → 0.4.3 (workspace, Tauri, npm, installer, both lockfiles)
 
 ## [0.4.2] - 2026-12-22
 

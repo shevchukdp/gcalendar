@@ -126,6 +126,8 @@ fn en() -> HashMap<&'static str, &'static str> {
         "quickadd.calendar" => "Calendar",
         "quickadd.calendar_settings" => "Calendar settings",
         "quickadd.color" => "Color",
+        "quickadd.default_title" => "New event",
+        "quickadd.default_task_title" => "New task",
         "quickadd.description" => "Description",
         "quickadd.guests" => "Guests",
         "quickadd.guests.add" => "Add guests",
@@ -142,8 +144,15 @@ fn en() -> HashMap<&'static str, &'static str> {
         "quickadd.save" => "Save",
         "quickadd.schedule" => "Schedule",
         "quickadd.schedule.recurrence" => "Repeat",
+        "quickadd.schedule.recurrence_hint" => "e.g. every 2 weeks, every Monday at 9",
         "quickadd.schedule.summary" => "Schedule",
         "quickadd.schedule.timezone" => "Time zone",
+        // 0.5.1 event templates (Quick Add schedule row)
+        "templates.title" => "Templates",
+        "templates.save" => "Save as template",
+        "templates.apply" => "Apply",
+        "templates.empty" => "No templates yet",
+        "templates.name_prompt" => "Template name",
         "quickadd.title_placeholder" => "Add a title",
         "quickadd.visibility" => "Visibility",
         "search" => "Search",
@@ -436,7 +445,9 @@ fn en() -> HashMap<&'static str, &'static str> {
         "rec.unsupported" => "unsupported tokens: {}",
         "rec.preset.daily" => "every day",
         "rec.preset.weekly" => "every week",
+        "rec.preset.every_2_weeks" => "every 2 weeks",
         "rec.preset.monthly" => "every month",
+        "rec.preset.monthly_day_1" => "monthly on day 1",
         "rec.preset.weekdays" => "weekdays",
         "rec.custom" => "Custom",
         "rec.freq.day" => "day",
@@ -692,6 +703,11 @@ fn en() -> HashMap<&'static str, &'static str> {
         "settings.global_shortcut" => "Global shortcut",
         "settings.snooze_minutes" => "Snooze minutes",
         "settings.daily_task_reminder" => "Daily task reminder",
+        "reminders.enabled" => "Event reminders",
+        "reminders.snoozed" => "Snoozed until {time}",
+        "reminders.title_toast" => "Reminder",
+        "reminders.title_snoozed" => "Snoozed reminders",
+        "reminders.title_dismissed" => "Reminder dismissed",
         "settings.daily_task_time" => "Reminder time",
         "settings.taskbar_widget" => "Taskbar widget",
         "settings.taskbar_placement" => "Placement",
@@ -770,6 +786,8 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "quickadd.calendar" => "Календарь",
         "quickadd.calendar_settings" => "Настройки календаря",
         "quickadd.color" => "Цвет",
+        "quickadd.default_title" => "Новое событие",
+        "quickadd.default_task_title" => "Новая задача",
         "quickadd.description" => "Описание",
         "quickadd.guests" => "Гости",
         "quickadd.guests.add" => "Добавить гостей",
@@ -786,8 +804,15 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "quickadd.save" => "Сохранить",
         "quickadd.schedule" => "Расписание",
         "quickadd.schedule.recurrence" => "Повторение",
+        "quickadd.schedule.recurrence_hint" => "например, каждые 2 недели, каждый понедельник в 9",
         "quickadd.schedule.summary" => "Расписание",
         "quickadd.schedule.timezone" => "Часовой пояс",
+        // 0.5.1 event templates (Quick Add schedule row)
+        "templates.title" => "Шаблоны",
+        "templates.save" => "Сохранить как шаблон",
+        "templates.apply" => "Применить",
+        "templates.empty" => "Пока нет шаблонов",
+        "templates.name_prompt" => "Название шаблона",
         "quickadd.title_placeholder" => "Добавить название",
         "quickadd.visibility" => "Видимость",
         "search" => "Поиск",
@@ -1069,7 +1094,9 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "rec.unsupported" => "неподдерживаемые токены: {}",
         "rec.preset.daily" => "каждый день",
         "rec.preset.weekly" => "каждую неделю",
+        "rec.preset.every_2_weeks" => "каждые 2 недели",
         "rec.preset.monthly" => "каждый месяц",
+        "rec.preset.monthly_day_1" => "ежемесячно 1-го числа",
         "rec.preset.weekdays" => "будни",
         "rec.custom" => "Настроить",
         "rec.freq.day" => "день",
@@ -1312,6 +1339,11 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "settings.global_shortcut" => "Глобальная горячая клавиша",
         "settings.snooze_minutes" => "Минут отложения",
         "settings.daily_task_reminder" => "Ежедневное напоминание о задачах",
+        "reminders.enabled" => "Напоминания о событиях",
+        "reminders.snoozed" => "Отложено до {time}",
+        "reminders.title_toast" => "Напоминание",
+        "reminders.title_snoozed" => "Отложенные напоминания",
+        "reminders.title_dismissed" => "Напоминание скрыто",
         "settings.daily_task_time" => "Время напоминания",
         "settings.taskbar_widget" => "Виджет на панели задач",
         "settings.taskbar_placement" => "Расположение",
@@ -1390,6 +1422,8 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "quickadd.calendar" => "Календар",
         "quickadd.calendar_settings" => "Налаштування календаря",
         "quickadd.color" => "Колір",
+        "quickadd.default_title" => "Нова подія",
+        "quickadd.default_task_title" => "Нове завдання",
         "quickadd.description" => "Опис",
         "quickadd.guests" => "Гості",
         "quickadd.guests.add" => "Додати гостей",
@@ -1406,8 +1440,15 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "quickadd.save" => "Зберегти",
         "quickadd.schedule" => "Розклад",
         "quickadd.schedule.recurrence" => "Повторення",
+        "quickadd.schedule.recurrence_hint" => "напр. кожні 2 тижні, щопонеділка о 9",
         "quickadd.schedule.summary" => "Розклад",
         "quickadd.schedule.timezone" => "Часовий пояс",
+        // 0.5.1 event templates (Quick Add schedule row)
+        "templates.title" => "Шаблони",
+        "templates.save" => "Зберегти як шаблон",
+        "templates.apply" => "Застосувати",
+        "templates.empty" => "Поки немає шаблонів",
+        "templates.name_prompt" => "Назва шаблону",
         "quickadd.title_placeholder" => "Додати назву",
         "quickadd.visibility" => "Видимість",
         "search" => "Пошук",
@@ -1689,7 +1730,9 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "rec.unsupported" => "непідтримувані токени: {}",
         "rec.preset.daily" => "щодня",
         "rec.preset.weekly" => "щотижня",
+        "rec.preset.every_2_weeks" => "кожні 2 тижні",
         "rec.preset.monthly" => "щомісяця",
+        "rec.preset.monthly_day_1" => "щомісяця 1-го числа",
         "rec.preset.weekdays" => "будні",
         "rec.custom" => "Налаштувати",
         "rec.freq.day" => "день",
@@ -1932,6 +1975,11 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "settings.global_shortcut" => "Глобальна гаряча клавіша",
         "settings.snooze_minutes" => "Хвилин відкладення",
         "settings.daily_task_reminder" => "Щоденне нагадування про завдання",
+        "reminders.enabled" => "Нагадування про події",
+        "reminders.snoozed" => "Відкладено до {time}",
+        "reminders.title_toast" => "Нагадування",
+        "reminders.title_snoozed" => "Відкладені нагадування",
+        "reminders.title_dismissed" => "Нагадування приховано",
         "settings.daily_task_time" => "Час нагадування",
         "settings.taskbar_widget" => "Віджет на панелі завдань",
         "settings.taskbar_placement" => "Розташування",
@@ -2158,6 +2206,8 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "quickadd.calendar" => "Kalender",
         "quickadd.calendar_settings" => "Kalendereinstellungen",
         "quickadd.color" => "Farbe",
+        "quickadd.default_title" => "Neuer Termin",
+        "quickadd.default_task_title" => "Neue Aufgabe",
         "quickadd.description" => "Beschreibung",
         "quickadd.guests" => "Gäste",
         "quickadd.guests.add" => "Gäste hinzufügen",
@@ -2174,8 +2224,15 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "quickadd.save" => "Speichern",
         "quickadd.schedule" => "Zeitplan",
         "quickadd.schedule.recurrence" => "Wiederholen",
+        "quickadd.schedule.recurrence_hint" => "z. B. alle 2 Wochen, jeden Montag um 9",
         "quickadd.schedule.summary" => "Zeitplan",
         "quickadd.schedule.timezone" => "Zeitzone",
+        // 0.5.1 event templates (Quick Add schedule row)
+        "templates.title" => "Vorlagen",
+        "templates.save" => "Als Vorlage speichern",
+        "templates.apply" => "Anwenden",
+        "templates.empty" => "Noch keine Vorlagen",
+        "templates.name_prompt" => "Name der Vorlage",
         "quickadd.title_placeholder" => "Titel hinzufügen",
         "quickadd.visibility" => "Sichtbarkeit",
         "search" => "Suche",
@@ -2392,7 +2449,9 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "rec.unsupported" => "Nicht unterstützte Token: {}",
         "rec.preset.daily" => "jeden Tag",
         "rec.preset.weekly" => "jede Woche",
+        "rec.preset.every_2_weeks" => "alle 2 Wochen",
         "rec.preset.monthly" => "jeden Monat",
+        "rec.preset.monthly_day_1" => "monatlich am 1. Tag",
         "rec.preset.weekdays" => "Wochentage",
         "rec.custom" => "Benutzerdefiniert",
         "rec.freq.day" => "Tag",
@@ -2639,6 +2698,11 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "settings.global_shortcut" => "Globale Tastenkombination",
         "settings.snooze_minutes" => "Snooze-Minuten",
         "settings.daily_task_reminder" => "Tägliche Aufgabenerinnerung",
+        "reminders.enabled" => "Ereigniserinnerungen",
+        "reminders.snoozed" => "Schlummern bis {time}",
+        "reminders.title_toast" => "Erinnerung",
+        "reminders.title_snoozed" => "Zurückgestellte Erinnerungen",
+        "reminders.title_dismissed" => "Erinnerung ausgeblendet",
         "settings.daily_task_time" => "Erinnerungszeit",
         "settings.taskbar_widget" => "Taskbar-Widget",
         "settings.taskbar_placement" => "Position",
@@ -3607,7 +3671,9 @@ mod tests {
             "rec.unsupported",
             "rec.preset.daily",
             "rec.preset.weekly",
+            "rec.preset.every_2_weeks",
             "rec.preset.monthly",
+            "rec.preset.monthly_day_1",
             "rec.preset.weekdays",
             "rec.custom",
             "rec.freq.day",
@@ -3832,6 +3898,33 @@ mod tests {
         assert_eq!(tr("ru", "ics.skipped").unwrap(), "пропущено: {}");
         assert_eq!(tr("uk", "ics.failed").unwrap(), "помилок: {}");
         assert_eq!(tr("de", "ics.path_hint").unwrap(), "Pfad zu einer .ics-Datei");
+    }
+
+    fn reminder_keys_are_catalogued_in_every_locale() {
+        // 0.5.0: every `reminders.*` key the shell renders resolves in all
+        // four locales — never the raw key, never empty, and translated
+        // (non-en) for ru/uk/de.
+        let keys = [
+            "reminders.enabled",
+            "reminders.snoozed",
+            "reminders.title_toast",
+            "reminders.title_snoozed",
+            "reminders.title_dismissed",
+        ];
+        for tag in ["en", "ru", "uk", "de"] {
+            for k in &keys {
+                let v = tr(tag, k).unwrap_or_else(|| panic!("{tag} missing {k}"));
+                assert!(!v.is_empty(), "{tag}: {k} is empty");
+                assert_ne!(&v, k, "{tag}: {k} fell back to the key");
+                if tag != "en" {
+                    assert_ne!(v, tr("en", k).unwrap(), "{tag}: {k} untranslated");
+                }
+            }
+        }
+        assert_eq!(tr("en", "reminders.enabled").unwrap(), "Event reminders");
+        assert_eq!(tr("ru", "reminders.enabled").unwrap(), "Напоминания о событиях");
+        assert_eq!(tr("uk", "reminders.enabled").unwrap(), "Нагадування про події");
+        assert_eq!(tr("de", "reminders.enabled").unwrap(), "Ereigniserinnerungen");
     }
 
     #[test]

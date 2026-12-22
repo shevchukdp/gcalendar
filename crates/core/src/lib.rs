@@ -13,7 +13,10 @@ pub mod migration;
 pub mod nlp;
 pub mod policy;
 pub mod providers;
+pub mod recur_nlp;
 pub mod recurrence;
+pub mod reminder_due;
+pub mod templates;
 
 pub use clock::{Clock, SystemClock};
 pub use grid::{snap_drag, snap_drag_minutes};
@@ -29,4 +32,9 @@ pub use policy::{
 };
 pub use search::{filter_hits, HitView, SearchFilter};
 pub use recurrence::{expand_occurrences, occurrence_starts};
+pub use reminder_due::{
+    scan_due, scan_due_default, DueReminder, DueScan, DueScanInput, FixedInstant, ReminderState,
+    OVERDUE_WINDOW_MINS,
+};
+pub use templates::{apply_template, EventTemplate, TemplatePrefill};
 pub use migration::*;
