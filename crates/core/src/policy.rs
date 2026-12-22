@@ -60,6 +60,64 @@ pub struct ConflictRecord {
 
 pub const CONFLICT_TTL_DAYS: i64 = 30;
 
+/// UI-facing view of a stored [`ConflictRecord`] (0.4.1): everything the
+/// conflicts panel needs — entity kind, labels for both snapshot sides and
+/// both change times — derived from the raw row without touching the DB.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictSummary {
+    /// Entity kind: `"event"` or `"task"` (parsed from `entity`).
+    pub kind: &'static str,
+    /// Entity id — the key `resolve_conflict` acts on.
+    pub entity_id: String,
+    /// One-line label parsed from `local_json` ("" when unreadable).
+    pub local_label: String,
+    /// One-line label parsed from `remote_json` ("" when unreadable).
+    pub remote_label: String,
+    /// Local side's change time, parsed from `local_json`.
+    pub local_at: DateTime<Utc>,
+    /// Remote side's change time, parsed from `remote_json`.
+    pub remote_at: DateTime<Utc>,
+    /// `expires_at` is at or behind `now` (30-day retention, spec §5.6).
+    pub expired: bool,
+}
+
+/// Pure summary of stored conflict rows (0.4.1): parse each snapshot, flag
+/// rows past their TTL and sort newest-first by `created_at` (ties keep
+/// insertion order). `parse_label` extracts the one-line label from a
+/// snapshot JSON (the caller owns the JSON shape); when it returns `None`
+/// the timestamp falls back to the record's `created_at`.
+pub fn summarize_conflicts<F>(
+    records: &[ConflictRecord],
+    now: DateTime<Utc>,
+    mut parse_label: F,
+) -> Vec<ConflictSummary>
+where
+    F: FnMut(&str) -> Option<(String, DateTime<Utc>)>,
+{
+    let mut out: Vec<ConflictSummary> = records
+        .iter()
+        .map(|r| {
+            let (kind, entity_id) = match r.entity.split_once(':') {
+                Some(("task", id)) => ("task", id),
+                _ => ("event", r.entity.split_once(':').map(|(_, id)| id).unwrap_or("")),
+            };
+            let local = parse_label(&r.local_json);
+            let remote = parse_label(&r.remote_json);
+            ConflictSummary {
+                kind,
+                entity_id: entity_id.to_string(),
+                local_label: local.as_ref().map(|(l, _)| l.clone()).unwrap_or_default(),
+                remote_label: remote.as_ref().map(|(l, _)| l.clone()).unwrap_or_default(),
+                local_at: local.map(|(_, t)| t).unwrap_or(r.created_at),
+                remote_at: remote.map(|(_, t)| t).unwrap_or(r.created_at),
+                expired: r.expires_at <= now,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| b.remote_at.cmp(&a.remote_at));
+    out
+}
+
 /// Calendar-day bounds for a date in its own zone (spec §5.7): all-day rows and
 /// the day columns use the calendar/display zone, never UTC midnight. Unknown
 /// zones fall back to UTC so the grid stays stable.
@@ -298,6 +356,89 @@ mod tests {
             (rec.expires_at - rec.created_at).num_days(),
             CONFLICT_TTL_DAYS
         );
+    }
+
+    // ---- conflict summaries (0.4.1 conflicts panel) ----
+
+    fn rec(id: &str, entity: &str, created: DateTime<Utc>, ttl_days: i64) -> ConflictRecord {
+        ConflictRecord {
+            id: id.into(),
+            account_id: "a".into(),
+            entity: entity.into(),
+            reason: "both changed".into(),
+            // distinct payload per record so the test parser can key on it
+            local_json: format!("{{\"l\":\"{id}\"}}"),
+            remote_json: format!("{{\"r\":\"{id}\"}}"),
+            created_at: created,
+            expires_at: created + Duration::days(ttl_days),
+        }
+    }
+
+    /// Test label parser: `{"l":"<id>"}` / `{"r":"<id>"}` → label = id,
+    /// time = created + 1h.
+    #[allow(dead_code)]
+    fn test_labels(r: &ConflictRecord) -> Option<(String, DateTime<Utc>)> {
+        let v: serde_json::Value = serde_json::from_str(&r.local_json).ok()?;
+        let id = v.get("l")?.as_str()?;
+        Some((id.to_string(), r.created_at + Duration::hours(1)))
+    }
+
+    /// Remote-side variant of [`test_labels`].
+    #[allow(dead_code)]
+    fn test_labels_remote(r: &ConflictRecord) -> Option<(String, DateTime<Utc>)> {
+        let v: serde_json::Value = serde_json::from_str(&r.remote_json).ok()?;
+        let id = v.get("r")?.as_str()?;
+        Some((format!("remote-{id}"), r.created_at + Duration::hours(2)))
+    }
+
+    #[test]
+    fn summarize_conflicts_empty_input() {
+        let now = dt(2026, 12, 15, 10, 0);
+        assert!(summarize_conflicts::<_>(&[], now, |_| None).is_empty());
+    }
+
+    #[test]
+    fn summarize_conflicts_orders_newest_first_and_flags_expiry() {
+        let now = dt(2026, 12, 15, 10, 0);
+        let old = rec("c1", "event:e1", dt(2026, 12, 1, 8, 0), CONFLICT_TTL_DAYS); // expires Dec 31 → live
+        let newer = rec("c2", "task:t1", dt(2026, 12, 10, 8, 0), CONFLICT_TTL_DAYS);
+        // an already-expired row: created 40 days ago with a 30-day TTL
+        let mut expired = rec("c3", "event:e2", dt(2026, 11, 1, 8, 0), CONFLICT_TTL_DAYS);
+        expired.expires_at = now - Duration::seconds(1);
+        let recs = [old.clone(), newer.clone(), expired.clone()];
+        // one parser serves both sides: local keys on "l", remote on "r"
+        let summaries = summarize_conflicts(&recs, now, |json| {
+            let v: serde_json::Value = serde_json::from_str(json).ok()?;
+            if let Some(id) = v.get("l").and_then(|x| x.as_str()) {
+                let src = recs.iter().find(|r| r.id == id)?;
+                Some((id.to_string(), src.created_at + Duration::hours(1)))
+            } else if let Some(id) = v.get("r").and_then(|x| x.as_str()) {
+                let src = recs.iter().find(|r| r.id == id)?;
+                Some((format!("remote-{id}"), src.created_at + Duration::hours(2)))
+            } else {
+                None
+            }
+        });
+        // newest remote_at first (created + 2h from the remote parser)
+        assert_eq!(summaries[0].entity_id, "t1");
+        assert_eq!(summaries[0].kind, "task");
+        assert_eq!(summaries[1].entity_id, "e1");
+        assert!(!summaries[1].expired);
+        assert_eq!(summaries[2].entity_id, "e2");
+        assert!(summaries[2].expired);
+        // labels come from the parser; timestamps follow the same keys
+        assert_eq!(summaries[0].local_label, "c2");
+        assert_eq!(summaries[0].remote_label, "remote-c2");
+        assert_eq!(summaries[0].remote_at, newer.created_at + Duration::hours(2));
+    }
+
+    #[test]
+    fn summarize_conflicts_flags_exact_ttl_boundary() {
+        let now = dt(2026, 12, 15, 10, 0);
+        let boundary = rec("c1", "event:e1", now - Duration::days(CONFLICT_TTL_DAYS), CONFLICT_TTL_DAYS);
+        assert_eq!(boundary.expires_at, now);
+        let s = summarize_conflicts(&[boundary], now, |_| None);
+        assert!(s[0].expired); // expires_at <= now counts as expired (matches prune_conflicts)
     }
 
     #[test]

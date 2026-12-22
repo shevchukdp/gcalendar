@@ -117,7 +117,7 @@ describe("i18n", () => {
     "validation.reminder_amount", "validation.color",
     // Tauri command errors and the Svelte mirror labels
     "conflict.keep_remote", "login.keyring_failed",
-    "create.drag_hint", "create.created",
+    "create.drag_hint", "create.created", "quickadd.default_title", "quickadd.default_task_title",
     "err.no_port", "err.userinfo_failed", "err.id_required", "err.no_conflict",
     "err.no_account", "err.not_directory", "err.event_not_found", "err.network",
     // Obsidian Phase 1 (ROADMAP-0.3): read-only vault connector
