@@ -18,6 +18,7 @@ use gcalendar_core::models::{
 };
 use gcalendar_core::nlp::{NlpParse, RecurFreq};
 use gcalendar_core::policy::ConflictRecord;
+use gcalendar_core::search::{filter_hits, SearchFilter};
 use gcalendar_core::{Clock, SystemClock};
 
 mod data;
@@ -470,6 +471,9 @@ pub struct GCalendarApp {
     task_lists: Vec<TaskList>,
     tasks: Vec<Task>,
     conflicts: Vec<ConflictRecord>,
+    /// 0.4.1: UI view of `conflicts` (newest-first, TTL-flagged), rebuilt by
+    /// `refresh_conflict_summaries` after every load/resolve/sync tick.
+    conflict_summaries: Vec<gcalendar_core::policy::ConflictSummary>,
 
     selected: Option<String>,
     palette_open: bool,
@@ -477,6 +481,13 @@ pub struct GCalendarApp {
     /// Cached FTS results for the current `palette_query` + account scope, so
     /// the window doesn't re-query the store every frame while open.
     palette_hits: Option<(String, Option<String>, Vec<gcalendar_db::SearchHit>)>,
+    /// 0.4.0: the palette's post-filter (calendar scope / date window /
+    /// colour). Not persisted — saved searches (query + filter snapshots)
+    /// are the persistence path.
+    search_filter: SearchFilter,
+    /// 0.4.0: in-memory saved-search list; the store is the source of
+    /// truth and [`GCalendarApp::reload_saved_searches`] refreshes it.
+    saved_searches: Vec<gcalendar_db::SavedSearch>,
     quickadd_open: bool,
     quickadd_mode: QuickAddMode,
     quickadd_text: String,
@@ -798,6 +809,12 @@ impl GCalendarApp {
             .and_then(|d| d.setting("obsidian_note_folder").ok().flatten())
             .unwrap_or_default();
         let initial_anchor = gcalendar_core::policy::local_date(display_tz.as_deref(), &now);
+        // 0.4.1: derive the conflicts-panel view before the app takes ownership.
+        let conflict_summaries = gcalendar_core::policy::summarize_conflicts(
+            &conflicts,
+            now,
+            parse_conflict_label,
+        );
         let mut app = GCalendarApp {
             clock: SystemClock,
             db,
@@ -814,10 +831,13 @@ impl GCalendarApp {
             task_lists,
             tasks,
             conflicts,
+            conflict_summaries,
             selected: None,
             palette_open: false,
             palette_query: String::new(),
             palette_hits: None,
+            search_filter: SearchFilter::default(),
+            saved_searches: vec![],
             quickadd_open: false,
             quickadd_mode: QuickAddMode::TimeRange,
             quickadd_text: String::new(),
@@ -1834,6 +1854,8 @@ impl GCalendarApp {
         self.conflicts = conflicts;
         // The palette's cached FTS results may now be stale.
         self.palette_hits = None;
+        // 0.4.1: keep the conflicts-panel view in step with the fresh rows.
+        self.refresh_conflict_summaries();
         if accounts_changed && self.screenshot.is_none() {
             self.refresh_has_tokens();
         }
@@ -1843,12 +1865,17 @@ impl GCalendarApp {
     /// The palette's FTS hits for the current query + account scope, cached so
     /// the window doesn't re-run the query every frame while it is open.
     /// `None` scope means "all accounts" (matches `selected_account == None`).
+    /// 0.4.0: the FTS results are post-filtered through the active
+    /// [`SearchFilter`] (pure core half; the db hit-view adapter carries
+    /// calendar/time/colour into it). The FTS cache stays keyed on
+    /// (query, account) — the filter is applied on top, so chip clicks never
+    /// re-query the store.
     fn palette_hits_current(&mut self) -> Vec<gcalendar_db::SearchHit> {
         let scope = self.selected_account.clone();
         let q = self.palette_query.clone();
         if let Some((cq, cs, chits)) = self.palette_hits.as_ref() {
             if cq == &q && cs == &scope {
-                return chits.clone();
+                return filter_hits(chits, &self.search_filter, gcalendar_db::search_hit_view);
             }
         }
         let hits = self
@@ -1857,7 +1884,54 @@ impl GCalendarApp {
             .map(|db| db.search_all(&q, scope.as_deref(), 20).unwrap_or_default())
             .unwrap_or_default();
         self.palette_hits = Some((q, scope, hits.clone()));
-        hits
+        filter_hits(&hits, &self.search_filter, gcalendar_db::search_hit_view)
+    }
+
+    /// 0.4.0: refresh the in-memory saved-search list from the store
+    /// (best-effort — without a store the in-memory rows are kept; the
+    /// palette's Save/Delete handlers re-run this after each mutation).
+    pub fn reload_saved_searches(&mut self) {
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        self.saved_searches = db.list_saved_searches().unwrap_or_default();
+    }
+
+    /// 0.4.0: persist the current (query, filter) as a saved search named
+    /// after the query, then refresh the list. No store = no-op.
+    pub fn save_current_search(&mut self) {
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        let filter_json = serde_json::to_string(&self.search_filter).unwrap_or_default();
+        if db
+            .add_saved_search(
+                &self.palette_query.trim(),
+                &self.palette_query,
+                &filter_json,
+            )
+            .is_ok()
+        {
+            self.reload_saved_searches();
+        }
+    }
+
+    /// 0.4.0: drop a saved search by id and refresh the list.
+    pub fn remove_saved_search(&mut self, id: &str) {
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        if db.delete_saved_search(id).is_ok() {
+            self.reload_saved_searches();
+        }
+    }
+
+    /// 0.4.0: reload a saved search's (query, filter) into the palette.
+    /// Malformed filter JSON falls back to the empty (pass-through) filter.
+    pub fn apply_saved_search(&mut self, row: &gcalendar_db::SavedSearch) {
+        self.palette_query = row.query.clone();
+        self.search_filter = serde_json::from_str(&row.filter_json).unwrap_or_default();
+        self.palette_hits = None;
     }
 
     /// Human-readable current data folder (sidebar / status line).
@@ -1947,6 +2021,7 @@ impl GCalendarApp {
         self.task_lists = task_lists;
         self.tasks = tasks;
         self.conflicts = conflicts;
+        self.refresh_conflict_summaries();
         self.selected = None;
         self.selected_account =
             self.accounts.iter().find(|a| a.is_primary).map(|a| a.id.clone());
@@ -2430,7 +2505,34 @@ impl GCalendarApp {
             let _ = db.delete_conflict(conflict_id);
         }
         self.conflicts.retain(|c| c.id != conflict_id);
+        self.refresh_conflict_summaries();
         self.status_line = self.build_status_line();
+    }
+
+    /// "Keep remote" in bulk (0.4.1): drop every stored conflict row without
+    /// pushing anything — the remote snapshot already won, so the next pull
+    /// re-upserts it. Pure `Db::delete_conflict` loop over the stored rows.
+    pub fn resolve_all_conflicts(&mut self) {
+        if let Some(db) = self.db.as_ref() {
+            for rec in self.conflicts.clone() {
+                let _ = db.delete_conflict(&rec.id);
+            }
+        }
+        self.conflicts.clear();
+        self.refresh_conflict_summaries();
+        self.status_line = self.build_status_line();
+    }
+
+    /// 0.4.1: rebuild the conflicts-panel view (`ConflictSummary`) from the
+    /// currently loaded rows. Kept in sync by every path that mutates
+    /// `self.conflicts` (reload, demo load, resolve, resolve-all).
+    pub fn refresh_conflict_summaries(&mut self) {
+        let now = self.clock.now();
+        self.conflict_summaries = gcalendar_core::policy::summarize_conflicts(
+            &self.conflicts,
+            now,
+            parse_conflict_label,
+        );
     }
 
     /// Reminder scheduler tick (FR-8/FR-9): expand occurrences inside the
@@ -2645,6 +2747,7 @@ impl GCalendarApp {
             calendar_form_modal,
             calendar_share_modal,
             ics_import_open: self.ics_import_open,
+            conflicts_modal: ui::conflicts_modal_open(ctx),
             palette_open: self.palette_open,
             quickadd_open: self.quickadd_open,
             storage_prompt: self.storage_prompt,
@@ -2665,7 +2768,8 @@ impl GCalendarApp {
     /// (the detail panel), `ics_import_open`, `storage_prompt`,
     /// `oauth_wizard`, the migration modal, the reminder-editor modal, the
     /// calendar delete dialog, the calendar form modal and the Share-calendar
-    /// modal (five egui-persisted), `grid_drag`, `grid_card_drag`.
+    /// modal (five egui-persisted), the 0.4.1 conflicts modal (sixth
+    /// egui-persisted), `grid_drag`, `grid_card_drag`.
     ///
     /// Deliberately NOT included: reminder toasts — they are passive,
     /// non-modal cards with explicit dismiss/snooze buttons, and a stray
@@ -2683,6 +2787,7 @@ impl GCalendarApp {
             || self.editor_open
             || self.selected.is_some()
             || self.ics_import_open
+            || ui::conflicts_modal_open(ctx)
             || self.storage_prompt
             || self.oauth_wizard.is_some()
             || self.grid_drag.is_some()
@@ -2714,6 +2819,7 @@ impl GCalendarApp {
             EscTarget::CalendarForm => ui::close_calendar_form_modal(ctx),
             EscTarget::CalendarShare => ui::close_calendar_share_modal(ctx),
             EscTarget::IcsImport => self.ics_import_open = false,
+            EscTarget::ConflictsModal => ui::close_conflicts_modal(ctx),
             EscTarget::Palette => self.palette_open = false,
             EscTarget::QuickAdd => {
                 self.quickadd_open = false;
@@ -2745,7 +2851,12 @@ impl GCalendarApp {
     /// is [`key_action`]; this is the effect half).
     fn apply_key_action(&mut self, action: KeyAction) {
         match action {
-            KeyAction::Palette => self.palette_open = !self.palette_open,
+            KeyAction::Palette => {
+                self.palette_open = !self.palette_open;
+                if self.palette_open {
+                    self.reload_saved_searches();
+                }
+            }
             KeyAction::QuickAddToggle => {
                 self.quickadd_open = !self.quickadd_open;
                 if !self.quickadd_open {
@@ -2828,6 +2939,9 @@ pub enum EscTarget {
     CalendarShare,
     /// Close the .ics import window (gcalendar-only).
     IcsImport,
+    /// Close the conflicts modal (0.4.1: dismiss without resolving; the
+    /// ⚠ topbar chip reopens it).
+    ConflictsModal,
     /// Close the command palette / search window (Ctrl+K surface).
     Palette,
     /// Close Quick Add (≈ quick-create); also drops a stale grid prefill.
@@ -2857,6 +2971,8 @@ pub struct OverlaySnapshot {
     pub calendar_form_modal: bool,
     pub calendar_share_modal: bool,
     pub ics_import_open: bool,
+    /// 0.4.1 conflicts modal (egui-persisted; closed by its ✕ / Esc).
+    pub conflicts_modal: bool,
     pub palette_open: bool,
     pub quickadd_open: bool,
     pub storage_prompt: bool,
@@ -2876,6 +2992,7 @@ pub fn next_esc_target(s: &OverlaySnapshot) -> EscTarget {
         (s.oauth_wizard, EscTarget::OauthWizard),
         (s.migration_modal, EscTarget::MigrationModal),
         (s.reminder_editor_modal, EscTarget::ReminderEditor),
+        (s.conflicts_modal, EscTarget::ConflictsModal),
         (s.ics_import_open, EscTarget::IcsImport),
         (s.palette_open, EscTarget::Palette),
         (s.quickadd_open, EscTarget::QuickAdd),
@@ -3586,6 +3703,36 @@ fn demo_conflicts(now: &DateTime<Utc>) -> Vec<ConflictRecord> {
     }]
 }
 
+/// 0.4.1: label parser for [`gcalendar_core::policy::summarize_conflicts`] —
+/// one-line "summary" from a conflict snapshot JSON plus its change time
+/// (`startAt`/`start_at`, else `updatedAt`/`updated_at`, RFC 3339). `None`
+/// for empty/garbage payloads (the summary then falls back to `created_at`).
+fn parse_conflict_label(json: &str) -> Option<(String, DateTime<Utc>)> {
+    let raw = json.trim();
+    if raw.is_empty() || raw == "{}" {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let label = v
+        .get("summary")
+        .or_else(|| v.get("title"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let time = v
+        .get("startAt")
+        .or_else(|| v.get("start_at"))
+        .or_else(|| v.get("updatedAt"))
+        .or_else(|| v.get("updated_at"))
+        .and_then(|x| x.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc));
+    if label.is_empty() && time.is_none() {
+        return None;
+    }
+    Some((label, time.unwrap_or_default()))
+}
+
 fn save_png(ctx: &egui::Context, app: &mut GCalendarApp, path: &str) {
     // 0.38: `Context::screen_rect` is gone; the viewport rect (the full area
     // egui was given, == the old screen rect for a plain window) replaces it.
@@ -3795,7 +3942,8 @@ mod tests {
 
     use super::{
         resolve_theme, DeleteCalendarOutcome, EscTarget, GCalendarApp, KeyAction, KeyGate,
-        MotionMode, OAuthWizard, OverlaySnapshot, QuickAddMode, SystemClock, ThemeMode, ViewMode,
+        MotionMode, OAuthWizard, OverlaySnapshot, QuickAddMode, SearchFilter, SystemClock,
+        ThemeMode, ViewMode,
         data::{demo_accounts, demo_calendars, demo_events, demo_task_lists, demo_tasks},
         demo_conflicts, draw_oauth_wizard, event_reminders_op_payload, key_action, mask_secret,
         next_esc_target, oauth_first_incomplete_step, oauth_step_complete,
@@ -4085,7 +4233,7 @@ mod tests {
     fn esc_cascade_each_overlay_maps_to_its_target() {
         // One field open at a time → the matching target, for every surface
         // in the cascade (the full overlay list the app can show).
-        let fields: [(&str, fn(&mut OverlaySnapshot), EscTarget); 13] = [
+        let fields: [(&str, fn(&mut OverlaySnapshot), EscTarget); 14] = [
             ("grid_card_drag", |s| s.grid_card_drag = true, EscTarget::GridCardDrag),
             ("grid_drag", |s| s.grid_drag = true, EscTarget::GridDrag),
             ("calendar_delete_modal", |s| s.calendar_delete_modal = true, EscTarget::CalendarDelete),
@@ -4094,6 +4242,7 @@ mod tests {
             ("oauth_wizard", |s| s.oauth_wizard = true, EscTarget::OauthWizard),
             ("migration_modal", |s| s.migration_modal = true, EscTarget::MigrationModal),
             ("reminder_editor_modal", |s| s.reminder_editor_modal = true, EscTarget::ReminderEditor),
+            ("conflicts_modal", |s| s.conflicts_modal = true, EscTarget::ConflictsModal),
             ("ics_import_open", |s| s.ics_import_open = true, EscTarget::IcsImport),
             ("palette_open", |s| s.palette_open = true, EscTarget::Palette),
             ("quickadd_open", |s| s.quickadd_open = true, EscTarget::QuickAdd),
@@ -4381,10 +4530,17 @@ mod tests {
             task_lists: demo_task_lists(),
             tasks: demo_tasks(),
             conflicts: demo_conflicts(&now),
+            conflict_summaries: gcalendar_core::policy::summarize_conflicts(
+                &demo_conflicts(&now),
+                now,
+                crate::parse_conflict_label,
+            ),
             selected: None,
             palette_open: false,
             palette_query: String::new(),
             palette_hits: None,
+            search_filter: SearchFilter::default(),
+            saved_searches: vec![],
             quickadd_open: false,
             quickadd_mode: QuickAddMode::TimeRange,
             quickadd_text: String::new(),
