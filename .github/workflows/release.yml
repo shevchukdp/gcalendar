@@ -50,6 +50,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # A workflow_dispatch re-publish must build the tagged code, not
+          # main: the `tag` input selects the tag, everything else (tag
+          # pushes, dry-runs) falls back to the event ref.
+          ref: ${{ github.event.inputs.tag != '' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -170,11 +175,13 @@ jobs:
     steps:
       # The tag-exists guard below runs `git ls-remote origin` — the job has
       # no checkout of its own, so `origin` is not configured and the guard
-      # always failed (0.3.2/0.3.3 publish failures). The default ref is
-      # correct for both triggers: tag pushes check out the tag,
-      # workflow_dispatch checks out main.
+      # always failed (0.3.2/0.3.3 publish failures). A workflow_dispatch
+      # re-publish of an existing tag checks out that tag, not main, so the
+      # release body/notes match the tag's code.
       - name: Checkout (tag guard needs a git remote)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.inputs.tag != '' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
 
       - name: Resolve release tag
         id: meta
@@ -285,6 +292,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # A workflow_dispatch re-publish must build the tagged code, not
+          # main: the `tag` input selects the tag, everything else (tag
+          # pushes, dry-runs) falls back to the event ref.
+          ref: ${{ github.event.inputs.tag != '' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
