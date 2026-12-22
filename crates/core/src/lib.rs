@@ -5,6 +5,7 @@
 
 pub mod models;
 pub mod palette;
+pub mod search;
 pub mod clock;
 pub mod grid;
 pub mod ics;
@@ -23,5 +24,6 @@ pub use policy::{
     CONFLICT_TTL_DAYS, ConflictRecord, LwwDecision, day_bounds, detect_overlap, local_date,
     local_naive, lww_resolve, reminder_key, same_identity, snap_minutes,
 };
+pub use search::{filter_hits, HitView, SearchFilter};
 pub use recurrence::{expand_occurrences, occurrence_starts};
 pub use migration::*;

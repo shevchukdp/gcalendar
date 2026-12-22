@@ -18,6 +18,7 @@ use gcalendar_core::models::{
 };
 use gcalendar_core::nlp::{NlpParse, RecurFreq};
 use gcalendar_core::policy::ConflictRecord;
+use gcalendar_core::search::{filter_hits, SearchFilter};
 use gcalendar_core::{Clock, SystemClock};
 
 mod data;
@@ -397,6 +398,13 @@ pub struct GCalendarApp {
     /// Cached FTS results for the current `palette_query` + account scope, so
     /// the window doesn't re-query the store every frame while open.
     palette_hits: Option<(String, Option<String>, Vec<gcalendar_db::SearchHit>)>,
+    /// 0.4.0: the palette's post-filter (calendar scope / date window /
+    /// colour). Not persisted — saved searches (query + filter snapshots)
+    /// are the persistence path.
+    search_filter: SearchFilter,
+    /// 0.4.0: in-memory saved-search list; the store is the source of
+    /// truth and [`GCalendarApp::reload_saved_searches`] refreshes it.
+    saved_searches: Vec<gcalendar_db::SavedSearch>,
     quickadd_open: bool,
     quickadd_mode: QuickAddMode,
     quickadd_text: String,
@@ -721,6 +729,8 @@ impl GCalendarApp {
             palette_open: false,
             palette_query: String::new(),
             palette_hits: None,
+            search_filter: SearchFilter::default(),
+            saved_searches: vec![],
             quickadd_open: false,
             quickadd_mode: QuickAddMode::TimeRange,
             quickadd_text: String::new(),
@@ -1741,12 +1751,17 @@ impl GCalendarApp {
     /// The palette's FTS hits for the current query + account scope, cached so
     /// the window doesn't re-run the query every frame while it is open.
     /// `None` scope means "all accounts" (matches `selected_account == None`).
+    /// 0.4.0: the FTS results are post-filtered through the active
+    /// [`SearchFilter`] (pure core half; the db hit-view adapter carries
+    /// calendar/time/colour into it). The FTS cache stays keyed on
+    /// (query, account) — the filter is applied on top, so chip clicks never
+    /// re-query the store.
     fn palette_hits_current(&mut self) -> Vec<gcalendar_db::SearchHit> {
         let scope = self.selected_account.clone();
         let q = self.palette_query.clone();
         if let Some((cq, cs, chits)) = self.palette_hits.as_ref() {
             if cq == &q && cs == &scope {
-                return chits.clone();
+                return filter_hits(chits, &self.search_filter, gcalendar_db::search_hit_view);
             }
         }
         let hits = self
@@ -1755,7 +1770,54 @@ impl GCalendarApp {
             .map(|db| db.search_all(&q, scope.as_deref(), 20).unwrap_or_default())
             .unwrap_or_default();
         self.palette_hits = Some((q, scope, hits.clone()));
-        hits
+        filter_hits(&hits, &self.search_filter, gcalendar_db::search_hit_view)
+    }
+
+    /// 0.4.0: refresh the in-memory saved-search list from the store
+    /// (best-effort — without a store the in-memory rows are kept; the
+    /// palette's Save/Delete handlers re-run this after each mutation).
+    pub fn reload_saved_searches(&mut self) {
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        self.saved_searches = db.list_saved_searches().unwrap_or_default();
+    }
+
+    /// 0.4.0: persist the current (query, filter) as a saved search named
+    /// after the query, then refresh the list. No store = no-op.
+    pub fn save_current_search(&mut self) {
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        let filter_json = serde_json::to_string(&self.search_filter).unwrap_or_default();
+        if db
+            .add_saved_search(
+                &self.palette_query.trim(),
+                &self.palette_query,
+                &filter_json,
+            )
+            .is_ok()
+        {
+            self.reload_saved_searches();
+        }
+    }
+
+    /// 0.4.0: drop a saved search by id and refresh the list.
+    pub fn remove_saved_search(&mut self, id: &str) {
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        if db.delete_saved_search(id).is_ok() {
+            self.reload_saved_searches();
+        }
+    }
+
+    /// 0.4.0: reload a saved search's (query, filter) into the palette.
+    /// Malformed filter JSON falls back to the empty (pass-through) filter.
+    pub fn apply_saved_search(&mut self, row: &gcalendar_db::SavedSearch) {
+        self.palette_query = row.query.clone();
+        self.search_filter = serde_json::from_str(&row.filter_json).unwrap_or_default();
+        self.palette_hits = None;
     }
 
     /// Human-readable current data folder (sidebar / status line).
@@ -2643,7 +2705,12 @@ impl GCalendarApp {
     /// is [`key_action`]; this is the effect half).
     fn apply_key_action(&mut self, action: KeyAction) {
         match action {
-            KeyAction::Palette => self.palette_open = !self.palette_open,
+            KeyAction::Palette => {
+                self.palette_open = !self.palette_open;
+                if self.palette_open {
+                    self.reload_saved_searches();
+                }
+            }
             KeyAction::QuickAddToggle => {
                 self.quickadd_open = !self.quickadd_open;
                 if !self.quickadd_open {
@@ -3682,7 +3749,7 @@ mod tests {
 
     use super::{
         DeleteCalendarOutcome, EscTarget, GCalendarApp, KeyAction, KeyGate, MotionMode,
-        OAuthWizard, OverlaySnapshot, QuickAddMode, SystemClock, ViewMode,
+        OAuthWizard, OverlaySnapshot, QuickAddMode, SearchFilter, SystemClock, ViewMode,
         data::{demo_accounts, demo_calendars, demo_events, demo_task_lists, demo_tasks},
         demo_conflicts, draw_oauth_wizard, event_reminders_op_payload, key_action, mask_secret,
         next_esc_target, oauth_first_incomplete_step, oauth_step_complete,
@@ -4244,6 +4311,8 @@ mod tests {
             palette_open: false,
             palette_query: String::new(),
             palette_hits: None,
+            search_filter: SearchFilter::default(),
+            saved_searches: vec![],
             quickadd_open: false,
             quickadd_mode: QuickAddMode::TimeRange,
             quickadd_text: String::new(),
