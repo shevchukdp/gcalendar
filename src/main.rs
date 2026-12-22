@@ -2381,7 +2381,6 @@ impl GCalendarApp {
             self.events.push(e);
             imported += 1;
         }
-        let failed = failed + imp.warnings.len();
         let skipped = duplicate_skips + imp.warnings.len();
         self.status_line = self.ics_import_summary(imported, skipped, failed);
         self.ics_import_ok = true;

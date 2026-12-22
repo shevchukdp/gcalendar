@@ -136,6 +136,9 @@ describe("i18n", () => {
     "backup.path_label", "backup.export_hint", "backup.restore_hint", "backup.confirm",
     "backup.confirm_restore", "backup.cancel", "backup.export_ok", "backup.restore_ok",
     "backup.inspect_line", "backup.corrupt", "backup.version_mismatch",
+    // 0.5.1 + 0.6.0 event templates (save/apply/delete in Quick Add)
+    "templates.title", "templates.save", "templates.apply", "templates.empty",
+    "templates.name_prompt", "templates.delete",
   ];
 
   it("key-set parity across the four TS catalogs (single ID source, spec §5.7)", () => {
