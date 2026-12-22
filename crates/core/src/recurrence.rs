@@ -121,7 +121,6 @@ pub fn split_this_and_following(
     edits: Event,
 ) -> SplitResult {
     let until = occurrence.format("%Y%m%dT%H%M%SZ").to_string();
-    let old_until = format!(";UNTIL={until}");
 
     let mut this = master.clone();
     this.id = format!("{}-this", master.id);
@@ -150,20 +149,51 @@ pub fn split_this_and_following(
         new_master.rrule = master.rrule.clone();
     }
     if let Some(rr) = new_master.rrule.as_mut() {
-        // Drop any previous UNTIL (case-insensitively) and every empty segment,
-        // so a sloppy source rule such as `FREQ=DAILY;` cannot produce a doubled
-        // `;;` separator once the closing UNTIL is appended.
-        let without = rr
-            .trim()
-            .split(';')
-            .map(str::trim)
-            .filter(|p| !p.is_empty() && !p.to_ascii_uppercase().starts_with("UNTIL"))
-            .collect::<Vec<_>>()
-            .join(";");
-        *rr = format!("{without}{old_until}");
+        *rr = close_rrule_until(rr, occurrence);
     }
 
     SplitResult { this, new_master, old_until: until }
+}
+
+/// Close an RRULE at (inclusive) `until` with the same rule shape
+/// [`split_this_and_following`] writes: drop any previous `UNTIL`
+/// (case-insensitively) and every empty segment, so a sloppy source rule such
+/// as `FREQ=DAILY;` cannot produce a doubled `;;` separator once the closing
+/// `UNTIL` is appended.
+pub fn close_rrule_until(rrule: &str, until: DateTime<Utc>) -> String {
+    let stamp = until.format("%Y%m%dT%H%M%SZ").to_string();
+    let without = rrule
+        .trim()
+        .split(';')
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && !p.to_ascii_uppercase().starts_with("UNTIL"))
+        .collect::<Vec<_>>()
+        .join(";");
+    format!("{without};UNTIL={stamp}")
+}
+
+/// “Skip this occurrence” (FR-7b): exclude `occurrence` from the series by
+/// appending its start instant to the event's EXDATE list (RFC 5545 §3.8.5.3,
+/// the same list [`expand_occurrences`] honours). Idempotent — an instant
+/// already excluded (in any of the accepted `exdates` formats) leaves the
+/// list untouched and returns `false`.
+pub fn skip_occurrence(ev: &mut Event, occurrence: DateTime<Utc>) -> bool {
+    let inst = occurrence.naive_utc();
+    if ev.exdates.iter().any(|s| parse_naive(s) == Some(inst)) {
+        return false;
+    }
+    ev.exdates.push(occurrence.format("%Y%m%dT%H%M%SZ").to_string());
+    true
+}
+
+/// “End this and following” (FR-7b): close the series at (inclusive)
+/// `occurrence` — every occurrence after it is gone, everything before (and
+/// the occurrence itself) is kept. The same `UNTIL` close
+/// [`split_this_and_following`] writes, applied to the master in place.
+pub fn end_series_at(ev: &mut Event, occurrence: DateTime<Utc>) {
+    if let Some(rr) = ev.rrule.as_mut() {
+        *rr = close_rrule_until(rr, occurrence);
+    }
 }
 
 #[cfg(test)]
@@ -253,6 +283,81 @@ mod tests {
         assert_eq!(nm.summary, "Edited");
         assert!(nm.rrule.as_ref().unwrap().contains("UNTIL=20261220T090000Z"));
         assert!(nm.rrule.as_ref().unwrap().contains("FREQ=WEEKLY"));
+    }
+
+    /// Weekly series on 13/20/27 Dec 2026 (09:00 UTC each).
+    fn weekly_dec() -> (Event, DateTime<Utc>, DateTime<Utc>) {
+        let from = Utc.with_ymd_and_hms(2026, 12, 13, 0, 0, 0).unwrap();
+        let to = Utc.with_ymd_and_hms(2026, 12, 31, 0, 0, 0).unwrap();
+        let m = Event {
+            start: from + chrono::Duration::hours(9),
+            end: from + chrono::Duration::hours(10),
+            ..master()
+        };
+        (m, from, to)
+    }
+
+    #[test]
+    fn skip_occurrence_removes_exactly_that_occurrence() {
+        let (mut m, from, to) = weekly_dec();
+        let before: Vec<u32> = expand_occurrences(&m, from, to).iter().map(|d| d.day()).collect();
+        assert_eq!(before, vec![13, 20, 27]);
+        // Skip the 20th: only that occurrence disappears, the rest is kept.
+        let occ = Utc.with_ymd_and_hms(2026, 12, 20, 9, 0, 0).unwrap();
+        assert!(skip_occurrence(&mut m, occ));
+        assert_eq!(m.exdates, vec!["20261220T090000Z".to_string()]);
+        let after: Vec<u32> = expand_occurrences(&m, from, to).iter().map(|d| d.day()).collect();
+        assert_eq!(after, vec![13, 27]);
+        // Other series fields are untouched by the EXDATE append.
+        assert_eq!(m.rrule.as_deref(), Some("FREQ=WEEKLY;BYDAY=SU"));
+    }
+
+    #[test]
+    fn skip_occurrence_is_idempotent() {
+        let (mut m, from, _) = weekly_dec();
+        let occ = Utc.with_ymd_and_hms(2026, 12, 20, 9, 0, 0).unwrap();
+        assert!(skip_occurrence(&mut m, occ));
+        // Same instant again — a duplicate is a no-op (no second EXDATE).
+        assert!(!skip_occurrence(&mut m, occ));
+        assert_eq!(m.exdates.len(), 1);
+        // …and a differently-formatted spelling of the same instant is
+        // recognised as the same exclusion, not a new one.
+        let mut spelled = m.clone();
+        spelled.exdates[0] = "2026-12-20T09:00:00Z".to_string();
+        assert!(!skip_occurrence(&mut spelled, occ));
+        assert_eq!(spelled.exdates.len(), 1);
+        let days: Vec<u32> = expand_occurrences(&m, from, Utc.with_ymd_and_hms(2026, 12, 31, 0, 0, 0).unwrap()).iter().map(|d| d.day()).collect();
+        assert_eq!(days, vec![13, 27]);
+    }
+
+    #[test]
+    fn end_series_at_keeps_before_and_drops_after() {
+        let (mut m, from, to) = weekly_dec();
+        assert_eq!(expand_occurrences(&m, from, to).len(), 3);
+        // End "this and following" at the 20th: it stays (inclusive UNTIL),
+        // the 27th is gone.
+        let cut = Utc.with_ymd_and_hms(2026, 12, 20, 9, 0, 0).unwrap();
+        end_series_at(&mut m, cut);
+        assert_eq!(m.rrule.as_deref(), Some("FREQ=WEEKLY;BYDAY=SU;UNTIL=20261220T090000Z"));
+        let days: Vec<u32> = expand_occurrences(&m, from, to).iter().map(|d| d.day()).collect();
+        assert_eq!(days, vec![13, 20]);
+        // Closing earlier still keeps everything before; the previous UNTIL
+        // is replaced, never doubled.
+        let earlier = Utc.with_ymd_and_hms(2026, 12, 13, 9, 0, 0).unwrap();
+        end_series_at(&mut m, earlier);
+        assert_eq!(m.rrule.as_deref(), Some("FREQ=WEEKLY;BYDAY=SU;UNTIL=20261213T090000Z"));
+        let days: Vec<u32> = expand_occurrences(&m, from, to).iter().map(|d| d.day()).collect();
+        assert_eq!(days, vec![13]);
+    }
+
+    #[test]
+    fn close_rrule_until_replaces_existing_until_and_keeps_other_tokens() {
+        let until = Utc.with_ymd_and_hms(2026, 12, 20, 9, 0, 0).unwrap();
+        let rule = "FREQ=WEEKLY;INTERVAL=2;BYDAY=SU;UNTIL=20261231T000000Z";
+        assert_eq!(close_rrule_until(rule, until), "FREQ=WEEKLY;INTERVAL=2;BYDAY=SU;UNTIL=20261220T090000Z");
+        // lowercase `until=` and a trailing `;` from a sloppy source
+        let sloppy = "FREQ=DAILY;until=20261231T000000Z;";
+        assert_eq!(close_rrule_until(sloppy, until), "FREQ=DAILY;UNTIL=20261220T090000Z");
     }
 
     #[test]

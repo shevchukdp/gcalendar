@@ -479,6 +479,12 @@ pub struct GCalendarApp {
     conflict_summaries: Vec<gcalendar_core::policy::ConflictSummary>,
 
     selected: Option<String>,
+    /// 0.9.0: the occurrence start the user opened for the selected event
+    /// (grid / overflow / agenda / up-next clicks set it; master-level
+    /// selection — palette, quick-add — clears it). The detail panel's
+    /// occurrence-exception actions act on this instant, falling back to
+    /// the master's base start when it is `None`.
+    selected_occurrence: Option<DateTime<Utc>>,
     palette_open: bool,
     palette_query: String,
     /// Cached FTS results for the current `palette_query` + account scope, so
@@ -853,6 +859,7 @@ impl GCalendarApp {
             conflicts,
             conflict_summaries,
             selected: None,
+            selected_occurrence: None,
             palette_open: false,
             palette_query: String::new(),
             palette_hits: None,
@@ -2137,6 +2144,7 @@ impl GCalendarApp {
         self.conflicts = conflicts;
         self.refresh_conflict_summaries();
         self.selected = None;
+        self.selected_occurrence = None;
         self.selected_account =
             self.accounts.iter().find(|a| a.is_primary).map(|a| a.id.clone());
         self.load_settings();
@@ -2659,6 +2667,7 @@ impl GCalendarApp {
         self.notifications.retain(|n| !gone.contains(&n.event_id));
         if self.selected.as_deref().is_some_and(|id| gone.contains(id)) {
             self.selected = None;
+            self.selected_occurrence = None;
         }
         self.calendars.retain(|c| c.id != calendar_id);
         self.palette_hits = None;
@@ -3168,6 +3177,7 @@ impl GCalendarApp {
             }
             EscTarget::Detail => {
                 self.selected = None;
+                self.selected_occurrence = None;
                 self.editor_open = false;
             }
             EscTarget::MonthOverflow => {
@@ -5170,6 +5180,7 @@ END:VCALENDAR
                 crate::parse_conflict_label,
             ),
             selected: None,
+            selected_occurrence: None,
             palette_open: false,
             palette_query: String::new(),
             palette_hits: None,

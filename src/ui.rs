@@ -11,8 +11,9 @@ use gcalendar_core::palette;
 use gcalendar_core::policy::{snooze_new_due, task_due_state, DueState};
 use gcalendar_core::Clock;
 use gcalendar_core::recurrence::{
-    parse_rrule, preset_monthly_day, preset_monthly_nth, preset_weekdays, rrule_from_builder,
-    RecurrenceConfig, RecurrenceFreq, RecurrenceParts, PRESET_DAILY, PRESET_WEEKLY, PRESET_YEARLY,
+    end_series_at, parse_rrule, preset_monthly_day, preset_monthly_nth, preset_weekdays,
+    rrule_from_builder, skip_occurrence, RecurrenceConfig, RecurrenceFreq, RecurrenceParts,
+    PRESET_DAILY, PRESET_WEEKLY, PRESET_YEARLY,
 };
 
 use crate::data;
@@ -850,6 +851,7 @@ fn reminder_toasts(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
         });
     if let Some(id) = open {
         app.selected = Some(id);
+        app.selected_occurrence = None;
         app.notifications.clear();
     }
     if let Some(url) = join {
@@ -4062,6 +4064,7 @@ fn draw_up_next_card(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, now:
         // the existing event-open path (agenda row / grid card / palette):
         // select the event + open the editor
         app.selected = Some(ev.id.clone());
+        app.selected_occurrence = Some(start);
         app.editor_open = true;
     }
     ui.add_space(6.0);
@@ -7190,6 +7193,7 @@ fn draw_card(
     };
     if resp.clicked() {
         app.selected = Some(ev.id.clone());
+        app.selected_occurrence = Some(*st);
         app.editor_open = true;
     }
 }
@@ -7508,6 +7512,7 @@ fn draw_month_chip(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: &E
         .on_hover_text(ev.summary.clone());
     if resp.clicked() {
         app.selected = Some(ev.id.clone());
+        app.selected_occurrence = Some(*st);
         app.editor_open = true;
         app.month_overflow = None; // Close popover on event click
     }
@@ -7607,6 +7612,7 @@ fn render_month_overflow_popover(
                                 );
                                 if title_resp.clicked() {
                                     app.selected = Some(ev.id.clone());
+                                    app.selected_occurrence = Some(*st);
                                     app.editor_open = true;
                                     app.month_overflow = None;
                                 }
@@ -8025,6 +8031,7 @@ fn agenda_view(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                             );
                             if resp.clicked() {
                                 app.selected = Some(ev.id.clone());
+                                app.selected_occurrence = Some(st);
                                 app.editor_open = true;
                             }
                             let p = ui.painter();
@@ -8748,6 +8755,7 @@ fn detail(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut GCalendarApp, t: &To
                 // D21: Esc owns the overlay cascade; the X is the panel's own
                 // dismiss affordance (same effect as `EscTarget::Detail`).
                 app.selected = None;
+                app.selected_occurrence = None;
             }
             if detail_icon_button(ui, t, DetailGlyph::Trash, t.danger, &tr("detail.delete")) {
                 delete_event_from_detail(app, ev);
@@ -9016,6 +9024,38 @@ fn detail(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut GCalendarApp, t: &To
                 ui.add(egui::Label::new(txt(desc, 11.5, t.text2)).wrap());
             });
         }
+        // 0.9.0: occurrence exceptions — skip this occurrence (EXDATE) or end
+        // the series from it (UNTIL close). Immediate actions on the
+        // existing event-update path; no confirm dialog or overlay.
+        let occ = app.selected_occurrence.unwrap_or(ev.start);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if ui
+                .add(egui::Button::new(txt(tr("rec.skip_this"), 11.0, t.text2)))
+                .clicked()
+            {
+                // A duplicate skip is a no-op (the instant is already
+                // excluded); only a real change persists + queues the op.
+                if let Some(i) = app.events.iter().position(|e| e.id == ev.id)
+                    && skip_occurrence(&mut app.events[i], occ)
+                {
+                    let updated = app.events[i].clone();
+                    app.persist_event_update(&updated);
+                    app.status_line = app.build_status_line();
+                }
+            }
+            if ui
+                .add(egui::Button::new(txt(tr("rec.end_this_and_following"), 11.0, t.text2)))
+                .clicked()
+            {
+                if let Some(i) = app.events.iter().position(|e| e.id == ev.id) {
+                    end_series_at(&mut app.events[i], occ);
+                    let updated = app.events[i].clone();
+                    app.persist_event_update(&updated);
+                    app.status_line = app.build_status_line();
+                }
+            }
+        });
     }
     if let Some(loc) = ev.location.as_deref().filter(|s| !s.trim().is_empty()) {
         let maps = ev.maps_url();
@@ -9440,6 +9480,7 @@ fn delete_event_from_detail(app: &mut GCalendarApp, ev: &Event) {
     }
     app.events.retain(|e| e.id != ev.id);
     app.selected = None;
+    app.selected_occurrence = None;
     app.editor_open = false;
     app.status_line = app.build_status_line();
     push_undo_toast(app, "detail.event_deleted", move |app| {
@@ -11114,6 +11155,7 @@ fn palette(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                 };
                 if ui.button(txt(text, 12.0, t.text)).clicked() {
                     app.selected = Some(id);
+                    app.selected_occurrence = None;
                     app.editor_open = true;
                     app.palette_open = false;
                 }
@@ -12320,6 +12362,7 @@ fn submit_quick_add_popover(app: &mut GCalendarApp) {
             app.persist_event(&e);
             app.events.push(e);
             app.selected = Some(id);
+            app.selected_occurrence = None;
             grid_created = from_grid;
         }
     }
@@ -12511,6 +12554,7 @@ fn submit_quick_add(app: &mut GCalendarApp) {
             app.persist_event(&e);
             app.events.push(e);
             app.selected = Some(id);
+            app.selected_occurrence = None;
             grid_created = from_grid;
         }
     }

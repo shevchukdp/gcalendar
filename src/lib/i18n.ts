@@ -297,6 +297,8 @@ export const EN: Cat = {
   "rec.ends.never": "Never",
   "rec.ends.on_date": "On date",
   "rec.ends.after": "After N occurrences",
+  "rec.skip_this": "Skip this occurrence",
+  "rec.end_this_and_following": "End recurring (this and following)",
   // Calendar reminders editor (C4)
   "reminder_editor.open": "Reminders…",
   "reminder_editor.title": "Calendar Default Reminders",
@@ -853,6 +855,8 @@ export const RU: Cat = {
   "rec.ends.never": "Никогда",
   "rec.ends.on_date": "По дату",
   "rec.ends.after": "После N повторов",
+  "rec.skip_this": "Пропустить это",
+  "rec.end_this_and_following": "Завершить серию (это и следующие)",
   // Calendar reminders editor (C4)
   "reminder_editor.open": "Напоминания…",
   "reminder_editor.title": "Напоминания календаря по умолчанию",
@@ -1406,6 +1410,8 @@ export const UK: Cat = {
   "rec.ends.never": "Ніколи",
   "rec.ends.on_date": "За датою",
   "rec.ends.after": "Після N повторів",
+  "rec.skip_this": "Пропустити це",
+  "rec.end_this_and_following": "Завершити серію (це та наступні)",
   // Calendar reminders editor (C4)
   "reminder_editor.open": "Нагадування…",
   "reminder_editor.title": "Нагадування календаря за замовчуванням",
@@ -1943,6 +1949,8 @@ export const DE: Cat = {
   "rec.ends.never": "Nie",
   "rec.ends.on_date": "Am Datum",
   "rec.ends.after": "Nach N Wiederholungen",
+  "rec.skip_this": "Diesen Termin überspringen",
+  "rec.end_this_and_following": "Wiederkehrend beenden (diesen und folgende)",
   // Calendar reminders editor (C4)
   "reminder_editor.open": "Erinnerungen…",
   "reminder_editor.title": "Standard-Erinnerungen des Kalenders",
