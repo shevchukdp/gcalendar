@@ -1810,7 +1810,7 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "rec.ends.never" => "Ніколи",
         "rec.ends.on_date" => "За датою",
         "rec.ends.after" => "Після N повторів",
-        // 0.9.0: виключення окремого события серії (дії в панелі деталей)
+        // 0.9.0: виключення окремої події серії (дії в панелі деталей)
         "rec.skip_this" => "Пропустити це",
         "rec.end_this_and_following" => "Завершити серію (це та наступні)",
         // Calendar reminders editor (C4)

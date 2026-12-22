@@ -155,13 +155,37 @@ pub fn split_this_and_following(
     SplitResult { this, new_master, old_until: until }
 }
 
+/// RFC 5545 §3.3.10/§3.8.5.1: an all-day series' `UNTIL`/`EXDATE` values are
+/// DATE values (`YYYYMMDD`), never DATE-TIME; their occurrence starts sit at
+/// 00:00 UTC.
+fn is_all_day_series(ev: &Event) -> bool {
+    ev.all_day
+}
+
 /// Close an RRULE at (inclusive) `until` with the same rule shape
 /// [`split_this_and_following`] writes: drop any previous `UNTIL`
 /// (case-insensitively) and every empty segment, so a sloppy source rule such
 /// as `FREQ=DAILY;` cannot produce a doubled `;;` separator once the closing
 /// `UNTIL` is appended.
 pub fn close_rrule_until(rrule: &str, until: DateTime<Utc>) -> String {
-    let stamp = until.format("%Y%m%dT%H%M%SZ").to_string();
+    close_rrule_until_with(rrule, until, true)
+}
+
+/// Shared UNTIL-close writer. `timed = true` writes a UTC DATE-TIME
+/// (`YYYYMMDDTHHMMSSZ`); `timed = false` (all-day, RFC 5545 DATE value)
+/// writes the DATE of `until − 1 day` (`YYYYMMDD`) — a DATE `UNTIL` is
+/// inclusive of that whole date, so [`end_series_at`] passes the cut date and
+/// the writer steps back one day. See [`close_rrule_until`].
+fn close_rrule_until_with(rrule: &str, until: DateTime<Utc>, timed: bool) -> String {
+    let stamp = if timed {
+        until.format("%Y%m%dT%H%M%SZ").to_string()
+    } else {
+        until
+            .date_naive()
+            .pred_opt()
+            .map(|d| d.format("%Y%m%d").to_string())
+            .unwrap_or_else(|| until.format("%Y%m%d").to_string())
+    };
     let without = rrule
         .trim()
         .split(';')
@@ -177,22 +201,39 @@ pub fn close_rrule_until(rrule: &str, until: DateTime<Utc>) -> String {
 /// the same list [`expand_occurrences`] honours). Idempotent — an instant
 /// already excluded (in any of the accepted `exdates` formats) leaves the
 /// list untouched and returns `false`.
+///
+/// All-day events (RFC 5545 §3.3.10) write a DATE token (`YYYYMMDD`); timed
+/// events write a UTC DATE-TIME token (`YYYYMMDDTHHMMSSZ`).
 pub fn skip_occurrence(ev: &mut Event, occurrence: DateTime<Utc>) -> bool {
     let inst = occurrence.naive_utc();
     if ev.exdates.iter().any(|s| parse_naive(s) == Some(inst)) {
         return false;
     }
-    ev.exdates.push(occurrence.format("%Y%m%dT%H%M%SZ").to_string());
+    let token = if is_all_day_series(ev) {
+        occurrence.format("%Y%m%d").to_string()
+    } else {
+        occurrence.format("%Y%m%dT%H%M%SZ").to_string()
+    };
+    ev.exdates.push(token);
     true
 }
 
-/// “End this and following” (FR-7b): close the series at (inclusive)
-/// `occurrence` — every occurrence after it is gone, everything before (and
-/// the occurrence itself) is kept. The same `UNTIL` close
-/// [`split_this_and_following`] writes, applied to the master in place.
+/// “End this and following” (FR-7b): the cut is **exclusive** — close the
+/// series strictly before `occurrence`, so every occurrence from it onward
+/// (the opened one included) is gone and only the earlier ones remain.
+/// Timed events: `UNTIL = occurrence − 1s` (the last instant before the cut
+/// start, so the cut occurrence never matches the rule). All-day events:
+/// `UNTIL = (cut date − 1 day)` as a DATE token. Applied to the master in
+/// place.
 pub fn end_series_at(ev: &mut Event, occurrence: DateTime<Utc>) {
+    let timed = !is_all_day_series(ev);
+    let until = if timed {
+        occurrence - chrono::Duration::seconds(1)
+    } else {
+        occurrence
+    };
     if let Some(rr) = ev.rrule.as_mut() {
-        *rr = close_rrule_until(rr, occurrence);
+        *rr = close_rrule_until_with(rr, until, timed);
     }
 }
 
@@ -331,23 +372,83 @@ mod tests {
     }
 
     #[test]
-    fn end_series_at_keeps_before_and_drops_after() {
+    fn end_series_at_is_exclusive_and_drops_the_cut_and_after() {
         let (mut m, from, to) = weekly_dec();
         assert_eq!(expand_occurrences(&m, from, to).len(), 3);
-        // End "this and following" at the 20th: it stays (inclusive UNTIL),
-        // the 27th is gone.
+        // End "this and following" at the 20th: the cut is exclusive — the
+        // 20th AND the 27th are gone, only the 13th stays.
         let cut = Utc.with_ymd_and_hms(2026, 12, 20, 9, 0, 0).unwrap();
         end_series_at(&mut m, cut);
-        assert_eq!(m.rrule.as_deref(), Some("FREQ=WEEKLY;BYDAY=SU;UNTIL=20261220T090000Z"));
-        let days: Vec<u32> = expand_occurrences(&m, from, to).iter().map(|d| d.day()).collect();
-        assert_eq!(days, vec![13, 20]);
-        // Closing earlier still keeps everything before; the previous UNTIL
-        // is replaced, never doubled.
-        let earlier = Utc.with_ymd_and_hms(2026, 12, 13, 9, 0, 0).unwrap();
-        end_series_at(&mut m, earlier);
-        assert_eq!(m.rrule.as_deref(), Some("FREQ=WEEKLY;BYDAY=SU;UNTIL=20261213T090000Z"));
+        assert_eq!(m.rrule.as_deref(), Some("FREQ=WEEKLY;BYDAY=SU;UNTIL=20261220T085959Z"));
         let days: Vec<u32> = expand_occurrences(&m, from, to).iter().map(|d| d.day()).collect();
         assert_eq!(days, vec![13]);
+        // Closing earlier still keeps everything before; the previous UNTIL
+        // is replaced, never doubled.
+        let earlier = Utc.with_ymd_and_hms(2026, 12, 20, 9, 0, 0).unwrap();
+        end_series_at(&mut m, earlier);
+        assert_eq!(m.rrule.as_deref(), Some("FREQ=WEEKLY;BYDAY=SU;UNTIL=20261220T085959Z"));
+        let days: Vec<u32> = expand_occurrences(&m, from, to).iter().map(|d| d.day()).collect();
+        assert_eq!(days, vec![13], "second cut at the same instant is stable");
+    }
+
+    /// All-day MONTHLY series on the 15th (00:00 UTC starts, `all_day`).
+    fn all_day_monthly() -> (Event, DateTime<Utc>, DateTime<Utc>) {
+        let from = Utc.with_ymd_and_hms(2025, 12, 1, 0, 0, 0).unwrap();
+        let to = Utc.with_ymd_and_hms(2026, 6, 30, 0, 0, 0).unwrap();
+        let m = Event {
+            start: Utc.with_ymd_and_hms(2026, 1, 15, 0, 0, 0).unwrap(),
+            end: Utc.with_ymd_and_hms(2026, 1, 16, 0, 0, 0).unwrap(),
+            all_day: true,
+            rrule: Some("FREQ=MONTHLY;BYMONTHDAY=15".into()),
+            ..master()
+        };
+        (m, from, to)
+    }
+
+    #[test]
+    fn all_day_skip_writes_a_date_exdate_token() {
+        let (mut m, from, to) = all_day_monthly();
+        let before: Vec<u32> = expand_occurrences(&m, from, to).iter().map(|d| d.day()).collect();
+        assert_eq!(before, vec![15, 15, 15, 15, 15, 15]);
+        // Skip March 15 (all-day): EXDATE is a DATE token, not a DATE-TIME.
+        let occ = Utc.with_ymd_and_hms(2026, 3, 15, 0, 0, 0).unwrap();
+        assert!(skip_occurrence(&mut m, occ));
+        assert_eq!(m.exdates, vec!["20260315".to_string()]);
+        assert!(!m.exdates[0].contains('T'), "all-day EXDATE must be a DATE token");
+        let months: Vec<u32> = expand_occurrences(&m, from, to).iter().map(|d| d.month()).collect();
+        assert_eq!(months, vec![1, 2, 4, 5, 6]);
+        assert!(expand_occurrences(&m, from, to).iter().all(|d| d.day() == 15));
+        // Idempotent on the same instant (DATE spelling recognised).
+        assert!(!skip_occurrence(&mut m, occ));
+    }
+
+    #[test]
+    fn all_day_end_series_writes_a_date_until_token_and_cuts_exclusively() {
+        let (mut m, from, to) = all_day_monthly();
+        assert_eq!(expand_occurrences(&m, from, to).len(), 6);
+        // End "this and following" at the April 15 occurrence: the cut is
+        // exclusive, so the series closes on April 14 — an RFC 5545 DATE
+        // token (`UNTIL=20260414`), never a DATE-TIME. April 15 and everything
+        // after it is gone.
+        let cut = Utc.with_ymd_and_hms(2026, 4, 15, 0, 0, 0).unwrap();
+        end_series_at(&mut m, cut);
+        let rule = m.rrule.clone().unwrap();
+        assert!(rule.ends_with(";UNTIL=20260414"), "all-day UNTIL must be a DATE token: {rule}");
+        assert!(rule.starts_with("FREQ=MONTHLY;BYMONTHDAY=15"), "{rule}");
+        assert!(!rule.contains("T00"), "DATE UNTIL must not carry a time: {rule}");
+    }
+
+    #[test]
+    fn close_rrule_until_all_day_steps_back_one_day() {
+        let cut = Utc.with_ymd_and_hms(2026, 4, 15, 0, 0, 0).unwrap();
+        let rule = "FREQ=MONTHLY;BYMONTHDAY=15;UNTIL=20261231";
+        assert_eq!(
+            close_rrule_until_with(rule, cut, false),
+            "FREQ=MONTHLY;BYMONTHDAY=15;UNTIL=20260414"
+        );
+        // Year boundary: cut on Jan 1 → last matching date Dec 31 of prev year.
+        let jan1 = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+        assert_eq!(close_rrule_until_with("FREQ=DAILY", jan1, false), "FREQ=DAILY;UNTIL=20261231");
     }
 
     #[test]

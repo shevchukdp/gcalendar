@@ -6287,13 +6287,41 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
     // range) persists nothing — the gesture was a plain click, which opens the
     // editor as before. Escape cancels (handle_shortcuts already cleared the
     // state; the guard below covers the same-frame case).
+    //
+    // 0.9.0: a plain click (press without drag) on a grid card — timed or
+    // all-day strip — also records the clicked occurrence in
+    // `selected_occurrence`, so the detail panel's exception actions target
+    // the instance the user actually clicked. The full-grid card hit-test
+    // never reached the card's own `resp.clicked()`, so this path left the
+    // master start as the target (stale-occurrence leak).
     if resp.drag_stopped() {
         let escaped = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        if let Some(d) = app.grid_card_drag.take()
-            && d.dragging
-            && !escaped
-        {
-            commit_card_drag(app, &d, &frame);
+        if let Some(d) = app.grid_card_drag.take() {
+            if d.dragging {
+                if !escaped {
+                    commit_card_drag(app, &d, &frame);
+                }
+            } else {
+                let clicked = resp.clicked();
+                let ev = app.events.iter().find(|e| e.id == d.event_id).cloned();
+                if clicked && let Some(ev) = ev {
+                    let occ = if d.all_day {
+                        d.day.and_hms_opt(0, 0, 0).map(|n| n.and_utc()).unwrap_or(ev.start)
+                    } else {
+                        d.day
+                            .and_hms_opt(
+                                d.orig_start_min as u32 / 60,
+                                d.orig_start_min as u32 % 60,
+                                0,
+                            )
+                            .map(|n| n.and_utc())
+                            .unwrap_or(ev.start)
+                    };
+                    app.selected = Some(ev.id.clone());
+                    app.selected_occurrence = Some(occ);
+                    app.editor_open = true;
+                }
+            }
         }
     }
 
@@ -8721,6 +8749,18 @@ fn first_meeting_url_from_text(description: &Option<String>, location: &Option<S
 /// inside the panel: in gcalendar the detail panel *is* the editor, so the
 /// header Pencil and the footer pill both go through the canonical
 /// `selected` + `editor_open` open path.
+/// 0.9.0: which occurrence the detail panel's exception actions target.
+///
+/// `selected_occurrence` is set by every path that opens an occurrence (grid
+/// card, agenda row, month chip, overflow popover, up-next card, all-day
+/// strip, detail pencil, full-details pill) and cleared on deselect, so a
+/// stale selection cannot leak into the next event. The master start is the
+/// last-resort fallback (palette / quick-add / events opened without an
+/// occurrence context).
+fn occurrence_to_act_on(selected: Option<DateTime<Utc>>, ev: &Event) -> DateTime<Utc> {
+    selected.filter(|t| *t >= ev.start).unwrap_or(ev.start)
+}
+
 fn detail(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: &Event) {
     let locale = app.locale.clone();
     let tr = |k: &str| gcalendar_i18n::tr(&locale, k).unwrap_or_else(|| k.to_string());
@@ -8763,6 +8803,11 @@ fn detail(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut GCalendarApp, t: &To
             if detail_icon_button(ui, t, DetailGlyph::Pencil, t.text2, &tr("detail.view_full_details"))
             {
                 app.selected = Some(ev.id.clone());
+                // 0.9.0: keep the opened occurrence — the editor opens on the
+                // same instance the detail panel showed (stale-selection fix).
+                if app.selected_occurrence.is_none() {
+                    app.selected_occurrence = Some(ev.start);
+                }
                 app.editor_open = true;
             }
         });
@@ -9027,7 +9072,11 @@ fn detail(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut GCalendarApp, t: &To
         // 0.9.0: occurrence exceptions — skip this occurrence (EXDATE) or end
         // the series from it (UNTIL close). Immediate actions on the
         // existing event-update path; no confirm dialog or overlay.
-        let occ = app.selected_occurrence.unwrap_or(ev.start);
+        // The occurrence comes from `selected_occurrence`, which every open
+        // path sets; the master start is only the fallback for master-level
+        // selection (palette / quick-add) and for events without a recurring
+        // instance context.
+        let occ = occurrence_to_act_on(app.selected_occurrence, ev);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if ui
@@ -9279,6 +9328,7 @@ fn detail(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut GCalendarApp, t: &To
                 .clicked()
             {
                 app.selected = Some(ev.id.clone());
+                app.selected_occurrence = Some(occurrence_to_act_on(app.selected_occurrence, ev));
                 app.editor_open = true;
             }
         });
@@ -9893,6 +9943,50 @@ fn copied_active(stored_ms: Option<i64>, now: i64) -> bool {
 #[cfg(test)]
 mod detail_tests {
     use super::*;
+
+    /// 0.9.0: occurrence actions target `selected_occurrence` when present;
+    /// the master start is the last-resort fallback (no selection, or a
+    /// stale instant earlier than the master).
+    #[test]
+    fn occurrence_to_act_on_prefers_selected_and_falls_back_to_master() {
+        let master: DateTime<Utc> = "2026-12-13T09:00:00Z".parse().unwrap();
+        let ev = Event {
+            id: "ev-occ".into(),
+            account_id: "a1".into(),
+            calendar_id: "c1".into(),
+            external_id: None,
+            source_key: None,
+            summary: "Weekly".into(),
+            description: None,
+            location: None,
+            start: master,
+            end: "2026-12-13T10:00:00Z".parse().unwrap(),
+            all_day: false,
+            start_timezone: None,
+            end_timezone: None,
+            rrule: Some("FREQ=WEEKLY;BYDAY=SU".into()),
+            exdates: vec![],
+            rdates: vec![],
+            recurring_event_id: None,
+            original_start_time: None,
+            reminders: vec![],
+            attendees: vec![],
+            organizer: None,
+            conferences: vec![],
+            status: gcalendar_core::models::EventStatus::Confirmed,
+            visibility: gcalendar_core::models::Visibility::Default,
+            color_id: None,
+            etag: None,
+            deleted_at: None,
+        };
+        let occ: DateTime<Utc> = "2026-12-27T09:00:00Z".parse().unwrap();
+        assert_eq!(occurrence_to_act_on(Some(occ), &ev), occ);
+        // No occurrence recorded → master start.
+        assert_eq!(occurrence_to_act_on(None, &ev), master);
+        // Stale/foreign instant before the master is not trusted.
+        let stale: DateTime<Utc> = "2025-01-01T00:00:00Z".parse().unwrap();
+        assert_eq!(occurrence_to_act_on(Some(stale), &ev), master);
+    }
 
     fn att(email: &str, status: Option<&str>) -> Attendee {
         Attendee {
