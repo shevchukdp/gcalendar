@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+The 0.4 series (in development, will be merged and released in order):
+
+- **0.4.0 — Advanced search**: filter chips (calendar scope, date range, status, color) + saved searches persisted in SQLite
+- **0.4.1 — Sync conflict visualization**: per-entity LWW conflict UI ("restore local" / "keep remote", bulk resolve)
+- **0.4.2 — Appearance**: system theme sync (auto light/dark), color presets (Sunset/Ocean/Forest/Berry), animation toggle (Full/Minimal/Off)
+- **0.4.3 — Quick Add NLP**: locale-aware recurrence phrases ("every Monday", "next Friday 10-11") + expanded recurrence presets
+
+## [0.3.3] - 2026-12-22
+
+### Highlights
+
+- **ICS import/export in the UI** — right-click any calendar in the sidebar to import a .ics file or export events; the existing backend commands are now reachable from the GUI.
+- **Per-calendar colors** — calendars with an explicit color choice show their own color in the sidebar instead of the positional palette cycle.
+- **Search hints** — the search box now shows localized hints and empty-state strings in all four languages.
+
+### Added
+
+- `import_ics` / `export_ics` items in the sidebar calendar context menu (wired to the existing `gcalendar_core::ics` + Tauri commands)
+- `calendar_row_color(index, color_id, t)` — the swatch honors the calendar `color_id` (1..=11 Google palette), falling back to index cycling
+- i18n keys `search.hint` / `search.empty` / `search.no_results` in en/ru/uk/de + TS mirror
+
+### Changed
+
+- Version 0.3.2 → 0.3.3 (workspace, Tauri, npm, installer)
+
 ## [0.3.2] - 2026-12-21
 
 ### Highlights
