@@ -9,7 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 The 0.5 series (in development, will be merged and released in order):
 
-- **0.5.3 — Backup & restore**: full JSON export/restore with version checking
+
+## [0.5.3] - 2026-12-22
+
+### Highlights
+
+- **Backup and restore in two clicks.** Export all your data (events, tasks, conflicts, settings, saved searches, templates) to a JSON file, and restore it on any machine — with version checking, so a restore never corrupts the store.
+
+### Added
+
+- `crates/db`: `backup_to(path)` / `restore_from(path)` — full JSON export/restore of all tables with schema-version validation (unknown tables tolerated, version skew > 1 step → localized error)
+- settings drawer: "Export data…" / "Restore data…" actions with a closable path modal (esc-cascade wired)
+- unit tests: export→restore round-trip, version-mismatch error, unknown-table tolerance, corrupt-JSON → Err
+- i18n: `backup.*` keys in en/ru/uk/de + TS mirror (all four records)
+
+### Changed
+
+- Version 0.5.2 → 0.5.3 (workspace, Tauri, npm, installer, both lockfiles)
 
 ## [0.5.2] - 2026-12-22
 

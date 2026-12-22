@@ -3672,12 +3672,16 @@ mod tests {
 
         let snapshot: Value =
             serde_json::from_str(&std::fs::read_to_string(&returned).unwrap()).unwrap();
+        // 0.5.3: versioned document `{ version, tables }` — rows live under
+        // `tables` (a map keyed by table name), not at the top level.
+        assert_eq!(keys(&snapshot), ["tables", "version"]);
+        let tables = &snapshot["tables"];
+        assert_eq!(tables["events"].as_array().unwrap().len(), 1);
         assert_eq!(
-            keys(&snapshot),
-            ["accounts", "calendars", "conflicts", "events", "task_lists", "tasks"]
+            tables["accounts"].as_array().unwrap()[0]["account_email"],
+            "u@example.com"
         );
-        assert_eq!(snapshot["events"].as_array().unwrap().len(), 1);
-        assert_eq!(snapshot["accounts"].as_array().unwrap()[0]["account_email"], "u@example.com");
+        assert_eq!(snapshot["version"], 6);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

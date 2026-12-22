@@ -130,7 +130,13 @@ describe("i18n", () => {
     "ics.parse_error", "ics.no_events", "ics.imported", "ics.skipped", "ics.failed",
     // 0.4.3 Quick-Add NLP recurrence + expanded presets
     "quickadd.schedule.recurrence_hint",
-    "rec.preset.every_2_weeks", "rec.preset.monthly_day_1",  ];
+    "rec.preset.every_2_weeks", "rec.preset.monthly_day_1",
+    // 0.5.3: backup & restore (settings-drawer section + path modal)
+    "settings.section_backup", "backup.export", "backup.restore", "backup.title",
+    "backup.path_label", "backup.export_hint", "backup.restore_hint", "backup.confirm",
+    "backup.confirm_restore", "backup.cancel", "backup.export_ok", "backup.restore_ok",
+    "backup.inspect_line", "backup.corrupt", "backup.version_mismatch",
+  ];
 
   it("key-set parity across the four TS catalogs (single ID source, spec §5.7)", () => {
     const enKeys = Object.keys(EN).sort();

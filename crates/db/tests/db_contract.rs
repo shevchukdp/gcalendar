@@ -3,7 +3,7 @@
 //! Covers: in-memory open, full-field roundtrips for every entity, update-in-
 //! place upserts, `list_events` inclusive overlap window, account isolation,
 //! outbox order/complete/retry state, conflict retention purge, settings,
-//! backup (`VACUUM INTO` for files, JSON snapshot for in-memory), and FTS5
+//! backup (0.5.3 versioned JSON snapshot for both store kinds) and FTS5
 //! trigger synchronization across insert/update/delete.
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
@@ -12,7 +12,7 @@ use gcalendar_core::models::{
     ReminderMethod, ReminderUnit, Task, TaskList, TaskStatus, Visibility,
 };
 use gcalendar_core::policy::ConflictRecord;
-use gcalendar_db::{Db, CURRENT_SCHEMA_VERSION, DbError};
+use gcalendar_db::{Db, BACKUP_TABLES, CURRENT_SCHEMA_VERSION, DbError};
 
 fn dt(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> {
     Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
@@ -875,28 +875,34 @@ fn backup_to_of_in_memory_store_is_valid_json_snapshot() {
     let dst = std::env::temp_dir().join(format!("gcal-db-contract-backup-{}.json", std::process::id()));
     let dst_str = dst.to_string_lossy().to_string();
     let _ = std::fs::remove_file(&dst);
-    db.backup_to(&dst_str).unwrap();
+    let sum = db.backup_to(&dst_str).unwrap();
+    // 0.5.3: every real table, versioned, with per-table row counts
+    assert_eq!(sum.version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(sum.tables.len(), BACKUP_TABLES.len());
 
     let raw = std::fs::read_to_string(&dst).unwrap();
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(v["accounts"].as_array().unwrap().len(), 1);
-    assert_eq!(v["calendars"].as_array().unwrap().len(), 1);
-    assert_eq!(v["events"].as_array().unwrap().len(), 1);
-    assert_eq!(v["events"][0]["id"], "e1");
-    assert_eq!(v["task_lists"].as_array().unwrap().len(), 1);
-    assert_eq!(v["tasks"].as_array().unwrap().len(), 1);
-    assert_eq!(v["tasks"][0]["title"], "Ship it");
-    assert_eq!(v["conflicts"].as_array().unwrap().len(), 1);
+    assert_eq!(v["version"], CURRENT_SCHEMA_VERSION);
+    assert_eq!(v["tables"]["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(v["tables"]["calendars"].as_array().unwrap().len(), 1);
+    assert_eq!(v["tables"]["events"].as_array().unwrap().len(), 1);
+    assert_eq!(v["tables"]["events"][0]["id"], "e1");
+    assert_eq!(v["tables"]["task_lists"].as_array().unwrap().len(), 1);
+    assert_eq!(v["tables"]["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(v["tables"]["tasks"][0]["title"], "Ship it");
+    assert_eq!(v["tables"]["sync_conflicts"].as_array().unwrap().len(), 1);
+    // FTS virtual tables are derived — never in the file
+    assert!(v["tables"].get("events_fts").is_none());
     let _ = std::fs::remove_file(&dst);
 }
 
 #[test]
-fn backup_to_of_file_store_is_openable_db_with_same_rows() {
+fn backup_to_of_file_store_restores_into_a_fresh_store() {
     let dir = std::env::temp_dir().join(format!("gcal-db-contract-backup-file-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let src = dir.join("store.sqlite");
-    let dst = dir.join("backup.sqlite");
+    let dst = dir.join("backup.json");
     let src_str = src.to_string_lossy().to_string();
     let dst_str = dst.to_string_lossy().to_string();
 
@@ -925,21 +931,24 @@ fn backup_to_of_file_store_is_openable_db_with_same_rows() {
         assert_eq!(db.list_accounts().unwrap().len(), 1);
     }
 
-    // backup is a standalone SQLite DB openable as a Db with the same rows
-    let copy = Db::open(&dst_str).unwrap();
-    assert_eq!(copy.path(), Some(dst_str.as_str()));
-    assert_eq!(copy.list_accounts().unwrap().len(), 1);
-    assert_eq!(copy.list_accounts().unwrap()[0].id, "a1");
-    assert_eq!(copy.list_calendars(None).unwrap().len(), 1);
-    let evs = copy.list_events(None, day(0, 0), day(23, 59)).unwrap();
+    // 0.5.3: the backup is a versioned JSON snapshot — restoring it into a
+    // fresh in-memory store reproduces every row (including FTS coverage).
+    let mut fresh = Db::open_in_memory().unwrap();
+    let rs = fresh.restore_from(&dst_str).unwrap();
+    assert_eq!(rs.version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(rs.skipped_unknown_tables, 0);
+    assert_eq!(rs.tables["events"], 1);
+    assert_eq!(fresh.list_accounts().unwrap().len(), 1);
+    assert_eq!(fresh.list_accounts().unwrap()[0].id, "a1");
+    assert_eq!(fresh.list_calendars(None).unwrap().len(), 1);
+    let evs = fresh.list_events(None, day(0, 0), day(23, 59)).unwrap();
     assert_eq!(evs.len(), 1);
     assert_eq!(evs[0].summary, "Backed up meeting");
-    assert_eq!(copy.list_tasks("tl1").unwrap().len(), 1);
-    assert_eq!(copy.pending_ops("a1").unwrap().len(), 1);
-    assert_eq!(copy.setting("ui_locale").unwrap().as_deref(), Some("de"));
-    // FTS kept working on the copy
-    assert_eq!(copy.search_events("Backed", 10).unwrap().len(), 1);
-    drop(copy);
+    assert_eq!(fresh.list_tasks("tl1").unwrap().len(), 1);
+    assert_eq!(fresh.pending_ops("a1").unwrap().len(), 1);
+    assert_eq!(fresh.setting("ui_locale").unwrap().as_deref(), Some("de"));
+    // FTS rebuilt from the restored rows
+    assert_eq!(fresh.search_events("Backed", 10).unwrap().len(), 1);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

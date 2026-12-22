@@ -584,7 +584,7 @@ fn settings_last_sync_is_isolated_per_account() {
 fn backup_file_store_roundtrips_conflicts_reminders_and_schema() {
     let dir = temp_dir("backup-edges");
     let src = dir.join("store.sqlite");
-    let dst = dir.join("copy.sqlite");
+    let dst = dir.join("copy.json");
     let src_s = src.to_string_lossy().to_string();
     let dst_s = dst.to_string_lossy().to_string();
 
@@ -614,7 +614,16 @@ fn backup_file_store_roundtrips_conflicts_reminders_and_schema() {
         db.backup_to(&dst_s).unwrap();
     }
 
-    let copy = Db::open(&dst_s).unwrap();
+    // 0.5.3: the backup is a versioned JSON snapshot — restore it into a
+    // fresh in-memory store and verify every carried fact survived.
+    let raw = std::fs::read_to_string(&dst_s).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(doc["version"], CURRENT_SCHEMA_VERSION);
+    let mut copy = Db::open_in_memory().unwrap();
+    let rs = copy.restore_from(&dst_s).unwrap();
+    assert_eq!(rs.version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(rs.skipped_unknown_tables, 0);
+    assert_eq!(rs.tables["events"], 1);
     assert_eq!(copy.setting("_schema_version").unwrap().as_deref(), Some(CURRENT_SCHEMA_VERSION.to_string().as_str()));
     assert_eq!(copy.list_accounts().unwrap().len(), 1);
     assert_eq!(copy.list_events(None, dt(0, 0), dt(23, 59)).unwrap().len(), 1);

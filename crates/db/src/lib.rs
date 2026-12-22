@@ -2,6 +2,7 @@
 //! transactions, outbox, FTS5 (spec §5.4).
 
 use chrono::{DateTime, Utc};
+use base64::Engine;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -143,6 +144,114 @@ pub enum DbError {
 
 pub type Result<T> = std::result::Result<T, DbError>;
 
+/// 0.5.3: the real (non-FTS) tables a backup snapshot carries. The FTS
+/// virtual tables (events_fts / tasks_fts / calendars_fts) are derived
+/// indexes — excluded from the file and rebuilt by `rebuild_fts` on every
+/// restore — and the FTS triggers stay installed by the migrations.
+pub const BACKUP_TABLES: &[&str] = &[
+    "settings",
+    "accounts",
+    "calendars",
+    "events",
+    "fired_reminders",
+    "snoozed_reminders",
+    "task_lists",
+    "tasks",
+    "sync_queue",
+    "sync_conflicts",
+    "saved_searches",
+];
+
+/// FK-safe delete order for a restore (children before parents: events /
+/// tasks / queue / conflicts / reminders reference accounts; calendars and
+/// task_lists reference accounts; settings + saved_searches have no FKs).
+const RESTORE_DELETE_ORDER: &[&str] = &[
+    "events",
+    "tasks",
+    "sync_queue",
+    "sync_conflicts",
+    "fired_reminders",
+    "snoozed_reminders",
+    "calendars",
+    "task_lists",
+    "accounts",
+    "settings",
+    "saved_searches",
+];
+
+/// 0.5.3: per-table row counts of a written backup (spec §5.6 backup).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupSummary {
+    /// `CURRENT_SCHEMA_VERSION` of the store the backup was taken from.
+    pub version: i64,
+    /// Per-table row counts (BACKUP_TABLES membership; zero counts kept so
+    /// the file layout is stable across stores).
+    pub tables: std::collections::BTreeMap<String, usize>,
+}
+
+/// 0.5.3: what a restore actually wrote (spec §5.6 restore).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreSummary {
+    /// The schema version the backup file carried (≤ 1 step from current).
+    pub version: i64,
+    /// Rows inserted per known table (0 when the file carried none).
+    pub tables: std::collections::BTreeMap<String, usize>,
+    /// Tables the file carried that the current schema does not know —
+    /// skipped, counted (unknown-table tolerance, never an error).
+    pub skipped_unknown_tables: usize,
+}
+
+/// 0.5.3: a read-only inspection of a backup file (the restore modal's
+/// localized confirm line). No store mutation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupInspect {
+    /// The `version` field the file carries.
+    pub version: i64,
+    /// Per-table row counts as carried by the file.
+    pub tables: std::collections::BTreeMap<String, usize>,
+    /// Tables in the file the current schema does not know.
+    pub unknown_tables: usize,
+    /// Total rows across every table in the file.
+    pub row_total: usize,
+}
+
+/// The on-disk shape (0.5.3): `{ "version": N, "tables": { name: [rows] } }`.
+/// `version` is optional so a missing field is a "corrupt" error (not a
+/// parse panic) and the reader validates it explicitly.
+#[derive(Debug, Serialize, Deserialize)]
+struct BackupDoc {
+    version: Option<i64>,
+    #[serde(default)]
+    tables: std::collections::BTreeMap<String, Vec<serde_json::Value>>,
+}
+
+/// Total JSON → rusqlite binding: NULLs stay null, bools bind as 0/1
+/// (SQLite integers), numbers as i64 when lossless else f64, strings as
+/// text (base64-decoded for BLOB-declared columns), nested values as their
+/// JSON text. No panics, no `unwrap`s on the data.
+fn json_to_rusqlite(v: &serde_json::Value, blob: bool) -> Result<rusqlite::types::Value> {
+    use serde_json::Value as J;
+    Ok(match v {
+        J::Null => rusqlite::types::Value::Null,
+        J::Bool(b) => rusqlite::types::Value::Integer(i64::from(*b)),
+        J::Number(n) => match n.as_i64() {
+            Some(i) => rusqlite::types::Value::Integer(i),
+            None => rusqlite::types::Value::Real(n.as_f64().unwrap_or(0.0)),
+        },
+        J::String(s) => {
+            if blob {
+                let bytes = base64::prelude::BASE64_STANDARD
+                    .decode(s)
+                    .map_err(|e| DbError::Other(format!("backup: base64: {e}")))?;
+                rusqlite::types::Value::Blob(bytes)
+            } else {
+                rusqlite::types::Value::Text(s.clone())
+            }
+        }
+        J::Array(_) | J::Object(_) => rusqlite::types::Value::Text(v.to_string()),
+    })
+}
+
 /// One full-text hit, whatever entity it came from. This is the single
 /// entry point the search box consumes: it spans events, tasks and calendars
 /// so the palette searches all of them, not just event titles.
@@ -264,30 +373,272 @@ impl Db {
         self.path.as_deref()
     }
 
-    /// Checkpointed copy of the store; an in-memory store writes its JSON
-    /// snapshot instead. Used before migrations and account removal.
-    pub fn backup_to(&self, path: &str) -> Result<()> {
-        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        match &self.path {
-            Some(p) => {
-                if std::path::Path::new(p) == std::path::Path::new(path) {
-                    return Err(DbError::Other("backup destination is the live store".into()));
-                }
-                // VACUUM INTO produces a consistent standalone SQLite file;
-                // remove a stale destination first because VACUUM INTO refuses
-                // to overwrite.
-                let _ = std::fs::remove_file(path);
-                self.conn
-                    .execute("VACUUM INTO ?1", params![path])
-                    .map_err(|e| DbError::Other(format!("backup from {p}: {e}")))?;
-                Ok(())
-            }
-            None => {
-                let json = self.export_json()?;
-                std::fs::write(path, json)?;
-                Ok(())
+    /// 0.5.3: portable JSON backup of every real table (spec §5.6 backup):
+    /// `{ "version": CURRENT_SCHEMA_VERSION, "tables": { name: [row objects] } }`.
+    /// File-backed and in-memory stores behave identically (replacing the
+    /// VACUUM INTO sidecar — the versioned JSON snapshot is the backup for
+    /// both). The FTS virtual tables are derived indexes, excluded from the
+    /// file and rebuilt on restore. Used before migrations / account removal
+    /// and by the settings-drawer "Export data…" action.
+    pub fn backup_to(&self, path: &str) -> Result<BackupSummary> {
+        // Never write the snapshot over the live store file itself.
+        if let Some(p) = &self.path {
+            if std::path::Path::new(p) == std::path::Path::new(path) {
+                return Err(DbError::Other("backup destination is the live store".into()));
             }
         }
+        let doc = self.backup_doc()?;
+        let summary = BackupSummary {
+            version: CURRENT_SCHEMA_VERSION,
+            tables: doc
+                .tables
+                .iter()
+                .map(|(t, rows)| (t.clone(), rows.len()))
+                .collect(),
+        };
+        std::fs::write(path, serde_json::to_string_pretty(&doc)?)?;
+        Ok(summary)
+    }
+
+    /// 0.5.3: the `{ version, tables }` document a backup file carries.
+    /// Rows are `SELECT *` objects (column names as keys) so the reader
+    /// needs no schema knowledge beyond column names.
+    fn backup_doc(&self) -> Result<BackupDoc> {
+        let mut tables = std::collections::BTreeMap::new();
+        for t in BACKUP_TABLES {
+            tables.insert((*t).to_string(), self.table_rows(t)?);
+        }
+        Ok(BackupDoc {
+            version: Some(CURRENT_SCHEMA_VERSION),
+            tables,
+        })
+    }
+
+    /// One real table as JSON row objects. Total: NULLs stay null, TEXT via
+    /// lossy UTF-8 (the schema is TEXT-only in practice), BLOBs as base64.
+    fn table_rows(&self, table: &str) -> Result<Vec<serde_json::Value>> {
+        let sql = format!("SELECT * FROM {table}");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let n_cols = stmt.column_count();
+        let mut cols: Vec<String> = Vec::with_capacity(n_cols);
+        for i in 0..n_cols {
+            cols.push(stmt.column_name(i)?.to_string());
+        }
+        let mapped = stmt.query_map([], |row| {
+            let mut obj = serde_json::Map::new();
+            for (i, c) in cols.iter().enumerate() {
+                let v = match row.get_ref(i)? {
+                    rusqlite::types::ValueRef::Null => serde_json::Value::Null,
+                    rusqlite::types::ValueRef::Integer(i) => {
+                        serde_json::Value::Number(i.into())
+                    }
+                    rusqlite::types::ValueRef::Real(f) => serde_json::Value::Number(
+                        serde_json::Number::from_f64(f).unwrap_or(serde_json::Number::from(0)),
+                    ),
+                    rusqlite::types::ValueRef::Text(b) => {
+                        serde_json::Value::String(String::from_utf8_lossy(b).into_owned())
+                    }
+                    rusqlite::types::ValueRef::Blob(b) => {
+                        serde_json::Value::String(base64::prelude::BASE64_STANDARD.encode(b))
+                    }
+                };
+                obj.insert(c.clone(), v);
+            }
+            Ok(serde_json::Value::Object(obj))
+        })?;
+        mapped.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// 0.5.3: read-only inspection of a backup file — the restore modal's
+    /// confirm line. Parses + validates (version, ≤ 1 schema step) and
+    /// counts rows / unknown tables without touching the store.
+    pub fn inspect_backup(&self, path: &str) -> Result<BackupInspect> {
+        let raw = std::fs::read_to_string(path)?;
+        self.inspect_backup_str(&raw)
+    }
+
+    pub fn inspect_backup_str(&self, raw: &str) -> Result<BackupInspect> {
+        let (version, doc) = self.parse_backup_doc(raw)?;
+        let mut tables = std::collections::BTreeMap::new();
+        let mut unknown = 0usize;
+        let mut row_total = 0usize;
+        for (name, rows) in &doc.tables {
+            row_total += rows.len();
+            if !BACKUP_TABLES.contains(&name.as_str()) || !self.has_table(name) {
+                unknown += 1;
+            }
+            tables.insert(name.clone(), rows.len());
+        }
+        Ok(BackupInspect {
+            version,
+            tables,
+            unknown_tables: unknown,
+            row_total,
+        })
+    }
+
+    /// 0.5.3: restore a backup file over the current store (spec §5.6):
+    /// replace every real table's rows with the file's, skip unknown tables
+    /// (counted), pin `_schema_version` to the current shape (re-open /
+    /// migrate stays a no-op afterwards) and rebuild the FTS indexes.
+    /// Total: a corrupt file (bad JSON / missing version) and a version
+    /// more than one step away are errors carrying the localized message
+    /// keys `backup.corrupt` / `backup.version_mismatch`.
+    pub fn restore_from(&mut self, path: &str) -> Result<RestoreSummary> {
+        let raw = std::fs::read_to_string(path)?;
+        self.restore_from_str(&raw)
+    }
+
+    pub fn restore_from_str(&mut self, raw: &str) -> Result<RestoreSummary> {
+        let (version, doc) = self.parse_backup_doc(raw)?;
+        // The current shape (columns + declared types per table) and the
+        // tables that actually exist are read before the connection is
+        // exclusively borrowed by the transaction.
+        let mut shape: std::collections::BTreeMap<&str, (Vec<String>, Vec<String>)> =
+            std::collections::BTreeMap::new();
+        let mut existing: Vec<&str> = Vec::new();
+        for t in BACKUP_TABLES {
+            if self.has_table(t) {
+                existing.push(t);
+                shape.insert(*t, (self.column_names(t)?, self.table_column_types(t)?));
+            }
+        }
+        let mut tables = std::collections::BTreeMap::new();
+        let mut skipped_unknown = 0usize;
+        {
+            let tx = self.conn.transaction()?;
+            // FK-safe: children (events / tasks / queue / conflicts /
+            // reminders) before their parents (calendars / task_lists /
+            // accounts); settings + saved_searches have no FKs.
+            for t in RESTORE_DELETE_ORDER {
+                if existing.contains(t) {
+                    tx.execute(&format!("DELETE FROM {t}"), [])?;
+                }
+            }
+            for (name, rows) in &doc.tables {
+                if !BACKUP_TABLES.contains(&name.as_str()) || !existing.contains(&name.as_str()) {
+                    skipped_unknown += 1;
+                    continue;
+                }
+                let (cols, col_types) = &shape[name.as_str()];
+                tables.insert(
+                    name.clone(),
+                    Self::restore_table(&tx, name, cols, col_types, rows)?,
+                );
+            }
+            // The file's settings rows carry their own `_schema_version`
+            // (possibly the older one) — pin the restored store to the
+            // current shape.
+            tx.execute(
+                "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', ?1)",
+                params![CURRENT_SCHEMA_VERSION.to_string()],
+            )?;
+            tx.commit()?;
+        }
+        self.rebuild_fts()?;
+        Ok(RestoreSummary {
+            version,
+            tables,
+            skipped_unknown_tables: skipped_unknown,
+        })
+    }
+
+    /// Shared parse + validation of a backup document (used by both the
+    /// read-only inspect and the applying restore).
+    fn parse_backup_doc(&self, raw: &str) -> Result<(i64, BackupDoc)> {
+        let doc: BackupDoc = serde_json::from_str(raw)
+            .map_err(|_| DbError::Other("backup.corrupt".into()))?;
+        let version = doc
+            .version
+            .ok_or_else(|| DbError::Other("backup.corrupt".into()))?;
+        // Tolerance: at most one schema step in either direction — a
+        // v(current-1) file lands on the current shape (newer tables stay
+        // empty), a v(current+1) file only carries columns this schema
+        // knows. Further apart → the localized `backup.version_mismatch`.
+        if (version - CURRENT_SCHEMA_VERSION).abs() > 1 {
+            return Err(DbError::Other("backup.version_mismatch".into()));
+        }
+        Ok((version, doc))
+    }
+
+    /// Insert one known table's rows (columns intersected with the current
+    /// schema, so a newer file only writes the columns this shape has).
+    /// Total: a non-object row, or a row without a single common column,
+    /// is skipped — never panicked. `name` is only ever a BACKUP_TABLES
+    /// member here (checked by the caller), so it is a safe SQL identifier.
+    fn restore_table(
+        conn: &Connection,
+        table: &str,
+        cols: &[String],
+        col_types: &[String],
+        rows: &[serde_json::Value],
+    ) -> Result<usize> {
+        if cols.is_empty() {
+            return Ok(0);
+        }
+        let mut inserted = 0usize;
+        for row in rows {
+            let obj = match row.as_object() {
+                Some(o) => o,
+                None => continue,
+            };
+            let common: Vec<&String> = cols
+                .iter()
+                .filter(|c| obj.contains_key(c.as_str()))
+                .collect();
+            if common.is_empty() {
+                continue;
+            }
+            let col_sql = common
+                .iter()
+                .map(|c| c.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let ph = (0..common.len())
+                .map(|i| format!("?{}", i + 1))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("INSERT INTO {table} ({col_sql}) VALUES ({ph})");
+            let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(common.len());
+            for c in &common {
+                let col_idx = cols
+                    .iter()
+                    .position(|x| x.as_str() == c.as_str())
+                    .unwrap_or(0);
+                let blob = col_types
+                    .get(col_idx)
+                    .map(|t| t.to_ascii_uppercase().contains("BLOB"))
+                    .unwrap_or(false);
+                bind.push(json_to_rusqlite(&obj[c.as_str()], blob)?);
+            }
+            conn.execute(&sql, rusqlite::params_from_iter(bind.iter()))?;
+            inserted += 1;
+        }
+        Ok(inserted)
+    }
+
+    /// A declared column type per `PRAGMA table_info` row ("" when the
+    /// table is missing).
+    fn table_column_types(&self, table: &str) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let rows = st.query_map([], |r| r.get::<_, String>(2))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Whether the current schema knows the table (sqlite_master; virtual
+    /// FTS tables count as "table" too, so the BACKUP_TABLES membership
+    /// check in the caller is the real gate).
+    fn has_table(&self, name: &str) -> bool {
+        let n: i64 = self
+            .conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        n > 0
     }
 
     /// Portable JSON export of the whole snapshot (spec §5.6 export).
@@ -2435,26 +2786,213 @@ mod tests {
         assert_eq!(v["tasks"].as_array().unwrap().len(), 1);
         assert_eq!(v["tasks"][0]["title"], "Ship");
 
-        // in-memory store → JSON sidecar; file store → checkpointed copy
+        // 0.5.3: backup_to is the versioned JSON snapshot for BOTH store
+        // kinds (file-backed and in-memory — one shape, no VACUUM sidecar).
         let dir = std::env::temp_dir();
-        let json_dst = dir.join("gcalendar-backup.json");
-        db.backup_to(json_dst.to_string_lossy().as_ref()).unwrap();
-        assert!(json_dst.exists());
+        let json_dst = dir.join(format!("gcal-db-lib-backup-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&json_dst);
+        let sum = db.backup_to(json_dst.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(sum.version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(sum.tables.len(), BACKUP_TABLES.len());
+        assert_eq!(sum.tables["events"], 1);
+        assert_eq!(sum.tables["tasks"], 1);
+        assert_eq!(sum.tables["saved_searches"], 0);
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_dst).unwrap()).unwrap();
+        assert_eq!(doc["version"], CURRENT_SCHEMA_VERSION);
+        assert_eq!(doc["tables"]["accounts"].as_array().unwrap().len(), 1);
 
-        let db_file = dir.join("gcalendar-file-db.sqlite");
-        let _ = std::fs::remove_file(&db_file);
-        let fdb = Db::open(db_file.to_string_lossy().as_ref()).unwrap();
-        assert_eq!(fdb.path(), Some(db_file.to_string_lossy().as_ref()));
-        let cp = dir.join("gcalendar-file-db.copy.sqlite");
-        fdb.backup_to(cp.to_string_lossy().as_ref()).unwrap();
-        assert!(cp.exists());
-        for f in [&db_file, &cp] {
-            let _ = std::fs::remove_file(f);
-            for suffix in ["-wal", "-shm"] {
-                let _ = std::fs::remove_file(format!("{}{suffix}", f.display()));
-            }
-        }
+        let mut fdb = Db::open_in_memory().unwrap();
+        let rs = fdb.restore_from(json_dst.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(rs.version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(rs.tables["events"], 1);
+        assert_eq!(fdb.list_accounts().unwrap().len(), 1);
+        assert_eq!(
+            fdb.list_events(None, dt(0, 0), dt(23, 59)).unwrap()[0].summary,
+            "Ee1"
+        );
+        let _ = std::fs::remove_file(&json_dst);
+    }
+
+    // ---- 0.5.3: backup/restore round-trip + tolerance paths ----
+
+    fn seeded_backup_db() -> Db {
+        let db = open();
+        db.upsert_calendar(&cal()).unwrap();
+        db.upsert_event(&ev("e1", "c1", "a1")).unwrap();
+        db.upsert_task_list(&TaskList {
+            id: "tl1".into(),
+            account_id: "a1".into(),
+            external_id: None,
+            title: "Work".into(),
+            etag: None,
+            deleted_at: None,
+        })
+        .unwrap();
+        db.put_conflict(&gcalendar_core::policy::ConflictRecord {
+            id: "cf1".into(),
+            account_id: "a1".into(),
+            entity: "event:e1".into(),
+            reason: "diverged".into(),
+            local_json: "{}".into(),
+            remote_json: "{}".into(),
+            created_at: dt(8, 0),
+            expires_at: dt(8, 0) + chrono::Duration::days(30),
+        })
+        .unwrap();
+        db.set_setting("ui_locale", "de").unwrap();
+        db
+    }
+
+    fn temp_backup_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("gcal-db-{tag}-{}.json", std::process::id()))
+    }
+
+    #[test]
+    fn backup_restore_roundtrip_fresh_in_memory() {
+        let src = seeded_backup_db();
+        let file = temp_backup_path("roundtrip");
+        let _ = std::fs::remove_file(&file);
+        let sum = src.backup_to(file.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(sum.version, CURRENT_SCHEMA_VERSION);
+
+        // A fresh in-memory store (all tables empty) restored from the file
+        // ends up row-identical on the listed read APIs.
+        let mut dst = Db::open_in_memory().unwrap();
+        let rs = dst.restore_from(file.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(rs.version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(rs.skipped_unknown_tables, 0);
+        assert_eq!(rs.tables["events"], 1);
+        assert_eq!(rs.tables["settings"], 2); // ui_locale + _schema_version
+        assert_eq!(dst.list_accounts().unwrap().len(), 1);
+        assert_eq!(dst.list_calendars(None).unwrap().len(), 1);
+        assert_eq!(
+            dst.list_events(None, dt(0, 0), dt(23, 59)).unwrap()[0].summary,
+            "Ee1"
+        );
+        assert_eq!(dst.list_task_lists(None).unwrap().len(), 1);
+        assert_eq!(dst.list_conflicts(None).unwrap().len(), 1);
+        assert_eq!(dst.setting("ui_locale").unwrap().as_deref(), Some("de"));
+        // the schema marker was pinned to the CURRENT shape by the restore
+        assert_eq!(
+            dst.setting("_schema_version").unwrap().as_deref(),
+            Some(CURRENT_SCHEMA_VERSION.to_string().as_str())
+        );
+        // FTS was rebuilt from the restored rows
+        assert_eq!(dst.search_events("Ee1", 10).unwrap().len(), 1);
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn restore_accepts_one_step_older_file() {
+        let src = seeded_backup_db();
+        let file = temp_backup_path("old-version");
+        let _ = std::fs::remove_file(&file);
+        src.backup_to(file.to_string_lossy().as_ref()).unwrap();
+        // Age the document by one schema step: v(N-1) carried no
+        // saved_searches table (the 0.4.0 V4→V5 addition), so drop it.
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        doc["version"] = serde_json::json!(CURRENT_SCHEMA_VERSION - 1);
+        doc["tables"].as_object_mut().unwrap().remove("saved_searches");
+        std::fs::write(&file, serde_json::to_string(&doc).unwrap()).unwrap();
+
+        let mut dst = Db::open_in_memory().unwrap();
+        let rs = dst.restore_from(file.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(rs.version, CURRENT_SCHEMA_VERSION - 1);
+        assert_eq!(rs.skipped_unknown_tables, 0);
+        // rows of every table that existed at v(N-1) landed
+        assert_eq!(dst.list_accounts().unwrap().len(), 1);
+        assert_eq!(dst.list_conflicts(None).unwrap().len(), 1);
+        // and the store was re-pinned to the current shape
+        assert_eq!(
+            dst.setting("_schema_version").unwrap().as_deref(),
+            Some(CURRENT_SCHEMA_VERSION.to_string().as_str())
+        );
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn restore_rejects_version_two_steps_away() {
+        let src = seeded_backup_db();
+        let file = temp_backup_path("version-gap");
+        let _ = std::fs::remove_file(&file);
+        src.backup_to(file.to_string_lossy().as_ref()).unwrap();
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        doc["version"] = serde_json::json!(CURRENT_SCHEMA_VERSION - 2);
+        std::fs::write(&file, serde_json::to_string(&doc).unwrap()).unwrap();
+
+        let mut dst = Db::open_in_memory().unwrap();
+        let err = dst.restore_from(file.to_string_lossy().as_ref()).unwrap_err();
+        assert_eq!(err.to_string(), "backup.version_mismatch");
+        // nothing was touched
+        assert!(dst.list_accounts().unwrap().is_empty());
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn restore_skips_unknown_tables_with_a_count() {
+        let src = seeded_backup_db();
+        let file = temp_backup_path("unknown-tables");
+        let _ = std::fs::remove_file(&file);
+        src.backup_to(file.to_string_lossy().as_ref()).unwrap();
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        // Keep the parent rows (accounts / calendars) so the FK-enforced
+        // restore of `events` succeeds; add unknown tables alongside.
+        let mut tables = doc["tables"].as_object().unwrap().clone();
+        tables.insert("future_widget".into(), serde_json::json!([ { "id": "w1" } ]));
+        tables.insert("events_fts".into(), serde_json::json!([ { "rowid": 1 } ]));
+        doc["tables"] = serde_json::Value::Object(tables);
+        std::fs::write(&file, serde_json::to_string(&doc).unwrap()).unwrap();
+
+        let mut dst = Db::open_in_memory().unwrap();
+        let rs = dst.restore_from(file.to_string_lossy().as_ref()).unwrap();
+        // future_widget + events_fts are both unknown to this schema
+        assert_eq!(rs.skipped_unknown_tables, 2);
+        assert_eq!(rs.tables["events"], 1);
+        assert_eq!(dst.list_events(None, dt(0, 0), dt(23, 59)).unwrap().len(), 1);
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn restore_rejects_corrupt_json() {
+        let file = temp_backup_path("corrupt");
+        std::fs::write(&file, b"{ not a backup").unwrap();
+        let mut db = Db::open_in_memory().unwrap();
+        assert_eq!(
+            db.restore_from(file.to_string_lossy().as_ref())
+                .unwrap_err()
+                .to_string(),
+            "backup.corrupt"
+        );
+        // a valid JSON document without the version field is corrupt too
+        std::fs::write(&file, b"{ \"tables\": {} }").unwrap();
+        assert_eq!(
+            db.restore_from(file.to_string_lossy().as_ref())
+                .unwrap_err()
+                .to_string(),
+            "backup.corrupt"
+        );
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn inspect_backup_counts_without_mutating() {
+        let src = seeded_backup_db();
+        let file = temp_backup_path("inspect");
+        let _ = std::fs::remove_file(&file);
+        src.backup_to(file.to_string_lossy().as_ref()).unwrap();
+
+        let db = Db::open_in_memory().unwrap();
+        let insp = db.inspect_backup(file.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(insp.version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(insp.unknown_tables, 0);
+        assert!(insp.row_total >= 4); // account + calendar + event + settings rows
+        // inspect is read-only: the store is still empty
+        assert!(db.list_accounts().unwrap().is_empty());
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]
