@@ -483,6 +483,7 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
         settings_drawer(&ctx, app, &t);
     }
     migration_modal(&ctx, app, &t);
+    backup_modal(&ctx, app, &t);
     reminder_editor_modal(&ctx, app, &t);
     calendar_delete_modal(&ctx, app, &t);
     calendar_form_modal(&ctx, app, &t);
@@ -13492,6 +13493,236 @@ fn section_storage(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
     }
 }
 
+// ------------------------------------------------------ 0.5.3 backup & restore
+
+/// 0.5.3: the backup & restore modal's state (egui-persisted, like the
+/// other modals): which action ("export" / "restore"), the typed path, the
+/// read-only inspection shown on the restore confirm line, and the last
+/// inline error (the status line carries the result).
+#[derive(Clone, Default)]
+struct BackupModal {
+    open: bool,
+    /// `false` = "Export data…", `true` = "Restore data…".
+    restore: bool,
+    path: String,
+    /// Read-only inspection of the restore file: `Ok` = version / rows /
+    /// unknown tables, `Err` = the store's message key (`backup.corrupt` /
+    /// `backup.version_mismatch`). `None` = not inspected yet / no file.
+    inspect: Option<Result<gcalendar_db::BackupInspect, String>>,
+    error: Option<String>,
+}
+
+fn backup_modal_id() -> egui::Id {
+    egui::Id::unique("backup-modal")
+}
+
+fn open_backup_modal(ctx: &egui::Context, app: &GCalendarApp, restore: bool) {
+    let id = backup_modal_id();
+    let mut modal = ctx
+        .data_mut(|d| d.get_persisted::<BackupModal>(id))
+        .unwrap_or_default();
+    modal.open = true;
+    modal.restore = restore;
+    modal.path = if restore {
+        String::new()
+    } else {
+        app.default_backup_path()
+    };
+    modal.inspect = None;
+    modal.error = None;
+    ctx.data_mut(|d| d.insert_persisted(id, modal));
+}
+
+/// Whether the 0.5.3 backup & restore modal is open (egui-persisted flag).
+pub fn backup_modal_open(ctx: &egui::Context) -> bool {
+    ctx
+        .data_mut(|d| d.get_persisted::<BackupModal>(backup_modal_id()))
+        .is_some_and(|m| m.open)
+}
+
+/// Esc on the backup modal ≈ its Cancel pill: dismiss without writing or
+/// restoring anything.
+pub fn close_backup_modal(ctx: &egui::Context) {
+    let id = backup_modal_id();
+    if let Some(mut modal) = ctx
+        .data_mut(|d| d.get_persisted::<BackupModal>(id))
+        .filter(|m| m.open)
+    {
+        modal.open = false;
+        modal.inspect = None;
+        modal.error = None;
+        ctx.data_mut(|d| d.insert_persisted(id, modal));
+    }
+}
+
+/// 0.5.3: the backup & restore path modal (settings drawer "Export data…" /
+/// "Restore data…"). A typed path (this stack has no native file dialog —
+/// same pattern as the .ics import window and the storage chooser), an
+/// inline hint, the restore confirm line (version / rows / unknown tables
+/// from `inspect_backup`, read-only), and Confirm / Cancel. Esc closes it
+/// through the app-level cascade in `main.rs`; mutations happen after the
+/// window closes so `app` stays borrowed once.
+fn backup_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
+    let id = backup_modal_id();
+    let mut modal = ctx
+        .data_mut(|d| d.get_persisted::<BackupModal>(id))
+        .unwrap_or_default();
+    if !modal.open {
+        return;
+    }
+    let locale = app.locale.clone();
+    let tr = |k: &str| gcalendar_i18n::tr(&locale, k).unwrap_or_else(|| k.to_string());
+    let mut confirm = false;
+    let mut cancel = false;
+    let restore = modal.restore;
+    let mut path_draft = modal.path.clone();
+    let inspect = modal.inspect.clone();
+    let error = modal.error.clone();
+    egui::Window::new(tr("backup.title"))
+        .id(egui::Id::unique("backup-modal-window"))
+        .default_pos([380.0, 160.0])
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.set_min_width(380.0);
+            ui.add(egui::Label::new(txt(tr("backup.path_label"), 11.0, t.muted)).wrap());
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut path_draft)
+                        .hint_text("gcalendar-backup.json")
+                        .desired_width(360.0),
+                )
+                .changed()
+            {
+                modal.error = None;
+            }
+            let hint = if restore {
+                tr("backup.restore_hint")
+            } else {
+                tr("backup.export_hint")
+            };
+            ui.add(egui::Label::new(txt(hint, 11.0, t.muted)).wrap());
+            if restore {
+                let trimmed = path_draft.trim();
+                if !trimmed.is_empty() {
+                    // Read-only confirmation line: version / rows / unknown
+                    // tables from the store's own validator (no mutation).
+                    match inspect.as_ref() {
+                        Some(Ok(info)) => {
+                            let line = gcalendar_i18n::fmt_msg(
+                                &tr("backup.inspect_line"),
+                                &[
+                                    &info.version.to_string(),
+                                    &info.row_total.to_string(),
+                                    &info.unknown_tables.to_string(),
+                                ],
+                            );
+                            ui.add(egui::Label::new(txt(line, 11.0, t.text2)).wrap());
+                        }
+                        Some(Err(key)) => {
+                            let msg = gcalendar_i18n::tr(&locale, key).unwrap_or_else(|| key.clone());
+                            ui.add(egui::Label::new(txt(msg, 11.0, t.accent)).wrap());
+                        }
+                        None => {}
+                    }
+                }
+            }
+            if let Some(err) = &error {
+                ui.add(egui::Label::new(txt(err.clone(), 11.0, t.accent)).wrap());
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let confirm_label = if restore {
+                    tr("backup.confirm_restore")
+                } else {
+                    tr("backup.confirm")
+                };
+                if ui
+                    .add(egui::Button::new(strong(confirm_label, 12.0, t.text)))
+                    .clicked()
+                {
+                    confirm = true;
+                }
+                if ui.button(tr("backup.cancel")).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    if confirm {
+        let path = path_draft.trim().to_string();
+        if path.is_empty() {
+            modal.error = Some(tr("backup.path_label"));
+        } else {
+            modal.open = false;
+            modal.inspect = None;
+            modal.error = None;
+            ctx.data_mut(|d| d.insert_persisted(id, modal.clone()));
+            if restore {
+                app.run_backup_restore(&path);
+            } else {
+                app.run_backup_export(&path);
+            }
+            return;
+        }
+    }
+    if cancel {
+        modal.open = false;
+        modal.inspect = None;
+        modal.error = None;
+    } else if restore {
+        // Re-inspect on every path change (read-only; a missing file keeps
+        // `None`, the confirm still works and surfaces the store's error).
+        // Only a non-`Ok` inspection is cached so a file that appears later
+        // is picked up on the next frame.
+        let trimmed = path_draft.trim();
+        if trimmed.is_empty() {
+            modal.inspect = None;
+        } else {
+            let stale_path = modal.path.trim() != trimmed;
+            let missing_file = modal.inspect.is_none();
+            let re_inspect = stale_path
+                || missing_file
+                || !matches!(modal.inspect, Some(Ok(_)));
+            if re_inspect {
+                modal.inspect = app.inspect_backup_file(trimmed);
+            }
+        }
+        modal.path = path_draft;
+    } else {
+        modal.path = path_draft;
+    }
+    ctx.data_mut(|d| d.insert_persisted(id, modal));
+}
+
+/// 0.5.3: Backup & restore — the settings-drawer section (spec §5.6). Two
+/// actions, each opening the path modal; the status line reports the result.
+fn section_backup(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ctx: &egui::Context) {
+    settings_section(
+        ui,
+        t,
+        "⇅",
+        t.accent,
+        &set_tr(app, "settings.section_backup"),
+    );
+    ui.horizontal(|ui| {
+        if ui
+            .small_button(txt(set_tr(app, "backup.export"), 11.0, t.accent))
+            .on_hover_text(set_tr(app, "backup.export_hint"))
+            .clicked()
+        {
+            open_backup_modal(ctx, app, false);
+        }
+        ui.add_space(6.0);
+        if ui
+            .small_button(txt(set_tr(app, "backup.restore"), 11.0, t.accent))
+            .on_hover_text(set_tr(app, "backup.restore_hint"))
+            .clicked()
+        {
+            open_backup_modal(ctx, app, true);
+        }
+    });
+}
+
 /// Task D8: draw the settings drawer (460 px right slide-over). Called from
 /// [`draw`] while `app.settings_open`. Opened by the palette's Settings
 /// action; closed by the X (the Esc cascade in `main.rs` owns Esc).
@@ -13571,6 +13802,8 @@ pub fn settings_drawer(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) 
                             section_conflicts(ui, app, t);
                             settings_divider(ui, t);
                             section_storage(ui, app, t);
+                            settings_divider(ui, t);
+                            section_backup(ui, app, t, ctx);
                             ui.add_space(16.0);
                         });
                 });
@@ -14562,6 +14795,20 @@ mod card_tests {
                 "obsidian.section",
                 "settings.section_conflicts",
                 "settings.section_storage",
+                // 0.5.3: backup & restore section + path modal keys.
+                "settings.section_backup",
+                "backup.export",
+                "backup.restore",
+                "backup.title",
+                "backup.path_label",
+                "backup.confirm",
+                "backup.confirm_restore",
+                "backup.cancel",
+                "backup.export_ok",
+                "backup.restore_ok",
+                "backup.inspect_line",
+                "backup.corrupt",
+                "backup.version_mismatch",
             ];
             for key in &keys {
                 let v = gcalendar_i18n::tr(loc, key).expect(*key);

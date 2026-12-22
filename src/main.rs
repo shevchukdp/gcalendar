@@ -2229,6 +2229,94 @@ impl GCalendarApp {
         self.ics_import_path.clear();
     }
 
+    // -------------------------------------------------- 0.5.3 backup & restore
+
+    /// Default backup path (settings-drawer "Export data…" prefill): next to
+    /// the live store when there is one, else the system temp dir.
+    pub fn default_backup_path(&self) -> String {
+        let name = format!(
+            "gcalendar-backup-{}.json",
+            Utc::now().format("%Y%m%d-%H%M%S")
+        );
+        self.data_dir
+            .as_ref()
+            .map(|d| d.join(&name))
+            .unwrap_or_else(|| std::env::temp_dir().join(&name))
+            .display()
+            .to_string()
+    }
+
+    /// A store failure as a localized status line: the store's own keys
+    /// (`backup.corrupt` / `backup.version_mismatch`) are looked up in the
+    /// catalog; anything else is shown verbatim.
+    fn backup_error_message(&self, e: &gcalendar_db::DbError) -> String {
+        let raw = e.to_string();
+        gcalendar_i18n::tr(&self.locale, &raw).unwrap_or(raw)
+    }
+
+    /// "Export data…" (settings drawer): writes the versioned JSON snapshot
+    /// to `path`. The path comes from the backup modal, already trimmed.
+    pub fn run_backup_export(&mut self, path: &str) {
+        let path = path.trim().to_string();
+        if path.is_empty() {
+            return;
+        }
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        self.status_line = match db.backup_to(&path) {
+            Ok(sum) => {
+                let rows: usize = sum.tables.values().sum();
+                gcalendar_i18n::fmt_msg(
+                    &gcalendar_i18n::tr(&self.locale, "backup.export_ok").unwrap_or_default(),
+                    &[&path, &rows.to_string()],
+                )
+            }
+            Err(e) => self.backup_error_message(&e),
+        };
+    }
+
+    /// Read-only inspection of a backup file for the restore confirm line
+    /// (`None` when the file cannot be read right now — the modal still
+    /// lets the user confirm and shows the store's error). A store error is
+    /// reduced to its message key (`backup.corrupt` / `backup.version_mismatch`
+    /// or the raw text).
+    pub fn inspect_backup_file(
+        &self,
+        path: &str,
+    ) -> Option<Result<gcalendar_db::BackupInspect, String>> {
+        let db = self.db.as_ref()?;
+        if !std::path::Path::new(path).is_file() {
+            return None;
+        }
+        Some(db.inspect_backup(path).map_err(|e| e.to_string()))
+    }
+
+    /// "Restore data…" (settings drawer): replaces every real table with the
+    /// snapshot's rows (version-checked, unknown tables skipped + counted),
+    /// then reloads the in-memory snapshot from the store.
+    pub fn run_backup_restore(&mut self, path: &str) {
+        let path = path.trim().to_string();
+        if path.is_empty() {
+            return;
+        }
+        let Some(db) = self.db.as_mut() else {
+            return;
+        };
+        let outcome = db.restore_from(&path);
+        self.status_line = match outcome {
+            Ok(sum) => {
+                let rows: usize = sum.tables.values().sum();
+                self.reload_from_db();
+                gcalendar_i18n::fmt_msg(
+                    &gcalendar_i18n::tr(&self.locale, "backup.restore_ok").unwrap_or_default(),
+                    &[&rows.to_string(), &path],
+                )
+            }
+            Err(e) => self.backup_error_message(&e),
+        };
+    }
+
     /// Persists an edited event and queues its `update` op, so detail-panel
     /// edits survive a restart and reach Google on the next sync (FR-4/§5.6).
     pub fn persist_event_update(&mut self, e: &Event) {
@@ -2748,6 +2836,7 @@ impl GCalendarApp {
             calendar_share_modal,
             ics_import_open: self.ics_import_open,
             conflicts_modal: ui::conflicts_modal_open(ctx),
+            backup_modal: ui::backup_modal_open(ctx),
             palette_open: self.palette_open,
             quickadd_open: self.quickadd_open,
             storage_prompt: self.storage_prompt,
@@ -2769,6 +2858,7 @@ impl GCalendarApp {
     /// `oauth_wizard`, the migration modal, the reminder-editor modal, the
     /// calendar delete dialog, the calendar form modal and the Share-calendar
     /// modal (five egui-persisted), the 0.4.1 conflicts modal (sixth
+    /// egui-persisted), the 0.5.3 backup & restore modal (seventh
     /// egui-persisted), `grid_drag`, `grid_card_drag`.
     ///
     /// Deliberately NOT included: reminder toasts — they are passive,
@@ -2788,6 +2878,7 @@ impl GCalendarApp {
             || self.selected.is_some()
             || self.ics_import_open
             || ui::conflicts_modal_open(ctx)
+            || ui::backup_modal_open(ctx)
             || self.storage_prompt
             || self.oauth_wizard.is_some()
             || self.grid_drag.is_some()
@@ -2820,6 +2911,7 @@ impl GCalendarApp {
             EscTarget::CalendarShare => ui::close_calendar_share_modal(ctx),
             EscTarget::IcsImport => self.ics_import_open = false,
             EscTarget::ConflictsModal => ui::close_conflicts_modal(ctx),
+            EscTarget::BackupModal => ui::close_backup_modal(ctx),
             EscTarget::Palette => self.palette_open = false,
             EscTarget::QuickAdd => {
                 self.quickadd_open = false;
@@ -2942,6 +3034,9 @@ pub enum EscTarget {
     /// Close the conflicts modal (0.4.1: dismiss without resolving; the
     /// ⚠ topbar chip reopens it).
     ConflictsModal,
+    /// Close the 0.5.3 backup & restore modal (dismiss without writing or
+    /// restoring — mirrors its Cancel pill).
+    BackupModal,
     /// Close the command palette / search window (Ctrl+K surface).
     Palette,
     /// Close Quick Add (≈ quick-create); also drops a stale grid prefill.
@@ -2973,6 +3068,9 @@ pub struct OverlaySnapshot {
     pub ics_import_open: bool,
     /// 0.4.1 conflicts modal (egui-persisted; closed by its ✕ / Esc).
     pub conflicts_modal: bool,
+    /// 0.5.3 backup & restore path modal (egui-persisted; closed by its
+    /// Cancel / ✕ / Esc).
+    pub backup_modal: bool,
     pub palette_open: bool,
     pub quickadd_open: bool,
     pub storage_prompt: bool,
@@ -2994,6 +3092,7 @@ pub fn next_esc_target(s: &OverlaySnapshot) -> EscTarget {
         (s.reminder_editor_modal, EscTarget::ReminderEditor),
         (s.conflicts_modal, EscTarget::ConflictsModal),
         (s.ics_import_open, EscTarget::IcsImport),
+        (s.backup_modal, EscTarget::BackupModal),
         (s.palette_open, EscTarget::Palette),
         (s.quickadd_open, EscTarget::QuickAdd),
         (s.storage_prompt, EscTarget::StoragePrompt),
@@ -4233,7 +4332,7 @@ mod tests {
     fn esc_cascade_each_overlay_maps_to_its_target() {
         // One field open at a time → the matching target, for every surface
         // in the cascade (the full overlay list the app can show).
-        let fields: [(&str, fn(&mut OverlaySnapshot), EscTarget); 14] = [
+        let fields: [(&str, fn(&mut OverlaySnapshot), EscTarget); 15] = [
             ("grid_card_drag", |s| s.grid_card_drag = true, EscTarget::GridCardDrag),
             ("grid_drag", |s| s.grid_drag = true, EscTarget::GridDrag),
             ("calendar_delete_modal", |s| s.calendar_delete_modal = true, EscTarget::CalendarDelete),
@@ -4243,6 +4342,7 @@ mod tests {
             ("migration_modal", |s| s.migration_modal = true, EscTarget::MigrationModal),
             ("reminder_editor_modal", |s| s.reminder_editor_modal = true, EscTarget::ReminderEditor),
             ("conflicts_modal", |s| s.conflicts_modal = true, EscTarget::ConflictsModal),
+            ("backup_modal", |s| s.backup_modal = true, EscTarget::BackupModal),
             ("ics_import_open", |s| s.ics_import_open = true, EscTarget::IcsImport),
             ("palette_open", |s| s.palette_open = true, EscTarget::Palette),
             ("quickadd_open", |s| s.quickadd_open = true, EscTarget::QuickAdd),
@@ -4272,11 +4372,12 @@ mod tests {
         // Set the fields in reverse priority order (detail first, the card
         // drag last); after each addition the topmost open surface must win.
         // Pins the whole documented order in one test.
-        let steps: [(fn(&mut OverlaySnapshot), EscTarget); 13] = [
+        let steps: [(fn(&mut OverlaySnapshot), EscTarget); 14] = [
             (|s| s.detail_open = true, EscTarget::Detail),
             (|s| s.storage_prompt = true, EscTarget::StoragePrompt),
             (|s| s.quickadd_open = true, EscTarget::QuickAdd),
             (|s| s.palette_open = true, EscTarget::Palette),
+            (|s| s.backup_modal = true, EscTarget::BackupModal),
             (|s| s.ics_import_open = true, EscTarget::IcsImport),
             (|s| s.reminder_editor_modal = true, EscTarget::ReminderEditor),
             (|s| s.migration_modal = true, EscTarget::MigrationModal),

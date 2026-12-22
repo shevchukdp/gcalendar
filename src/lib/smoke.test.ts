@@ -125,6 +125,11 @@ describe("i18n", () => {
     "obsidian.rescan", "obsidian.badge", "obsidian.daily_note", "obsidian.daily_note_missing",
     "obsidian.no_daily_notes", "obsidian.scan_ok", "obsidian.err_no_path", "obsidian.err_not_found",
     "obsidian.err_not_dir", "obsidian.err_not_vault", "obsidian.read_only",
+    // 0.5.3: backup & restore (settings-drawer section + path modal)
+    "settings.section_backup", "backup.export", "backup.restore", "backup.title",
+    "backup.path_label", "backup.export_hint", "backup.restore_hint", "backup.confirm",
+    "backup.confirm_restore", "backup.cancel", "backup.export_ok", "backup.restore_ok",
+    "backup.inspect_line", "backup.corrupt", "backup.version_mismatch",
   ];
 
   it("key-set parity across the four TS catalogs (single ID source, spec §5.7)", () => {
