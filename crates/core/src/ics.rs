@@ -44,6 +44,74 @@ pub struct IcsImport {
     pub warnings: Vec<String>,
 }
 
+/// Hard failure of the strict parser ([`parse_ics_checked`]): the input is not
+/// a usable calendar because a VEVENT's `DTSTART` is present but unparseable.
+/// The tolerant [`parse_ics`] keeps the rest of the file instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IcsError {
+    pub message: String,
+}
+
+impl std::fmt::Display for IcsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for IcsError {}
+
+/// Strict entry point: same parse as [`parse_ics`], but becomes
+/// `Err(IcsError)` when a VEVENT carries a `DTSTART` that cannot be parsed
+/// (an absent `DTSTART` is still a per-event skip warning, not an error).
+///
+/// Returns the drafts, the warnings, and whether any VEVENT had an
+/// unparseable `DTSTART`; on success the drafts get `account_id` and
+/// `calendar_id` stamped.
+pub fn parse_ics_in(
+    content: &str,
+    account_id: &str,
+    calendar_id: &str,
+) -> Result<IcsImport, IcsError> {
+    let (mut imp, bad_dtstart) = parse_ics_inner(content);
+    if bad_dtstart {
+        return Err(IcsError {
+            message: "unparseable or missing DTSTART inside a VEVENT".to_string(),
+        });
+    }
+    for d in &mut imp.events {
+        d.event.account_id = account_id.to_string();
+        d.event.calendar_id = calendar_id.to_string();
+    }
+    Ok(imp)
+}
+
+/// Remove every draft whose `(account_id, external_id)` pair already exists
+/// in `existing` (the stored rows for the target account): UID dedup for
+/// re-importing the same file. Drafts without a UID are never deduplicated.
+/// Returns the kept drafts in file order (first occurrence of a UID wins,
+/// later duplicates in the same file are dropped too).
+pub fn dedup_by_uid<'a>(
+    drafts: impl IntoIterator<Item = &'a IcsEventDraft>,
+    existing: &[Event],
+) -> Vec<IcsEventDraft> {
+    let mut seen: std::collections::HashSet<String> = existing
+        .iter()
+        .filter_map(|e| e.external_id.clone())
+        .collect();
+    let mut out = Vec::new();
+    for d in drafts {
+        match &d.event.external_id {
+            Some(uid) if !uid.is_empty() => {
+                if seen.insert(uid.clone()) {
+                    out.push(d.clone());
+                }
+            }
+            _ => out.push(d.clone()),
+        }
+    }
+    out
+}
+
 // ----------------------------------------------------------------- folding
 
 /// Fold a content line per RFC 5545 §3.1: content lines longer than 75 octets
@@ -451,6 +519,8 @@ struct EvAcc {
     uid: Option<String>,
     dtstart: Option<IcsTime>,
     dtend: Option<IcsTime>,
+    dtstart_bad: bool,
+    status: Option<crate::models::EventStatus>,
     rrule: Option<String>,
     exdates: Vec<String>,
     rdates: Vec<String>,
@@ -460,6 +530,12 @@ struct EvAcc {
 
 /// Parse an .ics document into import drafts (see module docs).
 pub fn parse_ics(content: &str) -> IcsImport {
+    parse_ics_inner(content).0
+}
+
+/// Shared scanner: returns the import plus whether any VEVENT had a present
+/// but unparseable `DTSTART` (the strict entry point turns that into an error).
+fn parse_ics_inner(content: &str) -> (IcsImport, bool) {
     // Normalise CRLF/CR to LF first.
     let content = content.replace("\r\n", "\n").replace('\r', "\n");
     // Unfold per §3.1: a line break followed by a space or tab continues the
@@ -474,6 +550,7 @@ pub fn parse_ics(content: &str) -> IcsImport {
     }
 
     let mut result = IcsImport::default();
+    let mut bad_dtstart_any = false;
     let mut in_vevent = false;
     let mut in_valarm = false;
     let mut in_vtimezone = false;
@@ -508,6 +585,7 @@ pub fn parse_ics(content: &str) -> IcsImport {
         }
         if upper == "END:VEVENT" {
             in_vevent = false;
+            bad_dtstart_any |= acc.dtstart_bad;
             match (&acc.summary, &acc.dtstart) {
                 (Some(_), Some(_)) => {
                     if let Some(ev) = build_draft(&mut acc, &mut index) {
@@ -603,6 +681,9 @@ pub fn parse_ics(content: &str) -> IcsImport {
                     result.warnings.push(format!(
                         "{upper_name}: unparseable value {value:?}"
                     ));
+                    if upper_name == "DTSTART" {
+                        acc.dtstart_bad = true;
+                    }
                     continue;
                 };
                 if let Some(z) = &t.tz {
@@ -614,6 +695,18 @@ pub fn parse_ics(content: &str) -> IcsImport {
                 } else {
                     acc.dtend = Some(t);
                 }
+            }
+            "STATUS" => {
+                let v = value.trim().to_ascii_uppercase();
+                acc.status = match v.as_str() {
+                    "TENTATIVE" => Some(crate::models::EventStatus::Tentative),
+                    "CANCELLED" | "CANCELED" => Some(crate::models::EventStatus::Cancelled),
+                    "CONFIRMED" => Some(crate::models::EventStatus::Confirmed),
+                    _ => {
+                        result.warnings.push(format!("STATUS: unknown value {value:?}"));
+                        None
+                    }
+                };
             }
             "RRULE" => {
                 let v = value.trim();
@@ -666,7 +759,7 @@ pub fn parse_ics(content: &str) -> IcsImport {
         }
     }
 
-    result
+    (result, bad_dtstart_any)
 }
 
 /// Parse a VALARM into a Reminder: `ACTION` decides the method, the
@@ -792,7 +885,9 @@ fn build_draft(acc: &mut EvAcc, index: &mut usize) -> Option<Event> {
         attendees: vec![],
         organizer: None,
         conferences: vec![],
-        status: crate::models::EventStatus::Confirmed,
+        status: acc
+            .status
+            .unwrap_or(crate::models::EventStatus::Confirmed),
         visibility: crate::models::Visibility::Default,
         color_id: None,
         etag: None,
@@ -1305,6 +1400,155 @@ END:VEVENT
             imp.events[0].event.start_timezone.as_deref(),
             Some("Europe/Kiev")
         );
+    }
+
+    #[test]
+    fn import_status_property_maps_to_event_status() {
+        let ics = "\
+BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:st-1
+DTSTART:20261215T090000Z
+SUMMARY:Maybe
+STATUS:TENTATIVE
+END:VEVENT
+BEGIN:VEVENT
+UID:st-2
+DTSTART:20261216T090000Z
+SUMMARY:Dropped
+STATUS:CANCELLED
+END:VEVENT
+END:VCALENDAR
+";
+        let imp = parse_ics(ics);
+        assert_eq!(imp.events.len(), 2);
+        assert_eq!(imp.events[0].event.status, EventStatus::Tentative);
+        assert_eq!(imp.events[1].event.status, EventStatus::Cancelled);
+        // no "unknown property STATUS" warning: the property is understood
+        assert!(
+            !imp.warnings.iter().any(|w| w.contains("STATUS")),
+            "warnings: {:?}",
+            imp.warnings
+        );
+    }
+
+    #[test]
+    fn import_in_stamps_account_and_calendar() {
+        let imp = parse_ics_in(MASTER_ICS, "acc-1", "cal-1").expect("valid ics");
+        assert_eq!(imp.events.len(), 1);
+        assert_eq!(imp.events[0].event.account_id, "acc-1");
+        assert_eq!(imp.events[0].event.calendar_id, "cal-1");
+        assert_eq!(imp.events[0].event.external_id.as_deref(), Some("m-1"));
+    }
+
+    #[test]
+    fn import_in_rejects_unparseable_dtstart_with_error() {
+        let ics = "\
+BEGIN:VEVENT
+DTSTART:not-a-date
+SUMMARY:Broken
+END:VEVENT
+";
+        let err = parse_ics_in(ics, "acc", "cal").unwrap_err();
+        assert!(err.message.to_lowercase().contains("dtstart"), "{err}");
+        // the tolerant parser still reports a warning and no events
+        let imp = parse_ics(ics);
+        assert!(imp.events.is_empty());
+        assert!(!imp.warnings.is_empty());
+    }
+
+    #[test]
+    fn import_in_accepts_missing_dtstart_as_skip_warning() {
+        // absent DTSTART is a per-event skip warning, not a hard error
+        let ics = "\
+BEGIN:VEVENT
+SUMMARY:No start
+END:VEVENT
+";
+        let imp = parse_ics_in(ics, "acc", "cal").expect("no DTSTART is not IcsError");
+        assert!(imp.events.is_empty());
+        assert!(!imp.warnings.is_empty());
+    }
+
+    #[test]
+    fn dedup_by_uid_skips_existing_and_in_file_duplicates() {
+        let ics = "\
+BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:u-1
+DTSTART:20261215T090000Z
+SUMMARY:First
+END:VEVENT
+BEGIN:VEVENT
+UID:u-1
+DTSTART:20261215T090000Z
+SUMMARY:Duplicate in file
+END:VEVENT
+BEGIN:VEVENT
+UID:u-2
+DTSTART:20261216T090000Z
+SUMMARY:Existing on account
+END:VEVENT
+BEGIN:VEVENT
+DTSTART:20261217T090000Z
+SUMMARY:No UID
+END:VEVENT
+END:VCALENDAR
+";
+        let imp = parse_ics(ics);
+        assert_eq!(imp.events.len(), 4);
+        let mut existing = base_event();
+        existing.external_id = Some("u-2".into());
+        let kept = dedup_by_uid(&imp.events, &[existing]);
+        let summaries: Vec<&str> = kept.iter().map(|d| d.event.summary.as_str()).collect();
+        assert_eq!(summaries, vec!["First", "No UID"]);
+    }
+
+    #[test]
+    fn dedup_by_uid_keeps_events_without_external_id() {
+        let ics = "\
+BEGIN:VEVENT
+DTSTART:20261215T090000Z
+SUMMARY:A
+END:VEVENT
+BEGIN:VEVENT
+DTSTART:20261216T090000Z
+SUMMARY:B
+END:VEVENT
+";
+        let imp = parse_ics(ics);
+        let existing = base_event();
+        let kept = dedup_by_uid(&imp.events, &[existing]);
+        assert_eq!(kept.len(), 2);
+    }
+
+    #[test]
+    fn imported_master_expands_through_the_recurrence_engine() {
+        use crate::recurrence::expand_occurrences;
+        let ics = "\
+BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:series-1
+DTSTART:20261215T090000Z
+DTEND:20261215T093000Z
+RRULE:FREQ=DAILY;COUNT=3
+EXDATE:20261216T090000Z
+SUMMARY:Daily standup
+END:VEVENT
+END:VCALENDAR
+";
+        let imp = parse_ics(ics);
+        assert_eq!(imp.events.len(), 1, "warnings: {:?}", imp.warnings);
+        let mut ev = imp.events[0].event.clone();
+        ev.rrule = Some("FREQ=DAILY;COUNT=3".into());
+        ev.exdates = vec!["20261216T090000Z".into()];
+        let starts = expand_occurrences(
+            &ev,
+            dt(2026, 12, 14, 0, 0),
+            dt(2026, 12, 20, 0, 0),
+        );
+        assert_eq!(starts, vec![dt(2026, 12, 15, 9, 0), dt(2026, 12, 17, 9, 0)]);
     }
 
     #[test]

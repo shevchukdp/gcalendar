@@ -489,7 +489,7 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
     calendar_form_modal(&ctx, app, &t);
     calendar_share_modal(&ctx, app, &t);
     conflicts_modal(&ctx, app, &t);
-    if !app.notifications.is_empty() {
+    if app.reminders_enabled && !app.notifications.is_empty() {
         reminder_toasts(&ctx, app, &t);
     }
     undo_toast(&ctx, app, &t);
@@ -11137,6 +11137,10 @@ fn quick_add(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
         });
         // Initialize sections as collapsed by default
         app.quickadd_sections_open = [false; 6];
+        // 0.5.1: refresh the template picker's list on every open (the
+        // store is the source of truth; saves/deletes reload through the
+        // same method).
+        app.reload_event_templates();
     }
 
     // Compute anchored position
@@ -11597,6 +11601,63 @@ fn render_schedule_section(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens
         }
         schedule.recurrence_phrase = phrase;
     });
+
+    // Templates (0.5.1): a picker over the saved templates — selecting a
+    // name prefills the current draft (the pure half is
+    // gcalendar_core::templates::apply_template) — plus the "save as
+    // template" name field. The list is reloaded on every popover open.
+    {
+        let templates = app.event_templates.clone();
+        ui.horizontal(|ui| {
+            ui.add_space(40.0);
+            ui.label(txt(
+                gcalendar_i18n::tr(&app.locale, "templates.title").unwrap_or_default(),
+                13.0,
+                t.muted,
+            ));
+            ui.add_space(8.0);
+            if templates.is_empty() {
+                ui.label(txt(
+                    gcalendar_i18n::tr(&app.locale, "templates.empty").unwrap_or_default(),
+                    11.0,
+                    t.muted,
+                ));
+            } else {
+                egui::ComboBox::from_id_salt("quickadd_template")
+                    .selected_text(
+                        gcalendar_i18n::tr(&app.locale, "templates.apply").unwrap_or_default(),
+                    )
+                    .show_ui(ui, |ui| {
+                        for tmpl in &templates {
+                            let name = tmpl.name.clone();
+                            if ui.button(txt(name, 12.0, t.text)).clicked() {
+                                app.apply_event_template(tmpl);
+                            }
+                        }
+                    });
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(40.0);
+            let prompt =
+                gcalendar_i18n::tr(&app.locale, "templates.name_prompt").unwrap_or_default();
+            ui.add(
+                egui::TextEdit::singleline(&mut app.quickadd_template_name)
+                    .hint_text(prompt)
+                    .desired_width(width - 180.0),
+            );
+            let save_label =
+                gcalendar_i18n::tr(&app.locale, "templates.save").unwrap_or_default();
+            let save_resp = ui.add_enabled(
+                !app.quickadd_template_name.trim().is_empty(),
+                egui::Button::new(txt(save_label, 11.0, t.accent)).corner_radius(10.0),
+            );
+            if save_resp.clicked() {
+                let name = app.quickadd_template_name.clone();
+                app.save_current_event_template(&name);
+            }
+        });
+    }
 }
 
 fn render_guests_section(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, width: f32) {
@@ -12385,30 +12446,45 @@ fn submit_quick_add(app: &mut GCalendarApp) {
 /// longer checks Escape locally — a higher-priority overlay must not be
 /// closed by the same press).
 fn ics_import_window(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
-    egui::Window::new(gcalendar_i18n::tr(&app.locale, "ics.import").unwrap_or_default())
+    let mut open = app.ics_import_open;
+    egui::Window::new(gcalendar_i18n::tr(&app.locale, "ics.title").unwrap_or_default())
+        .open(&mut open)
         .default_pos([380.0, 140.0])
         .resizable(false)
         .show(ctx, |ui| {
-            ui.add(
+            ui.label(txt(
+                gcalendar_i18n::tr(&app.locale, "ics.path_hint").unwrap_or_default(),
+                11.0,
+                t.muted,
+            ));
+            let resp = ui.add(
                 egui::TextEdit::singleline(&mut app.ics_import_path)
                     .hint_text("C:\\path\\to\\events.ics")
                     .desired_width(300.0),
             );
-            if ui
-                .button(txt(gcalendar_i18n::tr(&app.locale, "ics.import").unwrap_or_default(), 12.0, t.accent))
-                .clicked()
-            {
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 app.submit_ics_import();
             }
-            ui.label(txt(
-                gcalendar_i18n::fmt_msg(
-                    &gcalendar_i18n::tr(&app.locale, "sync.pending").unwrap_or_default(),
-                    &[&app.events.iter().filter(|e| e.deleted_at.is_none() && e.external_id.is_none()).count().to_string()],
-                ),
-                11.0,
-                t.muted,
-            ));
+            ui.horizontal(|ui| {
+                if ui
+                    .button(txt(gcalendar_i18n::tr(&app.locale, "ics.import").unwrap_or_default(), 12.0, t.accent))
+                    .clicked()
+                {
+                    app.submit_ics_import();
+                }
+                if ui
+                    .button(txt(gcalendar_i18n::tr(&app.locale, "ics.cancel").unwrap_or_default(), 12.0, t.text))
+                    .clicked()
+                {
+                    app.ics_import_open = false;
+                }
+            });
         });
+    // The window's own X (`.open`) closes it; the Esc cascade in `main.rs`
+    // closes it through `EscTarget::IcsImport`. Either way never re-open it.
+    if !open {
+        app.ics_import_open = false;
+    }
 }
 
 /// Maps `core::models::Event::validate` messages onto the locale catalog.
@@ -13140,8 +13216,21 @@ fn section_desktop(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
         });
     }
     ui.add_space(8.0);
+    ui.add_space(8.0);
     // Taskbar widget + placement + host badge.
     settings_card(ui, t, |ui| {
+        // 0.5.0 "Reminders" toggle: off silences the in-app reminder toasts.
+        // The persisted settings row is the source of truth (`load_settings`
+        // reads it back); the checkbox mirrors a change into
+        // `app.reminders_enabled` right away since no reload follows a click.
+        let rem_on = db_setting(app, "reminders_enabled")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(true);
+        if let Some(v) = settings_checkbox(ui, t, rem_on, &set_tr(app, "reminders.enabled")) {
+            db_set(app, "reminders_enabled", if v { "1" } else { "0" });
+            app.reminders_enabled = v;
+        }
+        ui.add_space(6.0);
         if let Some(v) = settings_checkbox(
             ui,
             t,

@@ -125,6 +125,9 @@ describe("i18n", () => {
     "obsidian.rescan", "obsidian.badge", "obsidian.daily_note", "obsidian.daily_note_missing",
     "obsidian.no_daily_notes", "obsidian.scan_ok", "obsidian.err_no_path", "obsidian.err_not_found",
     "obsidian.err_not_dir", "obsidian.err_not_vault", "obsidian.read_only",
+    // 0.5.2 ICS import (modal + status-line summary)
+    "ics.import", "ics.title", "ics.path_hint", "ics.cancel", "ics.path_required",
+    "ics.parse_error", "ics.no_events", "ics.imported", "ics.skipped", "ics.failed",
     // 0.4.3 Quick-Add NLP recurrence + expanded presets
     "quickadd.schedule.recurrence_hint",
     "rec.preset.every_2_weeks", "rec.preset.monthly_day_1",

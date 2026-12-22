@@ -453,7 +453,7 @@ struct OAuthWizard {
 }
 
 pub struct GCalendarApp {
-    clock: SystemClock,
+    clock: Box<dyn gcalendar_core::Clock + Send>,
     /// Offline-first store; `None` when even the file could not be opened.
     db: Option<gcalendar_db::Db>,
     locale: String,
@@ -491,6 +491,11 @@ pub struct GCalendarApp {
     /// 0.4.0: in-memory saved-search list; the store is the source of
     /// truth and [`GCalendarApp::reload_saved_searches`] refreshes it.
     saved_searches: Vec<gcalendar_db::SavedSearch>,
+    /// 0.5.1: in-memory event-template list; the store is the source of
+    /// truth and [`GCalendarApp::reload_event_templates`] refreshes it.
+    event_templates: Vec<gcalendar_core::templates::EventTemplate>,
+    /// 0.5.1: the name draft of the Quick Add "save as template" row.
+    quickadd_template_name: String,
     quickadd_open: bool,
     quickadd_mode: QuickAddMode,
     quickadd_text: String,
@@ -511,6 +516,9 @@ pub struct GCalendarApp {
     /// has no native file dialog — same pattern as the storage chooser).
     ics_import_open: bool,
     ics_import_path: String,
+    /// Status of the last import attempt: true when the file was read and
+    /// parsed, so the modal can clear the path only on success.
+    ics_import_ok: bool,
     /// Grid drag-to-create prefill: the exact `[start, end)` range + all-day
     /// flag the user painted on the week/day time grid. `None` = the dialog
     /// keeps its default (now → now + snap). Consumed by `submit_quick_add`.
@@ -543,6 +551,9 @@ pub struct GCalendarApp {
     default_account_id: Option<String>,
     taskbar_enabled: bool,
     sync_policy: String,
+    /// 0.5.0: "Reminders" settings toggle (`reminders_enabled` settings row).
+    /// Off silences the in-app reminder toasts; default on.
+    reminders_enabled: bool,
 
     frame: u32,
     screenshot: Option<String>,
@@ -751,6 +762,12 @@ impl GCalendarApp {
             .and_then(|d| d.setting("taskbar_enabled").ok().flatten())
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(true);
+        // 0.5.0: reminder toasts are on unless explicitly turned off.
+        let reminders_enabled = db
+            .as_ref()
+            .and_then(|d| d.setting("reminders_enabled").ok().flatten())
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(true);
         let sync_policy = db
             .as_ref()
             .and_then(|d| d.setting("sync_policy").ok().flatten())
@@ -819,7 +836,7 @@ impl GCalendarApp {
             parse_conflict_label,
         );
         let mut app = GCalendarApp {
-            clock: SystemClock,
+            clock: Box::new(SystemClock),
             db,
             locale,
             dark,
@@ -841,6 +858,8 @@ impl GCalendarApp {
             palette_hits: None,
             search_filter: SearchFilter::default(),
             saved_searches: vec![],
+            event_templates: vec![],
+            quickadd_template_name: String::new(),
             quickadd_open: false,
             quickadd_mode: QuickAddMode::TimeRange,
             quickadd_text: String::new(),
@@ -852,6 +871,7 @@ impl GCalendarApp {
             quickadd_handoff_to_editor: false,
             ics_import_open: false,
             ics_import_path: String::new(),
+            ics_import_ok: false,
             quickadd_prefill: None,
             grid_drag: None,
             grid_card_drag: None,
@@ -866,6 +886,7 @@ impl GCalendarApp {
             default_account_id,
             taskbar_enabled,
             sync_policy,
+            reminders_enabled,
             frame: 0,
             screenshot,
             data_dir,
@@ -1937,6 +1958,96 @@ impl GCalendarApp {
         self.palette_hits = None;
     }
 
+    /// 0.5.1: refresh the in-memory event-template list from the store
+    /// (best-effort — mirrors [`GCalendarApp::reload_saved_searches`]; the
+    /// Quick Add popover reloads on every open).
+    pub fn reload_event_templates(&mut self) {
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        self.event_templates = db.list_event_templates().unwrap_or_default();
+    }
+
+    /// 0.5.1: snapshot the current Quick Add form as a named template:
+    /// title/description/location, the `[start, end)` duration in minutes
+    /// (30-min default when the draft has no range yet), the calendar
+    /// settings' colour/calendar id, the recurrence rule and the custom
+    /// reminders (calendar defaults are stored as `None`). Persists through
+    /// the store and refreshes the list; a blank name is refused.
+    pub fn save_current_event_template(&mut self, name: &str) {
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        let Some(draft) = self.quickadd_draft.as_ref() else {
+            return;
+        };
+        if name.trim().is_empty() {
+            return;
+        }
+        let duration = match (draft.schedule.start, draft.schedule.end) {
+            (Some(s), Some(e)) => (e - s).num_minutes().max(0),
+            _ => 30,
+        };
+        let reminders_json = if draft.calendar_settings.reminders_use_default {
+            None
+        } else {
+            serde_json::to_string(&draft.calendar_settings.reminders_custom).ok()
+        };
+        let t = gcalendar_core::templates::EventTemplate {
+            id: String::new(),
+            name: name.trim().to_string(),
+            title: draft.title.clone(),
+            description: draft.description.clone(),
+            location: draft.location.clone(),
+            duration_minutes: duration,
+            color_id: draft.calendar_settings.color_id,
+            calendar_id: draft.calendar_settings.calendar_id.clone(),
+            recurrence: draft.schedule.rrule.clone(),
+            reminders_json,
+        };
+        if db.add_event_template(&t).is_ok() {
+            self.reload_event_templates();
+            self.quickadd_template_name.clear();
+        }
+    }
+
+    /// 0.5.1: drop a template by id and refresh the list (no-op without a
+    /// store or for an unknown id).
+    pub fn remove_event_template(&mut self, id: &str) {
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        if db.delete_event_template(id).is_ok() {
+            self.reload_event_templates();
+        }
+    }
+
+    /// 0.5.1: prefill the open Quick Add draft from a saved template. The
+    /// pure half is [`gcalendar_core::templates::apply_template`]; the
+    /// start anchors on the draft's current start (the grid prefill, or
+    /// now) and the stored duration recomputes the end. Malformed
+    /// reminder JSON falls back to the calendar defaults.
+    pub fn apply_event_template(&mut self, row: &gcalendar_core::templates::EventTemplate) {
+        let Some(draft) = self.quickadd_draft.as_mut() else {
+            return;
+        };
+        let start = draft.schedule.start.unwrap_or_else(Utc::now);
+        let p = gcalendar_core::templates::apply_template(row, start);
+        draft.title = p.title;
+        draft.description = p.description;
+        draft.location = p.location;
+        draft.schedule.start = Some(p.start);
+        draft.schedule.end = Some(p.end);
+        draft.schedule.rrule = p.recurrence;
+        draft.calendar_settings.color_id = p.color_id;
+        draft.calendar_settings.calendar_id = p.calendar_id;
+        draft.calendar_settings.reminders_use_default = p.reminders_json.is_none();
+        draft.calendar_settings.reminders_custom = p
+            .reminders_json
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+    }
+
     /// Human-readable current data folder (sidebar / status line).
     pub fn data_dir_label(&self) -> String {
         self.data_dir
@@ -2058,6 +2169,9 @@ impl GCalendarApp {
         if let Ok(Some(v)) = db.setting("taskbar_enabled") {
             self.taskbar_enabled = v == "1" || v.eq_ignore_ascii_case("true");
         }
+        if let Ok(Some(v)) = db.setting("reminders_enabled") {
+            self.reminders_enabled = v == "1" || v.eq_ignore_ascii_case("true");
+        }
         if let Ok(Some(v)) = db.setting("sync_policy") {
             if !v.is_empty() {
                 self.sync_policy = v;
@@ -2084,6 +2198,16 @@ impl GCalendarApp {
     pub fn persist_event(&mut self, e: &Event) {
         let Some(db) = self.db.as_ref() else { return };
         if db.upsert_event(e).is_err() {
+            return;
+        }
+        // The outbox is a Google-only queue: local accounts (e.g. an .ics
+        // import into a local calendar) must never queue a Google insert.
+        let is_google = self
+            .accounts
+            .iter()
+            .find(|a| a.id == e.account_id)
+            .is_none_or(|a| a.provider.eq_ignore_ascii_case("google"));
+        if !is_google {
             return;
         }
         let (start, end) = if e.all_day {
@@ -2149,87 +2273,146 @@ impl GCalendarApp {
         };
     }
 
-    /// "Import .ics…" (header menu): reads and parses the typed path and
-    /// merges every parseable VEVENT as a new local row — provenance Local,
-    /// i.e. no external id, source key or etag (the model has no provenance
-    /// field; `external_id = None` is the local marker, the same semantics
-    /// as `transfer::copy_plan`). Account/calendar resolution mirrors Quick
-    /// Add (`submit_quick_add`): selected account → default → demo work
-    /// account; the account's first calendar, else `cal-local`.
+    /// Target account for an item created outside a specific account form
+    /// (Quick Add, .ics import): selected account → default → demo work.
+    pub fn import_target_account(&self) -> String {
+        self.selected_account
+            .clone()
+            .or_else(|| self.default_account_id.clone())
+            .unwrap_or_else(|| data::WORK.to_string())
+    }
+
+    /// Target calendar for the import account: the account's first calendar,
+    /// else `cal-local`.
+    pub fn import_target_calendar(&self, account_id: &str) -> String {
+        self.calendars
+            .iter()
+            .find(|c| c.account_id == account_id)
+            .map(|c| c.id.clone())
+            .unwrap_or_else(|| "cal-local".to_string())
+    }
+
+    /// "Import .ics…" (header menu): reads the typed path, parses it strictly
+    /// ([`gcalendar_core::parse_ics_in`]), skips events whose UID already
+    /// exists on the target account ([`gcalendar_core::dedup_by_uid`]), and
+    /// merges the rest as new rows (Quick-Add pattern: `persist_event` +
+    /// `events.push`). `persist_event` queues a Google outbox insert only
+    /// when the account is a Google account. The outcome — imported, skipped
+    /// (dedup + parse warnings), failed — lands in the status line; an empty
+    /// or unreadable path is a localized error.
     pub fn submit_ics_import(&mut self) {
         let path = self.ics_import_path.trim().to_string();
         self.ics_import_open = false;
         if path.is_empty() {
+            self.status_line = gcalendar_i18n::tr(&self.locale, "ics.path_required")
+                .unwrap_or_else(|| "Enter a path to an .ics file".into());
             return;
         }
-        let content = match std::fs::read_to_string(&path) {
+        self.import_ics_file(&path);
+        if self.ics_import_ok {
+            self.ics_import_path.clear();
+        }
+    }
+
+    /// Import the .ics file at `path` (called from the modal; also the
+    /// direct entry point for tests). Sets `status_line`; never panics.
+    pub fn import_ics_file(&mut self, path: &str) {
+        let path = path.trim();
+        self.ics_import_ok = false;
+        if path.is_empty() {
+            self.status_line = gcalendar_i18n::tr(&self.locale, "ics.path_required")
+                .unwrap_or_else(|| "Enter a path to an .ics file".into());
+            return;
+        }
+        let content = match std::fs::read_to_string(path) {
             Ok(c) => c,
             Err(e) => {
                 self.status_line = gcalendar_i18n::fmt_msg(
-                    &gcalendar_i18n::tr(&self.locale, "ics.import_failed").unwrap_or_default(),
+                    &gcalendar_i18n::tr(&self.locale, "ics.parse_error").unwrap_or_default(),
                     &[&e.to_string()],
                 );
                 return;
             }
         };
-        let imp = gcalendar_core::parse_ics(&content);
-        if imp.events.is_empty() {
-            self.status_line =
-                gcalendar_i18n::tr(&self.locale, "ics.import_failed").unwrap_or_default();
-            return;
-        }
-        let acc = self
-            .selected_account
-            .clone()
-            .or_else(|| self.default_account_id.clone())
-            .unwrap_or_else(|| data::WORK.to_string());
-        let calendar = self
-            .calendars
+        let acc = self.import_target_account();
+        let calendar = self.import_target_calendar(&acc);
+        let imp = match gcalendar_core::parse_ics_in(&content, &acc, &calendar) {
+            Ok(imp) => imp,
+            Err(err) => {
+                self.status_line = gcalendar_i18n::fmt_msg(
+                    &gcalendar_i18n::tr(&self.locale, "ics.parse_error").unwrap_or_default(),
+                    &[&err.to_string()],
+                );
+                return;
+            }
+        };
+        // Existing UIDs on the target account: a re-import of the same file
+        // must skip, not duplicate. The DB is the source of truth when
+        // present; the in-memory list covers a DB-less app.
+        let mut existing: Vec<Event> = self
+            .events
             .iter()
-            .find(|c| c.account_id == acc)
-            .map(|c| c.id.clone())
-            .unwrap_or_else(|| "cal-local".to_string());
+            .filter(|e| e.account_id == acc && e.external_id.is_some())
+            .cloned()
+            .collect();
+        if let Some(db) = self.db.as_ref() {
+            let from = Utc.with_ymd_and_hms(2000, 1, 1, 0, 0, 0).unwrap();
+            let to = Utc.with_ymd_and_hms(2100, 1, 1, 0, 0, 0).unwrap();
+            if let Ok(rows) = db.list_events(Some(std::slice::from_ref(&acc)), from, to) {
+                existing.extend(rows);
+            }
+        }
+        let drafts = gcalendar_core::dedup_by_uid(&imp.events, &existing);
+        let duplicate_skips = imp.events.len() - drafts.len();
         let stamp = Utc::now().timestamp_millis();
         let mut imported = 0usize;
-        for (i, draft) in imp.events.iter().enumerate() {
+        let mut failed = 0usize;
+        for (i, draft) in drafts.iter().enumerate() {
             let mut e = draft.event.clone();
-            // Fresh local identity: a file UID must not collide with
-            // ux_events_account_external on a re-import of the same file.
+            // Fresh local identity so the row never collides by id.
             e.id = format!("local-ics-{stamp}-{i}");
             e.account_id = acc.clone();
             e.calendar_id = calendar.clone();
             if !e.validate().is_empty() {
+                failed += 1;
                 continue;
             }
             self.persist_event(&e);
             self.events.push(e);
             imported += 1;
         }
-        let msg = if imported > 0 {
-            let ok = gcalendar_i18n::fmt_msg(
-                &gcalendar_i18n::tr(&self.locale, "ics.import_ok").unwrap_or_default(),
-                &[&imported.to_string()],
-            );
-            let skipped = imp.events.len() - imported;
-            if skipped > 0 {
-                format!(
-                    "{} · {}",
-                    ok,
-                    gcalendar_i18n::fmt_msg(
-                        &gcalendar_i18n::tr(&self.locale, "ics.warnings").unwrap_or_default(),
-                        &[&skipped.to_string()],
-                    )
-                )
-            } else {
-                ok
+        let failed = failed + imp.warnings.len();
+        let skipped = duplicate_skips + imp.warnings.len();
+        self.status_line = self.ics_import_summary(imported, skipped, failed);
+        self.ics_import_ok = true;
+    }
+
+    /// Localized "imported / skipped / failed" summary for the status line.
+    pub fn ics_import_summary(&self, imported: usize, skipped: usize, failed: usize) -> String {
+        let part = |key: &str, n: usize| {
+            if n == 0 {
+                return String::new();
             }
-        } else {
-            gcalendar_i18n::tr(&self.locale, "ics.import_failed")
-                .unwrap_or_default()
-                .to_string()
+            gcalendar_i18n::fmt_msg(
+                &gcalendar_i18n::tr(&self.locale, key).unwrap_or_default(),
+                &[&n.to_string()],
+            )
         };
-        self.status_line = msg;
-        self.ics_import_path.clear();
+        let parts: Vec<String> = [
+            part("ics.imported", imported),
+            part("ics.skipped", skipped),
+            part("ics.failed", failed),
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+        if parts.is_empty() {
+            return gcalendar_i18n::fmt_msg(
+                &gcalendar_i18n::tr(&self.locale, "ics.parse_error").unwrap_or_default(),
+                &[&gcalendar_i18n::tr(&self.locale, "ics.no_events").unwrap_or_default()],
+            );
+        }
+        parts.join(" · ")
     }
 
     // -------------------------------------------------- 0.5.3 backup & restore
@@ -2629,22 +2812,27 @@ impl GCalendarApp {
     /// Reminder scheduler tick (FR-8/FR-9): expand occurrences inside the
     /// horizon, build the schedule, skip keys already fired or snoozed, and
     /// surface the due ones. Called from `update` at most every
-    /// `REMINDER_TICK_SECS`; the dedupe table makes repeats impossible even
+    /// `crate::REMINDER_TICK_SECS`; the dedupe table makes repeats impossible even
     /// across restarts.
     fn tick_reminders(&mut self) {
         if self.screenshot.is_some() {
             return; // captures stay deterministic
         }
-        if self.last_reminder_tick.elapsed().as_secs() < REMINDER_TICK_SECS {
+        if !self.reminders_enabled {
+            return; // 0.5.0 "Reminders" toggle is off: no toasts
+        }
+        if self.last_reminder_tick.elapsed().as_secs() < crate::REMINDER_TICK_SECS {
             return;
         }
         self.last_reminder_tick = std::time::Instant::now();
         let now = self.clock.now();
-        // Slightly-overdue occurrences fire once (the dedupe key guards it).
-        let from = now - chrono::Duration::minutes(2);
+        // 0.5.0: the scan is the pure `gcalendar_core::reminder_due` function;
+        // the shell feeds it the candidates due within the horizon plus the
+        // persisted shown/snoozed state and turns the due rows into toasts.
+        let from = now - chrono::Duration::minutes(gcalendar_core::reminder_due::OVERDUE_WINDOW_MINS);
         let to = now + chrono::Duration::minutes(REMINDER_HORIZON_MIN);
-        let accounts: Vec<String> = self.accounts.iter().map(|a| a.id.clone()).collect();
-        let mut due: Vec<ReminderNotification> = Vec::new();
+        let mut candidates: Vec<(gcalendar_core::reminder_due::DueReminder, ReminderNotification)> =
+            Vec::new();
         for ev in self
             .events
             .iter()
@@ -2657,7 +2845,6 @@ impl GCalendarApp {
             .cloned()
             .collect::<Vec<_>>()
         {
-            let _ = &accounts;
             let starts = gcalendar_core::recurrence::expand_occurrences(&ev, from, to);
             if starts.is_empty() {
                 continue;
@@ -2667,38 +2854,81 @@ impl GCalendarApp {
                 if s.fire_at > now {
                     continue;
                 }
-                if let Some(db) = self.db.as_ref() {
-                    if db.is_reminder_fired(&s.dedupe_key).unwrap_or(false) {
-                        continue;
+                candidates.push((
+                    gcalendar_core::reminder_due::DueReminder {
+                        dedupe_key: s.dedupe_key.clone(),
+                        due_at: s.fire_at,
+                    },
+                    ReminderNotification {
+                        event_id: ev.id.clone(),
+                        dedupe_key: s.dedupe_key.clone(),
+                        title: ev.summary.clone(),
+                        when: ev.start,
+                        all_day: ev.all_day,
+                        join_url: ev.conferences.first().map(|c| c.entry_point.clone()),
+                        join_label: ev.conferences.first().map(|c| c.name.clone()),
+                        popup: s.method_popup,
+                    },
+                ));
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        // Persisted "already shown" + snooze window: the V6 table first, with
+        // the legacy V2 fired/snooze rows folded in for stores upgraded from
+        // older builds.
+        let mut state = gcalendar_core::reminder_due::ReminderState::default();
+        if let Some(db) = self.db.as_ref() {
+            if let Ok(rows) = db.reminder_notification_state() {
+                for (key, shown, until) in rows {
+                    if shown {
+                        state.shown.push(key.clone());
                     }
-                    if let Ok(Some(until)) = db.snooze_until(&s.dedupe_key) {
-                        if until > now {
-                            continue; // snoozed: fires again when it elapses
-                        }
-                        let _ = db.clear_snooze(&s.dedupe_key);
+                    if let Some(until) = until {
+                        state.snoozed.push((key, until));
                     }
                 }
-                if self.notifications.iter().any(|n| n.dedupe_key == s.dedupe_key) {
-                    continue;
+            }
+            for (row, _) in &candidates {
+                if db.is_reminder_fired(&row.dedupe_key).unwrap_or(false)
+                    && !state.shown.iter().any(|k| k == &row.dedupe_key)
+                {
+                    state.shown.push(row.dedupe_key.clone());
                 }
-                due.push(ReminderNotification {
-                    event_id: ev.id.clone(),
-                    dedupe_key: s.dedupe_key.clone(),
-                    title: ev.summary.clone(),
-                    when: ev.start,
-                    all_day: ev.all_day,
-                    join_url: ev.conferences.first().map(|c| c.entry_point.clone()),
-                    join_label: ev.conferences.first().map(|c| c.name.clone()),
-                    popup: s.method_popup,
-                });
+                if let Ok(Some(until)) = db.snooze_until(&row.dedupe_key) {
+                    if !state.snoozed.iter().any(|(k, _)| k == &row.dedupe_key) {
+                        state.snoozed.push((row.dedupe_key.clone(), until));
+                    }
+                }
+            }
+        }
+        let clock = gcalendar_core::reminder_due::FixedInstant(now);
+        let rows: Vec<gcalendar_core::reminder_due::DueReminder> =
+            candidates.iter().map(|(row, _)| row.clone()).collect();
+        let scan = gcalendar_core::reminder_due::scan_due_default(&clock, rows, &state);
+        let mut due: Vec<ReminderNotification> = Vec::new();
+        for row in scan.due {
+            // A snooze that just elapsed is cleared so the occurrence fires
+            // again; `mark_notification_shown` on delivery keeps restarts
+            // quiet.
+            if let Some(db) = self.db.as_ref() {
+                _ = db.clear_notification_snooze(&row.dedupe_key);
+            }
+            if self.notifications.iter().any(|n| n.dedupe_key == row.dedupe_key) {
+                continue;
+            }
+            if let Some((_, n)) = candidates.iter().find(|(r, _)| r.dedupe_key == row.dedupe_key) {
+                due.push(n.clone());
             }
         }
         if due.is_empty() {
             return;
         }
-        // mark fired first: a crash before drawing must not re-fire
+        // mark first: a crash before drawing must not re-fire
         if let Some(db) = self.db.as_ref() {
             for n in &due {
+                let _ = db.mark_notification_shown(&n.dedupe_key, now);
                 let _ = db.mark_reminder_fired(&n.dedupe_key);
             }
         }
@@ -2710,6 +2940,7 @@ impl GCalendarApp {
     pub fn dismiss_notification(&mut self, index: usize) {
         if let Some(n) = self.notifications.get(index).cloned() {
             if let Some(db) = self.db.as_ref() {
+                let _ = db.mark_notification_shown(&n.dedupe_key, self.clock.now());
                 let _ = db.mark_reminder_fired(&n.dedupe_key);
             }
             self.notifications.remove(index.min(self.notifications.len().saturating_sub(1)));
@@ -2738,10 +2969,15 @@ impl GCalendarApp {
                     .unwrap_or(0)
                     .saturating_sub(1),
             ) as i64;
-            let _ = db.set_snooze(
-                &n.dedupe_key,
-                self.clock.now() + chrono::Duration::minutes(minutes),
-            );
+            let until = self.clock.now() + chrono::Duration::minutes(minutes);
+            // Only the snooze window is persisted here: the occurrence counts
+            // as shown again once the window elapses, so the scan does not
+            // suppress it via `snoozed` or `shown`. Clear both rows until the
+            // next delivery re-marks them.
+            let _ = db.snooze_notification(&n.dedupe_key, until);
+            let _ = db.clear_notification_shown(&n.dedupe_key);
+            let _ = db.clear_reminder_fired(&n.dedupe_key);
+            let _ = db.set_snooze(&n.dedupe_key, until);
         }
         self.notifications.remove(index.min(self.notifications.len().saturating_sub(1)));
     }
@@ -4050,7 +4286,7 @@ mod tests {
         demo_conflicts, draw_oauth_wizard, event_reminders_op_payload, key_action, mask_secret,
         next_esc_target, oauth_first_incomplete_step, oauth_step_complete,
         pending_events_for_calendar, plan_calendar_delete, sidebar_auto_collapsed, ui,
-        SIDEBAR_AUTO_COLLAPSE_FLOOR_PX,
+        SIDEBAR_AUTO_COLLAPSE_FLOOR_PX, REMINDER_TICK_SECS,
     };
     use crate::storage::DataLocation;
     use gcalendar_core::Clock as _; // brings `SystemClock::now` into scope
@@ -4567,6 +4803,178 @@ mod tests {
         }
     }
 
+    // ---- 0.5.0: event reminders that actually notify ----
+
+    #[test]
+    fn reminders_settings_toggle_defaults_on_and_loads_from_store() {
+        // The "Reminders" setting follows the existing settings-row pattern:
+        // missing row → on; "0" → off; "1" → on. `load_settings` mirrors the
+        // persisted row into the live app field.
+        let mut app = wizard_test_app();
+        assert!(app.reminders_enabled, "default must be enabled");
+        assert_eq!(app.db.as_ref().unwrap().setting("reminders_enabled").unwrap(), None);
+
+        let db = app.db.as_ref().unwrap();
+        db.set_setting("reminders_enabled", "0").unwrap();
+        app.load_settings();
+        assert!(!app.reminders_enabled, "persisted off must load off");
+
+        let db = app.db.as_ref().unwrap();
+        db.set_setting("reminders_enabled", "1").unwrap();
+        app.load_settings();
+        assert!(app.reminders_enabled, "persisted on must load on");
+    }
+
+    fn reminder_test_event(id: &str, start: chrono::DateTime<Utc>, offset_mins: i64) -> gcalendar_core::models::Event {
+        gcalendar_core::models::Event {
+            id: id.into(),
+            account_id: "a1".into(),
+            calendar_id: "c1".into(),
+            external_id: None,
+            source_key: None,
+            summary: format!("Event {id}"),
+            description: None,
+            location: None,
+            start,
+            end: start + chrono::Duration::hours(1),
+            all_day: false,
+            start_timezone: None,
+            end_timezone: None,
+            rrule: None,
+            exdates: vec![],
+            rdates: vec![],
+            recurring_event_id: None,
+            original_start_time: None,
+            reminders: vec![Reminder {
+                method: ReminderMethod::Popup,
+                amount: offset_mins,
+                unit: ReminderUnit::Minute,
+            }],
+            attendees: vec![],
+            organizer: None,
+            conferences: vec![],
+            status: gcalendar_core::models::EventStatus::Confirmed,
+            visibility: gcalendar_core::models::Visibility::Default,
+            color_id: None,
+            etag: None,
+            deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn reminder_tick_emits_due_toast_once_and_respects_toggle() {
+        let now = SystemClock.now();
+        let mut app = wizard_test_app();
+        app.events = vec![reminder_test_event("ev-due", now + chrono::Duration::minutes(10), 10)];
+        app.selected_account = None;
+        app.reminders_enabled = true;
+
+        // Force the tick to run now (tests bypass the 30 s throttle).
+        app.last_reminder_tick = std::time::Instant::now() - std::time::Duration::from_secs(REMINDER_TICK_SECS + 1);
+        app.tick_reminders();
+        assert_eq!(app.notifications.len(), 1, "exactly-due reminder must toast");
+        assert_eq!(app.notifications[0].event_id, "ev-due");
+        assert_eq!(app.notifications[0].title, "Event ev-due");
+
+        // Restart equivalent: a fresh app on the same store must NOT re-toast.
+        let key = app.notifications[0].dedupe_key.clone();
+        assert!(
+            app.db.as_ref().unwrap().reminder_notification_state().unwrap().iter().any(|(k, shown, _)| k == &key && *shown),
+            "shown state must persist in the V6 table"
+        );
+        app.notifications.clear();
+        app.last_reminder_tick = std::time::Instant::now() - std::time::Duration::from_secs(REMINDER_TICK_SECS + 1);
+        app.tick_reminders();
+        assert!(app.notifications.is_empty(), "already-shown reminder must not re-toast");
+
+        // Toggle off: a due reminder produces no toast at all.
+        let mut off = wizard_test_app();
+        off.events = vec![reminder_test_event("ev-off", now + chrono::Duration::minutes(10), 10)];
+        off.selected_account = None;
+        off.reminders_enabled = false;
+        off.last_reminder_tick = std::time::Instant::now() - std::time::Duration::from_secs(REMINDER_TICK_SECS + 1);
+        off.tick_reminders();
+        assert!(off.notifications.is_empty(), "toggle off must silence toasts");
+    }
+
+    /// A test app over a real on-disk store (temp file) so a second app =
+    /// a restart: the state must round-trip through SQLite.
+    fn reminder_file_app(dir: &std::path::Path) -> GCalendarApp {
+        let path = dir.join("store.sqlite");
+        let mut app = wizard_test_app();
+        app.db = Some(gcalendar_db::Db::open(&path.to_string_lossy()).unwrap());
+        app
+    }
+
+    #[test]
+    fn reminder_snooze_persists_window_and_re_fires_after_it_elapses() {
+        let dir = std::env::temp_dir().join(format!("gcal-rem-snooze-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = SystemClock.now();
+        let mut app = reminder_file_app(&dir);
+        app.events = vec![reminder_test_event("ev-snooze", now + chrono::Duration::minutes(10), 10)];
+        app.selected_account = None;
+        app.last_reminder_tick = std::time::Instant::now() - std::time::Duration::from_secs(REMINDER_TICK_SECS + 1);
+        app.tick_reminders();
+        assert_eq!(app.notifications.len(), 1);
+        let key = app.notifications[0].dedupe_key.clone();
+
+        // Snooze: the toast is removed and a snooze window persisted in the
+        // V6 table; a tick during the window does not re-toast.
+        app.snooze_notification(0);
+        assert!(app.notifications.is_empty());
+        let until = app
+            .db
+            .as_ref()
+            .unwrap()
+            .reminder_notification_state()
+            .unwrap()
+            .into_iter()
+            .find(|(k, _, _)| k == &key)
+            .and_then(|(_, _, until)| until)
+            .expect("snooze window persisted");
+        assert!(until > now, "snooze until must be in the future");
+
+        app.last_reminder_tick = std::time::Instant::now() - std::time::Duration::from_secs(REMINDER_TICK_SECS + 1);
+        app.tick_reminders();
+        assert!(app.notifications.is_empty(), "snoozed reminder must stay quiet");
+
+        // A fresh app on the same store file (restart) with the clock still
+        // inside the snooze window: the window is persisted in the V6 table,
+        // so it stays quiet across a restart too.
+        let mut restarted = reminder_file_app(&dir);
+        restarted.clock = Box::new(gcalendar_core::clock::FixedClock(now));
+        restarted.events = app.events.clone();
+        restarted.selected_account = None;
+        restarted.last_reminder_tick = std::time::Instant::now() - std::time::Duration::from_secs(REMINDER_TICK_SECS + 1);
+        restarted.tick_reminders();
+        assert!(restarted.notifications.is_empty(), "snooze survives restart");
+
+        // Once the clock moves past the snooze window (the ladder's first
+        // rung is 1 minute; `now + 61 s` is past it and still inside the
+        // 2-minute overdue window), the same occurrence fires again — it
+        // was never marked shown, the snooze only held it.
+        let after_snooze = now + chrono::Duration::seconds(61);
+        assert!(until <= after_snooze, "snooze window must have elapsed");
+        let mut after = reminder_file_app(&dir);
+        after.events = app.events.clone();
+        after.selected_account = None;
+        after.clock = Box::new(gcalendar_core::clock::FixedClock(after_snooze));
+        after.last_reminder_tick = std::time::Instant::now() - std::time::Duration::from_secs(REMINDER_TICK_SECS + 1);
+        after.tick_reminders();
+        assert_eq!(after.notifications.len(), 1, "elapsed snooze re-fires the reminder");
+        assert_eq!(after.notifications[0].dedupe_key, key);
+
+        // Dismiss marks it shown (and legacy fired), so it stays quiet.
+        after.dismiss_notification(0);
+        assert!(after.notifications.is_empty());
+        after.last_reminder_tick = std::time::Instant::now() - std::time::Duration::from_secs(REMINDER_TICK_SECS + 1);
+        after.tick_reminders();
+        assert!(after.notifications.is_empty(), "dismissed reminder must not re-toast");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // ---- task D32: sidebar responsive auto-collapse ----
 
     #[test]
@@ -4607,6 +5015,129 @@ mod tests {
         assert_eq!(AgendaScope::from_stored("21D"), AgendaScope::TwentyOneDays);
     }
 
+    // ---- 0.5.2 ICS import: path read → parse → UID dedup → outbox ----
+
+    fn ics_tmp_file(name: &str, body: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("gcal-ics-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        p
+    }
+
+    const ICS_TWO: &str = "\
+BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:ics-a
+DTSTART:20261215T100000Z
+DTEND:20261215T103000Z
+SUMMARY:Imported timed
+END:VEVENT
+BEGIN:VEVENT
+UID:ics-b
+DTSTART;VALUE=DATE:20261220
+SUMMARY:Imported all-day
+END:VEVENT
+END:VCALENDAR
+";
+
+    fn ics_app(provider: &str) -> GCalendarApp {
+        let mut app = wizard_test_app();
+        app.accounts[0].provider = provider.into();
+        app.selected_account = Some(app.accounts[0].id.clone());
+        // sync_queue.account_id references accounts(id): seed the chosen
+        // account into the in-memory store so a Google insert can enqueue.
+        let db = app.db.as_ref().unwrap();
+        db.upsert_account(&app.accounts[0]).unwrap();
+        app
+    }
+
+    #[test]
+    fn import_ics_file_inserts_events_and_dedups_by_uid_on_reimport() {
+        let mut app = ics_app("local");
+        let p = ics_tmp_file("two.ics", ICS_TWO);
+        let path = p.to_string_lossy().to_string();
+        let before = app.events.len();
+        app.import_ics_file(&path);
+        assert_eq!(app.events.len(), before + 2, "status: {}", app.status_line);
+        let imported: Vec<_> = app
+            .events
+            .iter()
+            .filter(|e| e.id.starts_with("local-ics-"))
+            .collect();
+        assert_eq!(imported.len(), 2);
+        assert!(imported.iter().all(|e| e.account_id == app.accounts[0].id));
+        assert!(imported.iter().any(|e| e.external_id.as_deref() == Some("ics-a")));
+        assert!(imported.iter().any(|e| e.all_day && e.external_id.as_deref() == Some("ics-b")));
+        // non-Google account: local rows only, no Google outbox insert
+        let db = app.db.as_ref().unwrap();
+        assert!(db.pending_ops(&app.accounts[0].id).unwrap().is_empty());
+        // status line reports imported 2
+        assert!(app.status_line.contains("2"), "{}", app.status_line);
+
+        // Re-import the same file: every UID already exists → nothing added
+        app.import_ics_file(&path);
+        assert_eq!(app.events.len(), before + 2, "re-import must dedup by UID");
+        assert!(app.status_line.contains('2'), "skipped 2: {}", app.status_line);
+        assert!(!app.status_line.contains("imported"), "{}", app.status_line);
+    }
+
+    #[test]
+    fn import_ics_file_queues_google_outbox_for_google_account() {
+        let mut app = ics_app("google");
+        let p = ics_tmp_file("google.ics", ICS_TWO);
+        app.import_ics_file(&p.to_string_lossy());
+        let db = app.db.as_ref().unwrap();
+        let ops = db.pending_ops(&app.accounts[0].id).unwrap();
+        assert_eq!(ops.len(), 2, "one insert op per imported Google event");
+        assert!(ops.iter().all(|o| o.1 == "event" && o.3 == "insert"));
+    }
+
+    #[test]
+    fn import_ics_file_reports_localized_errors() {
+        let mut app = wizard_test_app();
+        app.locale = "uk".into();
+        // empty path → localized path error, modal-visible status; no panic
+        app.import_ics_file("   ");
+        assert_eq!(
+            app.status_line,
+            gcalendar_i18n::tr("uk", "ics.path_required").unwrap()
+        );
+        // missing file → parse_error template filled with the OS error
+        app.import_ics_file("/definitely/not/here.ics");
+        let tpl = gcalendar_i18n::tr("uk", "ics.parse_error").unwrap();
+        let prefix = tpl.split("{}").next().unwrap();
+        assert!(app.status_line.starts_with(prefix), "{}", app.status_line);
+        // unparseable DTSTART → IcsError → parse_error, nothing imported
+        let p = ics_tmp_file(
+            "bad.ics",
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:bad\nDTSTART:not-a-date\nSUMMARY:Broken\nEND:VEVENT\nEND:VCALENDAR\n",
+        );
+        let before = app.events.len();
+        app.import_ics_file(&p.to_string_lossy());
+        assert_eq!(app.events.len(), before);
+        assert!(app.status_line.contains("DTSTART"), "{}", app.status_line);
+    }
+
+    #[test]
+    fn submit_ics_import_clears_path_only_on_success() {
+        let mut app = wizard_test_app();
+        app.ics_import_open = true;
+        app.ics_import_path = "  ".into();
+        app.submit_ics_import();
+        assert!(!app.ics_import_open, "modal closes after submit");
+        assert!(!app.ics_import_ok);
+        app.ics_import_path = "/definitely/not/here.ics".into();
+        app.submit_ics_import();
+        assert_eq!(app.ics_import_path, "/definitely/not/here.ics", "kept for retry on failure");
+        let p = ics_tmp_file("ok.ics", ICS_TWO);
+        app.ics_import_path = p.to_string_lossy().to_string();
+        app.submit_ics_import();
+        assert!(app.ics_import_ok, "status: {}", app.status_line);
+        assert!(app.ics_import_path.is_empty(), "cleared on success");
+    }
+
     // ---- credentials-wizard input (user report: "input form do not take
     // text"): headless egui passes over the REAL `draw_oauth_wizard`, with
     // synthetic pointer + text events, asserting the two step-3 fields take
@@ -4619,7 +5150,7 @@ mod tests {
         let now = SystemClock.now();
         let db = gcalendar_db::Db::open_in_memory().ok();
         GCalendarApp {
-            clock: SystemClock,
+            clock: Box::new(SystemClock),
             db,
             locale: "en".into(),
             dark: false,
@@ -4645,6 +5176,8 @@ mod tests {
             palette_hits: None,
             search_filter: SearchFilter::default(),
             saved_searches: vec![],
+            event_templates: vec![],
+            quickadd_template_name: String::new(),
             quickadd_open: false,
             quickadd_mode: QuickAddMode::TimeRange,
             quickadd_text: String::new(),
@@ -4656,6 +5189,7 @@ mod tests {
             quickadd_handoff_to_editor: false,
             ics_import_open: false,
             ics_import_path: String::new(),
+            ics_import_ok: false,
             quickadd_prefill: None,
             grid_drag: None,
             grid_card_drag: None,
@@ -4670,6 +5204,7 @@ mod tests {
             default_account_id: None,
             taskbar_enabled: true,
             sync_policy: "incremental".into(),
+            reminders_enabled: true,
             frame: 0,
             screenshot: None,
             data_dir: None,

@@ -147,6 +147,12 @@ fn en() -> HashMap<&'static str, &'static str> {
         "quickadd.schedule.recurrence_hint" => "e.g. every 2 weeks, every Monday at 9",
         "quickadd.schedule.summary" => "Schedule",
         "quickadd.schedule.timezone" => "Time zone",
+        // 0.5.1 event templates (Quick Add schedule row)
+        "templates.title" => "Templates",
+        "templates.save" => "Save as template",
+        "templates.apply" => "Apply",
+        "templates.empty" => "No templates yet",
+        "templates.name_prompt" => "Template name",
         "quickadd.title_placeholder" => "Add a title",
         "quickadd.visibility" => "Visibility",
         "search" => "Search",
@@ -392,6 +398,15 @@ fn en() -> HashMap<&'static str, &'static str> {
         "oauth.connected" => "Connected!",
         // iCal (.ics) export/import
         "ics.export" => "Export .ics",
+        "ics.title" => "Import .ics",
+        "ics.path_hint" => "Path to an .ics file",
+        "ics.cancel" => "Cancel",
+        "ics.path_required" => "Enter a path to an .ics file",
+        "ics.parse_error" => "Not a valid .ics file: {}",
+        "ics.no_events" => "no events in the file",
+        "ics.imported" => "{} imported",
+        "ics.skipped" => "{} skipped",
+        "ics.failed" => "{} failed",
         "ics.export_range" => "Export current range (.ics)",
         "ics.import" => "Import .ics…",
         "ics.import_ok" => "Imported {} events",
@@ -688,6 +703,11 @@ fn en() -> HashMap<&'static str, &'static str> {
         "settings.global_shortcut" => "Global shortcut",
         "settings.snooze_minutes" => "Snooze minutes",
         "settings.daily_task_reminder" => "Daily task reminder",
+        "reminders.enabled" => "Event reminders",
+        "reminders.snoozed" => "Snoozed until {time}",
+        "reminders.title_toast" => "Reminder",
+        "reminders.title_snoozed" => "Snoozed reminders",
+        "reminders.title_dismissed" => "Reminder dismissed",
         "settings.daily_task_time" => "Reminder time",
         "settings.taskbar_widget" => "Taskbar widget",
         "settings.taskbar_placement" => "Placement",
@@ -803,6 +823,12 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "quickadd.schedule.recurrence_hint" => "например, каждые 2 недели, каждый понедельник в 9",
         "quickadd.schedule.summary" => "Расписание",
         "quickadd.schedule.timezone" => "Часовой пояс",
+        // 0.5.1 event templates (Quick Add schedule row)
+        "templates.title" => "Шаблоны",
+        "templates.save" => "Сохранить как шаблон",
+        "templates.apply" => "Применить",
+        "templates.empty" => "Пока нет шаблонов",
+        "templates.name_prompt" => "Название шаблона",
         "quickadd.title_placeholder" => "Добавить название",
         "quickadd.visibility" => "Видимость",
         "search" => "Поиск",
@@ -1038,6 +1064,15 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "oauth.connected" => "Подключено!",
         // iCal (.ics) экспорт/импорт
         "ics.export" => "Экспорт .ics",
+        "ics.title" => "Импорт .ics",
+        "ics.path_hint" => "Путь к файлу .ics",
+        "ics.cancel" => "Отмена",
+        "ics.path_required" => "Укажите путь к файлу .ics",
+        "ics.parse_error" => "Файл не является корректным .ics: {}",
+        "ics.no_events" => "в файле нет событий",
+        "ics.imported" => "импортировано: {}",
+        "ics.skipped" => "пропущено: {}",
+        "ics.failed" => "ошибок: {}",
         "ics.export_range" => "Экспорт текущего диапазона (.ics)",
         "ics.import" => "Импорт .ics…",
         "ics.import_ok" => "Импортировано {} событий",
@@ -1320,6 +1355,11 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "settings.global_shortcut" => "Глобальная горячая клавиша",
         "settings.snooze_minutes" => "Минут отложения",
         "settings.daily_task_reminder" => "Ежедневное напоминание о задачах",
+        "reminders.enabled" => "Напоминания о событиях",
+        "reminders.snoozed" => "Отложено до {time}",
+        "reminders.title_toast" => "Напоминание",
+        "reminders.title_snoozed" => "Отложенные напоминания",
+        "reminders.title_dismissed" => "Напоминание скрыто",
         "settings.daily_task_time" => "Время напоминания",
         "settings.taskbar_widget" => "Виджет на панели задач",
         "settings.taskbar_placement" => "Расположение",
@@ -1435,6 +1475,12 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "quickadd.schedule.recurrence_hint" => "напр. кожні 2 тижні, щопонеділка о 9",
         "quickadd.schedule.summary" => "Розклад",
         "quickadd.schedule.timezone" => "Часовий пояс",
+        // 0.5.1 event templates (Quick Add schedule row)
+        "templates.title" => "Шаблони",
+        "templates.save" => "Зберегти як шаблон",
+        "templates.apply" => "Застосувати",
+        "templates.empty" => "Поки немає шаблонів",
+        "templates.name_prompt" => "Назва шаблону",
         "quickadd.title_placeholder" => "Додати назву",
         "quickadd.visibility" => "Видимість",
         "search" => "Пошук",
@@ -1670,6 +1716,15 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "oauth.connected" => "Під'єднано!",
         // iCal (.ics) експорт/імпорт
         "ics.export" => "Експорт .ics",
+        "ics.title" => "Імпорт .ics",
+        "ics.path_hint" => "Шлях до файлу .ics",
+        "ics.cancel" => "Скасувати",
+        "ics.path_required" => "Укажіть шлях до файлу .ics",
+        "ics.parse_error" => "Файл не є коректним .ics: {}",
+        "ics.no_events" => "у файлі немає подій",
+        "ics.imported" => "імпортовано: {}",
+        "ics.skipped" => "пропущено: {}",
+        "ics.failed" => "помилок: {}",
         "ics.export_range" => "Експорт поточного діапазону (.ics)",
         "ics.import" => "Імпорт .ics…",
         "ics.import_ok" => "Імпортовано {} подій",
@@ -1952,6 +2007,11 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "settings.global_shortcut" => "Глобальна гаряча клавіша",
         "settings.snooze_minutes" => "Хвилин відкладення",
         "settings.daily_task_reminder" => "Щоденне нагадування про завдання",
+        "reminders.enabled" => "Нагадування про події",
+        "reminders.snoozed" => "Відкладено до {time}",
+        "reminders.title_toast" => "Нагадування",
+        "reminders.title_snoozed" => "Відкладені нагадування",
+        "reminders.title_dismissed" => "Нагадування приховано",
         "settings.daily_task_time" => "Час нагадування",
         "settings.taskbar_widget" => "Віджет на панелі завдань",
         "settings.taskbar_placement" => "Розташування",
@@ -2215,6 +2275,12 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "quickadd.schedule.recurrence_hint" => "z. B. alle 2 Wochen, jeden Montag um 9",
         "quickadd.schedule.summary" => "Zeitplan",
         "quickadd.schedule.timezone" => "Zeitzone",
+        // 0.5.1 event templates (Quick Add schedule row)
+        "templates.title" => "Vorlagen",
+        "templates.save" => "Als Vorlage speichern",
+        "templates.apply" => "Anwenden",
+        "templates.empty" => "Noch keine Vorlagen",
+        "templates.name_prompt" => "Name der Vorlage",
         "quickadd.title_placeholder" => "Titel hinzufügen",
         "quickadd.visibility" => "Sichtbarkeit",
         "search" => "Suche",
@@ -2385,6 +2451,15 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "oauth.connected" => "Verbunden!",
         // iCal (.ics) Export/Import
         "ics.export" => ".ics exportieren",
+        "ics.title" => ".ics importieren",
+        "ics.path_hint" => "Pfad zu einer .ics-Datei",
+        "ics.cancel" => "Abbrechen",
+        "ics.path_required" => "Bitte einen Pfad zu einer .ics-Datei angeben",
+        "ics.parse_error" => "Keine gültige .ics-Datei: {}",
+        "ics.no_events" => "keine Termine in der Datei",
+        "ics.imported" => "{} importiert",
+        "ics.skipped" => "{} übersprungen",
+        "ics.failed" => "{} fehlgeschlagen",
         "ics.export_range" => "Aktuellen Zeitraum (.ics) exportieren",
         "ics.import" => ".ics importieren…",
         "ics.import_ok" => "{} Termine importiert",
@@ -2671,6 +2746,11 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "settings.global_shortcut" => "Globale Tastenkombination",
         "settings.snooze_minutes" => "Snooze-Minuten",
         "settings.daily_task_reminder" => "Tägliche Aufgabenerinnerung",
+        "reminders.enabled" => "Ereigniserinnerungen",
+        "reminders.snoozed" => "Schlummern bis {time}",
+        "reminders.title_toast" => "Erinnerung",
+        "reminders.title_snoozed" => "Zurückgestellte Erinnerungen",
+        "reminders.title_dismissed" => "Erinnerung ausgeblendet",
         "settings.daily_task_time" => "Erinnerungszeit",
         "settings.taskbar_widget" => "Taskbar-Widget",
         "settings.taskbar_placement" => "Position",
@@ -3446,6 +3526,17 @@ mod tests {
             "err.not_directory",
             "err.event_not_found",
             "err.network",
+            // 0.5.2 ICS import: the TS mirror's NEW_KEYS list carries these too
+            "ics.import",
+            "ics.title",
+            "ics.path_hint",
+            "ics.cancel",
+            "ics.path_required",
+            "ics.parse_error",
+            "ics.no_events",
+            "ics.imported",
+            "ics.skipped",
+            "ics.failed",
         ];
         for tag in SUPPORTED_LOCALES {
             let t = table(tag);
@@ -3840,6 +3931,64 @@ mod tests {
         let d2 = chrono::NaiveDate::from_ymd_opt(2027, 1, 5).unwrap();
         assert_eq!(format_date("en", &d2), "5 Jan 2027");
         assert_eq!(format_date("de", &d2), "5. Januar 2027");
+    }
+
+    #[test]
+    fn ics_import_keys_exist_in_every_locale() {
+        // 0.5.2 ICS import: modal title/hint/cancel, status-line counters and
+        // parse errors resolve in all four locales.
+        let keys = [
+            "ics.import",
+            "ics.title",
+            "ics.path_hint",
+            "ics.cancel",
+            "ics.path_required",
+            "ics.parse_error",
+            "ics.no_events",
+            "ics.imported",
+            "ics.skipped",
+            "ics.failed",
+        ];
+        for tag in SUPPORTED_LOCALES {
+            let t = table(tag);
+            for key in keys {
+                assert!(
+                    t.get(key).is_some_and(|value| !value.is_empty()),
+                    "{tag} missing {key}"
+                );
+            }
+        }
+        assert_eq!(tr("en", "ics.title").unwrap(), "Import .ics");
+        assert_eq!(tr("ru", "ics.skipped").unwrap(), "пропущено: {}");
+        assert_eq!(tr("uk", "ics.failed").unwrap(), "помилок: {}");
+        assert_eq!(tr("de", "ics.path_hint").unwrap(), "Pfad zu einer .ics-Datei");
+    }
+
+    fn reminder_keys_are_catalogued_in_every_locale() {
+        // 0.5.0: every `reminders.*` key the shell renders resolves in all
+        // four locales — never the raw key, never empty, and translated
+        // (non-en) for ru/uk/de.
+        let keys = [
+            "reminders.enabled",
+            "reminders.snoozed",
+            "reminders.title_toast",
+            "reminders.title_snoozed",
+            "reminders.title_dismissed",
+        ];
+        for tag in ["en", "ru", "uk", "de"] {
+            for k in &keys {
+                let v = tr(tag, k).unwrap_or_else(|| panic!("{tag} missing {k}"));
+                assert!(!v.is_empty(), "{tag}: {k} is empty");
+                assert_ne!(&v, k, "{tag}: {k} fell back to the key");
+                if tag != "en" {
+                    assert_ne!(v, tr("en", k).unwrap(), "{tag}: {k} untranslated");
+                }
+            }
+        }
+        assert_eq!(tr("en", "reminders.enabled").unwrap(), "Event reminders");
+        assert_eq!(tr("ru", "reminders.enabled").unwrap(), "Напоминания о событиях");
+        assert_eq!(tr("uk", "reminders.enabled").unwrap(), "Нагадування про події");
+        assert_eq!(tr("de", "reminders.enabled").unwrap(), "Ereigniserinnerungen");
     }
 
     #[test]
