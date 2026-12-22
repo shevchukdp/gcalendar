@@ -120,12 +120,43 @@ fn words_of(phrase: &str) -> Vec<String> {
         .collect()
 }
 
-/// Parse `HH` / `H` / `HH:MM` / `H:MM` into `(hours, minutes)`.
+/// Parse `HH` / `H` / `HH:MM` / `H:MM` into `(hours, minutes)`. Also accepts
+/// the compact 12-hour forms `9am` / `9:30pm` / `9 am` (0.4.3 review).
 fn parse_clock(word: &str) -> Option<(u32, u32)> {
-    let (h_s, m_s) = word.split_once(':').unwrap_or((word, "0"));
+    let lower = word.to_lowercase();
+    let (clock, is_pm) = if let Some(s) = lower.strip_suffix("am") {
+        (s, false)
+    } else if let Some(s) = lower.strip_suffix("pm") {
+        (s, true)
+    } else {
+        (lower.as_str(), false)
+    };
+    if clock.is_empty() {
+        return None;
+    }
+    let (h_s, m_s) = clock.split_once(':').unwrap_or((clock, "0"));
     let h: u32 = h_s.parse().ok()?;
     let m: u32 = m_s.parse().ok()?;
-    if h < 24 && m < 60 {
+    if m >= 60 {
+        return None;
+    }
+    // 12-hour suffix given explicitly: accept 1..=12 and map 12am → 0,
+    // 12pm → 12, 1pm → 13 … (bare numbers stay 24-hour clock).
+    let h = if lower.ends_with("am") || lower.ends_with("pm") {
+        if !(1..=12).contains(&h) {
+            return None;
+        }
+        if is_pm {
+            if h == 12 { 12 } else { h + 12 }
+        } else if h == 12 {
+            0
+        } else {
+            h
+        }
+    } else {
+        h
+    };
+    if h < 24 {
         Some((h, m))
     } else {
         None
@@ -143,9 +174,9 @@ fn unit_words(locale: &str) -> &'static [&'static [&'static str]] {
     match locale {
         "ru" => &[
             &["день", "дня", "дней", "ежедневно", "дневно"],
-            &["неделю", "недели", "недель", "неделё"],
-            &["месяц", "месяца", "месяцев", "ежемесячно", "щомісяця"],
-            &["год", "года", "лет", "году", "ежегодно", "щороку"],
+            &["неделю", "недели", "недель"],
+            &["месяц", "месяца", "месяцев", "ежемесячно"],
+            &["год", "года", "лет", "году", "ежегодно"],
         ],
         "uk" => &[
             &["день", "дня", "днів", "щодня", "денно"],
@@ -173,7 +204,7 @@ fn is_interval_head(w: &str, locale: &str) -> bool {
     match locale {
         "ru" => matches!(w, "каждый" | "каждую" | "каждое" | "каждые" | "через"),
         "uk" => matches!(w, "кожен" | "кожна" | "кожне" | "кожні" | "через"),
-        "de" => matches!(w, "alle" | "jede" | "jeden" | "je"),
+        "de" => matches!(w, "alle" | "jede" | "jeden" | "jedes" | "jeder" | "je"),
         _ => matches!(w, "every" | "each"),
     }
 }
@@ -398,17 +429,161 @@ fn ordinal_word(w: &str, locale: &str) -> Option<i64> {
     }
 }
 
-/// "and"-style conjunctions joining weekdays.
-fn is_and(w: &str) -> bool {
-    matches!(w, "and" | "и" | "та" | "і" | "und")
+/// "and"-style conjunctions joining weekdays — per locale, so a Russian
+/// "и" never joins English day tokens and vice versa.
+fn is_and(w: &str, locale: &str) -> bool {
+    match locale {
+        "ru" => matches!(w, "и" | "да"),
+        "uk" => matches!(w, "і" | "й" | "та"),
+        "de" => w == "und",
+        _ => w == "and",
+    }
+}
+
+/// Is `w` a word the parser can consume anywhere in a phrase? Used by the
+/// strict full-consumption check: any leftover word that is not a known
+/// phrase token makes the whole phrase unparseable.
+fn is_known_word(w: &str, locale: &str) -> bool {
+    if is_interval_head(w, locale)
+        || is_glue(w)
+        || is_and(w, locale)
+        || ordinal_word(w, locale).is_some()
+        || weekday_words(locale).iter().any(|(d, _)| *d == w)
+        || time_of_day_words(locale).iter().any(|(d, _, _)| *d == w)
+        || unit_words(locale).iter().any(|units| units.contains(&w))
+        || is_interval_number(w)
+    {
+        return true;
+    }
+    // glued weekday adverbs ("щопонеділка", "понедельникам", "montags")
+    if is_glued_weekday(w, locale) {
+        let base = if locale == "uk" {
+            w.strip_prefix("що").unwrap_or(w)
+        } else {
+            w
+        };
+        if weekday_words(locale).iter().any(|(wd, _)| *wd == base)
+            || weekday_words(locale).iter().any(|(wd, _)| *wd == w)
+        {
+            return true;
+        }
+    }
+    match locale {
+        "ru" => matches!(
+            w,
+            "по" | "до" | "с" | "во"
+                | "будням" | "будним" | "будние" | "дни" | "днем" | "утра" | "вечера"
+        ),
+        "uk" => matches!(
+            w,
+            "по"
+                | "до"
+                | "що"
+                | "робочим"
+                | "дням"
+                | "робочі"
+                | "дні"
+                | "будням"
+                | "з"
+                | "ранку"
+                | "вечора"
+        ),
+        "de" => matches!(w, "bis" | "werktags" | "an" | "werktagen" | "um"),
+        _ => matches!(
+            w,
+            "from" | "to" | "on" | "by" | "in" | "next" | "st" | "nd" | "rd" | "th"
+        )
+        || parse_clock(w).is_some()
+        || day_of_month(w, locale).is_some(),
+    }
+}
+
+/// Strict full-consumption check (0.4.3 review): every word of the body
+/// (the phrase with its time-anchor tail removed) must be a known phrase
+/// token. A trailing unknown or unconsumed day ("every monday garbage",
+/// "every monday tuesday" when a token was dropped) rejects the phrase
+/// instead of silently truncating it.
+fn body_fully_known(body: &[String], locale: &str) -> bool {
+    body.iter().all(|w| is_known_word(w, locale))
+}
+
+/// Parse a day-of-month ordinal: `"1"`/`"21"`/`"31"` (1..=31, optionally
+/// with a `1st`/`2nd`/`3rd`/`4th` suffix) or the ordinal words "first" (1)
+/// / "last" (-1, meaning the last day of the month). Used by
+/// "every month on the 1st" / "on the last day" (0.4.3 review).
+fn day_of_month(w: &str, locale: &str) -> Option<i64> {
+    // "1st" / "2nd" / "3rd" / "4th" … or a plain day number 1..=31 (only
+    // accepted right after "on [the]" / "day", see the month tail).
+    if let Some(numeric) = w
+        .strip_suffix("st")
+        .or_else(|| w.strip_suffix("nd"))
+        .or_else(|| w.strip_suffix("rd"))
+        .or_else(|| w.strip_suffix("th"))
+        .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+    {
+        let n: i64 = numeric.parse().ok()?;
+        return (1..=31).contains(&n).then_some(n);
+    }
+    if !w.is_empty() && w.chars().all(|c| c.is_ascii_digit()) {
+        let n: i64 = w.parse().ok()?;
+        return (1..=31).contains(&n).then_some(n);
+    }
+    if let Some(pos) = ordinal_word(w, locale) {
+        if pos == -1 {
+            return Some(-1); // "last" → last day of the month
+        }
+        if matches!(pos, 1..=4) {
+            // "first" is 1; second/third/fourth as day-of-month ordinals
+            return Some(pos);
+        }
+    }
+    None
+}
+
+/// A positive interval number ("2", "3"). Accepted on its own only right
+/// after an interval head, by the parser's interval step.
+fn is_interval_number(w: &str) -> bool {
+    matches!(w.parse::<u32>(), Ok(n) if (1..=52).contains(&n))
+}
+
+/// Entry point used by callers outside the crate when they only have the
+/// string phrase; mirrors `parse_recurrence_phrase` (kept for symmetry).
+
+/// Weekday list collection (0.4.3 review): after the first weekday, skip
+/// conjunctions and collect every following weekday token — comma lists
+/// arrive as separate words because `words_of` strips punctuation.
+fn collect_weekdays(rest: &[String], locale: &str) -> (Vec<u32>, usize) {
+    let mut days: Vec<u32> = Vec::new();
+    let mut k = 0usize;
+    while k < rest.len() {
+        let word = rest[k].as_str();
+        if let Some((_, iso)) = weekday_words(locale).iter().find(|(wd, _)| *wd == word) {
+            days.push(*iso);
+            k += 1;
+            continue;
+        }
+        if is_and(word, locale) {
+            // "and"/"и" only continues the list when another day follows
+            if k + 1 < rest.len()
+                && weekday_words(locale)
+                    .iter()
+                    .any(|(wd, _)| *wd == rest[k + 1].as_str())
+            {
+                k += 1; // consume the conjunction, the day is taken next loop
+                continue;
+            }
+        }
+        break;
+    }
+    (days, k)
 }
 
 /// Time-anchor prepositions: words that may introduce a trailing clock time.
 fn time_preps(locale: &str) -> &'static [&'static str] {
     match locale {
-        "ru" | "uk" => &["в", "о", "с", "в период"],
+        "ru" | "uk" => &["в", "о", "во", "с", "з"],
         "de" => &["um", "ab"],
-        _ => &["at", "from", "on", "the"],
+        _ => &["at", "from", "on"],
     }
 }
 
@@ -504,6 +679,14 @@ fn parse_recurrence_words(w: &[String], locale: &str) -> Option<RecurrencePhrase
         return None; // a bare time is not a recurrence
     }
 
+    // strict 0.4.3 review: the phrase body must be fully consumed by known
+    // recurrence words — an unknown leftover word ("every weekday garbage",
+    // "every monday tuesday" with a dropped token) rejects the whole phrase
+    // instead of silently truncating the rule.
+    if !body_fully_known(body, locale) {
+        return None;
+    }
+
     // 2. head scan: keyword / "next" / "by" / glue
     let mut i = 0usize;
     let head = body[0].as_str();
@@ -512,13 +695,18 @@ fn parse_recurrence_words(w: &[String], locale: &str) -> Option<RecurrencePhrase
     // ru/uk adverbial heads ("по понедельникам", "щопонеділка"): consumed
     // lazily — only when a following word exists, so single-word adverbs
     // ("щодня", "щомісяця", "щопонеділка") reach the body branches intact.
-    let lazy_head = (head == "по" || head.starts_with("що")) && (locale == "ru" || locale == "uk");
+    let lazy_head = head == "по" && (locale == "ru" || locale == "uk");
     if is_interval_head(head, locale) {
         i = 1;
     } else if lazy_head {
         // handled after the interval number (step 3)
     } else if head == "next" {
         let (iso, rest) = weekday_match(&body[1..], locale)?;
+        // only a bare weekday (plus an already-split time anchor) is valid
+        // after "next" — a leftover day list ("next friday monday") rejects.
+        if rest != 1 && tail_time_of_day(&body[1 + rest..], locale).is_none() {
+            return None;
+        }
         if let Some((h, m)) = tail_time_of_day(&body[1 + rest..], locale) {
             fixed_at = Some(format!("{h:02}:{m:02}"));
         }
@@ -544,7 +732,17 @@ fn parse_recurrence_words(w: &[String], locale: &str) -> Option<RecurrencePhrase
         }
         fixed_at = Some(format!("{h:02}:{m:02}"));
         i = k + 1;
-    } else if is_glue(head) {
+    } else if head == "on" && body.len() >= 2 {
+        // "on the 1st" / "on day 15" / "on the first day" — the day-of-month
+        // tail is validated when the monthly branch (step 7) renders the rule.
+        i = 1;
+        if i < body.len() && is_glue(body[i].as_str()) {
+            i += 1;
+        }
+        if i < body.len() && body[i] == "day" {
+            i += 1;
+        }
+    } else if is_glue(head) && head != "the" {
         i = 1;
         if i < body.len() && is_glue(body[i].as_str()) {
             i += 1;
@@ -625,12 +823,70 @@ fn parse_recurrence_words(w: &[String], locale: &str) -> Option<RecurrencePhrase
         } else {
             consume_unit_words(rest, freq_idx, locale)
         };
-        let anchor =
-            tail_time_of_day(&rest[consumed..], locale).map(|(h, m)| format!("{h:02}:{m:02}"));
+        let tail = &rest[consumed..];
+        let anchor = tail_time_of_day(tail, locale).map(|(h, m)| format!("{h:02}:{m:02}"));
+        // everything after the unit must be a day-of-month (monthly only)
+        // or a time-of-day word; anything else rejects the phrase.
+        let mut bymonthday: Option<i64> = None;
+        let month_day_tail = tail.first().map(|w| {
+            matches!(w.as_str(), "on" | "the" | "day" | "of")
+                || is_glue(w.as_str())
+                || (locale == "ru" && matches!(w.as_str(), "число" | "числа"))
+                || (locale == "uk" && matches!(w.as_str(), "число" | "числа"))
+        }) == Some(true);
+        if month_day_tail && freq_idx == 2 {
+            // skip "on the" / "day of" / "on the <ordinal> day" glue
+            let mut k = 0usize;
+            while k < tail.len()
+                && (matches!(tail[k].as_str(), "on" | "the" | "of")
+                    || is_glue(tail[k].as_str())
+                    || matches!(tail[k].as_str(), "число" | "числа"))
+            {
+                k += 1;
+            }
+            // "every month on the last day" / "on the first day": the loop
+            // above stops on "last"/"first" (not glue), so "last day" is not
+            // skipped — the ordinal itself is the value and "day" is the unit.
+            // bare "on day 15": the "day" word right after the glue is
+            // skipped before the numeric day value.
+            if k < tail.len() && tail[k] == "day" {
+                k += 1;
+            }
+            let day_val = if k < tail.len() {
+                day_of_month(tail[k].as_str(), locale)
+            } else {
+                None
+            };
+            if let Some(day) = day_val {
+                bymonthday = Some(day);
+                // "on the last day" / "on the first day": the ordinal word
+                // carries the value; the trailing unit "day" is consumed too.
+                k += if k + 1 < tail.len()
+                    && tail[k + 1] == "day"
+                    && k + 2 == tail.len()
+                {
+                    2
+                } else {
+                    1
+                };
+            }
+            if bymonthday.is_none() {
+                return None; // "every month on foo" — not a day of month
+            }
+            let after = &tail[k..];
+            if !after.is_empty() && tail_time_of_day(after, locale).is_none() {
+                return None; // leftover words were not consumed by the rule
+            }
+        } else if freq_idx != 2 && month_day_tail && !tail.is_empty() {
+            return None; // "every week on the 1st" — not a weekly concept
+        } else if !tail.is_empty() && anchor.is_none() {
+            // "every day foo" — the tail was not a time anchor or a day tail
+            return None;
+        }
         let rrule = match freq_idx {
             0 => render_daily(interval),
             1 => render_weekly(interval, None),
-            2 => render_monthly(interval, None),
+            2 => render_monthly(interval, bymonthday),
             _ => render_yearly(interval),
         };
         return Some(RecurrencePhrase {
@@ -649,38 +905,44 @@ fn parse_recurrence_words(w: &[String], locale: &str) -> Option<RecurrencePhrase
             unit
         };
         if let Some((_, iso)) = weekday_words(locale).iter().find(|(wd, _)| *wd == base) {
-            let anchor = tail_time_of_day(&rest[1..], locale).map(|(h, m)| format!("{h:02}:{m:02}"));
+            let after = &rest[1..];
+            let anchor = tail_time_of_day(after, locale).map(|(h, m)| format!("{h:02}:{m:02}"));
+            // a glued adverb may be followed only by a time anchor or another
+            // weekday (joined by "and"/"и"/","); any other leftover rejects.
+            let mut days = vec![*iso];
+            if !after.is_empty() && tail_time_of_day(after, locale).is_none() {
+                let (extra, consumed) = collect_weekdays(after, locale);
+                if extra.is_empty() || consumed != after.len() {
+                    return None;
+                }
+                days.extend(extra);
+            }
             return Some(RecurrencePhrase {
-                rrule: render_weekly(interval, Some(vec![*iso])),
+                rrule: render_weekly(interval, Some(days)),
                 at: at.or(anchor),
             });
         }
     }
 
-    // 9. weekday (with optional "and"-joined list). A bare weekday without a
-    // head ("Monday") is ambiguous → None; steps 2/5/8 guarantee a head when
-    // this branch is valid.
+    // 9. weekday (with optional "and"/"и"/","-joined list). A bare weekday
+    // without a head ("Monday") is ambiguous → None; steps 2/5/8 guarantee a
+    // head when this branch is valid.
     if i > 0 {
-        if let Some((_, iso)) = weekday_words(locale).iter().find(|(wd, _)| *wd == unit) {
-            let mut days = vec![*iso];
-            let mut k = 1usize;
-            while k + 1 < rest.len() && is_and(rest[k].as_str()) {
-                match weekday_words(locale)
-                    .iter()
-                    .find(|(wd, _)| *wd == rest[k + 1].as_str())
-                {
-                    Some((_, iso)) => {
-                        days.push(*iso);
-                        k += 2;
-                    }
-                    None => break,
+        if weekday_words(locale).iter().any(|(wd, _)| *wd == unit) {
+            let (days, k) = collect_weekdays(rest, locale);
+            if !days.is_empty() {
+                let anchor = tail_time_of_day(&rest[k..], locale).map(|(h, m)| format!("{h:02}:{m:02}"));
+                // everything after the collected list must be the time anchor
+                // (already split off at step 1, so only a trailing time-of-day
+                // word can remain); any leftover token rejects the phrase.
+                if !&rest[k..].is_empty() && anchor.is_none() {
+                    return None;
                 }
+                return Some(RecurrencePhrase {
+                    rrule: render_weekly(interval, Some(days)),
+                    at: at.or(anchor),
+                });
             }
-            let anchor = tail_time_of_day(&rest[k..], locale).map(|(h, m)| format!("{h:02}:{m:02}"));
-            return Some(RecurrencePhrase {
-                rrule: render_weekly(interval, Some(days)),
-                at: at.or(anchor),
-            });
         }
     }
 
@@ -694,6 +956,9 @@ fn parse_recurrence_words(w: &[String], locale: &str) -> Option<RecurrencePhrase
                 {
                     let anchor =
                         tail_time_of_day(&rest[2..], locale).map(|(h, m)| format!("{h:02}:{m:02}"));
+                    if !&rest[2..].is_empty() && anchor.is_none() {
+                        return None; // leftover token after "every second monday"
+                    }
                     let rrule = render_monthly_nth(interval, pos, *iso);
                     return Some(RecurrencePhrase { rrule, at: at.or(anchor) });
                 }
@@ -772,6 +1037,41 @@ fn split_time_anchor<'a>(words: &'a [String], locale: &str) -> Option<(&'a [Stri
     let to_word = if locale == "de" { "bis" } else { "to" };
     let preps = time_preps(locale);
 
+    // "at 10-11" window or "at 9" — also accepts the compact 12-hour forms
+    // "at 9am" / "at 9:30pm" and the spaced "at 9 am" (0.4.3 review). The
+    // prep can be the first word of the phrase ("в 10-11", "at 9").
+    if n >= 2 {
+        if let Some(i) = words.iter().rposition(|w| preps.contains(&w.as_str())) {
+            let tail_words = if i + 2 == n && (words[n - 1] == "am" || words[n - 1] == "pm") {
+                // spaced 12-hour form: "at 9 am" / "at 9:30 pm"
+                Some(format!("{}{}", words[n - 2], words[n - 1]))
+            } else if i + 1 == n - 1 {
+                Some(words[n - 1].clone())
+            } else {
+                None
+            };
+            if let Some(tail) = tail_words {
+                if let Some((a_s, b_s)) = tail.split_once('-') {
+                    if let (Some((a, am)), Some((b, bm))) =
+                        (parse_clock(a_s), parse_clock(b_s))
+                    {
+                        return Some((
+                            &words[..i],
+                            Some(format!("{a:02}:{am:02}-{b:02}:{bm:02}")),
+                        ));
+                    }
+                    return None; // malformed window tail ("at 9-99")
+                }
+                if let Some((a, am)) = parse_clock(&tail) {
+                    return Some((&words[..i], Some(format!("{a:02}:{am:02}"))));
+                }
+                if tail.chars().any(|c| c.is_ascii_digit()) {
+                    return None; // malformed tail ("at 25", "at abc")
+                }
+            }
+        }
+    }
+
     // "from H to H" / "с H до H" / "ab H bis H"
     if n >= 4 {
         if let Some(from_i) = words.iter().rposition(|w| preps.contains(&w.as_str())) {
@@ -789,8 +1089,10 @@ fn split_time_anchor<'a>(words: &'a [String], locale: &str) -> Option<(&'a [Stri
             }
         }
     }
-    // "at H-H" window or "at H"
-    if n >= 3 {
+    // "at H-H" window or "at H" — also accepts the compact "at 9am" form
+    // and the spaced "at 9 am" 12-hour form. The prep can be the first word
+    // of the phrase ("в 10-11", "10-11" bare).
+    if n >= 2 {
         if let Some(i) = words.iter().rposition(|w| preps.contains(&w.as_str())) {
             if i + 1 == n - 1 {
                 let tail = words[n - 1].as_str();
@@ -810,6 +1112,18 @@ fn split_time_anchor<'a>(words: &'a [String], locale: &str) -> Option<(&'a [Stri
                 }
                 if tail.chars().any(|c| c.is_ascii_digit()) {
                     return None; // malformed tail ("at 25", "at abc")
+                }
+            }
+        }
+    }
+    // spaced 12-hour form: "at 9 am" / "at 9:30 pm" (needs 2 tail words)
+    if n >= 4 {
+        if words[n - 1] == "am" || words[n - 1] == "pm" {
+            let tail = words[n - 2].as_str();
+            if let Some(i) = words.iter().rposition(|w| preps.contains(&w.as_str())) {
+                if i + 2 == n - 1 {
+                    let (h, m) = parse_clock(&format!("{tail}{}", words[n - 1]))?;
+                    return Some((&words[..i], Some(format!("{h:02}:{m:02}"))));
                 }
             }
         }
@@ -852,7 +1166,7 @@ fn render_weekly(interval: u32, days: Option<Vec<u32>>) -> String {
 fn render_monthly(interval: u32, bymonthday: Option<i64>) -> String {
     let mut s = render_interval("MONTHLY", interval);
     if let Some(d) = bymonthday {
-        if (1..=31).contains(&d) {
+        if d == -1 || (1..=31).contains(&d) {
             s.push_str(";BYMONTHDAY=");
             s.push_str(&d.to_string());
         }
@@ -920,6 +1234,8 @@ mod tests {
 
     #[test]
     fn daily_en_ru_uk() {
+        // en + ru + uk daily forms (the de dictionary is exercised by
+        // `de_phrases_parse` below — the name stays `daily_en_ru_uk`).
         assert_eq!(rule("every day", "en").as_deref(), Some("FREQ=DAILY"));
         assert_eq!(rule("each day", "en").as_deref(), Some("FREQ=DAILY"));
         assert_eq!(rule("every day", "en-US").as_deref(), Some("FREQ=DAILY"));
@@ -927,7 +1243,152 @@ mod tests {
         assert_eq!(rule("каждый день", "ru-UA").as_deref(), Some("FREQ=DAILY"));
         assert_eq!(rule("кожен день", "uk").as_deref(), Some("FREQ=DAILY"));
         assert_eq!(rule("щодня", "uk").as_deref(), Some("FREQ=DAILY"));
-        assert_eq!(rule("je DEN Tag", "de").as_deref(), Some("FREQ=DAILY"));
+    }
+
+    #[test]
+    fn de_phrases_parse() {
+        // de is supported for consistency: daily/weekly/monthly/yearly.
+        assert_eq!(rule("jeden Tag", "de").as_deref(), Some("FREQ=DAILY"));
+        assert_eq!(rule("jede Woche", "de").as_deref(), Some("FREQ=WEEKLY"));
+        assert_eq!(rule("jeden Monat", "de").as_deref(), Some("FREQ=MONTHLY"));
+        assert_eq!(rule("jedes Jahr", "de").as_deref(), Some("FREQ=YEARLY"));
+        // unknown / leftover words reject the phrase even in de
+        assert_eq!(rule("jeden xyz Tag", "de"), None);
+        assert_eq!(rule("jeden Tag bitte", "de"), None);
+    }
+
+    #[test]
+    fn review_round1_full_consume_or_none() {
+        // BLOCKING review round 1 (item 3): trailing day tokens must never be
+        // silently dropped — every known day is collected, any leftover
+        // unknown token rejects the whole phrase.
+        assert_eq!(
+            rule("every monday, wednesday and friday", "en").as_deref(),
+            Some("FREQ=WEEKLY;BYDAY=MO,WE,FR")
+        );
+        assert_eq!(rule("every weekday garbage", "en"), None);
+        assert_eq!(
+            rule("по вторникам и четвергам", "ru").as_deref(),
+            Some("FREQ=WEEKLY;BYDAY=TU,TH")
+        );
+        assert_eq!(rule("по вторникам и", "ru"), None);
+        // cross-locale conjunction: ru "и" must not join English tokens and
+        // en "and" must not join Russian tokens
+        assert_eq!(rule("every monday и friday", "en"), None);
+        assert_eq!(rule("по понедельникам and пятницам", "ru"), None);
+        // comma lists across both conjunctions
+        assert_eq!(
+            rule("every monday, wednesday and friday at 9", "en").as_deref(),
+            Some("FREQ=WEEKLY;BYDAY=MO,WE,FR")
+        );
+        assert_eq!(
+            anchor("every monday, wednesday and friday at 9", "en").as_deref(),
+            Some("09:00")
+        );
+    }
+
+    #[test]
+    fn review_round1_ru_accusative_and_month_day() {
+        // IMPORTANT review item 4: ru accusative subject forms
+        assert_eq!(rule("каждую пятницу", "ru").as_deref(), Some("FREQ=WEEKLY;BYDAY=FR"));
+        assert_eq!(rule("каждый понедельник", "ru").as_deref(), Some("FREQ=WEEKLY;BYDAY=MO"));
+        assert_eq!(rule("каждое воскресенье", "ru").as_deref(), Some("FREQ=WEEKLY;BYDAY=SU"));
+        assert_eq!(rule("каждую пятницу в 9", "ru").as_deref(), Some("FREQ=WEEKLY;BYDAY=FR"));
+        assert_eq!(anchor("каждую пятницу в 9", "ru").as_deref(), Some("09:00"));
+        // "every month on the 1st" / "every month on day 15" / last day
+        assert_eq!(
+            rule("every month on the 1st", "en").as_deref(),
+            Some("FREQ=MONTHLY;BYMONTHDAY=1")
+        );
+        assert_eq!(
+            rule("every month on day 15", "en").as_deref(),
+            Some("FREQ=MONTHLY;BYMONTHDAY=15")
+        );
+        assert_eq!(
+            rule("every month on the last day", "en").as_deref(),
+            Some("FREQ=MONTHLY;BYMONTHDAY=-1")
+        );
+        assert_eq!(
+            rule("every month on the 2nd", "en").as_deref(),
+            Some("FREQ=MONTHLY;BYMONTHDAY=2")
+        );
+        // a day-of-month tail on a non-monthly freq rejects
+        assert_eq!(rule("every week on the 1st", "en"), None);
+        // compact / spaced 12-hour times
+        assert_eq!(anchor("every day at 9am", "en").as_deref(), Some("09:00"));
+        assert_eq!(anchor("every day at 9am", "en").as_deref(), Some("09:00"));
+        assert_eq!(anchor("every day at 9 am", "en").as_deref(), Some("09:00"));
+        assert_eq!(anchor("every day at 9:30pm", "en").as_deref(), Some("21:30"));
+        assert_eq!(anchor("every day at 12pm", "en").as_deref(), Some("12:00"));
+        assert_eq!(anchor("every day at 12am", "en").as_deref(), Some("00:00"));
+        assert_eq!(anchor("every day at 9am", "en").as_deref(), Some("09:00"));
+        assert_eq!(rule("every day at 13pm", "en"), None); // 12-hour range only
+        assert_eq!(
+            rule("every day at 9am", "en").as_deref(),
+            Some("FREQ=DAILY")
+        );
+    }
+
+    #[test]
+    fn review_round1_expand_expected_dates() {
+        use crate::recurrence::expand_occurrences;
+        use chrono::TimeZone;
+
+        fn event(rrule: &str) -> crate::models::Event {
+            crate::models::Event {
+                id: "review-1".into(),
+                account_id: "a1".into(),
+                calendar_id: "c1".into(),
+                external_id: None,
+                source_key: None,
+                summary: "x".into(),
+                description: None,
+                location: None,
+                start: Utc.with_ymd_and_hms(2026, 12, 21, 9, 0, 0).unwrap(),
+                end: Utc.with_ymd_and_hms(2026, 12, 21, 10, 0, 0).unwrap(),
+                all_day: false,
+                start_timezone: None,
+                end_timezone: None,
+                rrule: Some(rrule.to_string()),
+                exdates: vec![],
+                rdates: vec![],
+                recurring_event_id: None,
+                original_start_time: None,
+                reminders: vec![],
+                attendees: vec![],
+                organizer: None,
+                conferences: vec![],
+                status: crate::models::EventStatus::Confirmed,
+                visibility: crate::models::Visibility::Default,
+                color_id: None,
+                etag: None,
+                deleted_at: None,
+            }
+        }
+
+        // every monday, wednesday and friday
+        let parsed = parse_recurrence_phrase("every monday, wednesday and friday", "en", now()).unwrap();
+        let ev = event(&parsed.rrule);
+        let from = Utc.with_ymd_and_hms(2026, 12, 21, 0, 0, 0).unwrap();
+        let to = Utc.with_ymd_and_hms(2026, 12, 27, 23, 59, 59).unwrap();
+        let got: Vec<_> = expand_occurrences(&ev, from, to)
+            .into_iter()
+            .map(|d| d.format("%Y-%m-%d").to_string())
+            .collect();
+        assert_eq!(got, vec!["2026-12-21", "2026-12-23", "2026-12-25"]);
+
+        // every month on the 1st
+        let parsed = parse_recurrence_phrase("every month on the 1st", "en", now()).unwrap();
+        let mut ev = event(&parsed.rrule);
+        ev.start = Utc.with_ymd_and_hms(2026, 12, 1, 9, 0, 0).unwrap();
+        ev.end = Utc.with_ymd_and_hms(2026, 12, 1, 10, 0, 0).unwrap();
+        let from = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+        let to = Utc.with_ymd_and_hms(2027, 3, 31, 23, 59, 59).unwrap();
+        let got: Vec<_> = expand_occurrences(&ev, from, to)
+            .into_iter()
+            .map(|d| d.format("%Y-%m-%d").to_string())
+            .collect();
+        assert_eq!(got, vec!["2026-12-01", "2027-01-01", "2027-02-01", "2027-03-01"]);
     }
 
     #[test]
@@ -1219,6 +1680,34 @@ mod tests {
             PRESETS[4].rule,
             crate::recurrence::rrule_from_builder(crate::recurrence::PRESET_YEARLY)
         );
+    }
+
+    #[test]
+    fn presets_roundtrip_through_canonical_phrase() {
+        // 0.4.3 review round 1: every built-in preset's canonical phrase
+        // (what the Quick-Add preset picker writes into the phrase field)
+        // parses back to that preset's exact RRULE.
+        let phrase_for = |def: &RecurrencePresetDef| -> &'static str {
+            match def.label_key {
+                "rec.preset.daily" => "every day",
+                "rec.preset.weekly" => "every week",
+                "rec.preset.every_2_weeks" => "every 2 weeks",
+                "rec.preset.monthly_day_1" => "every month on the 1st",
+                "rec.preset.yearly" => "every year",
+                "rec.preset.weekdays" => "weekdays",
+                "rec.preset.monthly_nth" => "every first monday",
+                other => panic!("unmapped preset label {other}"),
+            }
+        };
+        for def in PRESETS {
+            let phrase = phrase_for(def);
+            assert_eq!(
+                rule(phrase, "en").as_deref(),
+                Some(def.rule),
+                "phrase={phrase:?} should round-trip to preset rule {:?}",
+                def.rule
+            );
+        }
     }
 
     #[test]
