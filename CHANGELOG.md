@@ -9,10 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 The 0.5 series (in development, will be merged and released in order):
 
-- **0.5.0 — Reminders**: due-reminder toasts with snooze/dismiss, persisted state, settings toggle
 - **0.5.1 — Event templates**: save/apply Quick Add forms as named templates
 - **0.5.2 — ICS import**: parser + modal + UID dedup
 - **0.5.3 — Backup & restore**: full JSON export/restore with version checking
+
+## [0.5.0] - 2026-12-22
+
+### Highlights
+
+- **Your reminders finally ring.** Events with reminders now show an in-app notification when they come due — with **Snooze** and **Dismiss**. The app remembers what it has already shown, so a restart doesn't re-notify you, and snoozes re-fire when the snooze window elapses.
+- **Turn it off any time**: a new Reminders toggle in the settings drawer.
+
+### Added
+
+- `crates/core/src/reminder_due.rs`: pure due-reminder scan (`scan_due` / `skip_reason`, injectable clock) — 8 unit tests covering the boundaries (exactly-due, not-yet, overdue in/out of window, shown/snooze states)
+- `crates/db`: schema V6 `reminder_notifications` (shown/snoozed state) on every migration path + reader/writer APIs + migration test
+- `src/main.rs`: per-second gated tick feeds candidates + persisted state through the pure scan; settings toggle `reminders_enabled` (default on)
+- `src/ui.rs`: Reminders checkbox in the settings drawer; toasts gated on the toggle
+- i18n: 5 `reminders.*` keys in en/ru/uk/de + TS mirror (all four records)
+
+### Changed
+
+- Version 0.4.3 → 0.5.0 (workspace, Tauri, npm, installer, both lockfiles)
 
 ## [0.4.3] - 2026-12-22
 
