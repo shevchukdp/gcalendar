@@ -14,6 +14,7 @@ pub mod nlp;
 pub mod policy;
 pub mod providers;
 pub mod recurrence;
+pub mod templates;
 
 pub use clock::{Clock, SystemClock};
 pub use grid::{snap_drag, snap_drag_minutes};
@@ -26,4 +27,5 @@ pub use policy::{
 };
 pub use search::{filter_hits, HitView, SearchFilter};
 pub use recurrence::{expand_occurrences, occurrence_starts};
+pub use templates::{apply_template, EventTemplate, TemplatePrefill};
 pub use migration::*;

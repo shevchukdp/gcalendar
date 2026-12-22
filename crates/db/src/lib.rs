@@ -10,8 +10,9 @@ use gcalendar_core::models::{
     Account, AccountId, AccountStatus, Calendar, Event, EventStatus, Provenance, Reminder, Task,
     TaskList, TaskStatus, Visibility,
 };
+use gcalendar_core::templates::EventTemplate;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 5;
+pub const CURRENT_SCHEMA_VERSION: i64 = 6;
 
 /// 0.4.0 saved-searches table: named query + filter snapshot (the filter is
 /// the JSON of a `gcalendar_core::search::SearchFilter`). Created on every
@@ -21,6 +22,25 @@ const SAVED_SEARCHES_DDL: &str = "CREATE TABLE IF NOT EXISTS saved_searches (
   name TEXT NOT NULL,
   query TEXT NOT NULL,
   filter_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);";
+
+/// 0.5.1 event-templates table: a saved Quick Add form snapshot (the
+/// `gcalendar_core::templates::EventTemplate` row shape — title, description,
+/// location, duration, optional calendar/colour/recurrence/reminders).
+/// Created on every migration path so fresh and old stores end up identical
+/// (the saved-searches pattern).
+const EVENT_TEMPLATES_DDL: &str = "CREATE TABLE IF NOT EXISTS event_templates (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  description TEXT NOT NULL DEFAULT '',
+  location TEXT NOT NULL DEFAULT '',
+  duration_minutes INTEGER NOT NULL DEFAULT 30,
+  color_id INTEGER,
+  calendar_id TEXT,
+  recurrence TEXT,
+  reminders_json TEXT,
   created_at TEXT NOT NULL
 );";
 
@@ -308,14 +328,16 @@ impl Db {
             2 => self.migrate_v2_to_v3(),
             3 => self.migrate_v3_to_v4(),
             4 => self.migrate_v4_to_v5(),
+            5 => self.migrate_v5_to_v6(),
             v if v == CURRENT_SCHEMA_VERSION => Ok(()),
             v => Err(DbError::Other(format!("unknown schema version {v}"))),
         }
     }
 
     /// Full schema (spec §5.4). V2 shape plus the calendars FTS table
-    /// introduced at V3, the D33 `calendars.description` column (V4) and
-    /// the 0.4.0 `saved_searches` table (V5).
+    /// introduced at V3, the D33 `calendars.description` column (V4), the
+    /// 0.4.0 `saved_searches` table (V5) and the 0.5.1 `event_templates`
+    /// table (V6).
     fn create_v2(&self) -> Result<()> {
         self.conn.execute_batch(
             r#"
@@ -480,9 +502,10 @@ CREATE VIRTUAL TABLE IF NOT EXISTS calendars_fts USING fts5(
         )?;
         self.conn.execute_batch(FTS_TRIGGERS_SQL)?;
         self.conn.execute_batch(SAVED_SEARCHES_DDL)?;
+        self.conn.execute_batch(EVENT_TEMPLATES_DDL)?;
         self.rebuild_fts()?;
         self.conn.execute(
-            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '5')",
+            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '6')",
             [],
         )?;
         Ok(())
@@ -651,10 +674,12 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
         }
         // V1 lands straight at the current shape: the FTS batch above already
         // creates all three external-content tables and installs every trigger,
-        // so no separate V2→V3/V3→V4/V4→V5 steps are needed on this path.
+        // so no separate V2→V3/V3→V4/V4→V5/V5→V6 steps are needed on this
+        // path.
         self.conn.execute_batch(SAVED_SEARCHES_DDL)?;
+        self.conn.execute_batch(EVENT_TEMPLATES_DDL)?;
         self.conn.execute(
-            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '5')",
+            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '6')",
             [],
         )?;
         Ok(())
@@ -691,6 +716,7 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
         }
         self.conn.execute_batch(FTS_TRIGGERS_SQL)?;
         self.conn.execute_batch(SAVED_SEARCHES_DDL)?;
+        self.conn.execute_batch(EVENT_TEMPLATES_DDL)?;
         self.rebuild_fts()?;
         self.conn.execute(
             "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '3')",
@@ -718,6 +744,7 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
         )?;
         self.conn.execute_batch(FTS_TRIGGERS_SQL)?;
         self.conn.execute_batch(SAVED_SEARCHES_DDL)?;
+        self.conn.execute_batch(EVENT_TEMPLATES_DDL)?;
         self.rebuild_fts()?;
         self.conn.execute(
             "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '4')",
@@ -730,8 +757,20 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
     /// named query + filter snapshots persist. Idempotent.
     fn migrate_v4_to_v5(&self) -> Result<()> {
         self.conn.execute_batch(SAVED_SEARCHES_DDL)?;
+        self.conn.execute_batch(EVENT_TEMPLATES_DDL)?;
         self.conn.execute(
             "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '5')",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// V5→V6 (0.5.1 event templates): add the `event_templates` table so
+    /// saved Quick Add form snapshots persist. Idempotent.
+    fn migrate_v5_to_v6(&self) -> Result<()> {
+        self.conn.execute_batch(EVENT_TEMPLATES_DDL)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '6')",
             [],
         )?;
         Ok(())
@@ -1483,6 +1522,66 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
     pub fn delete_saved_search(&self, id: &str) -> Result<()> {
         self.conn
             .execute("DELETE FROM saved_searches WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // ---------- event templates (0.5.1) ----------
+
+    /// All event templates, oldest first (creation order).
+    pub fn list_event_templates(&self) -> Result<Vec<EventTemplate>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, name, title, description, location, duration_minutes, color_id, calendar_id, recurrence, reminders_json
+             FROM event_templates ORDER BY created_at, id",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(EventTemplate {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                title: r.get(2)?,
+                description: r.get(3)?,
+                location: r.get(4)?,
+                duration_minutes: r.get(5)?,
+                color_id: r.get(6)?,
+                calendar_id: r.get(7)?,
+                recurrence: r.get(8)?,
+                reminders_json: r.get(9)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Persist a template (an empty `id` field — the store generates one,
+    /// millisecond timestamp with an `et-` prefix, the same convention as
+    /// the `saved_searches` ids) and return it so the caller can target the
+    /// delete.
+    pub fn add_event_template(&self, t: &EventTemplate) -> Result<String> {
+        let now = Utc::now();
+        let id = format!("et-{}", now.timestamp_millis());
+        self.conn.execute(
+            "INSERT INTO event_templates(id, name, title, description, location, duration_minutes, color_id, calendar_id, recurrence, reminders_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                id,
+                t.name,
+                t.title,
+                t.description,
+                t.location,
+                t.duration_minutes,
+                t.color_id,
+                t.calendar_id,
+                t.recurrence,
+                t.reminders_json,
+                iso(&now),
+            ],
+        )?;
+        Ok(id)
+    }
+
+    /// Delete a template by id (no-op when the id is unknown — mirrors
+    /// [`Db::delete_saved_search`]).
+    pub fn delete_event_template(&self, id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM event_templates WHERE id = ?1", params![id])?;
         Ok(())
     }
 
@@ -2471,9 +2570,9 @@ mod tests {
         .unwrap();
         let db = Db { conn, path: None };
         db.migrate().unwrap();
-        // D33: V1 lands straight at the current shape (V5) — the FTS batch
+        // D33: V1 lands straight at the current shape (V6) — the FTS batch
         // above already creates the description-widened calendars_fts.
-        assert_eq!(db.schema_version().unwrap(), 5);
+        assert_eq!(db.schema_version().unwrap(), 6);
         let accs = db.list_accounts().unwrap();
         assert!(accs.iter().any(|a| a.id == "google-1"));
         let evs = db.list_events(None, dt(0, 0), dt(23, 59)).unwrap();
@@ -2519,12 +2618,15 @@ mod tests {
                 .any(|h| h.as_calendar().is_some_and(|c| c.id == "c1")),
             "description term must match via the widened FTS: {hits:?}"
         );
-        // A second migrate run advances V4→V5 (saved_searches); a third is
-        // a no-op at the current version.
+        // A second migrate run advances V4→V5 (saved_searches), a third
+        // advances V5→V6 (event_templates); a fourth is a no-op at the
+        // current version.
         db.migrate().unwrap();
         assert_eq!(db.schema_version().unwrap(), 5);
         db.migrate().unwrap();
-        assert_eq!(db.schema_version().unwrap(), 5);
+        assert_eq!(db.schema_version().unwrap(), 6);
+        db.migrate().unwrap();
+        assert_eq!(db.schema_version().unwrap(), 6);
     }
 
     #[test]
@@ -2552,6 +2654,118 @@ mod tests {
             .add_saved_search("work", "standup", r#"{"calendar_ids":["c1"],"from":null,"to":null,"color_ids":[]}"#)
             .unwrap();
         assert_eq!(db.list_saved_searches().unwrap()[0].id, id);
+        // A further migrate run advances V5→V6 (event_templates) and a
+        // fourth is a no-op at the current version.
+        db.migrate().unwrap();
+        assert_eq!(db.schema_version().unwrap(), 6);
+        db.migrate().unwrap();
+        assert_eq!(db.schema_version().unwrap(), 6);
+    }
+
+    #[test]
+    fn v5_to_v6_migration_creates_event_templates() {
+        // Build a V5-shaped DB by hand (the V4 shape + the 0.4.0
+        // saved_searches table + the V5 marker), then migrate.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO settings(key,value) VALUES('_schema_version','5');
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, provider TEXT NOT NULL DEFAULT 'google', account_email TEXT NOT NULL, display_name TEXT, is_primary INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, revoked_at TEXT);
+             CREATE TABLE calendars (id TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES accounts(id), external_id TEXT, summary TEXT NOT NULL, description TEXT, time_zone TEXT, color_id TEXT, background_color TEXT NOT NULL DEFAULT '#1A73E8', foreground_color TEXT NOT NULL DEFAULT '#FFFFFF', access_role TEXT NOT NULL DEFAULT 'owner' CHECK(access_role IN ('owner','writer','reader','freeBusyReader')), default_reminders_json TEXT NOT NULL DEFAULT '[]', all_day_default_reminders_json TEXT NOT NULL DEFAULT '[]', is_primary INTEGER NOT NULL DEFAULT 0, is_selected INTEGER NOT NULL DEFAULT 1, provenance TEXT NOT NULL DEFAULT 'google', sync_token TEXT, etag TEXT, deleted_at TEXT);
+             CREATE TABLE events (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, calendar_id TEXT NOT NULL, external_id TEXT, source_key TEXT, summary TEXT NOT NULL, description TEXT, location TEXT, start TEXT NOT NULL, end TEXT NOT NULL, all_day INTEGER NOT NULL DEFAULT 0, start_tz TEXT, end_tz TEXT, rrule TEXT, exdate_json TEXT, rdate_json TEXT, recurring_event_id TEXT, original_start_time TEXT, reminder_json TEXT, attendee_json TEXT, organizer TEXT, conference_json TEXT, status TEXT NOT NULL DEFAULT 'confirmed', visibility TEXT NOT NULL DEFAULT 'default', color_id INTEGER, etag TEXT, updated_at TEXT, deleted_at TEXT);
+             CREATE TABLE tasks (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, task_list_id TEXT NOT NULL, external_id TEXT, title TEXT NOT NULL, notes TEXT, status TEXT NOT NULL DEFAULT 'needsAction', due TEXT, parent_task_id TEXT, position TEXT, etag TEXT, deleted_at TEXT);
+             CREATE VIRTUAL TABLE events_fts USING fts5(id UNINDEXED, account_id UNINDEXED, summary, description, location, content='events', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2');
+             CREATE VIRTUAL TABLE tasks_fts USING fts5(id UNINDEXED, account_id UNINDEXED, title, notes, content='tasks', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2');
+             CREATE VIRTUAL TABLE calendars_fts USING fts5(id UNINDEXED, account_id UNINDEXED, summary, description, content='calendars', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2');
+             CREATE TABLE saved_searches (id TEXT PRIMARY KEY, name TEXT NOT NULL, query TEXT NOT NULL, filter_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL);",
+        )
+        .unwrap();
+        let db = Db { conn, path: None };
+        db.migrate().unwrap();
+        assert_eq!(db.schema_version().unwrap(), 6);
+        // The new table works end to end on the migrated store.
+        let id = db
+            .add_event_template(&gcalendar_core::templates::EventTemplate {
+                id: String::new(),
+                name: "standup".into(),
+                title: "Daily standup".into(),
+                description: String::new(),
+                location: String::new(),
+                duration_minutes: 30,
+                color_id: None,
+                calendar_id: None,
+                recurrence: None,
+                reminders_json: None,
+            })
+            .unwrap();
+        assert_eq!(db.list_event_templates().unwrap()[0].id, id);
+    }
+
+    #[test]
+    fn event_templates_roundtrip() {
+        let db = open();
+        assert!(db.list_event_templates().unwrap().is_empty());
+        let t1 = gcalendar_core::templates::EventTemplate {
+            id: String::new(),
+            name: "standup".into(),
+            title: "Daily standup".into(),
+            description: "Agenda + blockers".into(),
+            location: "Room 4".into(),
+            duration_minutes: 45,
+            color_id: Some(7),
+            calendar_id: Some("c1".into()),
+            recurrence: Some("RRULE:FREQ=DAILY".into()),
+            reminders_json: Some(r#"[{"method":"popup","amount":10,"unit":"minute"}]"#.into()),
+        };
+        let id1 = db.add_event_template(&t1).unwrap();
+        // Ids are millisecond timestamps: a short pause keeps them distinct.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let t2 = gcalendar_core::templates::EventTemplate {
+            id: String::new(),
+            name: "focus".into(),
+            title: "Deep focus".into(),
+            description: String::new(),
+            location: String::new(),
+            duration_minutes: 120,
+            color_id: None,
+            calendar_id: None,
+            recurrence: None,
+            reminders_json: None,
+        };
+        let id2 = db.add_event_template(&t2).unwrap();
+        let rows = db.list_event_templates().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, id1); // oldest first
+        // Every stored field round-trips, options included.
+        assert_eq!(rows[0].name, "standup");
+        assert_eq!(rows[0].title, "Daily standup");
+        assert_eq!(rows[0].description, "Agenda + blockers");
+        assert_eq!(rows[0].location, "Room 4");
+        assert_eq!(rows[0].duration_minutes, 45);
+        assert_eq!(rows[0].color_id, Some(7));
+        assert_eq!(rows[0].calendar_id.as_deref(), Some("c1"));
+        assert_eq!(rows[0].recurrence.as_deref(), Some("RRULE:FREQ=DAILY"));
+        assert_eq!(
+            rows[0].reminders_json.as_deref(),
+            Some(r#"[{"method":"popup","amount":10,"unit":"minute"}]"#)
+        );
+        // The sparse template stores back with every option left absent.
+        assert!(rows[1].color_id.is_none());
+        assert!(rows[1].calendar_id.is_none());
+        assert!(rows[1].recurrence.is_none());
+        assert!(rows[1].reminders_json.is_none());
+        // The reminder payload is canonical core `Reminder` JSON.
+        let reminders: Vec<gcalendar_core::models::Reminder> =
+            serde_json::from_str(rows[0].reminders_json.as_deref().unwrap()).unwrap();
+        assert_eq!(reminders.len(), 1);
+        assert_eq!(reminders[0].amount, 10);
+        db.delete_event_template(&id1).unwrap();
+        let rows = db.list_event_templates().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, id2);
+        // Deleting an unknown id is a no-op.
+        db.delete_event_template("nope").unwrap();
+        assert_eq!(db.list_event_templates().unwrap().len(), 1);
     }
 
     #[test]
