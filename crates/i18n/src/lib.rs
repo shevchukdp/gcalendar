@@ -688,6 +688,11 @@ fn en() -> HashMap<&'static str, &'static str> {
         "settings.global_shortcut" => "Global shortcut",
         "settings.snooze_minutes" => "Snooze minutes",
         "settings.daily_task_reminder" => "Daily task reminder",
+        "reminders.enabled" => "Event reminders",
+        "reminders.snoozed" => "Snoozed until {time}",
+        "reminders.title_toast" => "Reminder",
+        "reminders.title_snoozed" => "Snoozed reminders",
+        "reminders.title_dismissed" => "Reminder dismissed",
         "settings.daily_task_time" => "Reminder time",
         "settings.taskbar_widget" => "Taskbar widget",
         "settings.taskbar_placement" => "Placement",
@@ -1304,6 +1309,11 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "settings.global_shortcut" => "Глобальная горячая клавиша",
         "settings.snooze_minutes" => "Минут отложения",
         "settings.daily_task_reminder" => "Ежедневное напоминание о задачах",
+        "reminders.enabled" => "Напоминания о событиях",
+        "reminders.snoozed" => "Отложено до {time}",
+        "reminders.title_toast" => "Напоминание",
+        "reminders.title_snoozed" => "Отложенные напоминания",
+        "reminders.title_dismissed" => "Напоминание скрыто",
         "settings.daily_task_time" => "Время напоминания",
         "settings.taskbar_widget" => "Виджет на панели задач",
         "settings.taskbar_placement" => "Расположение",
@@ -1920,6 +1930,11 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "settings.global_shortcut" => "Глобальна гаряча клавіша",
         "settings.snooze_minutes" => "Хвилин відкладення",
         "settings.daily_task_reminder" => "Щоденне нагадування про завдання",
+        "reminders.enabled" => "Нагадування про події",
+        "reminders.snoozed" => "Відкладено до {time}",
+        "reminders.title_toast" => "Нагадування",
+        "reminders.title_snoozed" => "Відкладені нагадування",
+        "reminders.title_dismissed" => "Нагадування приховано",
         "settings.daily_task_time" => "Час нагадування",
         "settings.taskbar_widget" => "Віджет на панелі завдань",
         "settings.taskbar_placement" => "Розташування",
@@ -2623,6 +2638,11 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "settings.global_shortcut" => "Globale Tastenkombination",
         "settings.snooze_minutes" => "Snooze-Minuten",
         "settings.daily_task_reminder" => "Tägliche Aufgabenerinnerung",
+        "reminders.enabled" => "Ereigniserinnerungen",
+        "reminders.snoozed" => "Schlummern bis {time}",
+        "reminders.title_toast" => "Erinnerung",
+        "reminders.title_snoozed" => "Zurückgestellte Erinnerungen",
+        "reminders.title_dismissed" => "Erinnerung ausgeblendet",
         "settings.daily_task_time" => "Erinnerungszeit",
         "settings.taskbar_widget" => "Taskbar-Widget",
         "settings.taskbar_placement" => "Position",
@@ -3776,6 +3796,34 @@ mod tests {
         let d2 = chrono::NaiveDate::from_ymd_opt(2027, 1, 5).unwrap();
         assert_eq!(format_date("en", &d2), "5 Jan 2027");
         assert_eq!(format_date("de", &d2), "5. Januar 2027");
+    }
+
+    #[test]
+    fn reminder_keys_are_catalogued_in_every_locale() {
+        // 0.5.0: every `reminders.*` key the shell renders resolves in all
+        // four locales — never the raw key, never empty, and translated
+        // (non-en) for ru/uk/de.
+        let keys = [
+            "reminders.enabled",
+            "reminders.snoozed",
+            "reminders.title_toast",
+            "reminders.title_snoozed",
+            "reminders.title_dismissed",
+        ];
+        for tag in ["en", "ru", "uk", "de"] {
+            for k in &keys {
+                let v = tr(tag, k).unwrap_or_else(|| panic!("{tag} missing {k}"));
+                assert!(!v.is_empty(), "{tag}: {k} is empty");
+                assert_ne!(&v, k, "{tag}: {k} fell back to the key");
+                if tag != "en" {
+                    assert_ne!(v, tr("en", k).unwrap(), "{tag}: {k} untranslated");
+                }
+            }
+        }
+        assert_eq!(tr("en", "reminders.enabled").unwrap(), "Event reminders");
+        assert_eq!(tr("ru", "reminders.enabled").unwrap(), "Напоминания о событиях");
+        assert_eq!(tr("uk", "reminders.enabled").unwrap(), "Нагадування про події");
+        assert_eq!(tr("de", "reminders.enabled").unwrap(), "Ereigniserinnerungen");
     }
 
     #[test]

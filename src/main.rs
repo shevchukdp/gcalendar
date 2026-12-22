@@ -453,7 +453,7 @@ struct OAuthWizard {
 }
 
 pub struct GCalendarApp {
-    clock: SystemClock,
+    clock: Box<dyn gcalendar_core::Clock + Send>,
     /// Offline-first store; `None` when even the file could not be opened.
     db: Option<gcalendar_db::Db>,
     locale: String,
@@ -543,6 +543,9 @@ pub struct GCalendarApp {
     default_account_id: Option<String>,
     taskbar_enabled: bool,
     sync_policy: String,
+    /// 0.5.0: "Reminders" settings toggle (`reminders_enabled` settings row).
+    /// Off silences the in-app reminder toasts; default on.
+    reminders_enabled: bool,
 
     frame: u32,
     screenshot: Option<String>,
@@ -751,6 +754,12 @@ impl GCalendarApp {
             .and_then(|d| d.setting("taskbar_enabled").ok().flatten())
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(true);
+        // 0.5.0: reminder toasts are on unless explicitly turned off.
+        let reminders_enabled = db
+            .as_ref()
+            .and_then(|d| d.setting("reminders_enabled").ok().flatten())
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(true);
         let sync_policy = db
             .as_ref()
             .and_then(|d| d.setting("sync_policy").ok().flatten())
@@ -819,7 +828,7 @@ impl GCalendarApp {
             parse_conflict_label,
         );
         let mut app = GCalendarApp {
-            clock: SystemClock,
+            clock: Box::new(SystemClock),
             db,
             locale,
             dark,
@@ -866,6 +875,7 @@ impl GCalendarApp {
             default_account_id,
             taskbar_enabled,
             sync_policy,
+            reminders_enabled,
             frame: 0,
             screenshot,
             data_dir,
@@ -2058,6 +2068,9 @@ impl GCalendarApp {
         if let Ok(Some(v)) = db.setting("taskbar_enabled") {
             self.taskbar_enabled = v == "1" || v.eq_ignore_ascii_case("true");
         }
+        if let Ok(Some(v)) = db.setting("reminders_enabled") {
+            self.reminders_enabled = v == "1" || v.eq_ignore_ascii_case("true");
+        }
         if let Ok(Some(v)) = db.setting("sync_policy") {
             if !v.is_empty() {
                 self.sync_policy = v;
@@ -2541,22 +2554,27 @@ impl GCalendarApp {
     /// Reminder scheduler tick (FR-8/FR-9): expand occurrences inside the
     /// horizon, build the schedule, skip keys already fired or snoozed, and
     /// surface the due ones. Called from `update` at most every
-    /// `REMINDER_TICK_SECS`; the dedupe table makes repeats impossible even
+    /// `crate::REMINDER_TICK_SECS`; the dedupe table makes repeats impossible even
     /// across restarts.
     fn tick_reminders(&mut self) {
         if self.screenshot.is_some() {
             return; // captures stay deterministic
         }
-        if self.last_reminder_tick.elapsed().as_secs() < REMINDER_TICK_SECS {
+        if !self.reminders_enabled {
+            return; // 0.5.0 "Reminders" toggle is off: no toasts
+        }
+        if self.last_reminder_tick.elapsed().as_secs() < crate::REMINDER_TICK_SECS {
             return;
         }
         self.last_reminder_tick = std::time::Instant::now();
         let now = self.clock.now();
-        // Slightly-overdue occurrences fire once (the dedupe key guards it).
-        let from = now - chrono::Duration::minutes(2);
+        // 0.5.0: the scan is the pure `gcalendar_core::reminder_due` function;
+        // the shell feeds it the candidates due within the horizon plus the
+        // persisted shown/snoozed state and turns the due rows into toasts.
+        let from = now - chrono::Duration::minutes(gcalendar_core::reminder_due::OVERDUE_WINDOW_MINS);
         let to = now + chrono::Duration::minutes(REMINDER_HORIZON_MIN);
-        let accounts: Vec<String> = self.accounts.iter().map(|a| a.id.clone()).collect();
-        let mut due: Vec<ReminderNotification> = Vec::new();
+        let mut candidates: Vec<(gcalendar_core::reminder_due::DueReminder, ReminderNotification)> =
+            Vec::new();
         for ev in self
             .events
             .iter()
@@ -2569,7 +2587,6 @@ impl GCalendarApp {
             .cloned()
             .collect::<Vec<_>>()
         {
-            let _ = &accounts;
             let starts = gcalendar_core::recurrence::expand_occurrences(&ev, from, to);
             if starts.is_empty() {
                 continue;
@@ -2579,38 +2596,81 @@ impl GCalendarApp {
                 if s.fire_at > now {
                     continue;
                 }
-                if let Some(db) = self.db.as_ref() {
-                    if db.is_reminder_fired(&s.dedupe_key).unwrap_or(false) {
-                        continue;
+                candidates.push((
+                    gcalendar_core::reminder_due::DueReminder {
+                        dedupe_key: s.dedupe_key.clone(),
+                        due_at: s.fire_at,
+                    },
+                    ReminderNotification {
+                        event_id: ev.id.clone(),
+                        dedupe_key: s.dedupe_key.clone(),
+                        title: ev.summary.clone(),
+                        when: ev.start,
+                        all_day: ev.all_day,
+                        join_url: ev.conferences.first().map(|c| c.entry_point.clone()),
+                        join_label: ev.conferences.first().map(|c| c.name.clone()),
+                        popup: s.method_popup,
+                    },
+                ));
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        // Persisted "already shown" + snooze window: the V6 table first, with
+        // the legacy V2 fired/snooze rows folded in for stores upgraded from
+        // older builds.
+        let mut state = gcalendar_core::reminder_due::ReminderState::default();
+        if let Some(db) = self.db.as_ref() {
+            if let Ok(rows) = db.reminder_notification_state() {
+                for (key, shown, until) in rows {
+                    if shown {
+                        state.shown.push(key.clone());
                     }
-                    if let Ok(Some(until)) = db.snooze_until(&s.dedupe_key) {
-                        if until > now {
-                            continue; // snoozed: fires again when it elapses
-                        }
-                        let _ = db.clear_snooze(&s.dedupe_key);
+                    if let Some(until) = until {
+                        state.snoozed.push((key, until));
                     }
                 }
-                if self.notifications.iter().any(|n| n.dedupe_key == s.dedupe_key) {
-                    continue;
+            }
+            for (row, _) in &candidates {
+                if db.is_reminder_fired(&row.dedupe_key).unwrap_or(false)
+                    && !state.shown.iter().any(|k| k == &row.dedupe_key)
+                {
+                    state.shown.push(row.dedupe_key.clone());
                 }
-                due.push(ReminderNotification {
-                    event_id: ev.id.clone(),
-                    dedupe_key: s.dedupe_key.clone(),
-                    title: ev.summary.clone(),
-                    when: ev.start,
-                    all_day: ev.all_day,
-                    join_url: ev.conferences.first().map(|c| c.entry_point.clone()),
-                    join_label: ev.conferences.first().map(|c| c.name.clone()),
-                    popup: s.method_popup,
-                });
+                if let Ok(Some(until)) = db.snooze_until(&row.dedupe_key) {
+                    if !state.snoozed.iter().any(|(k, _)| k == &row.dedupe_key) {
+                        state.snoozed.push((row.dedupe_key.clone(), until));
+                    }
+                }
+            }
+        }
+        let clock = gcalendar_core::reminder_due::FixedInstant(now);
+        let rows: Vec<gcalendar_core::reminder_due::DueReminder> =
+            candidates.iter().map(|(row, _)| row.clone()).collect();
+        let scan = gcalendar_core::reminder_due::scan_due_default(&clock, rows, &state);
+        let mut due: Vec<ReminderNotification> = Vec::new();
+        for row in scan.due {
+            // A snooze that just elapsed is cleared so the occurrence fires
+            // again; `mark_notification_shown` on delivery keeps restarts
+            // quiet.
+            if let Some(db) = self.db.as_ref() {
+                _ = db.clear_notification_snooze(&row.dedupe_key);
+            }
+            if self.notifications.iter().any(|n| n.dedupe_key == row.dedupe_key) {
+                continue;
+            }
+            if let Some((_, n)) = candidates.iter().find(|(r, _)| r.dedupe_key == row.dedupe_key) {
+                due.push(n.clone());
             }
         }
         if due.is_empty() {
             return;
         }
-        // mark fired first: a crash before drawing must not re-fire
+        // mark first: a crash before drawing must not re-fire
         if let Some(db) = self.db.as_ref() {
             for n in &due {
+                let _ = db.mark_notification_shown(&n.dedupe_key, now);
                 let _ = db.mark_reminder_fired(&n.dedupe_key);
             }
         }
@@ -2622,6 +2682,7 @@ impl GCalendarApp {
     pub fn dismiss_notification(&mut self, index: usize) {
         if let Some(n) = self.notifications.get(index).cloned() {
             if let Some(db) = self.db.as_ref() {
+                let _ = db.mark_notification_shown(&n.dedupe_key, self.clock.now());
                 let _ = db.mark_reminder_fired(&n.dedupe_key);
             }
             self.notifications.remove(index.min(self.notifications.len().saturating_sub(1)));
@@ -2650,10 +2711,15 @@ impl GCalendarApp {
                     .unwrap_or(0)
                     .saturating_sub(1),
             ) as i64;
-            let _ = db.set_snooze(
-                &n.dedupe_key,
-                self.clock.now() + chrono::Duration::minutes(minutes),
-            );
+            let until = self.clock.now() + chrono::Duration::minutes(minutes);
+            // Only the snooze window is persisted here: the occurrence counts
+            // as shown again once the window elapses, so the scan does not
+            // suppress it via `snoozed` or `shown`. Clear both rows until the
+            // next delivery re-marks them.
+            let _ = db.snooze_notification(&n.dedupe_key, until);
+            let _ = db.clear_notification_shown(&n.dedupe_key);
+            let _ = db.clear_reminder_fired(&n.dedupe_key);
+            let _ = db.set_snooze(&n.dedupe_key, until);
         }
         self.notifications.remove(index.min(self.notifications.len().saturating_sub(1)));
     }
@@ -3951,7 +4017,7 @@ mod tests {
         demo_conflicts, draw_oauth_wizard, event_reminders_op_payload, key_action, mask_secret,
         next_esc_target, oauth_first_incomplete_step, oauth_step_complete,
         pending_events_for_calendar, plan_calendar_delete, sidebar_auto_collapsed, ui,
-        SIDEBAR_AUTO_COLLAPSE_FLOOR_PX,
+        SIDEBAR_AUTO_COLLAPSE_FLOOR_PX, REMINDER_TICK_SECS,
     };
     use crate::storage::DataLocation;
     use gcalendar_core::Clock as _; // brings `SystemClock::now` into scope
@@ -4466,6 +4532,178 @@ mod tests {
         }
     }
 
+    // ---- 0.5.0: event reminders that actually notify ----
+
+    #[test]
+    fn reminders_settings_toggle_defaults_on_and_loads_from_store() {
+        // The "Reminders" setting follows the existing settings-row pattern:
+        // missing row → on; "0" → off; "1" → on. `load_settings` mirrors the
+        // persisted row into the live app field.
+        let mut app = wizard_test_app();
+        assert!(app.reminders_enabled, "default must be enabled");
+        assert_eq!(app.db.as_ref().unwrap().setting("reminders_enabled").unwrap(), None);
+
+        let db = app.db.as_ref().unwrap();
+        db.set_setting("reminders_enabled", "0").unwrap();
+        app.load_settings();
+        assert!(!app.reminders_enabled, "persisted off must load off");
+
+        let db = app.db.as_ref().unwrap();
+        db.set_setting("reminders_enabled", "1").unwrap();
+        app.load_settings();
+        assert!(app.reminders_enabled, "persisted on must load on");
+    }
+
+    fn reminder_test_event(id: &str, start: chrono::DateTime<Utc>, offset_mins: i64) -> gcalendar_core::models::Event {
+        gcalendar_core::models::Event {
+            id: id.into(),
+            account_id: "a1".into(),
+            calendar_id: "c1".into(),
+            external_id: None,
+            source_key: None,
+            summary: format!("Event {id}"),
+            description: None,
+            location: None,
+            start,
+            end: start + chrono::Duration::hours(1),
+            all_day: false,
+            start_timezone: None,
+            end_timezone: None,
+            rrule: None,
+            exdates: vec![],
+            rdates: vec![],
+            recurring_event_id: None,
+            original_start_time: None,
+            reminders: vec![Reminder {
+                method: ReminderMethod::Popup,
+                amount: offset_mins,
+                unit: ReminderUnit::Minute,
+            }],
+            attendees: vec![],
+            organizer: None,
+            conferences: vec![],
+            status: gcalendar_core::models::EventStatus::Confirmed,
+            visibility: gcalendar_core::models::Visibility::Default,
+            color_id: None,
+            etag: None,
+            deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn reminder_tick_emits_due_toast_once_and_respects_toggle() {
+        let now = SystemClock.now();
+        let mut app = wizard_test_app();
+        app.events = vec![reminder_test_event("ev-due", now + chrono::Duration::minutes(10), 10)];
+        app.selected_account = None;
+        app.reminders_enabled = true;
+
+        // Force the tick to run now (tests bypass the 30 s throttle).
+        app.last_reminder_tick = std::time::Instant::now() - std::time::Duration::from_secs(REMINDER_TICK_SECS + 1);
+        app.tick_reminders();
+        assert_eq!(app.notifications.len(), 1, "exactly-due reminder must toast");
+        assert_eq!(app.notifications[0].event_id, "ev-due");
+        assert_eq!(app.notifications[0].title, "Event ev-due");
+
+        // Restart equivalent: a fresh app on the same store must NOT re-toast.
+        let key = app.notifications[0].dedupe_key.clone();
+        assert!(
+            app.db.as_ref().unwrap().reminder_notification_state().unwrap().iter().any(|(k, shown, _)| k == &key && *shown),
+            "shown state must persist in the V6 table"
+        );
+        app.notifications.clear();
+        app.last_reminder_tick = std::time::Instant::now() - std::time::Duration::from_secs(REMINDER_TICK_SECS + 1);
+        app.tick_reminders();
+        assert!(app.notifications.is_empty(), "already-shown reminder must not re-toast");
+
+        // Toggle off: a due reminder produces no toast at all.
+        let mut off = wizard_test_app();
+        off.events = vec![reminder_test_event("ev-off", now + chrono::Duration::minutes(10), 10)];
+        off.selected_account = None;
+        off.reminders_enabled = false;
+        off.last_reminder_tick = std::time::Instant::now() - std::time::Duration::from_secs(REMINDER_TICK_SECS + 1);
+        off.tick_reminders();
+        assert!(off.notifications.is_empty(), "toggle off must silence toasts");
+    }
+
+    /// A test app over a real on-disk store (temp file) so a second app =
+    /// a restart: the state must round-trip through SQLite.
+    fn reminder_file_app(dir: &std::path::Path) -> GCalendarApp {
+        let path = dir.join("store.sqlite");
+        let mut app = wizard_test_app();
+        app.db = Some(gcalendar_db::Db::open(&path.to_string_lossy()).unwrap());
+        app
+    }
+
+    #[test]
+    fn reminder_snooze_persists_window_and_re_fires_after_it_elapses() {
+        let dir = std::env::temp_dir().join(format!("gcal-rem-snooze-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = SystemClock.now();
+        let mut app = reminder_file_app(&dir);
+        app.events = vec![reminder_test_event("ev-snooze", now + chrono::Duration::minutes(10), 10)];
+        app.selected_account = None;
+        app.last_reminder_tick = std::time::Instant::now() - std::time::Duration::from_secs(REMINDER_TICK_SECS + 1);
+        app.tick_reminders();
+        assert_eq!(app.notifications.len(), 1);
+        let key = app.notifications[0].dedupe_key.clone();
+
+        // Snooze: the toast is removed and a snooze window persisted in the
+        // V6 table; a tick during the window does not re-toast.
+        app.snooze_notification(0);
+        assert!(app.notifications.is_empty());
+        let until = app
+            .db
+            .as_ref()
+            .unwrap()
+            .reminder_notification_state()
+            .unwrap()
+            .into_iter()
+            .find(|(k, _, _)| k == &key)
+            .and_then(|(_, _, until)| until)
+            .expect("snooze window persisted");
+        assert!(until > now, "snooze until must be in the future");
+
+        app.last_reminder_tick = std::time::Instant::now() - std::time::Duration::from_secs(REMINDER_TICK_SECS + 1);
+        app.tick_reminders();
+        assert!(app.notifications.is_empty(), "snoozed reminder must stay quiet");
+
+        // A fresh app on the same store file (restart) with the clock still
+        // inside the snooze window: the window is persisted in the V6 table,
+        // so it stays quiet across a restart too.
+        let mut restarted = reminder_file_app(&dir);
+        restarted.clock = Box::new(gcalendar_core::clock::FixedClock(now));
+        restarted.events = app.events.clone();
+        restarted.selected_account = None;
+        restarted.last_reminder_tick = std::time::Instant::now() - std::time::Duration::from_secs(REMINDER_TICK_SECS + 1);
+        restarted.tick_reminders();
+        assert!(restarted.notifications.is_empty(), "snooze survives restart");
+
+        // Once the clock moves past the snooze window (the ladder's first
+        // rung is 1 minute; `now + 61 s` is past it and still inside the
+        // 2-minute overdue window), the same occurrence fires again — it
+        // was never marked shown, the snooze only held it.
+        let after_snooze = now + chrono::Duration::seconds(61);
+        assert!(until <= after_snooze, "snooze window must have elapsed");
+        let mut after = reminder_file_app(&dir);
+        after.events = app.events.clone();
+        after.selected_account = None;
+        after.clock = Box::new(gcalendar_core::clock::FixedClock(after_snooze));
+        after.last_reminder_tick = std::time::Instant::now() - std::time::Duration::from_secs(REMINDER_TICK_SECS + 1);
+        after.tick_reminders();
+        assert_eq!(after.notifications.len(), 1, "elapsed snooze re-fires the reminder");
+        assert_eq!(after.notifications[0].dedupe_key, key);
+
+        // Dismiss marks it shown (and legacy fired), so it stays quiet.
+        after.dismiss_notification(0);
+        assert!(after.notifications.is_empty());
+        after.last_reminder_tick = std::time::Instant::now() - std::time::Duration::from_secs(REMINDER_TICK_SECS + 1);
+        after.tick_reminders();
+        assert!(after.notifications.is_empty(), "dismissed reminder must not re-toast");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // ---- task D32: sidebar responsive auto-collapse ----
 
     #[test]
@@ -4518,7 +4756,7 @@ mod tests {
         let now = SystemClock.now();
         let db = gcalendar_db::Db::open_in_memory().ok();
         GCalendarApp {
-            clock: SystemClock,
+            clock: Box::new(SystemClock),
             db,
             locale: "en".into(),
             dark: false,
@@ -4569,6 +4807,7 @@ mod tests {
             default_account_id: None,
             taskbar_enabled: true,
             sync_policy: "incremental".into(),
+            reminders_enabled: true,
             frame: 0,
             screenshot: None,
             data_dir: None,
