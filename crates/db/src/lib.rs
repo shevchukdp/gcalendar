@@ -11,7 +11,7 @@ use gcalendar_core::models::{
     TaskList, TaskStatus, Visibility,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 5;
+pub const CURRENT_SCHEMA_VERSION: i64 = 6;
 
 /// 0.4.0 saved-searches table: named query + filter snapshot (the filter is
 /// the JSON of a `gcalendar_core::search::SearchFilter`). Created on every
@@ -22,6 +22,19 @@ const SAVED_SEARCHES_DDL: &str = "CREATE TABLE IF NOT EXISTS saved_searches (
   query TEXT NOT NULL,
   filter_json TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL
+);";
+
+/// 0.5.0 event reminders: the due-reminder scan needs a persisted per-key
+/// state row covering BOTH "already shown" and the snooze `until` window, so
+/// a restart never re-toasts an occurrence and a snooze survives restarts.
+/// The V2 `fired_reminders` / `snoozed_reminders` tables stay untouched for
+/// the native scheduler; the new table is the reminder-notification state
+/// the in-app toast scan reads and writes. Created on every migration path so
+/// fresh and old stores end up identical.
+const REMINDER_NOTIFICATIONS_DDL: &str = "CREATE TABLE IF NOT EXISTS reminder_notifications (
+  dedupe_key TEXT PRIMARY KEY,
+  shown_at TEXT,
+  snoozed_until TEXT
 );";
 
 /// Settings-kv key prefix for staged (locally edited, not yet pushed)
@@ -308,6 +321,7 @@ impl Db {
             2 => self.migrate_v2_to_v3(),
             3 => self.migrate_v3_to_v4(),
             4 => self.migrate_v4_to_v5(),
+            5 => self.migrate_v5_to_v6(),
             v if v == CURRENT_SCHEMA_VERSION => Ok(()),
             v => Err(DbError::Other(format!("unknown schema version {v}"))),
         }
@@ -480,9 +494,10 @@ CREATE VIRTUAL TABLE IF NOT EXISTS calendars_fts USING fts5(
         )?;
         self.conn.execute_batch(FTS_TRIGGERS_SQL)?;
         self.conn.execute_batch(SAVED_SEARCHES_DDL)?;
+        self.conn.execute_batch(REMINDER_NOTIFICATIONS_DDL)?;
         self.rebuild_fts()?;
         self.conn.execute(
-            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '5')",
+            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '6')",
             [],
         )?;
         Ok(())
@@ -651,10 +666,11 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
         }
         // V1 lands straight at the current shape: the FTS batch above already
         // creates all three external-content tables and installs every trigger,
-        // so no separate V2→V3/V3→V4/V4→V5 steps are needed on this path.
+        // so no separate V2→V3/V3→V4/V4→V5/V5→V6 steps are needed on this path.
         self.conn.execute_batch(SAVED_SEARCHES_DDL)?;
+        self.conn.execute_batch(REMINDER_NOTIFICATIONS_DDL)?;
         self.conn.execute(
-            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '5')",
+            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '6')",
             [],
         )?;
         Ok(())
@@ -732,6 +748,18 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
         self.conn.execute_batch(SAVED_SEARCHES_DDL)?;
         self.conn.execute(
             "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '5')",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// V5→V6 (0.5.0 event reminders): add the `reminder_notifications` table so
+    /// the due-reminder scan's "already shown" + snooze state persists across
+    /// restarts. Idempotent.
+    fn migrate_v5_to_v6(&self) -> Result<()> {
+        self.conn.execute_batch(REMINDER_NOTIFICATIONS_DDL)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '6')",
             [],
         )?;
         Ok(())
@@ -1829,6 +1857,16 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
         Ok(())
     }
 
+    /// Clear the legacy V2 fired flag for `dedupe_key` (used when a snoozed
+    /// occurrence is held back so it can fire again once the snooze elapses).
+    pub fn clear_reminder_fired(&self, dedupe_key: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM fired_reminders WHERE dedupe_key=?1",
+            params![dedupe_key],
+        )?;
+        Ok(())
+    }
+
     pub fn set_snooze(&self, dedupe_key: &str, until: DateTime<Utc>) -> Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO snoozed_reminders(dedupe_key, until) VALUES(?1,?2)",
@@ -1847,6 +1885,69 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
             )
             .optional()?
             .map(|s| parse(&s)))
+    }
+
+    // ---------- 0.5.0 reminder notification state ----------
+    // `reminder_notifications` is the persisted state the in-app due-reminder
+    // scan reads (already shown + snooze window) and writes. One row per
+    // dedupe key; `shown_at` NULL = not yet shown, `snoozed_until` NULL = no
+    // active snooze.
+
+    /// Every persisted reminder-notification row, as `(dedupe_key, shown,
+    /// snoozed_until)` — the input shape the pure `scan_due` scan expects.
+    pub fn reminder_notification_state(
+        &self,
+    ) -> Result<Vec<(String, bool, Option<DateTime<Utc>>)>> {
+        let mut st = self.conn.prepare(
+            "SELECT dedupe_key, shown_at IS NOT NULL, snoozed_until              FROM reminder_notifications",
+        )?;
+        let rows = st.query_map([], |r| {
+            let key: String = r.get(0)?;
+            let shown: i64 = r.get(1)?;
+            let until: Option<String> = r.get(2)?;
+            Ok((key, shown != 0, until.map(|s| parse(&s))))
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Record a reminder occurrence as shown (restart-safe: the next scan
+    /// skips it). Keeps any stored snooze `until` row untouched.
+    pub fn mark_notification_shown(&self, dedupe_key: &str, at: DateTime<Utc>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO reminder_notifications(dedupe_key, shown_at) VALUES(?1, ?2)              ON CONFLICT(dedupe_key) DO UPDATE SET shown_at=excluded.shown_at",
+            params![dedupe_key, iso(&at)],
+        )?;
+        Ok(())
+    }
+
+    /// Snooze a reminder occurrence until `until`: the scan skips it while
+    /// `until > now` and fires it again once the snooze elapses.
+    pub fn snooze_notification(&self, dedupe_key: &str, until: DateTime<Utc>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO reminder_notifications(dedupe_key, snoozed_until) VALUES(?1, ?2)              ON CONFLICT(dedupe_key) DO UPDATE SET snoozed_until=excluded.snoozed_until",
+            params![dedupe_key, iso(&until)],
+        )?;
+        Ok(())
+    }
+
+    /// Clear an elapsed snooze row for `dedupe_key` (the occurrence stays
+    /// shown/not-shown as recorded; only `snoozed_until` is dropped).
+    pub fn clear_notification_snooze(&self, dedupe_key: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE reminder_notifications SET snoozed_until=NULL WHERE dedupe_key=?1",
+            params![dedupe_key],
+        )?;
+        Ok(())
+    }
+
+    /// Clear the `shown_at` flag for `dedupe_key` so an occurrence that was
+    /// snoozed fires again once its snooze window elapses.
+    pub fn clear_notification_shown(&self, dedupe_key: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE reminder_notifications SET shown_at=NULL WHERE dedupe_key=?1",
+            params![dedupe_key],
+        )?;
+        Ok(())
     }
 }
 
@@ -2471,9 +2572,10 @@ mod tests {
         .unwrap();
         let db = Db { conn, path: None };
         db.migrate().unwrap();
-        // D33: V1 lands straight at the current shape (V5) — the FTS batch
-        // above already creates the description-widened calendars_fts.
-        assert_eq!(db.schema_version().unwrap(), 5);
+        // D33: V1 lands straight at the current shape (V6) — the FTS batch
+        // above already creates the description-widened calendars_fts, and
+        // the explicit V5→V6 batch adds reminder_notifications.
+        assert_eq!(db.schema_version().unwrap(), 6);
         let accs = db.list_accounts().unwrap();
         assert!(accs.iter().any(|a| a.id == "google-1"));
         let evs = db.list_events(None, dt(0, 0), dt(23, 59)).unwrap();
@@ -2519,12 +2621,15 @@ mod tests {
                 .any(|h| h.as_calendar().is_some_and(|c| c.id == "c1")),
             "description term must match via the widened FTS: {hits:?}"
         );
-        // A second migrate run advances V4→V5 (saved_searches); a third is
-        // a no-op at the current version.
+        // A second migrate run advances V4→V5 (saved_searches); a third
+        // advances V5→V6 (reminder_notifications); a fourth is a no-op at
+        // the current version.
         db.migrate().unwrap();
         assert_eq!(db.schema_version().unwrap(), 5);
         db.migrate().unwrap();
-        assert_eq!(db.schema_version().unwrap(), 5);
+        assert_eq!(db.schema_version().unwrap(), 6);
+        db.migrate().unwrap();
+        assert_eq!(db.schema_version().unwrap(), 6);
     }
 
     #[test]
@@ -2552,6 +2657,72 @@ mod tests {
             .add_saved_search("work", "standup", r#"{"calendar_ids":["c1"],"from":null,"to":null,"color_ids":[]}"#)
             .unwrap();
         assert_eq!(db.list_saved_searches().unwrap()[0].id, id);
+        // A second run finishes the upgrade: V5→V6 (reminder_notifications).
+        db.migrate().unwrap();
+        assert_eq!(db.schema_version().unwrap(), 6);
+        let fresh = open();
+        assert_eq!(fresh.schema_version().unwrap(), 6);
+        fresh.mark_notification_shown("k", dt(9, 0)).unwrap();
+        assert_eq!(fresh.reminder_notification_state().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn v5_to_v6_migration_creates_reminder_notifications() {
+        // Build a V5-shaped DB by hand (the V4 shape + saved_searches + the
+        // V5 marker), then migrate one step to V6.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO settings(key,value) VALUES('_schema_version','5');
+             CREATE TABLE reminder_notifications_absent_marker (x INTEGER);",
+        )
+        .unwrap();
+        let db = Db { conn, path: None };
+        db.migrate().unwrap();
+        assert_eq!(db.schema_version().unwrap(), 6);
+        let has: i64 = db
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='reminder_notifications'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has, 1);
+        // Fresh store (create_v2) has the table at V6 too, and the state
+        // round-trips: shown + snoozed survive a restart (reopen).
+        let dir = std::env::temp_dir().join(format!("gcal-db-v6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.sqlite");
+        let path_s = path.to_string_lossy().to_string();
+        {
+            let db = Db::open(&path_s).unwrap();
+            assert_eq!(db.schema_version().unwrap(), 6);
+            db.mark_notification_shown("ev1|0|2026-12-15", dt(9, 0)).unwrap();
+            db.snooze_notification("ev2|0|2026-12-15", dt(9, 5)).unwrap();
+        }
+        let db = Db::open(&path_s).unwrap();
+        let state = db.reminder_notification_state().unwrap();
+        assert_eq!(state.len(), 2);
+        let shown = state.iter().find(|(k, _, _)| k == "ev1|0|2026-12-15").unwrap();
+        assert!(shown.1);
+        let snoozed = state.iter().find(|(k, _, _)| k == "ev2|0|2026-12-15").unwrap();
+        assert!(!snoozed.1);
+        assert_eq!(snoozed.2, Some(dt(9, 5)));
+        // Snooze re-fires after the window elapses: clear the elapsed row.
+        db.clear_notification_snooze("ev2|0|2026-12-15").unwrap();
+        let state = db.reminder_notification_state().unwrap();
+        let snoozed = state.iter().find(|(k, _, _)| k == "ev2|0|2026-12-15").unwrap();
+        assert_eq!(snoozed.2, None);
+        // Shown + snoozed on the same key keeps both fields.
+        db.snooze_notification("ev1|0|2026-12-15", dt(10, 0)).unwrap();
+        let state = db.reminder_notification_state().unwrap();
+        let ev1 = state.iter().find(|(k, _, _)| k == "ev1|0|2026-12-15").unwrap();
+        assert!(ev1.1);
+        assert_eq!(ev1.2, Some(dt(10, 0)));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

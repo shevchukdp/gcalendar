@@ -488,7 +488,7 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
     calendar_form_modal(&ctx, app, &t);
     calendar_share_modal(&ctx, app, &t);
     conflicts_modal(&ctx, app, &t);
-    if !app.notifications.is_empty() {
+    if app.reminders_enabled && !app.notifications.is_empty() {
         reminder_toasts(&ctx, app, &t);
     }
     undo_toast(&ctx, app, &t);
@@ -12887,8 +12887,21 @@ fn section_desktop(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
         });
     }
     ui.add_space(8.0);
+    ui.add_space(8.0);
     // Taskbar widget + placement + host badge.
     settings_card(ui, t, |ui| {
+        // 0.5.0 "Reminders" toggle: off silences the in-app reminder toasts.
+        // The persisted settings row is the source of truth (`load_settings`
+        // reads it back); the checkbox mirrors a change into
+        // `app.reminders_enabled` right away since no reload follows a click.
+        let rem_on = db_setting(app, "reminders_enabled")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(true);
+        if let Some(v) = settings_checkbox(ui, t, rem_on, &set_tr(app, "reminders.enabled")) {
+            db_set(app, "reminders_enabled", if v { "1" } else { "0" });
+            app.reminders_enabled = v;
+        }
+        ui.add_space(6.0);
         if let Some(v) = settings_checkbox(
             ui,
             t,
