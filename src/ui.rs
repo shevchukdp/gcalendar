@@ -11400,10 +11400,10 @@ fn quick_add(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_space(16.0);
                             let save_label = gcalendar_i18n::tr(&app.locale, "quickadd.save").unwrap_or_default();
-                            let draft = app.quickadd_draft.as_ref().unwrap();
-                            let disabled = draft.title.trim().is_empty();
-                            let save_resp = ui.add_enabled(
-                                !disabled,
+                            // Always enabled: an empty title saves with a localized
+                            // default title (see submit_quick_add_popover), so a
+                            // dragged grid span is never lost behind a dead button.
+                            let save_resp = ui.add(
                                 egui::Button::new(txt(save_label, 13.0, t.on_accent_container))
                                     .fill(t.accent)
                                     .corner_radius(egui::CornerRadius::same(20))
@@ -11886,14 +11886,30 @@ fn plan_quickadd_reminders_save(
 }
 
 // Submit from the new popover
+/// The localized default title a Quick Add save gets when the user left the
+/// title empty: a dragged grid span is stored with the mode's default title
+/// instead of being discarded (drag-to-create regression, user report).
+fn default_quickadd_title(mode: &QuickAddMode, locale: &str) -> String {
+    let key = match mode {
+        QuickAddMode::Task => "quickadd.default_task_title",
+        _ => "quickadd.default_title",
+    };
+    gcalendar_i18n::tr(locale, key).unwrap_or_default()
+}
+
 fn submit_quick_add_popover(app: &mut GCalendarApp) {
     let draft = app.quickadd_draft.take().unwrap();
-    let text = draft.title.trim().to_string();
-    if text.is_empty() {
-        app.quickadd_open = false;
-        app.quickadd_prefill = None;
-        return;
-    }
+    // An empty title no longer discards a dragged grid span (user report:
+    // drag establishes a visible range, but nothing is ever stored). The
+    // range is kept and a localized default title per mode fills in.
+    let text = {
+        let t = draft.title.trim().to_string();
+        if t.is_empty() {
+            default_quickadd_title(&app.quickadd_mode, &app.locale)
+        } else {
+            t
+        }
+    };
     let acc = app
         .quickadd_account
         .clone()
@@ -15040,5 +15056,33 @@ mod calendar_delete_dialog_tests {
             gcalendar_core::providers::MeetingProvider::Other
         ));
         assert!(u3.is_empty());
+    }
+
+    // ---- drag-to-create: an empty title stores the span, never discards it ----
+
+    #[test]
+    fn default_quickadd_title_is_localized_per_mode() {
+        assert_eq!(
+            default_quickadd_title(&QuickAddMode::TimeRange, "en"),
+            "New event"
+        );
+        assert_eq!(default_quickadd_title(&QuickAddMode::Task, "en"), "New task");
+        assert_eq!(
+            default_quickadd_title(&QuickAddMode::Task, "ru"),
+            "Новая задача"
+        );
+        assert_eq!(
+            default_quickadd_title(&QuickAddMode::AllDay, "uk"),
+            "Нова подія"
+        );
+        assert_eq!(
+            default_quickadd_title(&QuickAddMode::TimeRange, "de"),
+            "Neuer Termin"
+        );
+        // Every launch locale returns a non-empty title (a regression here
+        // would re-introduce the "dragged span is lost" failure).
+        for loc in ["en", "ru", "uk"] {
+            assert!(!default_quickadd_title(&QuickAddMode::TimeRange, loc).is_empty());
+        }
     }
 }
