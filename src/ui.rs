@@ -11,8 +11,8 @@ use gcalendar_core::palette;
 use gcalendar_core::policy::{snooze_new_due, task_due_state, DueState};
 use gcalendar_core::Clock;
 use gcalendar_core::recurrence::{
-    parse_rrule, preset_monthly_nth, preset_weekdays, rrule_from_builder, RecurrenceConfig,
-    RecurrenceFreq, RecurrenceParts, PRESET_DAILY, PRESET_WEEKLY, PRESET_YEARLY,
+    parse_rrule, preset_monthly_day, preset_monthly_nth, preset_weekdays, rrule_from_builder,
+    RecurrenceConfig, RecurrenceFreq, RecurrenceParts, PRESET_DAILY, PRESET_WEEKLY, PRESET_YEARLY,
 };
 
 use crate::data;
@@ -10040,18 +10040,22 @@ enum RecurrencePreset {
     None,
     Daily,
     Weekly,
+    Every2Weeks,
     MonthlyNth,
+    MonthlyDay1,
     Yearly,
     Weekdays,
     Custom,
 }
 
 impl RecurrencePreset {
-    const ALL: [RecurrencePreset; 7] = [
+    const ALL: [RecurrencePreset; 9] = [
         Self::None,
         Self::Daily,
         Self::Weekly,
+        Self::Every2Weeks,
         Self::MonthlyNth,
+        Self::MonthlyDay1,
         Self::Yearly,
         Self::Weekdays,
         Self::Custom,
@@ -10062,7 +10066,9 @@ impl RecurrencePreset {
             Self::None => "rec.preset.none",
             Self::Daily => "rec.preset.daily",
             Self::Weekly => "rec.preset.weekly",
+            Self::Every2Weeks => "rec.preset.every_2_weeks",
             Self::MonthlyNth => "rec.preset.monthly_nth",
+            Self::MonthlyDay1 => "rec.preset.monthly_day_1",
             Self::Yearly => "rec.preset.yearly",
             Self::Weekdays => "rec.preset.weekdays",
             Self::Custom => "rec.custom",
@@ -10096,6 +10102,22 @@ impl RecurrencePreset {
                 } else {
                     Self::Custom
                 }
+            }
+            Some(RecurrenceFreq::Weekly)
+                if parts.interval == Some(2)
+                    && parts.byday.is_empty()
+                    && parts.bymonthday.is_none()
+                    && parts.byday_nth.is_none() =>
+            {
+                Self::Every2Weeks
+            }
+            Some(RecurrenceFreq::Monthly)
+                if every
+                    && parts.byday.is_empty()
+                    && parts.byday_nth.is_none()
+                    && parts.bymonthday == Some(1) =>
+            {
+                Self::MonthlyDay1
             }
             Some(RecurrenceFreq::Monthly)
                 if every && parts.byday_nth.is_some() && parts.bymonthday.is_none() =>
@@ -10389,6 +10411,18 @@ fn recurrence_editor(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: 
                 }
                 RecurrencePreset::Weekly => {
                     draft.apply_config(&PRESET_WEEKLY);
+                    dirty = true;
+                }
+                RecurrencePreset::Every2Weeks => {
+                    let cfg = RecurrenceConfig {
+                        interval: 2,
+                        ..PRESET_WEEKLY
+                    };
+                    draft.apply_config(&cfg);
+                    dirty = true;
+                }
+                RecurrencePreset::MonthlyDay1 => {
+                    draft.apply_config(&preset_monthly_day(1));
                     dirty = true;
                 }
                 RecurrencePreset::MonthlyNth => {
@@ -10817,6 +10851,7 @@ fn quick_add(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                 all_day,
                 timezone: display_tz.clone(),
                 rrule: None,
+                recurrence_phrase: String::new(),
             },
             guests: QuickAddGuestsDraft::default(),
             meet: QuickAddMeetDraft::default(),
@@ -11249,6 +11284,18 @@ fn render_schedule_section(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens
         }
         // TODO: Wire RruleBuilder
     });
+    // 0.4.3 NLP recurrence: free-text phrase, parsed on save (empty → untouched)
+    ui.horizontal(|ui| {
+        ui.add_space(40.0);
+        let mut phrase = std::mem::take(&mut schedule.recurrence_phrase);
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut phrase)
+                .hint_text(gcalendar_i18n::tr(&app.locale, "quickadd.schedule.recurrence_hint").unwrap_or_default())
+                .desired_width(width - 100.0),
+        );
+        schedule.recurrence_phrase = phrase;
+        let _ = resp;
+    });
 }
 
 fn render_guests_section(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, width: f32) {
@@ -11660,7 +11707,41 @@ fn submit_quick_add_popover(app: &mut GCalendarApp) {
     if let Some(s) = draft.schedule.start { start = s; }
     if let Some(e) = draft.schedule.end { end = e; }
     all_day = draft.schedule.all_day;
-    let rrule = draft.schedule.rrule.clone();
+    // 0.4.3: an NLP recurrence phrase overrides the rrule when it parses;
+    // its time anchor (e.g. "at 9") is applied to the start/end wall clock.
+    let phrase = draft.schedule.recurrence_phrase.trim();
+    let mut rrule = draft.schedule.rrule.clone();
+    if !phrase.is_empty() {
+        if let Some(parsed) =
+            gcalendar_core::recur_nlp::parse_recurrence_phrase(phrase, &app.locale, now)
+        {
+            rrule = Some(parsed.rrule);
+            if !all_day {
+                if let Some(at) = &parsed.at {
+                    if let (Some(hh), Some(mm)) = (
+                        at.get(0..2).and_then(|s| s.parse::<u32>().ok()),
+                        at.get(3..5).and_then(|s| s.parse::<u32>().ok()),
+                    ) {
+                        if (0..=23).contains(&hh) && (0..=59).contains(&mm) {
+                            let dur = end.signed_duration_since(start);
+                            let local_start = start.with_timezone(&chrono::Local);
+                            let date = local_start.date_naive();
+                            let new_start = date
+                                .and_time(
+                                    NaiveTime::from_hms_opt(hh, mm, 0).unwrap_or_default(),
+                                )
+                                .and_local_timezone(chrono::Local)
+                                .single();
+                            if let Some(ns) = new_start {
+                                start = ns.with_timezone(&Utc);
+                                end = start + dur.max(chrono::Duration::minutes(1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let location = if draft.location.is_empty() { None } else { Some(draft.location.clone()) };
     let description = if draft.description.is_empty() { None } else { Some(draft.description.clone()) };
     let description_for_task = description.clone();
@@ -13540,9 +13621,26 @@ mod tests {
             RecurrencePreset::of_parts(&prule("FREQ=MONTHLY;BYMONTHDAY=15")),
             RecurrencePreset::Custom
         );
+        // 0.4.3: every-2-weeks and monthly-on-day-1 are recognised presets
+        assert_eq!(
+            RecurrencePreset::of_parts(&prule("FREQ=WEEKLY;INTERVAL=2")),
+            RecurrencePreset::Every2Weeks
+        );
+        assert_eq!(
+            RecurrencePreset::of_parts(&prule("FREQ=MONTHLY;BYMONTHDAY=1")),
+            RecurrencePreset::MonthlyDay1
+        );
         for (cfg, want) in [
             (PRESET_DAILY, RecurrencePreset::Daily),
             (PRESET_WEEKLY, RecurrencePreset::Weekly),
+            (
+                RecurrenceConfig {
+                    interval: 2,
+                    ..PRESET_WEEKLY
+                },
+                RecurrencePreset::Every2Weeks,
+            ),
+            (preset_monthly_day(1), RecurrencePreset::MonthlyDay1),
             (preset_monthly_nth(1, 5), RecurrencePreset::MonthlyNth),
             (PRESET_YEARLY, RecurrencePreset::Yearly),
             (preset_weekdays(), RecurrencePreset::Weekdays),

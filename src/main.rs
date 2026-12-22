@@ -281,6 +281,9 @@ struct QuickAddScheduleDraft {
     pub all_day: bool,
     pub timezone: String,
     pub rrule: Option<String>,
+    /// Natural-language recurrence phrase (0.4.3): parsed on save into
+    /// `rrule`; the phrase itself is never persisted.
+    pub recurrence_phrase: String,
 }
 
 /// Guests section draft (section 1).
