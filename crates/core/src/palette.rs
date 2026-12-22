@@ -109,6 +109,42 @@ pub const CALENDAR_HEXES: [&str; 24] = [
 /// default, `colors.ts:554`).
 pub const DEFAULT_BASE: &str = "#1A73E8";
 
+/// 0.4.2 colour presets: named 11-slot event palettes (slot order 1..=11,
+/// same layout as [`EVENT_HEXES`]). Every entry is a `#RRGGBB` literal and
+/// derives AA pairs through [`derive_pair`] like the canonical table.
+pub const PRESET_NAMES: [&str; 4] = ["Sunset", "Ocean", "Forest", "Berry"];
+
+const PRESET_SUNSET: [&str; 11] = [
+    "#B71C1C", "#C62828", "#D84315", "#E65100", "#EF6C00", "#F57C00", "#FB8C00", "#FF8F00",
+    "#F4511E", "#BF360C", "#6D4C41",
+];
+const PRESET_OCEAN: [&str; 11] = [
+    "#0D47A1", "#1565C0", "#1976D2", "#1E88E5", "#0288D1", "#0277BD", "#00838F", "#00695C",
+    "#0097A7", "#00ACC1", "#455A64",
+];
+const PRESET_FOREST: [&str; 11] = [
+    "#1B5E20", "#2E7D32", "#388E3C", "#43A047", "#4CAF50", "#558B2F", "#689F38", "#7CB342",
+    "#33691E", "#00695C", "#4E342E",
+];
+const PRESET_BERRY: [&str; 11] = [
+    "#4A148C", "#6A1B9A", "#7B1FA2", "#8E24AA", "#9C27B0", "#AB47BC", "#AD1457", "#C2185B",
+    "#D81B60", "#880E4F", "#5E35B1",
+];
+
+/// The 11 event colours (slot order 1..=11) of the named preset. Unknown
+/// names fall back to the canonical [`EVENT_HEXES`] table so callers always
+/// get a usable palette (never panics).
+pub fn preset_event_colors(name: &str) -> [String; 11] {
+    let table: [&str; 11] = match name {
+        "Sunset" => PRESET_SUNSET,
+        "Ocean" => PRESET_OCEAN,
+        "Forest" => PRESET_FOREST,
+        "Berry" => PRESET_BERRY,
+        _ => EVENT_HEXES,
+    };
+    table.map(|s| s.to_string())
+}
+
 /// A derived WCAG-checked colour pair for one base colour, display mode and
 /// contrast tier. All fields are `#RRGGBB` uppercase hex strings.
 ///
@@ -673,6 +709,29 @@ mod tests {
     }
 
     // ---- D33: calendar swatch foreground (0.35 luminance threshold) ------
+
+    #[test]
+    fn preset_palettes_validate_like_the_canonical_tables() {
+        assert_eq!(PRESET_NAMES.len(), 4);
+        for name in PRESET_NAMES {
+            let cols = preset_event_colors(name);
+            assert_eq!(cols.len(), 11, "{name}");
+            for hex in &cols {
+                assert_eq!(hex.len(), 7, "{name}: {hex}");
+                assert!(hex.starts_with('#'), "{name}: {hex}");
+                let [r, g, b] = rgb_from_hex(hex);
+                assert_eq!(parse_hex(hex), Some([r, g, b]), "{name}: {hex}");
+                for ctx in ["soft-light", "soft-dark", "muted-light", "muted-dark", "solid-light", "solid-dark"] {
+                    let p = derive_pair(hex, ctx);
+                    assert!(parse_hex(&p.bg).is_some(), "{name}/{ctx} {hex}");
+                    assert!(parse_hex(&p.text).is_some(), "{name}/{ctx} {hex}");
+                }
+            }
+        }
+        // Unknown name falls back to the canonical table.
+        assert_eq!(preset_event_colors("nope").len(), 11);
+        assert_eq!(preset_event_colors("nope")[0], EVENT_HEXES[0]);
+    }
 
     #[test]
     fn calendar_foreground_splits_at_the_luminance_threshold() {

@@ -487,6 +487,7 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
     calendar_delete_modal(&ctx, app, &t);
     calendar_form_modal(&ctx, app, &t);
     calendar_share_modal(&ctx, app, &t);
+    conflicts_modal(&ctx, app, &t);
     if !app.notifications.is_empty() {
         reminder_toasts(&ctx, app, &t);
     }
@@ -524,6 +525,15 @@ fn undo_toast_expired(elapsed_ms: u64) -> bool {
 fn undo_toast_ease(elapsed_ms: f32) -> f32 {
     let p = (elapsed_ms / UNDO_TOAST_ENTER_MS).clamp(0.0, 1.0);
     1.0 - (1.0 - p).powi(3)
+}
+
+/// 0.4.2: the undo-toast enter progress with the animation tier applied
+/// (`Off` → 1.0 instant, `Minimal` → half the ramp duration). Pure.
+fn undo_toast_ease_scaled(elapsed_ms: f32, scale: f32) -> f32 {
+    if scale <= 0.0 {
+        return 1.0;
+    }
+    undo_toast_ease(elapsed_ms / scale)
 }
 
 /// Replaces the single undo-toast slot with a fresh message + revert closure.
@@ -604,7 +614,7 @@ fn undo_toast(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
         return;
     }
     let lifetime = std::time::Duration::from_millis(UNDO_TOAST_MS);
-    let eased = undo_toast_ease(elapsed.as_secs_f32() * 1000.0);
+    let eased = undo_toast_ease_scaled(elapsed.as_secs_f32() * 1000.0, anim_scale(app));
     let alpha = eased;
     let slide_y = (1.0 - eased) * UNDO_TOAST_SLIDE_PX;
 
@@ -2332,6 +2342,11 @@ fn calendar_form_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) 
             if picked.is_some() {
                 color_id = picked;
             }
+            // 0.4.2: presets row — clicking fills the control with the
+            // preset's primary colour (slot 0 → swatch slot 1).
+            if presets_row(ui, app, t).is_some() {
+                color_id = Some(1);
+            }
             ui.add_space(6.0);
             // Timezone: free-text IANA name (same input as Quick Add).
             ui.label(txt(tr("calendars.form_timezone"), 12.0, t.muted));
@@ -3495,16 +3510,18 @@ fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                 app.start_sync();
             }
 
-            // Conflicts badge (informational for now — the conflicts panel is
-            // a follow-up; hover carries the tooltip).
+            // Conflicts badge (0.4.1): opens the conflicts modal — each row
+            // offers Restore local / Keep remote plus a bulk resolve.
             if conflicts > 0 {
-                ui.add(
-                    egui::Label::new(txt(format!("⚠ {conflicts}"), 12.0, t.now))
-                        .sense(Sense::hover()),
-                )
-                .on_hover_text(
-                    gcalendar_i18n::tr(&locale, "topbar.conflicts").unwrap_or_default(),
-                );
+                let responded = ui
+                    .add(egui::Label::new(txt(format!("⚠ {conflicts}"), 12.0, t.now)))
+                    .on_hover_text(
+                        gcalendar_i18n::tr(&locale, "topbar.conflicts").unwrap_or_default(),
+                    )
+                    .clicked();
+                if responded {
+                    open_conflicts_modal(&ctx);
+                }
             }
         });
     });
@@ -5428,6 +5445,44 @@ fn sidebar(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
             app.open_storage_prompt();
         }
     });
+}
+
+/// 0.4.2: the 11 slots of the working palette — the canonical
+/// [`palette::EVENT_HEXES`] or the `color_preset` settings row's preset
+/// (unknown/unset falls back to the canonical table).
+fn active_event_colors(app: &GCalendarApp) -> [String; 11] {
+    match db_setting(app, "color_preset") {
+        Some(name) if name != "default" => palette::preset_event_colors(&name),
+        _ => palette::EVENT_HEXES.map(str::to_string),
+    }
+}
+
+/// 0.4.2: the "Presets" row — one swatch group per [`palette::PRESET_NAMES`]
+/// entry (a chip of the preset's primary colour + its name). Returns the
+/// preset name when clicked so the caller fills the edited control with the
+/// preset's primary colour (slot 0).
+fn presets_row(ui: &mut egui::Ui, app: &GCalendarApp, t: &Tokens) -> Option<&'static str> {
+    let mut picked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(txt(gcalendar_i18n::tr(&app.locale, "settings.presets").unwrap_or_default(), 10.5, t.muted));
+        for name in palette::PRESET_NAMES {
+            let cols = palette::preset_event_colors(name);
+            let primary = hex_color(&cols[0], t.accent);
+            let label = gcalendar_i18n::tr(&app.locale, &format!("preset.{name}")).unwrap_or_else(|| name.to_string());
+            let resp = ui
+                .add(
+                    egui::Button::new(txt(label, 10.5, t.text2))
+                        .fill(primary.gamma_multiply(0.22))
+                        .stroke(Stroke::new(1.0, primary))
+                        .corner_radius(10.0),
+                )
+                .on_hover_text(&cols[..5].join(" · "));
+            if resp.clicked() {
+                picked = Some(name);
+            }
+        }
+    });
+    picked
 }
 
 fn palette_color(id: Option<u8>, t: &Tokens) -> Color32 {
@@ -7801,10 +7856,11 @@ fn agenda_scope_seg(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
             }
             let new_idx = agenda_scope_seg_index(app.agenda_scope);
             let anim: Option<AgendaSegAnim> = ctx.data(|d| d.get_temp(anim_id));
+            let scale = anim_scale(app);
             let (raw, from_idx) = anim
                 .map(|a| {
                     (
-                        a.at.elapsed().as_millis() as f32 / t.view_ms.max(1) as f32,
+                        anim_progress(a.at.elapsed().as_millis() as f32, t.view_ms, scale),
                         a.from,
                     )
                 })
@@ -9112,6 +9168,13 @@ fn detail(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut GCalendarApp, t: &To
                 }
             }
         });
+        // 0.4.2: presets row — a click fills the edited slot with the preset's
+        // primary colour (slot 0 → palette slot 1).
+        if presets_row(ui, app, t).is_some() {
+            app.events[i].color_id = Some(1);
+            let updated = app.events[i].clone();
+            app.persist_event_update(&updated);
+        }
         // The recurrence builder (task B6): presets + custom + raw hatch over
         // the same `Event.rrule` field and commit path as before.
         recurrence_editor(ui, app, t, ev);
@@ -12243,6 +12306,22 @@ fn settings_ease(p: f32) -> f32 {
     1.0 - (1.0 - p).powi(3)
 }
 
+/// 0.4.2: animation scale for the current [`MotionMode`] (1.0 full / 0.5
+/// minimal / 0.0 off). Consumed at the drawer + agenda-segment + undo-toast
+/// easing sites; a 0.0 scale collapses the ease to its instant end state.
+fn anim_scale(app: &GCalendarApp) -> f32 {
+    app.animation.scale()
+}
+
+/// 0.4.2: progress of a timed ease over `duration_ms` scaled by the
+/// animation tier. `scale == 0.0` (Off) → instant completion (1.0). Pure.
+fn anim_progress(elapsed_ms: f32, duration_ms: u32, scale: f32) -> f32 {
+    if scale <= 0.0 {
+        return 1.0;
+    }
+    (elapsed_ms / (duration_ms.max(1) as f32 * scale)).clamp(0.0, 1.0)
+}
+
 /// Task D8: the taskbar-host badge state. Derived from the two settings the
 /// deskband host writes (`taskbar_enabled` + `taskbar_spike_ok`) through the
 /// same decision function the Tauri shell uses
@@ -12662,17 +12741,18 @@ fn section_appearance(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                 "settings_theme",
                 &cur,
                 &[
-                    ("system", &set_tr(app, "settings.theme_system")),
-                    ("light", &set_tr(app, "settings.theme_light")),
-                    ("dark", &set_tr(app, "settings.theme_dark")),
+                    ("system", &set_tr(app, "settings.theme.system")),
+                    ("light", &set_tr(app, "settings.theme.light")),
+                    ("dark", &set_tr(app, "settings.theme.dark")),
                 ],
             ) {
-                let dark = match picked.as_str() {
-                    "light" => false,
-                    "dark" => true,
-                    _ => ui.ctx().system_theme() == Some(egui::Theme::Dark),
-                };
+                let mode = crate::ThemeMode::from_stored(&picked);
+                let system_dark = ui.ctx().system_theme() == Some(egui::Theme::Dark);
+                let dark = crate::resolve_theme(mode, system_dark);
+                app.theme_mode = mode;
+                app.last_system_dark = system_dark;
                 app.dark = dark;
+                ui.ctx().set_theme(mode.preference());
                 install(ui.ctx(), dark);
                 db_set(app, "theme_mode", &picked);
             }
@@ -12688,17 +12768,45 @@ fn section_appearance(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
         "settings_animation",
         &cur,
         &[
-            ("full", &set_tr(app, "settings.animation_full")),
-            ("minimal", &set_tr(app, "settings.animation_minimal")),
-            ("off", &set_tr(app, "settings.animation_off")),
+            ("full", &set_tr(app, "settings.animation.full")),
+            ("minimal", &set_tr(app, "settings.animation.minimal")),
+            ("off", &set_tr(app, "settings.animation.off")),
         ],
     ) {
-        app.animation = match picked.as_str() {
-            "minimal" => crate::MotionMode::Minimal,
-            "off" => crate::MotionMode::Off,
-            _ => crate::MotionMode::Full,
-        };
+        app.animation = crate::MotionMode::from_stored(&picked);
         db_set(app, "animation_mode", &picked);
+    }
+    ui.add_space(8.0);
+    // 0.4.2: Color presets — each preset row fills the working palette slots
+    // (`color_preset` settings row, read by the event + calendar pickers).
+    settings_field_label(ui, t, &set_tr(app, "settings.presets"));
+    let cur = db_setting(app, "color_preset").unwrap_or_else(|| "default".into());
+    let preset = ui.horizontal(|ui| {
+        let mut picked = None;
+        for name in palette::PRESET_NAMES {
+            let label = set_tr(app, &format!("preset.{name}"));
+            let cols = palette::preset_event_colors(name);
+            let primary = hex_color(&cols[0], t.accent);
+            let selected = cur == name;
+            let resp = ui
+                .add(
+                    egui::Button::new(txt(label, 11.5, t.text))
+                        .fill(if selected { t.accent_container } else { t.surface })
+                        .stroke(Stroke::new(1.0, if selected { t.accent } else { t.border }))
+                        .corner_radius(12.0),
+                )
+                .on_hover_text(cols[..5].join(" · "));
+            let dot = egui::pos2(resp.rect.left() + 10.0, resp.rect.center().y);
+            ui.painter().circle_filled(dot, 4.0, primary);
+            if resp.clicked() {
+                picked = Some(name.to_string());
+            }
+        }
+        picked
+    }).inner;
+    if let Some(picked) = preset {
+        db_set(app, "color_preset", &picked);
+        app.status_line = app.build_status_line();
     }
 }
 
@@ -13159,6 +13267,203 @@ fn section_conflicts(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
     }
 }
 
+/// 0.4.1: the conflicts modal — opened by the topbar ⚠ chip. Lists every
+/// stored conflict (newest-first, via `conflict_summaries`) with kind +
+/// both labels + both timestamps and per-row "Restore local" / "Keep
+/// remote" buttons, plus a "Resolve all (keep remote)" bulk action. The
+/// rows resolve through the existing `resolve_conflict` / outbox paths;
+/// this window only drives them.
+fn conflicts_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
+    let id = egui::Id::unique("conflicts-modal");
+    let open = ctx
+        .data_mut(|d| d.get_persisted::<bool>(id).unwrap_or(false));
+    if !open {
+        return;
+    }
+    let locale = app.locale.clone();
+    let tr = |k: &str| gcalendar_i18n::tr(&locale, k).unwrap_or_default();
+    let mut resolve_one: Option<(String, bool)> = None;
+    let mut resolve_all = false;
+    egui::Window::new(tr("conflict.title"))
+        .id(egui::Id::unique("conflicts-modal-window"))
+        .default_pos([360.0, 200.0])
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.set_min_width(360.0);
+            ui.set_max_width(480.0);
+            // The window is non-collapsible (no title-bar X), so the explicit
+            // ✕ is the only in-surface dismiss affordance (Esc mirrors it).
+            ui.horizontal(|ui| {
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        if ui
+                            .small_button(txt("✕", 10.0, t.muted))
+                            .on_hover_text(tr("popover.close"))
+                            .clicked()
+                        {
+                            close_conflicts_modal(ctx);
+                        }
+                    },
+                );
+            });
+            let open_count = app
+                .conflict_summaries
+                .iter()
+                .filter(|s| !s.expired)
+                .count();
+            if open_count == 0 {
+                ui.add(egui::Label::new(txt(tr("conflict.empty"), 11.5, t.muted)).wrap());
+            }
+            // Bulk action: drop every row keeping the remote side.
+            if open_count > 0 {
+                if ui
+                    .small_button(txt(tr("conflict.resolve_all"), 11.0, t.text2))
+                    .on_hover_text(tr("conflict.resolve_all"))
+                    .clicked()
+                {
+                    resolve_all = true;
+                }
+                ui.add_space(6.0);
+            }
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    // Pair each summary with its stored row: the buttons act
+                    // on the record id (the summaries carry entity ids only).
+                    let rows: Vec<(
+                        gcalendar_core::policy::ConflictSummary,
+                        gcalendar_core::policy::ConflictRecord,
+                    )> = app
+                        .conflict_summaries
+                        .iter()
+                        .filter_map(|s| {
+                            app.conflicts
+                                .iter()
+                                .find(|c| c.entity == format!("{}:{}", s.kind, s.entity_id))
+                                .map(|c| (s.clone(), c.clone()))
+                        })
+                        .collect();
+                    for (s, rec) in rows {
+                        settings_warning_card(ui, t, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(txt("⚠", 12.0, t.warning));
+                                ui.label(strong(conflict_title(app, &rec), 12.0, t.text));
+                                if s.expired {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(txt(tr("conflict.expires"), 10.0, t.muted));
+                                        },
+                                    );
+                                }
+                            });
+                            ui.add_space(4.0);
+                            // local-vs-remote rows: label + change time per side
+                            egui::Frame::default()
+                                .fill(t.surface)
+                                .corner_radius(8.0)
+                                .inner_margin(egui::Margin::same(8))
+                                .show(ui, |ui| {
+                                    for (label, at, key) in [
+                                        (
+                                            s.local_label.clone(),
+                                            s.local_at,
+                                            "settings.conflict_local",
+                                        ),
+                                        (
+                                            s.remote_label.clone(),
+                                            s.remote_at,
+                                            "settings.conflict_remote",
+                                        ),
+                                    ] {
+                                        ui.horizontal(|ui| {
+                                            ui.label(txt(
+                                                format!("{}:", set_tr(app, key)),
+                                                10.5,
+                                                t.accent,
+                                            ));
+                                            ui.label(txt(
+                                                if label.is_empty() { "—".into() } else { label },
+                                                10.5,
+                                                t.text2,
+                                            ));
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.label(txt(
+                                                        gcalendar_i18n::format_datetime(
+                                                            &locale,
+                                                            &at,
+                                                            gcalendar_i18n::DateFormat::Short,
+                                                        ),
+                                                        10.0,
+                                                        t.muted,
+                                                    ));
+                                                },
+                                            );
+                                        });
+                                    }
+                                });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if settings_primary(
+                                            ui,
+                                            t,
+                                            app.dark,
+                                            &format!("↺ {}", tr("conflict.restore_local")),
+                                        ) {
+                                            resolve_one = Some((rec.id.clone(), true));
+                                        }
+                                        ui.add_space(8.0);
+                                        if ui
+                                            .small_button(
+                                                txt(tr("conflict.keep_remote"), 11.0, t.text2),
+                                            )
+                                            .clicked()
+                                        {
+                                            resolve_one = Some((rec.id.clone(), false));
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                        ui.add_space(8.0);
+                    }
+                });
+        });
+    // Mutations happen after the window closes so `app` stays borrowed once.
+    if let Some((id, restore)) = resolve_one {
+        app.resolve_conflict(&id, restore);
+    }
+    if resolve_all {
+        app.resolve_all_conflicts();
+    }
+}
+
+/// 0.4.1: open the conflicts modal (topbar ⚠ chip).
+fn open_conflicts_modal(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_persisted(egui::Id::unique("conflicts-modal"), true));
+}
+
+/// Whether the 0.4.1 conflicts modal is open (egui-persisted flag).
+pub fn conflicts_modal_open(ctx: &egui::Context) -> bool {
+    ctx
+        .data_mut(|d| d.get_persisted::<bool>(egui::Id::unique("conflicts-modal")))
+        .unwrap_or(false)
+}
+
+/// Esc on the conflicts modal: dismiss without resolving (mirrors the ✕
+/// button; no resolution action is taken on the rows).
+pub fn close_conflicts_modal(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_persisted(egui::Id::unique("conflicts-modal"), false));
+}
+
 /// Task D8 §⑥: Storage — gcal's storage-profile section (Tempora lacks it):
 /// where the store lives + a way to move it (reuses the storage.* keys).
 fn section_storage(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
@@ -13192,12 +13497,15 @@ fn section_storage(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
 /// action; closed by the X (the Esc cascade in `main.rs` owns Esc).
 pub fn settings_drawer(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
     // slide-in animation (gm3-drawer-right, 240 ms): width eases 0 → 460.
+    let scale = anim_scale(app);
     let anim_p = app
         .settings_anim_at
         .map(|at| {
-            settings_ease(
-                at.elapsed().as_millis() as f32 / t.drawer_ms.max(1) as f32,
-            )
+            settings_ease(anim_progress(
+                at.elapsed().as_millis() as f32,
+                t.drawer_ms,
+                scale,
+            ))
         })
         .unwrap_or(1.0);
     if anim_p < 1.0 {
@@ -13272,6 +13580,19 @@ pub fn settings_drawer(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- 0.4.2 appearance: animation scale at the easing sites ----
+
+    #[test]
+    fn anim_progress_scales_with_the_motion_tier() {
+        // Off (0.0) → instant completion regardless of elapsed time, even at 0 ms.
+        assert_eq!(anim_progress(0.0, 240, 0.0), 1.0);
+        assert_eq!(undo_toast_ease_scaled(0.0, 0.0), 1.0);
+        // Minimal (0.5) reaches the end state in half the full duration.
+        assert_eq!(anim_progress(120.0, 240, 0.5), 1.0);
+        assert_eq!(anim_progress(60.0, 240, 1.0), 0.25);
+        assert!(undo_toast_ease_scaled(90.0, 0.5) > undo_toast_ease_scaled(90.0, 1.0));
+    }
 
     // ---- task D35: the per-event reminder editor's 5-row cap ----
 

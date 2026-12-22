@@ -149,6 +149,86 @@ pub enum MotionMode {
     Off,
 }
 
+impl MotionMode {
+    /// The value stored in the `animation_mode` settings row.
+    pub const fn key(self) -> &'static str {
+        match self {
+            MotionMode::Full => "full",
+            MotionMode::Minimal => "minimal",
+            MotionMode::Off => "off",
+        }
+    }
+
+    /// Resolve a stored settings row; anything else falls back to `Full`.
+    pub fn from_stored(stored: &str) -> Self {
+        match stored {
+            "minimal" => MotionMode::Minimal,
+            "off" => MotionMode::Off,
+            _ => MotionMode::Full,
+        }
+    }
+
+    /// 0.4.2 animation scale: 1.0 full, 0.5 minimal, 0.0 off (instant).
+    pub fn scale(self) -> f32 {
+        match self {
+            MotionMode::Full => 1.0,
+            MotionMode::Minimal => 0.5,
+            MotionMode::Off => 0.0,
+        }
+    }
+}
+
+/// 0.4.2 appearance: theme selection persisted in the `theme_mode` settings
+/// row. `System` follows the OS light/dark preference (eframe
+/// `ThemePreference::System`), resolved per frame via
+/// [`resolve_theme`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeMode {
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    /// The value stored in the `theme_mode` settings row.
+    pub const fn key(self) -> &'static str {
+        match self {
+            ThemeMode::System => "system",
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
+        }
+    }
+
+    /// Resolve a stored settings row; anything else falls back to `System`.
+    pub fn from_stored(stored: &str) -> Self {
+        match stored {
+            "light" => ThemeMode::Light,
+            "dark" => ThemeMode::Dark,
+            _ => ThemeMode::System,
+        }
+    }
+
+    /// The egui theme preference for the native window.
+    pub fn preference(self) -> egui::ThemePreference {
+        match self {
+            ThemeMode::System => egui::ThemePreference::System,
+            ThemeMode::Light => egui::ThemePreference::Light,
+            ThemeMode::Dark => egui::ThemePreference::Dark,
+        }
+    }
+}
+
+/// 0.4.2: resolve the effective dark flag from the theme mode and the OS
+/// preference (`system_dark` = the OS is in dark mode). `System` follows the
+/// OS; explicit Light/Dark win. Pure — unit-tested.
+pub fn resolve_theme(mode: ThemeMode, system_dark: bool) -> bool {
+    match mode {
+        ThemeMode::System => system_dark,
+        ThemeMode::Light => false,
+        ThemeMode::Dark => true,
+    }
+}
+
 /// Agenda scope (design-copy N27): "21 days" (the existing 21-day window,
 /// default) or "all" (±5 years around the anchor). The choice persists in
 /// the `agenda_scope` settings row (the `shortcut:global`/`sync_policy`
@@ -391,6 +471,9 @@ pub struct GCalendarApp {
     task_lists: Vec<TaskList>,
     tasks: Vec<Task>,
     conflicts: Vec<ConflictRecord>,
+    /// 0.4.1: UI view of `conflicts` (newest-first, TTL-flagged), rebuilt by
+    /// `refresh_conflict_summaries` after every load/resolve/sync tick.
+    conflict_summaries: Vec<gcalendar_core::policy::ConflictSummary>,
 
     selected: Option<String>,
     palette_open: bool,
@@ -446,6 +529,10 @@ pub struct GCalendarApp {
     /// Agenda scope in days (21-day scope).
     agenda_days: i64,
     animation: MotionMode,
+    /// 0.4.2 appearance: theme selection (persisted `theme_mode` row).
+    theme_mode: ThemeMode,
+    /// 0.4.2: the OS dark preference last resolved into `dark`.
+    last_system_dark: bool,
 
     /// §5.4 settings: display zone, default Quick Add target, taskbar flag,
     /// sync policy. Day columns and all-day rows follow `display_tz`.
@@ -598,7 +685,7 @@ impl GCalendarApp {
     ) -> Self {
         let now = SystemClock.now();
         // "System" theme: follow the Windows light/dark preference (spec §5.3).
-        let dark = cc.egui_ctx.system_theme() == Some(egui::Theme::Dark);
+        let system_dark = cc.egui_ctx.system_theme() == Some(egui::Theme::Dark);
         // Where the store lives: `--data-dir` > `GCAL_DATA_DIR` > the remembered
         // pointer > ask the user (first run). Screenshot mode always uses an
         // in-memory demo store so captures never touch real data.
@@ -665,6 +752,19 @@ impl GCalendarApp {
             .as_ref()
             .and_then(|d| d.setting("sync_policy").ok().flatten())
             .unwrap_or_else(|| "incremental".into());
+        // 0.4.2 appearance: theme mode + animation tier (the `sync_policy`
+        // settings-row pattern; missing/corrupted rows fall back to defaults).
+        let theme_mode = db
+            .as_ref()
+            .and_then(|d| d.setting("theme_mode").ok().flatten())
+            .map(|v| ThemeMode::from_stored(&v))
+            .unwrap_or(ThemeMode::System);
+        let dark = resolve_theme(theme_mode, system_dark);
+        let animation = db
+            .as_ref()
+            .and_then(|d| d.setting("animation_mode").ok().flatten())
+            .map(|v| MotionMode::from_stored(&v))
+            .unwrap_or(MotionMode::Full);
         // Topbar (task D4): editable title + density preference.
         let header_title = db
             .as_ref()
@@ -709,6 +809,12 @@ impl GCalendarApp {
             .and_then(|d| d.setting("obsidian_note_folder").ok().flatten())
             .unwrap_or_default();
         let initial_anchor = gcalendar_core::policy::local_date(display_tz.as_deref(), &now);
+        // 0.4.1: derive the conflicts-panel view before the app takes ownership.
+        let conflict_summaries = gcalendar_core::policy::summarize_conflicts(
+            &conflicts,
+            now,
+            parse_conflict_label,
+        );
         let mut app = GCalendarApp {
             clock: SystemClock,
             db,
@@ -725,6 +831,7 @@ impl GCalendarApp {
             task_lists,
             tasks,
             conflicts,
+            conflict_summaries,
             selected: None,
             palette_open: false,
             palette_query: String::new(),
@@ -749,7 +856,9 @@ impl GCalendarApp {
             status_line: String::new(),
             snap_minutes: 15,
             agenda_days: 21,
-            animation: MotionMode::Full,
+            animation,
+            theme_mode,
+            last_system_dark: system_dark,
             display_tz,
             default_account_id,
             taskbar_enabled,
@@ -799,6 +908,7 @@ impl GCalendarApp {
             vault_watcher: None,
             vault_dirty_at: None,
         };
+        cc.egui_ctx.set_theme(app.theme_mode.preference());
         ui::install(&cc.egui_ctx, app.dark);
         if let Some(d) = app.db.as_ref() {
             // Crash recovery: ops left `in_flight` by a previous run are handed
@@ -827,6 +937,8 @@ impl GCalendarApp {
                     if app.taskbar_enabled { "1" } else { "0" }.to_string(),
                 ),
                 ("sync_policy", app.sync_policy.clone()),
+                ("theme_mode", app.theme_mode.key().to_string()),
+                ("animation_mode", app.animation.key().to_string()),
                 // N27: the agenda scope row is self-describing too.
                 ("agenda_scope", app.agenda_scope.key().to_string()),
                 // Obsidian Phase 1: the vault connector rows too (empty path/
@@ -1742,6 +1854,8 @@ impl GCalendarApp {
         self.conflicts = conflicts;
         // The palette's cached FTS results may now be stale.
         self.palette_hits = None;
+        // 0.4.1: keep the conflicts-panel view in step with the fresh rows.
+        self.refresh_conflict_summaries();
         if accounts_changed && self.screenshot.is_none() {
             self.refresh_has_tokens();
         }
@@ -1907,6 +2021,7 @@ impl GCalendarApp {
         self.task_lists = task_lists;
         self.tasks = tasks;
         self.conflicts = conflicts;
+        self.refresh_conflict_summaries();
         self.selected = None;
         self.selected_account =
             self.accounts.iter().find(|a| a.is_primary).map(|a| a.id.clone());
@@ -2390,7 +2505,34 @@ impl GCalendarApp {
             let _ = db.delete_conflict(conflict_id);
         }
         self.conflicts.retain(|c| c.id != conflict_id);
+        self.refresh_conflict_summaries();
         self.status_line = self.build_status_line();
+    }
+
+    /// "Keep remote" in bulk (0.4.1): drop every stored conflict row without
+    /// pushing anything — the remote snapshot already won, so the next pull
+    /// re-upserts it. Pure `Db::delete_conflict` loop over the stored rows.
+    pub fn resolve_all_conflicts(&mut self) {
+        if let Some(db) = self.db.as_ref() {
+            for rec in self.conflicts.clone() {
+                let _ = db.delete_conflict(&rec.id);
+            }
+        }
+        self.conflicts.clear();
+        self.refresh_conflict_summaries();
+        self.status_line = self.build_status_line();
+    }
+
+    /// 0.4.1: rebuild the conflicts-panel view (`ConflictSummary`) from the
+    /// currently loaded rows. Kept in sync by every path that mutates
+    /// `self.conflicts` (reload, demo load, resolve, resolve-all).
+    pub fn refresh_conflict_summaries(&mut self) {
+        let now = self.clock.now();
+        self.conflict_summaries = gcalendar_core::policy::summarize_conflicts(
+            &self.conflicts,
+            now,
+            parse_conflict_label,
+        );
     }
 
     /// Reminder scheduler tick (FR-8/FR-9): expand occurrences inside the
@@ -2605,6 +2747,7 @@ impl GCalendarApp {
             calendar_form_modal,
             calendar_share_modal,
             ics_import_open: self.ics_import_open,
+            conflicts_modal: ui::conflicts_modal_open(ctx),
             palette_open: self.palette_open,
             quickadd_open: self.quickadd_open,
             storage_prompt: self.storage_prompt,
@@ -2625,7 +2768,8 @@ impl GCalendarApp {
     /// (the detail panel), `ics_import_open`, `storage_prompt`,
     /// `oauth_wizard`, the migration modal, the reminder-editor modal, the
     /// calendar delete dialog, the calendar form modal and the Share-calendar
-    /// modal (five egui-persisted), `grid_drag`, `grid_card_drag`.
+    /// modal (five egui-persisted), the 0.4.1 conflicts modal (sixth
+    /// egui-persisted), `grid_drag`, `grid_card_drag`.
     ///
     /// Deliberately NOT included: reminder toasts — they are passive,
     /// non-modal cards with explicit dismiss/snooze buttons, and a stray
@@ -2643,6 +2787,7 @@ impl GCalendarApp {
             || self.editor_open
             || self.selected.is_some()
             || self.ics_import_open
+            || ui::conflicts_modal_open(ctx)
             || self.storage_prompt
             || self.oauth_wizard.is_some()
             || self.grid_drag.is_some()
@@ -2674,6 +2819,7 @@ impl GCalendarApp {
             EscTarget::CalendarForm => ui::close_calendar_form_modal(ctx),
             EscTarget::CalendarShare => ui::close_calendar_share_modal(ctx),
             EscTarget::IcsImport => self.ics_import_open = false,
+            EscTarget::ConflictsModal => ui::close_conflicts_modal(ctx),
             EscTarget::Palette => self.palette_open = false,
             EscTarget::QuickAdd => {
                 self.quickadd_open = false;
@@ -2793,6 +2939,9 @@ pub enum EscTarget {
     CalendarShare,
     /// Close the .ics import window (gcalendar-only).
     IcsImport,
+    /// Close the conflicts modal (0.4.1: dismiss without resolving; the
+    /// ⚠ topbar chip reopens it).
+    ConflictsModal,
     /// Close the command palette / search window (Ctrl+K surface).
     Palette,
     /// Close Quick Add (≈ quick-create); also drops a stale grid prefill.
@@ -2822,6 +2971,8 @@ pub struct OverlaySnapshot {
     pub calendar_form_modal: bool,
     pub calendar_share_modal: bool,
     pub ics_import_open: bool,
+    /// 0.4.1 conflicts modal (egui-persisted; closed by its ✕ / Esc).
+    pub conflicts_modal: bool,
     pub palette_open: bool,
     pub quickadd_open: bool,
     pub storage_prompt: bool,
@@ -2841,6 +2992,7 @@ pub fn next_esc_target(s: &OverlaySnapshot) -> EscTarget {
         (s.oauth_wizard, EscTarget::OauthWizard),
         (s.migration_modal, EscTarget::MigrationModal),
         (s.reminder_editor_modal, EscTarget::ReminderEditor),
+        (s.conflicts_modal, EscTarget::ConflictsModal),
         (s.ics_import_open, EscTarget::IcsImport),
         (s.palette_open, EscTarget::Palette),
         (s.quickadd_open, EscTarget::QuickAdd),
@@ -3551,6 +3703,36 @@ fn demo_conflicts(now: &DateTime<Utc>) -> Vec<ConflictRecord> {
     }]
 }
 
+/// 0.4.1: label parser for [`gcalendar_core::policy::summarize_conflicts`] —
+/// one-line "summary" from a conflict snapshot JSON plus its change time
+/// (`startAt`/`start_at`, else `updatedAt`/`updated_at`, RFC 3339). `None`
+/// for empty/garbage payloads (the summary then falls back to `created_at`).
+fn parse_conflict_label(json: &str) -> Option<(String, DateTime<Utc>)> {
+    let raw = json.trim();
+    if raw.is_empty() || raw == "{}" {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let label = v
+        .get("summary")
+        .or_else(|| v.get("title"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let time = v
+        .get("startAt")
+        .or_else(|| v.get("start_at"))
+        .or_else(|| v.get("updatedAt"))
+        .or_else(|| v.get("updated_at"))
+        .and_then(|x| x.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc));
+    if label.is_empty() && time.is_none() {
+        return None;
+    }
+    Some((label, time.unwrap_or_default()))
+}
+
 fn save_png(ctx: &egui::Context, app: &mut GCalendarApp, path: &str) {
     // 0.38: `Context::screen_rect` is gone; the viewport rect (the full area
     // egui was given, == the old screen rect for a plain window) replaces it.
@@ -3590,6 +3772,17 @@ impl eframe::App for GCalendarApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame += 1;
+        // 0.4.2: follow OS theme changes live while the mode is `System`.
+        // Re-resolve per frame; an explicit Light/Dark choice wins.
+        let system_dark = ui.ctx().system_theme() == Some(egui::Theme::Dark);
+        if system_dark != self.last_system_dark || self.theme_mode != ThemeMode::System {
+            self.last_system_dark = system_dark;
+            let dark = resolve_theme(self.theme_mode, system_dark);
+            if dark != self.dark {
+                self.dark = dark;
+                ui::install(ui.ctx(), dark);
+            }
+        }
         ui::draw(ui, self);
         // task B7: the credentials wizard floats above every view, drawn
         // from the login plumbing (ui.rs stays untouched for the other
@@ -3748,8 +3941,9 @@ mod tests {
     use eframe::egui;
 
     use super::{
-        DeleteCalendarOutcome, EscTarget, GCalendarApp, KeyAction, KeyGate, MotionMode,
-        OAuthWizard, OverlaySnapshot, QuickAddMode, SearchFilter, SystemClock, ViewMode,
+        resolve_theme, DeleteCalendarOutcome, EscTarget, GCalendarApp, KeyAction, KeyGate,
+        MotionMode, OAuthWizard, OverlaySnapshot, QuickAddMode, SearchFilter, SystemClock,
+        ThemeMode, ViewMode,
         data::{demo_accounts, demo_calendars, demo_events, demo_task_lists, demo_tasks},
         demo_conflicts, draw_oauth_wizard, event_reminders_op_payload, key_action, mask_secret,
         next_esc_target, oauth_first_incomplete_step, oauth_step_complete,
@@ -3759,6 +3953,34 @@ mod tests {
     use crate::storage::DataLocation;
     use gcalendar_core::Clock as _; // brings `SystemClock::now` into scope
     use gcalendar_core::models::{Reminder, ReminderMethod, ReminderUnit};
+
+    // ---- 0.4.2 appearance: theme resolution + animation scale ----
+
+    #[test]
+    fn resolve_theme_follows_system_only_in_system_mode() {
+        assert!(resolve_theme(ThemeMode::System, true));
+        assert!(!resolve_theme(ThemeMode::System, false));
+        assert!(!resolve_theme(ThemeMode::Light, true));
+        assert!(!resolve_theme(ThemeMode::Light, false));
+        assert!(resolve_theme(ThemeMode::Dark, false));
+        assert!(resolve_theme(ThemeMode::Dark, true));
+        assert_eq!(ThemeMode::from_stored("dark"), ThemeMode::Dark);
+        assert_eq!(ThemeMode::from_stored("light"), ThemeMode::Light);
+        assert_eq!(ThemeMode::from_stored("system"), ThemeMode::System);
+        assert_eq!(ThemeMode::from_stored("garbage"), ThemeMode::System);
+        assert_eq!(ThemeMode::Dark.key(), "dark");
+    }
+
+    #[test]
+    fn animation_scale_maps_tiers_to_one_half_zero() {
+        assert_eq!(MotionMode::Full.scale(), 1.0);
+        assert_eq!(MotionMode::Minimal.scale(), 0.5);
+        assert_eq!(MotionMode::Off.scale(), 0.0);
+        assert_eq!(MotionMode::from_stored("off"), MotionMode::Off);
+        assert_eq!(MotionMode::from_stored("minimal"), MotionMode::Minimal);
+        assert_eq!(MotionMode::from_stored("nope"), MotionMode::Full);
+        assert_eq!(MotionMode::Minimal.key(), "minimal");
+    }
 
     // ---- task D34: the calendar delete gate ----
 
@@ -4011,7 +4233,7 @@ mod tests {
     fn esc_cascade_each_overlay_maps_to_its_target() {
         // One field open at a time → the matching target, for every surface
         // in the cascade (the full overlay list the app can show).
-        let fields: [(&str, fn(&mut OverlaySnapshot), EscTarget); 13] = [
+        let fields: [(&str, fn(&mut OverlaySnapshot), EscTarget); 14] = [
             ("grid_card_drag", |s| s.grid_card_drag = true, EscTarget::GridCardDrag),
             ("grid_drag", |s| s.grid_drag = true, EscTarget::GridDrag),
             ("calendar_delete_modal", |s| s.calendar_delete_modal = true, EscTarget::CalendarDelete),
@@ -4020,6 +4242,7 @@ mod tests {
             ("oauth_wizard", |s| s.oauth_wizard = true, EscTarget::OauthWizard),
             ("migration_modal", |s| s.migration_modal = true, EscTarget::MigrationModal),
             ("reminder_editor_modal", |s| s.reminder_editor_modal = true, EscTarget::ReminderEditor),
+            ("conflicts_modal", |s| s.conflicts_modal = true, EscTarget::ConflictsModal),
             ("ics_import_open", |s| s.ics_import_open = true, EscTarget::IcsImport),
             ("palette_open", |s| s.palette_open = true, EscTarget::Palette),
             ("quickadd_open", |s| s.quickadd_open = true, EscTarget::QuickAdd),
@@ -4307,6 +4530,11 @@ mod tests {
             task_lists: demo_task_lists(),
             tasks: demo_tasks(),
             conflicts: demo_conflicts(&now),
+            conflict_summaries: gcalendar_core::policy::summarize_conflicts(
+                &demo_conflicts(&now),
+                now,
+                crate::parse_conflict_label,
+            ),
             selected: None,
             palette_open: false,
             palette_query: String::new(),
@@ -4332,6 +4560,8 @@ mod tests {
             snap_minutes: 15,
             agenda_days: 21,
             animation: MotionMode::Full,
+            theme_mode: ThemeMode::System,
+            last_system_dark: false,
             display_tz: None,
             default_account_id: None,
             taskbar_enabled: true,

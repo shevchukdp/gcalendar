@@ -9,9 +9,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 The 0.4 series (in development, will be merged and released in order):
 
-- **0.4.1 — Sync conflict visualization**: per-entity LWW conflict UI ("restore local" / "keep remote", bulk resolve)
-- **0.4.2 — Appearance**: system theme sync (auto light/dark), color presets (Sunset/Ocean/Forest/Berry), animation toggle (Full/Minimal/Off)
 - **0.4.3 — Quick Add NLP**: locale-aware recurrence phrases ("every Monday", "next Friday 10-11") + expanded recurrence presets
+
+## [0.4.2] - 2026-12-22
+
+### Highlights
+
+- **Follow your system theme.** The new Appearance section switches the app to System / Light / Dark; in System mode it re-resolves live when the OS theme changes.
+- **Color presets.** Four curated 11-color palettes (Sunset, Ocean, Forest, Berry) in the event color picker, the calendar form, and the Appearance section — pick, and the palette is applied.
+- **Animation control.** Full / Minimal / Off: Off makes every transition instant (reduced-motion friendly).
+
+### Added
+
+- `src/main.rs`: `ThemeMode` + `resolve_theme(mode, system_dark)` (unit-tested), persisted via the existing settings row; eframe `ThemePreference` for the native window, re-resolved every frame in System mode
+- `crates/core/src/palette.rs`: `PRESET_NAMES` / `preset_event_colors` (4×11 AA pairs, validated by tests); preset row in the event detail picker, the D33 calendar form and the drawer
+- Motion: `MotionMode::scale()` (1.0 / 0.5 / 0.0) consumed at the existing animation sites (drawer slide, agenda segments, undo toast)
+- i18n: `settings.theme.*` / `settings.animation.*` / `settings.presets` / `preset.*` in en/ru/uk/de + TS mirror (all four records)
+
+### Changed
+
+- Version 0.4.1 → 0.4.2 (workspace, Tauri, npm, installer, both lockfiles)
+
+## [0.4.1] - 2026-12-22
+
+### Highlights
+
+- **Sync conflicts are visible now.** When the app and Google disagree (LWW sync), a ⚠ badge in the top bar opens the conflict list: every conflict shows both sides (local vs remote, timestamps) and lets you **Restore local** or **Keep remote** per item — or **Resolve all (keep remote)** in one click.
+
+### Added
+
+- `crates/core/src/policy.rs`: pure `ConflictSummary` + `summarize_conflicts` (newest-first by `remote_at`, expiry via `CONFLICT_TTL_DAYS`, 3 unit tests)
+- `crates/db::list_conflicts_limit` reader over the existing conflict table (no schema change)
+- Conflicts modal in `src/ui.rs` (rows with both sides, expired flag, empty state; ✕ button + Esc via a new `EscTarget::ConflictsModal` in the Esc cascade)
+- i18n: `conflict.restore_local` / `conflict.resolve_all` / `conflict.empty` / `conflict.expires` in en/ru/uk/de + TS mirror (all four records)
+
+### Changed
+
+- Version 0.4.0 → 0.4.1 (workspace, Tauri, npm, installer, both lockfiles)
 
 ## [0.4.0] - 2026-12-22
 
