@@ -516,6 +516,9 @@ pub struct GCalendarApp {
     /// has no native file dialog — same pattern as the storage chooser).
     ics_import_open: bool,
     ics_import_path: String,
+    /// Status of the last import attempt: true when the file was read and
+    /// parsed, so the modal can clear the path only on success.
+    ics_import_ok: bool,
     /// Grid drag-to-create prefill: the exact `[start, end)` range + all-day
     /// flag the user painted on the week/day time grid. `None` = the dialog
     /// keeps its default (now → now + snap). Consumed by `submit_quick_add`.
@@ -868,6 +871,7 @@ impl GCalendarApp {
             quickadd_handoff_to_editor: false,
             ics_import_open: false,
             ics_import_path: String::new(),
+            ics_import_ok: false,
             quickadd_prefill: None,
             grid_drag: None,
             grid_card_drag: None,
@@ -2196,6 +2200,16 @@ impl GCalendarApp {
         if db.upsert_event(e).is_err() {
             return;
         }
+        // The outbox is a Google-only queue: local accounts (e.g. an .ics
+        // import into a local calendar) must never queue a Google insert.
+        let is_google = self
+            .accounts
+            .iter()
+            .find(|a| a.id == e.account_id)
+            .is_none_or(|a| a.provider.eq_ignore_ascii_case("google"));
+        if !is_google {
+            return;
+        }
         let (start, end) = if e.all_day {
             (
                 serde_json::json!({"date": e.start.format("%Y-%m-%d").to_string()}),
@@ -2259,87 +2273,146 @@ impl GCalendarApp {
         };
     }
 
-    /// "Import .ics…" (header menu): reads and parses the typed path and
-    /// merges every parseable VEVENT as a new local row — provenance Local,
-    /// i.e. no external id, source key or etag (the model has no provenance
-    /// field; `external_id = None` is the local marker, the same semantics
-    /// as `transfer::copy_plan`). Account/calendar resolution mirrors Quick
-    /// Add (`submit_quick_add`): selected account → default → demo work
-    /// account; the account's first calendar, else `cal-local`.
+    /// Target account for an item created outside a specific account form
+    /// (Quick Add, .ics import): selected account → default → demo work.
+    pub fn import_target_account(&self) -> String {
+        self.selected_account
+            .clone()
+            .or_else(|| self.default_account_id.clone())
+            .unwrap_or_else(|| data::WORK.to_string())
+    }
+
+    /// Target calendar for the import account: the account's first calendar,
+    /// else `cal-local`.
+    pub fn import_target_calendar(&self, account_id: &str) -> String {
+        self.calendars
+            .iter()
+            .find(|c| c.account_id == account_id)
+            .map(|c| c.id.clone())
+            .unwrap_or_else(|| "cal-local".to_string())
+    }
+
+    /// "Import .ics…" (header menu): reads the typed path, parses it strictly
+    /// ([`gcalendar_core::parse_ics_in`]), skips events whose UID already
+    /// exists on the target account ([`gcalendar_core::dedup_by_uid`]), and
+    /// merges the rest as new rows (Quick-Add pattern: `persist_event` +
+    /// `events.push`). `persist_event` queues a Google outbox insert only
+    /// when the account is a Google account. The outcome — imported, skipped
+    /// (dedup + parse warnings), failed — lands in the status line; an empty
+    /// or unreadable path is a localized error.
     pub fn submit_ics_import(&mut self) {
         let path = self.ics_import_path.trim().to_string();
         self.ics_import_open = false;
         if path.is_empty() {
+            self.status_line = gcalendar_i18n::tr(&self.locale, "ics.path_required")
+                .unwrap_or_else(|| "Enter a path to an .ics file".into());
             return;
         }
-        let content = match std::fs::read_to_string(&path) {
+        self.import_ics_file(&path);
+        if self.ics_import_ok {
+            self.ics_import_path.clear();
+        }
+    }
+
+    /// Import the .ics file at `path` (called from the modal; also the
+    /// direct entry point for tests). Sets `status_line`; never panics.
+    pub fn import_ics_file(&mut self, path: &str) {
+        let path = path.trim();
+        self.ics_import_ok = false;
+        if path.is_empty() {
+            self.status_line = gcalendar_i18n::tr(&self.locale, "ics.path_required")
+                .unwrap_or_else(|| "Enter a path to an .ics file".into());
+            return;
+        }
+        let content = match std::fs::read_to_string(path) {
             Ok(c) => c,
             Err(e) => {
                 self.status_line = gcalendar_i18n::fmt_msg(
-                    &gcalendar_i18n::tr(&self.locale, "ics.import_failed").unwrap_or_default(),
+                    &gcalendar_i18n::tr(&self.locale, "ics.parse_error").unwrap_or_default(),
                     &[&e.to_string()],
                 );
                 return;
             }
         };
-        let imp = gcalendar_core::parse_ics(&content);
-        if imp.events.is_empty() {
-            self.status_line =
-                gcalendar_i18n::tr(&self.locale, "ics.import_failed").unwrap_or_default();
-            return;
-        }
-        let acc = self
-            .selected_account
-            .clone()
-            .or_else(|| self.default_account_id.clone())
-            .unwrap_or_else(|| data::WORK.to_string());
-        let calendar = self
-            .calendars
+        let acc = self.import_target_account();
+        let calendar = self.import_target_calendar(&acc);
+        let imp = match gcalendar_core::parse_ics_in(&content, &acc, &calendar) {
+            Ok(imp) => imp,
+            Err(err) => {
+                self.status_line = gcalendar_i18n::fmt_msg(
+                    &gcalendar_i18n::tr(&self.locale, "ics.parse_error").unwrap_or_default(),
+                    &[&err.to_string()],
+                );
+                return;
+            }
+        };
+        // Existing UIDs on the target account: a re-import of the same file
+        // must skip, not duplicate. The DB is the source of truth when
+        // present; the in-memory list covers a DB-less app.
+        let mut existing: Vec<Event> = self
+            .events
             .iter()
-            .find(|c| c.account_id == acc)
-            .map(|c| c.id.clone())
-            .unwrap_or_else(|| "cal-local".to_string());
+            .filter(|e| e.account_id == acc && e.external_id.is_some())
+            .cloned()
+            .collect();
+        if let Some(db) = self.db.as_ref() {
+            let from = Utc.with_ymd_and_hms(2000, 1, 1, 0, 0, 0).unwrap();
+            let to = Utc.with_ymd_and_hms(2100, 1, 1, 0, 0, 0).unwrap();
+            if let Ok(rows) = db.list_events(Some(std::slice::from_ref(&acc)), from, to) {
+                existing.extend(rows);
+            }
+        }
+        let drafts = gcalendar_core::dedup_by_uid(&imp.events, &existing);
+        let duplicate_skips = imp.events.len() - drafts.len();
         let stamp = Utc::now().timestamp_millis();
         let mut imported = 0usize;
-        for (i, draft) in imp.events.iter().enumerate() {
+        let mut failed = 0usize;
+        for (i, draft) in drafts.iter().enumerate() {
             let mut e = draft.event.clone();
-            // Fresh local identity: a file UID must not collide with
-            // ux_events_account_external on a re-import of the same file.
+            // Fresh local identity so the row never collides by id.
             e.id = format!("local-ics-{stamp}-{i}");
             e.account_id = acc.clone();
             e.calendar_id = calendar.clone();
             if !e.validate().is_empty() {
+                failed += 1;
                 continue;
             }
             self.persist_event(&e);
             self.events.push(e);
             imported += 1;
         }
-        let msg = if imported > 0 {
-            let ok = gcalendar_i18n::fmt_msg(
-                &gcalendar_i18n::tr(&self.locale, "ics.import_ok").unwrap_or_default(),
-                &[&imported.to_string()],
-            );
-            let skipped = imp.events.len() - imported;
-            if skipped > 0 {
-                format!(
-                    "{} · {}",
-                    ok,
-                    gcalendar_i18n::fmt_msg(
-                        &gcalendar_i18n::tr(&self.locale, "ics.warnings").unwrap_or_default(),
-                        &[&skipped.to_string()],
-                    )
-                )
-            } else {
-                ok
+        let failed = failed + imp.warnings.len();
+        let skipped = duplicate_skips + imp.warnings.len();
+        self.status_line = self.ics_import_summary(imported, skipped, failed);
+        self.ics_import_ok = true;
+    }
+
+    /// Localized "imported / skipped / failed" summary for the status line.
+    pub fn ics_import_summary(&self, imported: usize, skipped: usize, failed: usize) -> String {
+        let part = |key: &str, n: usize| {
+            if n == 0 {
+                return String::new();
             }
-        } else {
-            gcalendar_i18n::tr(&self.locale, "ics.import_failed")
-                .unwrap_or_default()
-                .to_string()
+            gcalendar_i18n::fmt_msg(
+                &gcalendar_i18n::tr(&self.locale, key).unwrap_or_default(),
+                &[&n.to_string()],
+            )
         };
-        self.status_line = msg;
-        self.ics_import_path.clear();
+        let parts: Vec<String> = [
+            part("ics.imported", imported),
+            part("ics.skipped", skipped),
+            part("ics.failed", failed),
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+        if parts.is_empty() {
+            return gcalendar_i18n::fmt_msg(
+                &gcalendar_i18n::tr(&self.locale, "ics.parse_error").unwrap_or_default(),
+                &[&gcalendar_i18n::tr(&self.locale, "ics.no_events").unwrap_or_default()],
+            );
+        }
+        parts.join(" · ")
     }
 
     /// Persists an edited event and queues its `update` op, so detail-panel
@@ -4841,6 +4914,129 @@ mod tests {
         assert_eq!(AgendaScope::from_stored("21D"), AgendaScope::TwentyOneDays);
     }
 
+    // ---- 0.5.2 ICS import: path read → parse → UID dedup → outbox ----
+
+    fn ics_tmp_file(name: &str, body: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("gcal-ics-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        p
+    }
+
+    const ICS_TWO: &str = "\
+BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:ics-a
+DTSTART:20261215T100000Z
+DTEND:20261215T103000Z
+SUMMARY:Imported timed
+END:VEVENT
+BEGIN:VEVENT
+UID:ics-b
+DTSTART;VALUE=DATE:20261220
+SUMMARY:Imported all-day
+END:VEVENT
+END:VCALENDAR
+";
+
+    fn ics_app(provider: &str) -> GCalendarApp {
+        let mut app = wizard_test_app();
+        app.accounts[0].provider = provider.into();
+        app.selected_account = Some(app.accounts[0].id.clone());
+        // sync_queue.account_id references accounts(id): seed the chosen
+        // account into the in-memory store so a Google insert can enqueue.
+        let db = app.db.as_ref().unwrap();
+        db.upsert_account(&app.accounts[0]).unwrap();
+        app
+    }
+
+    #[test]
+    fn import_ics_file_inserts_events_and_dedups_by_uid_on_reimport() {
+        let mut app = ics_app("local");
+        let p = ics_tmp_file("two.ics", ICS_TWO);
+        let path = p.to_string_lossy().to_string();
+        let before = app.events.len();
+        app.import_ics_file(&path);
+        assert_eq!(app.events.len(), before + 2, "status: {}", app.status_line);
+        let imported: Vec<_> = app
+            .events
+            .iter()
+            .filter(|e| e.id.starts_with("local-ics-"))
+            .collect();
+        assert_eq!(imported.len(), 2);
+        assert!(imported.iter().all(|e| e.account_id == app.accounts[0].id));
+        assert!(imported.iter().any(|e| e.external_id.as_deref() == Some("ics-a")));
+        assert!(imported.iter().any(|e| e.all_day && e.external_id.as_deref() == Some("ics-b")));
+        // non-Google account: local rows only, no Google outbox insert
+        let db = app.db.as_ref().unwrap();
+        assert!(db.pending_ops(&app.accounts[0].id).unwrap().is_empty());
+        // status line reports imported 2
+        assert!(app.status_line.contains("2"), "{}", app.status_line);
+
+        // Re-import the same file: every UID already exists → nothing added
+        app.import_ics_file(&path);
+        assert_eq!(app.events.len(), before + 2, "re-import must dedup by UID");
+        assert!(app.status_line.contains('2'), "skipped 2: {}", app.status_line);
+        assert!(!app.status_line.contains("imported"), "{}", app.status_line);
+    }
+
+    #[test]
+    fn import_ics_file_queues_google_outbox_for_google_account() {
+        let mut app = ics_app("google");
+        let p = ics_tmp_file("google.ics", ICS_TWO);
+        app.import_ics_file(&p.to_string_lossy());
+        let db = app.db.as_ref().unwrap();
+        let ops = db.pending_ops(&app.accounts[0].id).unwrap();
+        assert_eq!(ops.len(), 2, "one insert op per imported Google event");
+        assert!(ops.iter().all(|o| o.1 == "event" && o.3 == "insert"));
+    }
+
+    #[test]
+    fn import_ics_file_reports_localized_errors() {
+        let mut app = wizard_test_app();
+        app.locale = "uk".into();
+        // empty path → localized path error, modal-visible status; no panic
+        app.import_ics_file("   ");
+        assert_eq!(
+            app.status_line,
+            gcalendar_i18n::tr("uk", "ics.path_required").unwrap()
+        );
+        // missing file → parse_error template filled with the OS error
+        app.import_ics_file("/definitely/not/here.ics");
+        let tpl = gcalendar_i18n::tr("uk", "ics.parse_error").unwrap();
+        let prefix = tpl.split("{}").next().unwrap();
+        assert!(app.status_line.starts_with(prefix), "{}", app.status_line);
+        // unparseable DTSTART → IcsError → parse_error, nothing imported
+        let p = ics_tmp_file(
+            "bad.ics",
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:bad\nDTSTART:not-a-date\nSUMMARY:Broken\nEND:VEVENT\nEND:VCALENDAR\n",
+        );
+        let before = app.events.len();
+        app.import_ics_file(&p.to_string_lossy());
+        assert_eq!(app.events.len(), before);
+        assert!(app.status_line.contains("DTSTART"), "{}", app.status_line);
+    }
+
+    #[test]
+    fn submit_ics_import_clears_path_only_on_success() {
+        let mut app = wizard_test_app();
+        app.ics_import_open = true;
+        app.ics_import_path = "  ".into();
+        app.submit_ics_import();
+        assert!(!app.ics_import_open, "modal closes after submit");
+        assert!(!app.ics_import_ok);
+        app.ics_import_path = "/definitely/not/here.ics".into();
+        app.submit_ics_import();
+        assert_eq!(app.ics_import_path, "/definitely/not/here.ics", "kept for retry on failure");
+        let p = ics_tmp_file("ok.ics", ICS_TWO);
+        app.ics_import_path = p.to_string_lossy().to_string();
+        app.submit_ics_import();
+        assert!(app.ics_import_ok, "status: {}", app.status_line);
+        assert!(app.ics_import_path.is_empty(), "cleared on success");
+    }
+
     // ---- credentials-wizard input (user report: "input form do not take
     // text"): headless egui passes over the REAL `draw_oauth_wizard`, with
     // synthetic pointer + text events, asserting the two step-3 fields take
@@ -4892,6 +5088,7 @@ mod tests {
             quickadd_handoff_to_editor: false,
             ics_import_open: false,
             ics_import_path: String::new(),
+            ics_import_ok: false,
             quickadd_prefill: None,
             grid_drag: None,
             grid_card_drag: None,

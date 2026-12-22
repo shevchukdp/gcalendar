@@ -9,8 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 The 0.5 series (in development, will be merged and released in order):
 
-- **0.5.2 — ICS import**: parser + modal + UID dedup
 - **0.5.3 — Backup & restore**: full JSON export/restore with version checking
+
+## [0.5.2] - 2026-12-22
+
+### Highlights
+
+- **Import your calendar files.** Open an .ics file (Outlook, Apple, others) and its events appear in gcalendar — with recurrence, all-day events, and tentative/cancelled status. Re-importing the same file doesn't duplicate (dedup by UID).
+
+### Added
+
+- `crates/core/src/ics.rs`: strict `parse_ics_in` (account/calendar stamped, unparseable DTSTART → error) + `dedup_by_uid` + STATUS mapping; 10 unit tests
+- `src/main.rs`: `import_ics_file` with a localized import summary; Google outbox queued only for google accounts
+- `src/ui.rs`: Import .ics modal (path + Import/Cancel, Enter submits, Esc/X close) wired into the esc-cascade
+- i18n: 9 `ics.*` keys in en/ru/uk/de + TS mirror (all four records)
+
+### Changed
+
+- Version 0.5.1 → 0.5.2 (workspace, Tauri, npm, installer, both lockfiles)
 
 ## [0.5.1] - 2026-12-22
 

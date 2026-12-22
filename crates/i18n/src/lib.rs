@@ -398,6 +398,15 @@ fn en() -> HashMap<&'static str, &'static str> {
         "oauth.connected" => "Connected!",
         // iCal (.ics) export/import
         "ics.export" => "Export .ics",
+        "ics.title" => "Import .ics",
+        "ics.path_hint" => "Path to an .ics file",
+        "ics.cancel" => "Cancel",
+        "ics.path_required" => "Enter a path to an .ics file",
+        "ics.parse_error" => "Not a valid .ics file: {}",
+        "ics.no_events" => "no events in the file",
+        "ics.imported" => "{} imported",
+        "ics.skipped" => "{} skipped",
+        "ics.failed" => "{} failed",
         "ics.export_range" => "Export current range (.ics)",
         "ics.import" => "Import .ics…",
         "ics.import_ok" => "Imported {} events",
@@ -1039,6 +1048,15 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "oauth.connected" => "Подключено!",
         // iCal (.ics) экспорт/импорт
         "ics.export" => "Экспорт .ics",
+        "ics.title" => "Импорт .ics",
+        "ics.path_hint" => "Путь к файлу .ics",
+        "ics.cancel" => "Отмена",
+        "ics.path_required" => "Укажите путь к файлу .ics",
+        "ics.parse_error" => "Файл не является корректным .ics: {}",
+        "ics.no_events" => "в файле нет событий",
+        "ics.imported" => "импортировано: {}",
+        "ics.skipped" => "пропущено: {}",
+        "ics.failed" => "ошибок: {}",
         "ics.export_range" => "Экспорт текущего диапазона (.ics)",
         "ics.import" => "Импорт .ics…",
         "ics.import_ok" => "Импортировано {} событий",
@@ -1666,6 +1684,15 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "oauth.connected" => "Під'єднано!",
         // iCal (.ics) експорт/імпорт
         "ics.export" => "Експорт .ics",
+        "ics.title" => "Імпорт .ics",
+        "ics.path_hint" => "Шлях до файлу .ics",
+        "ics.cancel" => "Скасувати",
+        "ics.path_required" => "Укажіть шлях до файлу .ics",
+        "ics.parse_error" => "Файл не є коректним .ics: {}",
+        "ics.no_events" => "у файлі немає подій",
+        "ics.imported" => "імпортовано: {}",
+        "ics.skipped" => "пропущено: {}",
+        "ics.failed" => "помилок: {}",
         "ics.export_range" => "Експорт поточного діапазону (.ics)",
         "ics.import" => "Імпорт .ics…",
         "ics.import_ok" => "Імпортовано {} подій",
@@ -2376,6 +2403,15 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "oauth.connected" => "Verbunden!",
         // iCal (.ics) Export/Import
         "ics.export" => ".ics exportieren",
+        "ics.title" => ".ics importieren",
+        "ics.path_hint" => "Pfad zu einer .ics-Datei",
+        "ics.cancel" => "Abbrechen",
+        "ics.path_required" => "Bitte einen Pfad zu einer .ics-Datei angeben",
+        "ics.parse_error" => "Keine gültige .ics-Datei: {}",
+        "ics.no_events" => "keine Termine in der Datei",
+        "ics.imported" => "{} importiert",
+        "ics.skipped" => "{} übersprungen",
+        "ics.failed" => "{} fehlgeschlagen",
         "ics.export_range" => "Aktuellen Zeitraum (.ics) exportieren",
         "ics.import" => ".ics importieren…",
         "ics.import_ok" => "{} Termine importiert",
@@ -3426,6 +3462,17 @@ mod tests {
             "err.not_directory",
             "err.event_not_found",
             "err.network",
+            // 0.5.2 ICS import: the TS mirror's NEW_KEYS list carries these too
+            "ics.import",
+            "ics.title",
+            "ics.path_hint",
+            "ics.cancel",
+            "ics.path_required",
+            "ics.parse_error",
+            "ics.no_events",
+            "ics.imported",
+            "ics.skipped",
+            "ics.failed",
         ];
         for tag in SUPPORTED_LOCALES {
             let t = table(tag);
@@ -3823,6 +3870,36 @@ mod tests {
     }
 
     #[test]
+    fn ics_import_keys_exist_in_every_locale() {
+        // 0.5.2 ICS import: modal title/hint/cancel, status-line counters and
+        // parse errors resolve in all four locales.
+        let keys = [
+            "ics.import",
+            "ics.title",
+            "ics.path_hint",
+            "ics.cancel",
+            "ics.path_required",
+            "ics.parse_error",
+            "ics.no_events",
+            "ics.imported",
+            "ics.skipped",
+            "ics.failed",
+        ];
+        for tag in SUPPORTED_LOCALES {
+            let t = table(tag);
+            for key in keys {
+                assert!(
+                    t.get(key).is_some_and(|value| !value.is_empty()),
+                    "{tag} missing {key}"
+                );
+            }
+        }
+        assert_eq!(tr("en", "ics.title").unwrap(), "Import .ics");
+        assert_eq!(tr("ru", "ics.skipped").unwrap(), "пропущено: {}");
+        assert_eq!(tr("uk", "ics.failed").unwrap(), "помилок: {}");
+        assert_eq!(tr("de", "ics.path_hint").unwrap(), "Pfad zu einer .ics-Datei");
+    }
+
     fn reminder_keys_are_catalogued_in_every_locale() {
         // 0.5.0: every `reminders.*` key the shell renders resolves in all
         // four locales — never the raw key, never empty, and translated
