@@ -11608,6 +11608,7 @@ fn render_schedule_section(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens
     // template" name field. The list is reloaded on every popover open.
     {
         let templates = app.event_templates.clone();
+        let mut delete_id: Option<String> = None;
         ui.horizontal(|ui| {
             ui.add_space(40.0);
             ui.label(txt(
@@ -11635,8 +11636,21 @@ fn render_schedule_section(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens
                             }
                         }
                     });
+                let delete_label =
+                    gcalendar_i18n::tr(&app.locale, "templates.delete").unwrap_or_default();
+                for tmpl in &templates {
+                    let resp = ui
+                        .small_button(txt(delete_label.clone(), 11.0, t.muted))
+                        .on_hover_text(tmpl.name.clone());
+                    if resp.clicked() {
+                        delete_id = Some(tmpl.id.clone());
+                    }
+                }
             }
         });
+        if let Some(id) = delete_id {
+            app.remove_event_template(&id);
+        }
         ui.horizontal(|ui| {
             ui.add_space(40.0);
             let prompt =
@@ -12459,7 +12473,7 @@ fn ics_import_window(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
             ));
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut app.ics_import_path)
-                    .hint_text("C:\\path\\to\\events.ics")
+                    .hint_text(gcalendar_i18n::tr(&app.locale, "ics.path_hint").unwrap_or_default())
                     .desired_width(300.0),
             );
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {

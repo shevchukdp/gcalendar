@@ -7,8 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-The 0.5 series (in development, will be merged and released in order):
+## [0.6.0] - 2026-12-22
 
+### Highlights
+
+- **Clean out templates you no longer need.** Each saved template in Quick Add's Templates row now has its own Delete button — one click removes it from the list.
+- **Clearer .ics import messages.** The import status line no longer double-counts a warned row as both skipped and failed; every row lands in exactly one bucket.
+- **No more Windows-only hint.** The .ics import path field now shows the localized path hint on every platform.
+
+### Added
+
+- `src/ui.rs`: per-template Delete button in the Quick Add Templates row, wired to `GCalendarApp::remove_event_template` → `Db::delete_event_template` with list refresh
+- i18n: `templates.delete` in en/ru/uk/de + TS mirror (all four records); `templates.*` keys added to `NEW_KEYS` in `src/lib/smoke.test.ts`
+
+### Fixed
+
+- `src/main.rs`: ICS import summary no longer adds `imp.warnings.len()` to `failed`; warned rows are counted under `skipped` only
+- `src/ui.rs`: ICS import path field hint uses `ics.path_hint` instead of a hardcoded `C:\path\to\events.ics`
+
+### Changed
+
+- Version 0.5.3 → 0.6.0 (workspace, Tauri, npm, installer, both lockfiles)
 
 ## [0.5.3] - 2026-12-22
 
