@@ -141,6 +141,8 @@ describe("i18n", () => {
     "templates.name_prompt", "templates.delete",
     // 0.7.0 search colour chips (multi-select OR over SearchFilter.color_ids)
     "search.filter.color_all",
+    // 0.8.0 colour filter chip label (was missing from the smoke list)
+    "search.filter.color",
   ];
 
   it("key-set parity across the four TS catalogs (single ID source, spec §5.7)", () => {

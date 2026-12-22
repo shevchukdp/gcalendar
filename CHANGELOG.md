@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-22
+
+### Highlights
+
+- **.ics events no longer vanish at clock changes.** Importing a calendar file whose event falls in the repeated hour when clocks go back, or in the hour that gets skipped when clocks go forward, now keeps the event instead of silently dropping it: an ambiguous time is placed at its first (earlier) occurrence, and a skipped time moves forward to the first valid moment.
+- **The search "Color" label is back.** The colour filter chip in the search window now resolves its label in every language (English, Russian, Ukrainian, German).
+
+### Fixed
+
+- `crates/core/src/ics.rs`: `ics_instant` now matches on `chrono::LocalResult` instead of `.single()` — `Ambiguous(first, _)` resolves to the first occurrence (pre-transition offset, earlier UTC instant); `None` (spring-forward gap) shifts forward to the first valid instant (`gap_normalize`); outcomes are documented in the doc comment. Previously both returned `None` and `build_draft`'s `?` dropped the event
+- `crates/core/src/ics.rs`: 3 unit tests — ambiguous wall time resolves to the first occurrence, spring-forward gap shifts forward (and keeps the 30-min default duration), unambiguous TZID regression
+- i18n: `search.filter.color` added to `NEW_KEYS` in `src/lib/smoke.test.ts`; the key already existed in all four Rust catalogs (`crates/i18n/src/lib.rs`) and all four TS records (`src/lib/i18n.ts`) and resolves from `src/ui.rs`
+
+### Changed
+
+- Version 0.7.0 → 0.8.0 (workspace, Tauri, npm, installer, both lockfiles)
+
 ## [0.7.0] - 2026-12-22
 
 ### Highlights
