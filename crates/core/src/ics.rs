@@ -266,16 +266,57 @@ fn v_is_date(v: &str) -> bool {
     v.eq_ignore_ascii_case("DATE")
 }
 
+/// First valid instant whose wall clock in `zone` is at or after `naive`
+/// (the "shift forward to the first valid instant" rule for a spring-forward
+/// gap). Scans candidate UTC instants around the naive value in minute steps
+/// — a gap is at most a few hours, so the bound is generous but finite.
+fn gap_normalize(naive: &NaiveDateTime, zone: chrono_tz::Tz) -> Option<DateTime<Utc>> {
+    let guess = Utc.from_utc_datetime(naive);
+    let mut best: Option<DateTime<Utc>> = None;
+    for mins in -240i64..=240 {
+        let cand = guess + chrono::Duration::minutes(mins);
+        if cand.with_timezone(&zone).naive_local() >= *naive {
+            best = Some(best.map_or(cand, |b| b.min(cand)));
+        }
+    }
+    best
+}
+
 /// Instant in UTC for an ICS date/datetime: `Z`-suffixed values are UTC
 /// instants as-is; `TZID=`-qualified values are converted through chrono-tz
 /// (the same conversion `gcalendar_google::dto::parse_gdt` performs, so an
 /// import stores what a Google pull would store); floating (no zone) values
 /// are read as UTC — the wall clock is additionally kept in `start_timezone`
 /// / `end_timezone` via the caller's `tz` field.
+///
+/// DST wall-clock rule (0.8.0, deterministic and lossless — never drops the
+/// event):
+/// - **Ambiguous** wall time (fall-back, the clock repeats an hour): resolve
+///   to the FIRST occurrence — the pre-transition offset, i.e. the earlier
+///   UTC instant (`LocalResult::Ambiguous(earliest, _)` → `earliest`).
+/// - **Non-existent** wall time (spring-forward gap, the clock skips an
+///   hour): shift forward to the first valid instant — the standard
+///   "normalize" rule (RFC 5545 §3.3.5): the earliest UTC instant whose
+///   wall clock in the zone is at or after the requested wall time (so a
+///   03:30 in a 03:00→04:00 gap becomes 04:00, the post-transition offset).
+/// chrono-tz returns `LocalResult::None` for these, which used to be dropped
+/// by `.single()` in `build_draft`; every arm here returns `Some`.
 fn ics_instant(t: &IcsTime) -> Option<DateTime<Utc>> {
     match &t.tz {
         Some(z) => match z.parse::<chrono_tz::Tz>() {
-            Ok(zone) => t.naive.and_local_timezone(zone).single().map(|d| d.with_timezone(&Utc)),
+            Ok(zone) => match t.naive.and_local_timezone(zone) {
+                chrono::LocalResult::Single(d) => Some(d.with_timezone(&Utc)),
+                chrono::LocalResult::Ambiguous(first, _second) => {
+                    Some(first.with_timezone(&Utc))
+                }
+                // Spring-forward gap: nothing maps to the wall time on
+                // the nose, so pick the earliest instant whose local wall
+                // clock reaches it (the first valid instant after the gap).
+                chrono::LocalResult::None => Some(
+                    gap_normalize(&t.naive, zone)
+                        .unwrap_or_else(|| Utc.from_utc_datetime(&t.naive)),
+                ),
+            },
             Err(_) => Some(Utc.from_utc_datetime(&t.naive)),
         },
         None => Some(Utc.from_utc_datetime(&t.naive)),
@@ -1262,6 +1303,64 @@ END:VEVENT
         assert_eq!(e.start, dt(2026, 12, 15, 9, 0));
         assert_eq!(e.start_timezone, None);
         assert_eq!(e.end, dt(2026, 12, 15, 9, 30));
+    }
+
+    #[test]
+    fn import_tzid_ambiguous_wall_time_resolves_to_first_occurrence() {
+        // Europe/Kyiv falls back on 2026-10-25: 04:00 EEST (UTC+3) → 03:00
+        // EET (UTC+2), so 03:30 occurs twice. The FIRST occurrence is the
+        // pre-transition EEST instant = 2026-10-25T00:30Z.
+        // (chrono-tz stops the repeated hour at 03:00, not 02:00.)
+        let ics = "\
+BEGIN:VEVENT
+DTSTART;TZID=Europe/Kyiv:20261025T033000
+DTEND;TZID=Europe/Kyiv:20261025T043000
+SUMMARY:Ambiguous
+END:VEVENT
+";
+        let imp = parse_ics(ics);
+        assert_eq!(imp.events.len(), 1, "warnings: {:?}", imp.warnings);
+        let e = &imp.events[0].event;
+        assert_eq!(e.start, dt(2026, 10, 25, 0, 30));
+        // 04:30 is unambiguous post-transition EET = 02:30Z
+        assert_eq!(e.end, dt(2026, 10, 25, 2, 30));
+    }
+
+    #[test]
+    fn import_tzid_spring_forward_gap_shifts_forward() {
+        // Europe/Kyiv springs forward on 2026-03-29: 03:00 EET (UTC+2) →
+        // 04:00 EEST (UTC+3), so 03:30 does not exist. Normalize: shift
+        // forward to the first valid instant, 04:00 EEST = 01:00Z.
+        let ics = "\
+BEGIN:VEVENT
+DTSTART;TZID=Europe/Kyiv:20260329T033000
+SUMMARY:Gap
+END:VEVENT
+";
+        let imp = parse_ics(ics);
+        assert_eq!(imp.events.len(), 1, "warnings: {:?}", imp.warnings);
+        let e = &imp.events[0].event;
+        assert_eq!(e.start, dt(2026, 3, 29, 1, 0));
+        // missing DTEND keeps the 30-minute default duration
+        assert_eq!(e.end, dt(2026, 3, 29, 1, 30));
+    }
+
+    #[test]
+    fn import_tzid_unambiguous_regression() {
+        // America/New_York is UTC-5 in December: 09:00 wall = 14:00Z.
+        let ics = "\
+BEGIN:VEVENT
+DTSTART;TZID=America/New_York:20261215T090000
+DTEND;TZID=America/New_York:20261215T100000
+SUMMARY:Plain
+END:VEVENT
+";
+        let imp = parse_ics(ics);
+        assert_eq!(imp.events.len(), 1, "warnings: {:?}", imp.warnings);
+        let e = &imp.events[0].event;
+        assert_eq!(e.start, dt(2026, 12, 15, 14, 0));
+        assert_eq!(e.end, dt(2026, 12, 15, 15, 0));
+        assert_eq!(e.start_timezone.as_deref(), Some("America/New_York"));
     }
 
     #[test]
