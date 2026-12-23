@@ -63,7 +63,13 @@ pub fn occurrence_starts(
     }
     // The window may start after the anchor's own time, so keep the anchor as a
     // safety net whenever the expansion comes back empty.
-    if out.is_empty() && first_start >= from && first_start <= to {
+    if out.is_empty()
+        && first_start >= from
+        && first_start <= to
+        // A cut series must stay cut even at its anchor: a DATE UNTIL earlier
+        // than the anchor (end-at-first-occurrence) keeps the anchor out.
+        && date_until.map_or(true, |d| first_start.date() <= d)
+    {
         out.push(first_start);
     }
     out.sort();
@@ -515,6 +521,23 @@ mod tests {
         let may_from = Utc.with_ymd_and_hms(2026, 5, 1, 0, 0, 0).unwrap();
         let may_to = Utc.with_ymd_and_hms(2026, 12, 31, 23, 59, 59).unwrap();
         assert!(expand_occurrences(&m, may_from, may_to).is_empty());
+    }
+
+    #[test]
+    fn all_day_end_at_first_occurrence_hides_the_anchor() {
+        // Ending the series at its FIRST occurrence writes UNTIL = anchor-1d;
+        // the anchor window must come back empty (the empty-result safety net
+        // does not resurrect an anchor the cut already excluded).
+        let (mut m, _, _) = all_day_monthly();
+        let first = m.start;
+        end_series_at(&mut m, first);
+        assert!(m.rrule.as_deref().unwrap().ends_with(";UNTIL=20260114"));
+        let from = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let to = Utc.with_ymd_and_hms(2026, 3, 31, 23, 59, 59).unwrap();
+        assert!(
+            expand_occurrences(&m, from, to).is_empty(),
+            "a series ended at its first occurrence must expand to nothing"
+        );
     }
 
     #[test]
