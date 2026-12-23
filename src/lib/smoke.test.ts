@@ -139,6 +139,10 @@ describe("i18n", () => {
     // 0.5.1 + 0.6.0 event templates (save/apply/delete in Quick Add)
     "templates.title", "templates.save", "templates.apply", "templates.empty",
     "templates.name_prompt", "templates.delete",
+    // 0.13.0 safe deletes (template + recurring-series confirm) and save-event-as-template
+    "templates.delete_title", "templates.delete_confirm", "templates.saved",
+    "templates.save_event", "events.delete_series_title",
+    "events.delete_series_confirm", "events.delete_series_action",
     // 0.7.0 search colour chips (multi-select OR over SearchFilter.color_ids)
     "search.filter.color_all",
     // 0.8.0 colour filter chip label (was missing from the smoke list)

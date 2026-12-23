@@ -263,6 +263,38 @@ impl Event {
         self.rrule.as_deref().is_some_and(|s| !s.trim().is_empty())
     }
 
+    /// 0.13.0: the canonical core-`Reminder` JSON array (the same shape the
+    /// `event_templates.reminders_json` column stores) for this event's
+    /// custom reminders; `None` when the event carries none (calendar
+    /// defaults). Hand-rolled over `serde_json::to_string`, which only
+    /// exercises the derived impl from a test/dev dependency here.
+    pub fn reminders_json(&self) -> Option<String> {
+        if self.reminders.is_empty() {
+            return None;
+        }
+        let items: Vec<String> = self
+            .reminders
+            .iter()
+            .map(|r| {
+                let method = match r.method {
+                    ReminderMethod::Popup => "popup",
+                    ReminderMethod::Email => "email",
+                };
+                let unit = match r.unit {
+                    ReminderUnit::Minute => "minute",
+                    ReminderUnit::Hour => "hour",
+                    ReminderUnit::Day => "day",
+                    ReminderUnit::Week => "week",
+                };
+                format!(
+                    "{{\"method\":\"{method}\",\"amount\":{},\"unit\":\"{unit}\"}}",
+                    r.amount
+                )
+            })
+            .collect();
+        Some(format!("[{}]", items.join(",")))
+    }
+
     /// Validate basic invariants; returns human-readable errors.
     pub fn validate(&self) -> Vec<String> {
         let mut errs = Vec::new();

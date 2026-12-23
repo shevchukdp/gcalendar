@@ -2143,6 +2143,34 @@ impl GCalendarApp {
         }
     }
 
+    /// 0.13.0: save an existing event as a reusable template (the detail
+    /// panel's "Save as template" action). The pure snapshot lives in
+    /// [`gcalendar_core::templates::template_from_event`]: title,
+    /// description, location, the event's own duration, colour, calendar id,
+    /// recurrence rule and its custom reminders (`None` = calendar defaults).
+    /// Persists through the store, refreshes the list and reports through
+    /// `status_line`; a blank name is refused (no row, status unchanged).
+    pub fn save_event_as_template(&mut self, ev: &Event, name: &str) -> bool {
+        let Some(t) = gcalendar_core::templates::template_from_event(ev, name) else {
+            return false;
+        };
+        let Some(db) = self.db.as_ref() else {
+            return false;
+        };
+        if db.add_event_template(&t).is_err() {
+            return false;
+        }
+        self.reload_event_templates();
+        let tpl = gcalendar_i18n::tr(&self.locale, "templates.saved").unwrap_or_default();
+        let line = gcalendar_i18n::fmt_msg(&tpl, &[&t.name]);
+        self.status_line = if line == tpl {
+            gcalendar_i18n::fmt_msg("{} — {}", &[&tpl, &t.name])
+        } else {
+            line
+        };
+        true
+    }
+
     /// 0.5.1: drop a template by id and refresh the list (no-op without a
     /// store or for an unknown id).
     pub fn remove_event_template(&mut self, id: &str) {
@@ -3170,9 +3198,8 @@ impl GCalendarApp {
     /// Snapshot of every overlay surface gcalendar can show, for
     /// [`next_esc_target`] and [`GCalendarApp::any_overlay_open`] (task D21).
     /// The migration + reminder-editor + calendar delete + calendar form +
-    /// calendar share and make-recurring modals keep their state in egui's
-    /// persisted data (ui.rs), so they are read back through
-    /// `ui::persisted_modals_open`.
+    /// calendar share + template delete + recurring delete + make-recurring modals keep their
+    /// state in egui's persisted data (ui.rs), so they are read back through    /// `ui::persisted_modals_open`.
     pub fn overlay_snapshot(&self, ctx: &egui::Context) -> OverlaySnapshot {
         let (
             migration_modal,
@@ -3180,8 +3207,8 @@ impl GCalendarApp {
             calendar_delete_modal,
             calendar_form_modal,
             calendar_share_modal,
-            make_recurring_modal,
-        ) = ui::persisted_modals_open(ctx);
+            template_delete_modal,
+            recurring_delete_modal,            make_recurring_modal,        ) = ui::persisted_modals_open(ctx);
         OverlaySnapshot {
             grid_card_drag: self.grid_card_drag.is_some(),
             grid_drag: self.grid_drag.is_some(),
@@ -3189,6 +3216,8 @@ impl GCalendarApp {
             migration_modal,
             reminder_editor_modal,
             calendar_delete_modal,
+            template_delete_modal,
+            recurring_delete_modal,
             calendar_form_modal,
             calendar_share_modal,
             ics_import_open: self.ics_import_open,
@@ -3214,11 +3243,10 @@ impl GCalendarApp {
     /// report): `palette_open`, `quickadd_open`, `editor_open || selected`
     /// (the detail panel), `ics_import_open`, `storage_prompt`,
     /// `oauth_wizard`, the migration modal, the reminder-editor modal, the
-    /// calendar delete dialog, the calendar form modal and the Share-calendar
-    /// modal (five egui-persisted), the 0.4.1 conflicts modal (sixth
-    /// egui-persisted), the 0.5.3 backup & restore modal (seventh
-    /// egui-persisted), the 0.14.0 “Make it repeat…” dialog (eighth
-    /// egui-persisted), `grid_drag`, `grid_card_drag`.
+    /// calendar delete dialog, the template delete dialog and the recurring
+    /// series delete dialog (0.13.0), the calendar form modal and the
+    /// Share-calendar modal (seven egui-persisted), the 0.4.1 conflicts modal
+    /// (eighth egui-persisted), the 0.5.3 backup & restore modal (ninth    /// egui-persisted), `grid_drag`, `grid_card_drag`.
     ///
     /// Deliberately NOT included: reminder toasts — they are passive,
     /// non-modal cards with explicit dismiss/snooze buttons, and a stray
@@ -3230,8 +3258,8 @@ impl GCalendarApp {
             calendar_delete_modal,
             calendar_form_modal,
             calendar_share_modal,
-            make_recurring_modal,
-        ) = ui::persisted_modals_open(ctx);
+            template_delete_modal,
+            recurring_delete_modal,            make_recurring_modal,        ) = ui::persisted_modals_open(ctx);
         self.palette_open
             || self.quickadd_open
             || self.editor_open
@@ -3246,6 +3274,8 @@ impl GCalendarApp {
             || migration_modal
             || reminder_editor_modal
             || calendar_delete_modal
+            || template_delete_modal
+            || recurring_delete_modal
             || calendar_form_modal
             || calendar_share_modal
             || make_recurring_modal
@@ -3268,6 +3298,8 @@ impl GCalendarApp {
             EscTarget::MigrationModal => ui::close_migration_modal(ctx),
             EscTarget::ReminderEditor => ui::close_reminder_editor_modal(ctx),
             EscTarget::CalendarDelete => ui::close_calendar_delete_modal(ctx),
+            EscTarget::TemplateDelete => ui::close_template_delete_modal(ctx),
+            EscTarget::RecurringDelete => ui::close_recurring_delete_modal(ctx),
             EscTarget::CalendarForm => ui::close_calendar_form_modal(ctx),
             EscTarget::CalendarShare => ui::close_calendar_share_modal(ctx),
             EscTarget::IcsImport => self.ics_import_open = false,
@@ -3386,6 +3418,11 @@ pub enum EscTarget {
     ReminderEditor,
     /// Close the calendar delete confirm dialog (≈ delete-dialog, task D34).
     CalendarDelete,
+    /// Close the 0.13.0 template delete confirm dialog (≈ its Cancel pill).
+    TemplateDelete,
+    /// Close the 0.13.0 recurring-series delete confirm dialog (≈ its Cancel
+    /// pill — the series stays untouched, nothing is tombstoned).
+    RecurringDelete,
     /// Close the calendar form modal (create/edit, task D33; ≈ its Cancel
     /// pill — drafts are dropped, nothing is saved).
     CalendarForm,
@@ -3431,6 +3468,10 @@ pub struct OverlaySnapshot {
     pub migration_modal: bool,
     pub reminder_editor_modal: bool,
     pub calendar_delete_modal: bool,
+    /// 0.13.0 template delete confirm dialog (egui-persisted).
+    pub template_delete_modal: bool,
+    /// 0.13.0 recurring-series delete confirm dialog (egui-persisted).
+    pub recurring_delete_modal: bool,
     pub calendar_form_modal: bool,
     pub calendar_share_modal: bool,
     pub ics_import_open: bool,
@@ -3456,6 +3497,8 @@ pub fn next_esc_target(s: &OverlaySnapshot) -> EscTarget {
         (s.grid_card_drag, EscTarget::GridCardDrag),
         (s.grid_drag, EscTarget::GridDrag),
         (s.calendar_delete_modal, EscTarget::CalendarDelete),
+        (s.template_delete_modal, EscTarget::TemplateDelete),
+        (s.recurring_delete_modal, EscTarget::RecurringDelete),
         (s.calendar_share_modal, EscTarget::CalendarShare),
         (s.calendar_form_modal, EscTarget::CalendarForm),
         (s.oauth_wizard, EscTarget::OauthWizard),
@@ -4892,10 +4935,11 @@ mod tests {
     fn esc_cascade_each_overlay_maps_to_its_target() {
         // One field open at a time → the matching target, for every surface
         // in the cascade (the full overlay list the app can show).
-        let fields: [(&str, fn(&mut OverlaySnapshot), EscTarget); 16] = [
-            ("grid_card_drag", |s| s.grid_card_drag = true, EscTarget::GridCardDrag),
+        let fields: [(&str, fn(&mut OverlaySnapshot), EscTarget); 18] = [            ("grid_card_drag", |s| s.grid_card_drag = true, EscTarget::GridCardDrag),
             ("grid_drag", |s| s.grid_drag = true, EscTarget::GridDrag),
             ("calendar_delete_modal", |s| s.calendar_delete_modal = true, EscTarget::CalendarDelete),
+            ("template_delete_modal", |s| s.template_delete_modal = true, EscTarget::TemplateDelete),
+            ("recurring_delete_modal", |s| s.recurring_delete_modal = true, EscTarget::RecurringDelete),
             ("calendar_form_modal", |s| s.calendar_form_modal = true, EscTarget::CalendarForm),
             ("calendar_share_modal", |s| s.calendar_share_modal = true, EscTarget::CalendarShare),
             ("oauth_wizard", |s| s.oauth_wizard = true, EscTarget::OauthWizard),
@@ -4937,8 +4981,7 @@ mod tests {
         // Set the fields in reverse priority order (detail first, the card
         // drag last); after each addition the topmost open surface must win.
         // Pins the whole documented order in one test.
-        let steps: [(fn(&mut OverlaySnapshot), EscTarget); 15] = [
-            (|s| s.detail_open = true, EscTarget::Detail),
+        let steps: [(fn(&mut OverlaySnapshot), EscTarget); 17] = [            (|s| s.detail_open = true, EscTarget::Detail),
             (|s| s.storage_prompt = true, EscTarget::StoragePrompt),
             (|s| s.quickadd_open = true, EscTarget::QuickAdd),
             (|s| s.palette_open = true, EscTarget::Palette),
@@ -4953,6 +4996,8 @@ mod tests {
             (|s| s.oauth_wizard = true, EscTarget::OauthWizard),
             (|s| s.calendar_form_modal = true, EscTarget::CalendarForm),
             (|s| s.calendar_share_modal = true, EscTarget::CalendarShare),
+            (|s| s.recurring_delete_modal = true, EscTarget::RecurringDelete),
+            (|s| s.template_delete_modal = true, EscTarget::TemplateDelete),
             (|s| s.calendar_delete_modal = true, EscTarget::CalendarDelete),
             (|s| s.grid_drag = true, EscTarget::GridDrag),
             (|s| s.grid_card_drag = true, EscTarget::GridCardDrag),
@@ -6031,6 +6076,73 @@ END:VCALENDAR
             secret_draft, "paste-secret",
             "pasted text did not land in the Client secret field (got {secret_draft:?})"
         );
+    }
+
+    // ---- 0.13.0: save an existing event as a template ----
+
+    fn save_template_test_event() -> gcalendar_core::models::Event {
+        gcalendar_core::models::Event {
+            id: "ev-save".into(),
+            account_id: "acc".into(),
+            calendar_id: "cal".into(),
+            external_id: None,
+            source_key: None,
+            summary: "Weekly sync".into(),
+            description: Some("Agenda".into()),
+            location: Some("Room 4".into()),
+            start: "2026-12-22T09:00:00Z".parse().unwrap(),
+            end: "2026-12-22T09:45:00Z".parse().unwrap(),
+            all_day: false,
+            start_timezone: None,
+            end_timezone: None,
+            rrule: Some("RRULE:FREQ=WEEKLY".into()),
+            exdates: vec![],
+            rdates: vec![],
+            recurring_event_id: None,
+            original_start_time: None,
+            reminders: vec![],
+            attendees: vec![],
+            organizer: None,
+            conferences: vec![],
+            status: gcalendar_core::models::EventStatus::Confirmed,
+            visibility: Default::default(),
+            color_id: Some(3),
+            etag: None,
+            deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn save_event_as_template_persists_and_refreshes() {
+        let mut app = wizard_test_app();
+        let ev = save_template_test_event();
+        assert!(app.event_templates.is_empty());
+        assert!(app.save_event_as_template(&ev, "  Weekly  "));
+        assert_eq!(app.event_templates.len(), 1, "list refreshed from the store");
+        let t = &app.event_templates[0];
+        assert_eq!(t.name, "Weekly");
+        assert_eq!(t.title, "Weekly sync");
+        assert_eq!(t.description, "Agenda");
+        assert_eq!(t.location, "Room 4");
+        assert_eq!(t.duration_minutes, 45);
+        assert_eq!(t.color_id, Some(3));
+        assert_eq!(t.calendar_id.as_deref(), Some("cal"));
+        assert_eq!(t.recurrence.as_deref(), Some("RRULE:FREQ=WEEKLY"));
+        assert!(t.reminders_json.is_none());
+        assert!(app.status_line.contains("Saved as template"), "{}", app.status_line);
+        // The row really landed in the store.
+        let db = app.db.as_ref().unwrap();
+        assert_eq!(db.list_event_templates().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn save_event_as_template_refuses_blank_name() {
+        let mut app = wizard_test_app();
+        let ev = save_template_test_event();
+        assert!(!app.save_event_as_template(&ev, "   "));
+        assert!(app.event_templates.is_empty());
+        assert!(app.db.as_ref().unwrap().list_event_templates().unwrap().is_empty());
+        assert!(app.status_line.is_empty());
     }
 
     #[test]
