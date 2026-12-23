@@ -143,6 +143,8 @@ describe("i18n", () => {
     "search.filter.color_all",
     // 0.8.0 colour filter chip label (was missing from the smoke list)
     "search.filter.color",
+    // 0.9.0 occurrence exceptions (detail panel: skip / end this and following)
+    "rec.skip_this", "rec.end_this_and_following",
   ];
 
   it("key-set parity across the four TS catalogs (single ID source, spec §5.7)", () => {

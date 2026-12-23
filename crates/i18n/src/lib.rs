@@ -486,6 +486,9 @@ fn en() -> HashMap<&'static str, &'static str> {
         "rec.ends.never" => "Never",
         "rec.ends.on_date" => "On date",
         "rec.ends.after" => "After N occurrences",
+        // 0.9.0: occurrence exceptions (detail panel actions)
+        "rec.skip_this" => "Skip this occurrence",
+        "rec.end_this_and_following" => "End recurring (this and following)",
         // Calendar reminders editor (C4)
         "reminder_editor.open" => "Reminders…",
         "reminder_editor.title" => "Calendar Default Reminders",
@@ -1150,6 +1153,9 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "rec.ends.never" => "Никогда",
         "rec.ends.on_date" => "По дату",
         "rec.ends.after" => "После N повторов",
+        // 0.9.0: исключение отдельного события серии (действия в панели деталей)
+        "rec.skip_this" => "Пропустить это",
+        "rec.end_this_and_following" => "Завершить серию (это и следующие)",
         // Calendar reminders editor (C4)
         "reminder_editor.open" => "Напоминания…",
         "reminder_editor.title" => "Напоминания календаря по умолчанию",
@@ -1804,6 +1810,9 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "rec.ends.never" => "Ніколи",
         "rec.ends.on_date" => "За датою",
         "rec.ends.after" => "Після N повторів",
+        // 0.9.0: виключення окремої події серії (дії в панелі деталей)
+        "rec.skip_this" => "Пропустити це",
+        "rec.end_this_and_following" => "Завершити серію (це та наступні)",
         // Calendar reminders editor (C4)
         "reminder_editor.open" => "Нагадування…",
         "reminder_editor.title" => "Нагадування календаря за замовчуванням",
@@ -2541,6 +2550,9 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "rec.ends.never" => "Nie",
         "rec.ends.on_date" => "Am Datum",
         "rec.ends.after" => "Nach N Wiederholungen",
+        // 0.9.0: Einzeltermine einer Serie (Aktionen im Detail-Panel)
+        "rec.skip_this" => "Diesen Termin überspringen",
+        "rec.end_this_and_following" => "Wiederkehrend beenden (diesen und folgende)",
         // Calendar reminders editor (C4)
         "reminder_editor.open" => "Erinnerungen…",
         "reminder_editor.title" => "Standard-Erinnerungen des Kalenders",
@@ -3780,6 +3792,9 @@ mod tests {
             "rec.ends.never",
             "rec.ends.on_date",
             "rec.ends.after",
+            // 0.9.0: occurrence exceptions (detail panel actions)
+            "rec.skip_this",
+            "rec.end_this_and_following",
         ];
         // identical key sets across en/ru/uk (the global parity tests also
         // cover de; repeated here so a future drift names the rec keys)
