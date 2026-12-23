@@ -6,14 +6,14 @@ use eframe::egui::{self, Color32, FontId, Frame, Pos2, Rect, RichText, Sense, St
 use uuid::Uuid;
 
 use gcalendar_core::grid::{AllDaySpanInput, DragKind, Window, naive_to_utc, PackedInput, pack_all_day_spans, pack_timed_events_default};
-use gcalendar_core::models::{AccountStatus, Attendee, Calendar, Event, EventStatus, next_local_calendar_id, Provenance, Reminder, ReminderUnit, Task, TaskStatus};
+use gcalendar_core::models::{AccountStatus, Attendee, Calendar, Event, EventStatus, next_local_calendar_id, next_local_dup_id, Provenance, Reminder, ReminderUnit, Task, TaskStatus};
 use gcalendar_core::palette;
 use gcalendar_core::policy::{local_date, snooze_new_due, task_due_state, DueState};
 use gcalendar_core::Clock;
 use gcalendar_core::recurrence::{
-    end_series_at, make_recurring, parse_rrule, preset_monthly_day, preset_monthly_nth,
-    preset_weekdays, rrule_from_builder, skip_occurrence, RecurrenceConfig, RecurrenceFreq,
-    RecurrenceParts, PRESET_DAILY, PRESET_WEEKLY, PRESET_YEARLY,
+    end_series_at, make_one_off, make_recurring, parse_rrule, preset_monthly_day,
+    preset_monthly_nth, preset_weekdays, rrule_from_builder, skip_occurrence, RecurrenceConfig,
+    RecurrenceFreq, RecurrenceParts, PRESET_DAILY, PRESET_WEEKLY, PRESET_YEARLY,
 };
 
 use crate::data;
@@ -492,6 +492,7 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
     calendar_form_modal(&ctx, app, &t);
     calendar_share_modal(&ctx, app, &t);
     make_recurring_modal(&ctx, app, &t);
+    make_one_off_modal(&ctx, app, &t);
     conflicts_modal(&ctx, app, &t);
     if app.reminders_enabled && !app.notifications.is_empty() {
         reminder_toasts(&ctx, app, &t);
@@ -2155,6 +2156,51 @@ fn open_make_recurring_modal(ctx: &egui::Context, app: &GCalendarApp, ev: &Event
     });
 }
 
+// ---------------------------------------------- 0.16.0: “Make it one-off”
+
+/// 0.16.0: transient state for the make-it-one-off confirm dialog (same
+/// egui-persisted pattern as [`RecurringDeleteModal`]). Opened only when
+/// the series has skipped occurrences (non-empty EXDATEs) — the confirm
+/// makes the dropped EXDATEs explicit; a series without exceptions takes
+/// the direct action with no dialog.
+#[derive(Debug, Clone, Default)]
+struct MakeOneOffModal {
+    open: bool,
+    event_id: Option<String>,
+    event_title: String,
+}
+
+impl MakeOneOffModal {
+    /// Close and drop the target (Cancel / Esc / confirmed conversion).
+    fn close(&mut self) {
+        self.open = false;
+        self.event_id = None;
+        self.event_title.clear();
+    }
+}
+
+/// Unique ID for the make-one-off dialog's persisted state.
+fn make_one_off_modal_id() -> egui::Id {
+    egui::Id::unique("make-one-off-modal")
+}
+
+/// 0.16.0: open the make-it-one-off confirm dialog for one recurring series
+/// whose skipped occurrences (EXDATEs) would be dropped by clearing the
+/// repeat.
+fn open_make_one_off_modal(ctx: &egui::Context, ev: &Event) {
+    let id = make_one_off_modal_id();
+    ctx.data_mut(|d| {
+        d.insert_persisted(
+            id,
+            MakeOneOffModal {
+                open: true,
+                event_id: Some(ev.id.clone()),
+                event_title: ev.summary.clone(),
+            },
+        )
+    });
+}
+
 // ---------------------------------------------- 0.13.0: safe deletes
 
 /// 0.13.0: transient state for the template delete confirm dialog (same
@@ -2196,14 +2242,6 @@ fn open_template_delete_modal(ctx: &egui::Context, template: &gcalendar_core::te
     });
 }
 
-/// 0.14.0: the “Make it repeat…” dialog — frequency presets (daily /
-/// weekly / monthly / yearly), weekly weekday chips, the monthly “on day N”
-/// / “on the Nth <weekday>” options and the ×1..×9 interval. Confirm runs
-/// the pure core [`gcalendar_core::make_recurring`] helper (assigns the
-/// rendered RRULE, clears stale EXDATEs, stamps master identity) and
-/// persists through the existing event-update path — the 0.12.0
-/// full-fidelity payload carries the new RRULE to Google, and the grid
-/// re-expands the fresh series on the next frame.
 /// 0.14.0: the “Make it repeat…” dialog — frequency presets (daily /
 /// weekly / monthly / yearly), weekly weekday chips, the monthly “on day N”
 /// / “on the Nth <weekday>” options and the ×1..×9 interval. Confirm runs
@@ -2503,6 +2541,91 @@ pub fn close_make_recurring_modal(ctx: &egui::Context) {
         ctx.data_mut(|d| d.insert_persisted(id, modal));
     }
 }
+
+/// 0.16.0: the make-it-one-off confirm dialog — makes it explicit that the
+/// series' skipped occurrences (EXDATEs) are dropped when the repeat is
+/// cleared. Confirm runs the pure core [`make_one_off`] helper on the
+/// target event and persists through the existing event-update path — the
+/// 0.12.0 full-fidelity payload carries the now-empty recurrence to
+/// Google, the 0.9.0 skip/end buttons disappear and "Make it repeat…"
+/// appears again on the next frame.
+fn make_one_off_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
+    let id = make_one_off_modal_id();
+    let mut modal = ctx
+        .data_mut(|d| d.get_persisted::<MakeOneOffModal>(id))
+        .unwrap_or_default();
+    if !modal.open {
+        return;
+    }
+    let locale = app.locale.clone();
+    let tr = |k: &str| gcalendar_i18n::tr(&locale, k).unwrap_or_else(|| k.to_string());
+    let mut confirm = false;
+    let mut cancel = false;
+    let name = modal.event_title.clone();
+    egui::Window::new(tr("rec.make_one_off_title"))
+        .id(egui::Id::unique("make-one-off-window"))
+        .default_pos([360.0, 200.0])
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.set_min_width(320.0);
+            ui.set_max_width(CALENDAR_DELETE_MAX_W);
+            ui.add(egui::Label::new(strong(name.clone(), 14.0, t.text)).wrap());
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(txt(tr("rec.make_one_off_exdate_confirm"), 12.0, t.text2))
+                    .wrap(),
+            );
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let confirm_pill = egui::Button::new(txt(tr("rec.make_one_off"), 12.0, t.danger))
+                    .fill(t.danger_bg)
+                    .stroke(Stroke::new(1.0, t.danger_border))
+                    .corner_radius(14.0)
+                    .min_size(Vec2::new(76.0, 28.0));
+                if ui.add(confirm_pill).clicked() {
+                    confirm = true;
+                }
+                let cancel_pill = egui::Button::new(txt(tr("calendars.delete_cancel"), 12.0, t.text2))
+                    .corner_radius(14.0)
+                    .min_size(Vec2::new(76.0, 28.0));
+                if ui.add(cancel_pill).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if cancel {
+        modal.close();
+    }
+    if confirm {
+        if let Some(eid) = modal.event_id.clone()
+            && let Some(ev) = app.events.iter().find(|e| e.id == eid).cloned()
+        {
+            apply_make_one_off(app, &ev);
+        }
+        // The event is already gone (or a sync pull just converted it):
+        // nothing left to confirm — close like the calendar dialog's
+        // NotFound.
+        modal.close();
+    }
+    ctx.data_mut(|d| d.insert_persisted(id, modal));
+}
+
+/// 0.16.0: Esc on the make-it-one-off dialog ≈ its Cancel pill — the series
+/// stays recurring; nothing is persisted until Confirm.
+pub fn close_make_one_off_modal(ctx: &egui::Context) {
+    let id = make_one_off_modal_id();
+    if let Some(mut modal) = ctx
+        .data_mut(|d| d.get_persisted::<MakeOneOffModal>(id))
+        .filter(|m| m.open)
+    {
+        modal.close();
+        ctx.data_mut(|d| d.insert_persisted(id, modal));
+    }
+}
 /// 0.13.0: Esc on the template delete dialog ≈ its Cancel pill.
 pub fn close_template_delete_modal(ctx: &egui::Context) {
     let id = template_delete_modal_id();
@@ -2646,11 +2769,12 @@ pub fn close_recurring_delete_modal(ctx: &egui::Context) {
 /// this module. Returns `(migration_modal_open, reminder_editor_modal_open,
 /// calendar_delete_modal_open, calendar_form_modal_open,
 /// calendar_share_modal_open, template_delete_modal_open,
-/// recurring_delete_modal_open, make_recurring_modal_open)` for the
-/// current frame.
+/// recurring_delete_modal_open, make_recurring_modal_open,
+/// make_one_off_modal_open)` for the current frame.
 pub fn persisted_modals_open(ctx: &egui::Context) -> (
-    bool, bool, bool, bool, bool, bool, bool, bool,
-) {    let migration = ctx
+    bool, bool, bool, bool, bool, bool, bool, bool, bool,
+) {
+    let migration = ctx
         .data_mut(|d| d.get_persisted::<MigrationModal>(migration_modal_id()))
         .is_some_and(|m| m.open);
     let reminders = ctx
@@ -2674,6 +2798,9 @@ pub fn persisted_modals_open(ctx: &egui::Context) -> (
     let make_recurring = ctx
         .data_mut(|d| d.get_persisted::<MakeRecurringModal>(make_recurring_modal_id()))
         .is_some_and(|m| m.open);
+    let make_one_off = ctx
+        .data_mut(|d| d.get_persisted::<MakeOneOffModal>(make_one_off_modal_id()))
+        .is_some_and(|m| m.open);
     (
         migration,
         reminders,
@@ -2683,6 +2810,7 @@ pub fn persisted_modals_open(ctx: &egui::Context) -> (
         template_delete,
         recurring_delete,
         make_recurring,
+        make_one_off,
     )
 }
 
@@ -9794,6 +9922,21 @@ fn detail(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut GCalendarApp, t: &To
                     app.status_line = app.build_status_line();
                 }
             }
+            // 0.16.0: the inverse of 0.14.0's "Make it repeat…" — turn the
+            // whole series back into a plain one-off. Direct action when
+            // there are no skipped occurrences (lossless for the event
+            // itself); a non-empty EXDATE list drops data, so it asks
+            // first (the make-one-off confirm dialog, 0.13.0 pattern).
+            if ui
+                .add(egui::Button::new(txt(tr("rec.make_one_off"), 11.0, t.text2)))
+                .clicked()
+            {
+                if ev.exdates.is_empty() {
+                    apply_make_one_off(app, ev);
+                } else {
+                    open_make_one_off_modal(ctx, ev);
+                }
+            }
         });
     }
     // 0.14.0: a one-off event becomes the master of a new series — the
@@ -10347,7 +10490,11 @@ fn delete_event_from_detail(app: &mut GCalendarApp, ev: &Event) {
 }
 
 /// 0.10.0: duplicate the open event in one click (detail panel Copy glyph).
-/// The copy is an independent local event under a fresh `local-{ms}` id:
+/// The copy is an independent local event under a fresh `local-dup-{n}` id
+/// (the shared [`next_local_dup_id`] helper: scan-from-1 over the taken
+/// event ids, so a second duplicate in the same session — or after a
+/// restart, when the persisted rows are reloaded into `events` — gets the
+/// next free slot and can never collide, 0.16.0):
 /// title + localized suffix, `start` shifted to the next occurrence unit of
 /// the event's recurrence (core `duplicate_shift`: weekly +7 d, monthly
 /// +1 mo with end-of-month clamp, daily +1 d, yearly +1 y, none +1 d) with
@@ -10357,8 +10504,9 @@ fn delete_event_from_detail(app: &mut GCalendarApp, ev: &Event) {
 /// path as Quick-Add (`persist_event`: local row + outbox `insert` for
 /// Google accounts) and becomes the selection, so it shows in the detail
 /// panel and grid immediately.
-fn duplicate_event_from_detail(app: &mut GCalendarApp, ev: &Event) {
-    let id = format!("local-{}", Utc::now().timestamp_millis());
+pub fn duplicate_event_from_detail(app: &mut GCalendarApp, ev: &Event) {
+    let taken: Vec<String> = app.events.iter().map(|e| e.id.clone()).collect();
+    let id = next_local_dup_id(&taken);
     let suffix = gcalendar_i18n::tr(&app.locale, "event.duplicate_suffix")
         .unwrap_or_else(|| "(copy)".to_string());
     let copy = gcalendar_core::recurrence::duplicate_event(ev, &id, &suffix);
@@ -10367,6 +10515,22 @@ fn duplicate_event_from_detail(app: &mut GCalendarApp, ev: &Event) {
     app.selected = Some(id);
     app.editor_open = false;
     app.status_line = app.build_status_line();
+}
+
+/// 0.16.0: apply the make-it-one-off conversion to the event — both the
+/// direct detail-panel action (no skipped occurrences, lossless for the
+/// event itself) and the confirm dialog's Confirm pill (EXDATEs dropped,
+/// made explicit by the dialog). Clears the RRULE + EXDATEs through the
+/// pure core [`make_one_off`] helper (a no-op `false` when the event
+/// carries no rule) and persists through the existing event-update path.
+pub fn apply_make_one_off(app: &mut GCalendarApp, ev: &Event) {
+    if let Some(i) = app.events.iter().position(|e| e.id == ev.id)
+        && make_one_off(&mut app.events[i])
+    {
+        let updated = app.events[i].clone();
+        app.persist_event_update(&updated);
+        app.status_line = app.build_status_line();
+    }
 }
 
 /// The reminders the Bell row displays: the calendar defaults when the useDefault
@@ -16375,7 +16539,8 @@ mod calendar_delete_dialog_tests {
             .is_none());
         // Open dialog: Esc ≈ Cancel drops target + error and clears the flag.
         open_calendar_delete_modal(&ctx, &cal("team", false));
-let (_, _, open, _, _, _, _, _) = persisted_modals_open(&ctx);        assert!(open);
+let (_, _, open, _, _, _, _, _, _) = persisted_modals_open(&ctx);
+        assert!(open);
         close_calendar_delete_modal(&ctx);
         let got = ctx
             .data_mut(|d| d.get_persisted::<CalendarDeleteModal>(id))
@@ -16384,7 +16549,8 @@ let (_, _, open, _, _, _, _, _) = persisted_modals_open(&ctx);        assert!(op
         assert!(got.calendar_id.is_none());
         assert!(got.calendar_name.is_empty());
         assert!(got.error.is_none());
-let (_, _, open, _, _, _, _, _) = persisted_modals_open(&ctx);        assert!(!open);
+let (_, _, open, _, _, _, _, _, _) = persisted_modals_open(&ctx);
+        assert!(!open);
     }
 
     // ---- 0.13.0: safe deletes — template + recurring-series confirm ----
@@ -16489,7 +16655,7 @@ let (_, _, open, _, _, _, _, _) = persisted_modals_open(&ctx);        assert!(!o
         assert!(got.open);
         assert_eq!(got.template_id.as_deref(), Some("et-1"));
         assert_eq!(got.template_name, "Standup");
-        let (_, _, _, _, _, tpl_open, _, _) = persisted_modals_open(&ctx);
+        let (_, _, _, _, _, tpl_open, _, _, _) = persisted_modals_open(&ctx);
         assert!(tpl_open);
         close_template_delete_modal(&ctx);
         let got = ctx
@@ -16498,7 +16664,7 @@ let (_, _, open, _, _, _, _, _) = persisted_modals_open(&ctx);        assert!(!o
         assert!(!got.open);
         assert!(got.template_id.is_none());
         assert!(got.template_name.is_empty());
-        let (_, _, _, _, _, tpl_open, _, _) = persisted_modals_open(&ctx);
+        let (_, _, _, _, _, tpl_open, _, _, _) = persisted_modals_open(&ctx);
         assert!(!tpl_open);
     }
 
@@ -16517,7 +16683,7 @@ let (_, _, open, _, _, _, _, _) = persisted_modals_open(&ctx);        assert!(!o
         assert!(got.open);
         assert_eq!(got.event_id.as_deref(), Some("ev-r"));
         assert_eq!(got.event_title, "Weekly sync");
-        let (_, _, _, _, _, _, rec_open, _) = persisted_modals_open(&ctx);
+        let (_, _, _, _, _, _, rec_open, _, _) = persisted_modals_open(&ctx);
         assert!(rec_open);
         close_recurring_delete_modal(&ctx);
         let got = ctx
@@ -16526,7 +16692,7 @@ let (_, _, open, _, _, _, _, _) = persisted_modals_open(&ctx);        assert!(!o
         assert!(!got.open);
         assert!(got.event_id.is_none());
         assert!(got.event_title.is_empty());
-        let (_, _, _, _, _, _, rec_open, _) = persisted_modals_open(&ctx);
+        let (_, _, _, _, _, _, rec_open, _, _) = persisted_modals_open(&ctx);
         assert!(!rec_open);
     }
 
@@ -16591,7 +16757,8 @@ let (_, _, open, _, _, _, _, _) = persisted_modals_open(&ctx);        assert!(!o
         assert_eq!(got.color_id, Some(4));
         assert_eq!(got.time_zone, "Europe/Kyiv");
         // The form slot reports open through the persisted-modals helper.
-let (_, _, _, form_open, _, _, _, _) = persisted_modals_open(&ctx);        assert!(form_open);
+let (_, _, _, form_open, _, _, _, _, _) = persisted_modals_open(&ctx);
+        assert!(form_open);
     }
 
     #[test]
@@ -16605,7 +16772,8 @@ let (_, _, _, form_open, _, _, _, _) = persisted_modals_open(&ctx);        asser
             .is_none());
         // Open modal: Esc ≈ Cancel drops target + drafts and clears the flag.
         open_calendar_form_modal(&ctx, Some(&cal("team", false)));
-let (_, _, _, open, _, _, _, _) = persisted_modals_open(&ctx);        assert!(open);
+let (_, _, _, open, _, _, _, _, _) = persisted_modals_open(&ctx);
+        assert!(open);
         close_calendar_form_modal(&ctx);
         let got = ctx
             .data_mut(|d| d.get_persisted::<CalendarFormModal>(id))
@@ -16617,7 +16785,8 @@ let (_, _, _, open, _, _, _, _) = persisted_modals_open(&ctx);        assert!(op
         assert_eq!(got.color_id, None);
         assert!(got.time_zone.is_empty());
         assert!(got.error.is_none());
-let (_, _, _, open, _, _, _, _) = persisted_modals_open(&ctx);        assert!(!open);
+let (_, _, _, open, _, _, _, _, _) = persisted_modals_open(&ctx);
+        assert!(!open);
     }
 
     // ---- task: Calendar ACL / sharing — the Share modal ----
@@ -16659,7 +16828,8 @@ let (_, _, _, open, _, _, _, _) = persisted_modals_open(&ctx);        assert!(!o
                 },
             )
         });
-let (_, _, _, _, share_open, _, _, _) = persisted_modals_open(&ctx);        assert!(share_open);
+let (_, _, _, _, share_open, _, _, _, _) = persisted_modals_open(&ctx);
+        assert!(share_open);
         close_calendar_share_modal(&ctx);
         let got = ctx
             .data_mut(|d| d.get_persisted::<CalendarShareModal>(id))
@@ -16671,7 +16841,8 @@ let (_, _, _, _, share_open, _, _, _) = persisted_modals_open(&ctx);        asse
         assert!(got.invite_email.is_empty());
         assert_eq!(got.invite_role, gcalendar_google::AclRole::Reader);
         assert!(got.error.is_none());
-let (_, _, _, _, share_open, _, _, _) = persisted_modals_open(&ctx);        assert!(!share_open);
+let (_, _, _, _, share_open, _, _, _, _) = persisted_modals_open(&ctx);
+        assert!(!share_open);
     }
 
     #[test]

@@ -3208,7 +3208,10 @@ impl GCalendarApp {
             calendar_form_modal,
             calendar_share_modal,
             template_delete_modal,
-            recurring_delete_modal,            make_recurring_modal,        ) = ui::persisted_modals_open(ctx);
+            recurring_delete_modal,
+            make_recurring_modal,
+            make_one_off_modal,
+        ) = ui::persisted_modals_open(ctx);
         OverlaySnapshot {
             grid_card_drag: self.grid_card_drag.is_some(),
             grid_drag: self.grid_drag.is_some(),
@@ -3224,6 +3227,7 @@ impl GCalendarApp {
             conflicts_modal: ui::conflicts_modal_open(ctx),
             backup_modal: ui::backup_modal_open(ctx),
             make_recurring_modal,
+            make_one_off_modal,
             palette_open: self.palette_open,
             quickadd_open: self.quickadd_open,
             storage_prompt: self.storage_prompt,
@@ -3259,7 +3263,10 @@ impl GCalendarApp {
             calendar_form_modal,
             calendar_share_modal,
             template_delete_modal,
-            recurring_delete_modal,            make_recurring_modal,        ) = ui::persisted_modals_open(ctx);
+            recurring_delete_modal,
+            make_recurring_modal,
+            make_one_off_modal,
+        ) = ui::persisted_modals_open(ctx);
         self.palette_open
             || self.quickadd_open
             || self.editor_open
@@ -3279,6 +3286,7 @@ impl GCalendarApp {
             || calendar_form_modal
             || calendar_share_modal
             || make_recurring_modal
+            || make_one_off_modal
             || self.month_overflow.is_some()
     }
 
@@ -3306,6 +3314,7 @@ impl GCalendarApp {
             EscTarget::ConflictsModal => ui::close_conflicts_modal(ctx),
             EscTarget::BackupModal => ui::close_backup_modal(ctx),
             EscTarget::MakeRecurringModal => ui::close_make_recurring_modal(ctx),
+            EscTarget::MakeOneOff => ui::close_make_one_off_modal(ctx),
             EscTarget::Palette => self.palette_open = false,
             EscTarget::QuickAdd => {
                 self.quickadd_open = false;
@@ -3442,6 +3451,10 @@ pub enum EscTarget {
     /// converting — mirrors its Cancel pill; nothing is persisted until
     /// Confirm).
     MakeRecurringModal,
+    /// Close the 0.16.0 “Make it one-off” confirm dialog (dismiss without
+    /// clearing the repeat — mirrors its Cancel pill; the series stays
+    /// untouched until Confirm).
+    MakeOneOff,
     /// Close the command palette / search window (Ctrl+K surface).
     Palette,
     /// Close Quick Add (≈ quick-create); also drops a stale grid prefill.
@@ -3483,6 +3496,9 @@ pub struct OverlaySnapshot {
     /// 0.14.0 “Make it repeat…” dialog (egui-persisted; closed by its
     /// Cancel / ✕ / Esc — the conversion only happens on Confirm).
     pub make_recurring_modal: bool,
+    /// 0.16.0 “Make it one-off” confirm dialog (egui-persisted; closed by
+    /// its Cancel / ✕ / Esc — the series stays recurring until Confirm).
+    pub make_one_off_modal: bool,
     pub palette_open: bool,
     pub quickadd_open: bool,
     pub storage_prompt: bool,
@@ -3508,6 +3524,7 @@ pub fn next_esc_target(s: &OverlaySnapshot) -> EscTarget {
         (s.ics_import_open, EscTarget::IcsImport),
         (s.backup_modal, EscTarget::BackupModal),
         (s.make_recurring_modal, EscTarget::MakeRecurringModal),
+        (s.make_one_off_modal, EscTarget::MakeOneOff),
         (s.palette_open, EscTarget::Palette),
         (s.quickadd_open, EscTarget::QuickAdd),
         (s.storage_prompt, EscTarget::StoragePrompt),
@@ -4935,7 +4952,8 @@ mod tests {
     fn esc_cascade_each_overlay_maps_to_its_target() {
         // One field open at a time → the matching target, for every surface
         // in the cascade (the full overlay list the app can show).
-        let fields: [(&str, fn(&mut OverlaySnapshot), EscTarget); 18] = [            ("grid_card_drag", |s| s.grid_card_drag = true, EscTarget::GridCardDrag),
+        let fields: [(&str, fn(&mut OverlaySnapshot), EscTarget); 19] = [
+            ("grid_card_drag", |s| s.grid_card_drag = true, EscTarget::GridCardDrag),
             ("grid_drag", |s| s.grid_drag = true, EscTarget::GridDrag),
             ("calendar_delete_modal", |s| s.calendar_delete_modal = true, EscTarget::CalendarDelete),
             ("template_delete_modal", |s| s.template_delete_modal = true, EscTarget::TemplateDelete),
@@ -4951,6 +4969,11 @@ mod tests {
                 "make_recurring_modal",
                 |s| s.make_recurring_modal = true,
                 EscTarget::MakeRecurringModal,
+            ),
+            (
+                "make_one_off_modal",
+                |s| s.make_one_off_modal = true,
+                EscTarget::MakeOneOff,
             ),
             ("ics_import_open", |s| s.ics_import_open = true, EscTarget::IcsImport),
             ("palette_open", |s| s.palette_open = true, EscTarget::Palette),
@@ -4981,10 +5004,15 @@ mod tests {
         // Set the fields in reverse priority order (detail first, the card
         // drag last); after each addition the topmost open surface must win.
         // Pins the whole documented order in one test.
-        let steps: [(fn(&mut OverlaySnapshot), EscTarget); 17] = [            (|s| s.detail_open = true, EscTarget::Detail),
+        let steps: [(fn(&mut OverlaySnapshot), EscTarget); 18] = [
+            (|s| s.detail_open = true, EscTarget::Detail),
             (|s| s.storage_prompt = true, EscTarget::StoragePrompt),
             (|s| s.quickadd_open = true, EscTarget::QuickAdd),
             (|s| s.palette_open = true, EscTarget::Palette),
+            (
+                |s| s.make_one_off_modal = true,
+                EscTarget::MakeOneOff,
+            ),
             (
                 |s| s.make_recurring_modal = true,
                 EscTarget::MakeRecurringModal,

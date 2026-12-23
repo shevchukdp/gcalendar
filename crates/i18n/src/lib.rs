@@ -503,6 +503,9 @@ fn en() -> HashMap<&'static str, &'static str> {
         "rec.make_recurring.week_days" => "Week days",
         "rec.make_recurring.confirm" => "Make it repeat",
         "rec.make_recurring.cancel" => "Cancel",
+        "rec.make_one_off" => "Make it one-off",
+        "rec.make_one_off_title" => "Stop this series?",
+        "rec.make_one_off_exdate_confirm" => "This series has skipped occurrences - clearing the repeat will drop them. Continue?",
         // Calendar reminders editor (C4)
         "reminder_editor.open" => "Reminders…",
         "reminder_editor.title" => "Calendar Default Reminders",
@@ -1191,6 +1194,9 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "rec.make_recurring.week_days" => "Дни недели",
         "rec.make_recurring.confirm" => "Сделать повторяющимся",
         "rec.make_recurring.cancel" => "Отмена",
+        "rec.make_one_off" => "Сделать одноразовым",
+        "rec.make_one_off_title" => "Остановить серию?",
+        "rec.make_one_off_exdate_confirm" => "В этой серии есть пропущенные появления - при отключении повторения они будут удалены. Продолжить?",
         // Calendar reminders editor (C4)
         "reminder_editor.open" => "Напоминания…",
         "reminder_editor.title" => "Напоминания календаря по умолчанию",
@@ -1869,6 +1875,9 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "rec.make_recurring.week_days" => "Дні тижня",
         "rec.make_recurring.confirm" => "Зробити повторюваним",
         "rec.make_recurring.cancel" => "Скасувати",
+        "rec.make_one_off" => "Зробити одноразовим",
+        "rec.make_one_off_title" => "Зупинити серію?",
+        "rec.make_one_off_exdate_confirm" => "В цій серії є пропущені появи - при вимкненні повторення їх буде видалено. Продовжити?",
         // Calendar reminders editor (C4)
         "reminder_editor.open" => "Нагадування…",
         "reminder_editor.title" => "Нагадування календаря за замовчуванням",
@@ -2630,6 +2639,9 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "rec.make_recurring.week_days" => "Wochentage",
         "rec.make_recurring.confirm" => "Wiederholbar machen",
         "rec.make_recurring.cancel" => "Abbrechen",
+        "rec.make_one_off" => "Nur einmalig",
+        "rec.make_one_off_title" => "Serie stoppen?",
+        "rec.make_one_off_exdate_confirm" => "Bei dieser Serie wurden Wiederholungen übersprungen. Die Wiederholung aufzuheben entfernt sie. Fortfahren?",
         // Calendar reminders editor (C4)
         "reminder_editor.open" => "Erinnerungen…",
         "reminder_editor.title" => "Standard-Erinnerungen des Kalenders",
@@ -3885,6 +3897,9 @@ mod tests {
             "rec.make_recurring.week_days",
             "rec.make_recurring.confirm",
             "rec.make_recurring.cancel",
+            "rec.make_one_off",
+            "rec.make_one_off_title",
+            "rec.make_one_off_exdate_confirm",
         ];
         // identical key sets across en/ru/uk (the global parity tests also
         // cover de; repeated here so a future drift names the rec keys)

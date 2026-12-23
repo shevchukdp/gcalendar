@@ -8,6 +8,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 <<<<<<< HEAD
+## [0.16.0] - 2026-12-23
+
+### Highlights
+
+- **Duplicates no longer clash with each other.** Every duplicated event now gets its own unique id (`local-dup-1`, `local-dup-2`, …), so duplicating as many times as you want in one session never overwrites anything (0.10.0 review nit).
+- **A whole recurring series can be turned back into a plain one-off event in one click.** Open a repeating event and hit “Make it one-off”: the repeat (and any skipped occurrences) is cleared, the event stays exactly where it is, and the change reaches Google with the next sync. If the series has skipped occurrences, a short confirm asks first — a series without exceptions converts directly.
+
+### Changed
+
+- `crates/core/src/recurrence.rs`: new pure `make_one_off(ev: &mut Event) -> bool` — true only when an rrule is present; clears `rrule` + `exdates`, sets `recurring_event_id = None` (inverse of the 0.14.0 `make_recurring` stamping); the event is otherwise untouched. 9 core tests (recurring+EXDATEs cleared, no-rrule no-op, rrule-only, make_recurring round-trip after make_one_off)
+- `crates/core/src/models.rs`: `next_local_dup_id(taken)` — the next free `local-dup-{n}` id (scan-from-1, mirroring `next_local_calendar_id`); the 0.10.0 duplicate path (Quick Add) now mints unique ids through it; 0.10.0 payload tests keep pinning the shape
+- `src/ui.rs`: “Make it one-off” action in the event detail panel (recurring-only — the inverse gate of the 0.14.0 “Make it repeat…” action): direct action when `exdates` is empty, otherwise the 0.13.0 confirm-modal pattern (`MakeOneOffModal`, 9th persisted modal in the Esc cascade); confirms through the existing `persist_event_update` path, so the now-empty recurrence rides the 0.12.0 full-fidelity payload to Google
+- `src/main.rs`: the 9th persisted modal in the Esc cascade (`EscTarget::MakeOneOff`, snapshot field, topmost-first close order; cascade tests extended 19/18)
+- merge-fixup cosmetics: the duplicated `make_recurring_modal` doc block dropped; the 0.14.0-merge mashed lines re-wrapped
+- i18n: 3 new keys (`rec.make_one_off`, `rec.make_one_off_title`, `rec.make_one_off_exdate_confirm`) in en/ru/uk/de (Rust + TS, all four records) + smoke NEW_KEYS
+- Version 0.14.0 → 0.16.0 (workspace, Tauri, npm, installer, both lockfiles)
+
 ## [0.14.0] - 2026-12-23
 
 ### Highlights
