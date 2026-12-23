@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-23
+
+### Highlights
+
+- **Add your own event colors — pick any hex and it appears everywhere: grid, pickers, search chips, ICS export.** In Settings → Appearance (or right inside the event color picker) choose any color with the color button; it is saved to the `custom_colors` setting and becomes a new slot in the event palette (ids 12, 13, …), so every surface that shows an event color — week/day/month/agenda grids, the calendar form swatches, the event detail picker, the 0.7.0 search color chips and `.ics` export — uses it consistently. Custom colors are case-insensitively de-duplicated, invalid hex is dropped, and removing a color in Appearance takes it out of the palette.
+
+### Added
+
+- `crates/core/src/palette.rs`: `FIRST_CUSTOM_ID` (12), `normalize_custom_hex` (`#RRGGBB` uppercase, trims, accepts optional `#`), `sanitize_custom_colors` (order-preserving, case-insensitive dedup, invalid entries dropped), `effective_palette(preset, custom)` returning the preset's 11 colors plus user customs with stable ids 12, 13, … — an empty custom list is exactly the 11 preset colors. 4 unit tests cover preset+custom ids, dedup, invalid-hex dropping and the empty case
+- `crates/core/src/models.rs`: `is_valid_color_id` (any id >= 1) shared by `Event::validate` and `Calendar::validate`, so custom ids 12..=255 are accepted while id 0 still errors with the same message; edge + inline tests updated
+- `crates/core/src/ics.rs`: `export_ics_with_palette` / `export_ics_expanded_with_palette` write the RFC 7986 `COLOR:#RRGGBB` line resolved through the effective palette (preset slots and custom ids); the legacy `export_ics` / `export_ics_expanded` signatures delegate with no palette and remain unchanged
+- `crates/core/tests/ics.rs`: palette export test — custom id 12 emits `COLOR:#0A84FF`, preset slot 1 emits `COLOR:#D50000`, legacy export has no `COLOR:` line
+- `src/ui.rs`: `custom_event_colors` / `write_custom_event_colors` / `add_custom_event_color` (persisted to the `custom_colors` settings row as a JSON array via `db_set`), `effective_event_palette`, `palette_color_for`, `color_name_for` (custom ids show their hex), `calendar_row_color_for`; grid cells, calendar form swatch grid, calendar delete dot, event detail picker, search color chips and the Appearance "Custom colors" section all read the effective palette; "Add custom color" color button in the event picker and Appearance
+- `src/main.rs`: `export_ics_range` uses `export_ics_expanded_with_palette` with the effective palette
+- i18n: `colors.custom`, `colors.add_custom`, `settings.custom_colors`, `settings.custom_colors_empty` in all four Rust catalogs (`crates/i18n/src/lib.rs`) and all four TS records (`src/lib/i18n.ts`), added to `NEW_KEYS` in `src/lib/smoke.test.ts`
+
+### Changed
+
+- Version 0.8.0 → 0.11.0 (workspace, Tauri, npm, installer, both lockfiles)
+
 ## [0.8.0] - 2026-12-22
 
 ### Highlights

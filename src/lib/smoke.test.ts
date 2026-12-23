@@ -143,6 +143,9 @@ describe("i18n", () => {
     "search.filter.color_all",
     // 0.8.0 colour filter chip label (was missing from the smoke list)
     "search.filter.color",
+    // 0.11.0 user-defined custom event colours
+    "colors.custom", "colors.add_custom", "settings.custom_colors",
+    "settings.custom_colors_empty",
   ];
 
   it("key-set parity across the four TS catalogs (single ID source, spec §5.7)", () => {

@@ -1925,7 +1925,11 @@ fn calendar_delete_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
     // Defensive second layer: the open path refuses primary calendars, but a
     // stale dialog target must still show the guard and disable Delete.
     let is_primary = cal_idx.is_some_and(|i| app.calendars[i].is_primary);
-    let dot = palette_color(cal_idx.map(|i| (i % 11 + 1) as u8), t);
+    let cal_color_id = cal_idx.and_then(|i| app.calendars[i].color_id);
+    let dot = match cal_color_id {
+        Some(cid) if cid >= palette::FIRST_CUSTOM_ID => palette_color_for(app, Some(cid), t),
+        _ => palette_color(cal_idx.map(|i| (i % 11 + 1) as u8), t),
+    };
     let event_count = app
         .events
         .iter()
@@ -2238,12 +2242,19 @@ fn open_calendar_form_modal(ctx: &egui::Context, calendar: Option<&Calendar>) {
 /// color (the bg/fg columns keep their values/defaults).
 fn write_calendar_swatch_colors(app: &GCalendarApp, calendar_id: &str, color_id: Option<u8>) {
     let Some(db) = app.db.as_ref() else { return };
-    let Some(slot) = color_id.filter(|n| (1..=11).contains(n)) else {
+    let Some(slot) = color_id.filter(|n| gcalendar_core::models::is_valid_color_id(*n)) else {
         return;
     };
-    let bg = palette::EVENT_HEXES[(slot - 1) as usize];
-    let fg = palette::calendar_foreground(bg);
-    let _ = db.set_calendar_colors(calendar_id, bg, fg);
+    // 0.11.0: resolve through the effective palette so preset slots and
+    // custom ids (>= 12) both write their hex.
+    let Some((_, bg)) = effective_event_palette(app)
+        .into_iter()
+        .find(|(id, _)| *id == slot)
+    else {
+        return;
+    };
+    let fg = palette::calendar_foreground(&bg);
+    let _ = db.set_calendar_colors(calendar_id, &bg, fg);
 }
 
 /// D33: the calendar form modal (create/edit): name + description +
@@ -2317,14 +2328,23 @@ fn calendar_form_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) 
             ui.add_space(2.0);
             let grid_id = egui::Id::unique("calendar-form-swatches");
             let mut picked: Option<u8> = None;
+            // 0.11.0: the grid shows the effective palette — the 11 working
+            // slots plus any user-defined custom colours (ids 12+).
+            let palette_now = effective_event_palette(app);
             egui::Grid::new(grid_id)
-                .num_columns(11)
+                .num_columns(palette_now.len().max(1))
                 .spacing([6.0, 6.0])
                 .show(ui, |ui| {
-                    for slot in 1..=11u8 {
-                        let swatch = GOOGLE_PALETTE[(slot - 1) as usize];
+                    for (slot, hex) in palette_now.iter() {
+                        let slot = *slot;
+                        let swatch = hex_color(hex, t.accent);
                         let (rect, resp) = ui.allocate_exact_size(Vec2::new(20.0, 20.0), Sense::click());
-                        let resp = resp.on_hover_text(color_name(&locale, slot));
+                        let label = if slot >= palette::FIRST_CUSTOM_ID {
+                            hex.clone()
+                        } else {
+                            color_name(&locale, slot)
+                        };
+                        let resp = resp.on_hover_text(label);
                         ui.painter().rect_filled(rect, 5.0, swatch);
                         if color_id == Some(slot) {
                             // Selection ring in the text color (theme-aware).
@@ -4727,6 +4747,16 @@ fn calendar_row_color(index: usize, color_id: Option<u8>, t: &Tokens) -> Color32
     palette_color(Some(((index % 11) + 1) as u8), t)
 }
 
+/// 0.11.0: [`calendar_row_color`] with the effective palette, so a calendar
+/// whose `color_id` is a user-defined custom colour (>= 12) shows its real
+/// swatch instead of the index-cycled fallback.
+fn calendar_row_color_for(app: &GCalendarApp, index: usize, t: &Tokens) -> Color32 {
+    match app.calendars.get(index).and_then(|c| c.color_id) {
+        Some(cid) if cid >= palette::FIRST_CUSTOM_ID => palette_color_for(app, Some(cid), t),
+        _ => calendar_row_color(index, app.calendars.get(index).and_then(|c| c.color_id), t),
+    }
+}
+
 /// Contrast-safe foreground for the painted check inside a filled swatch
 /// (`palette::derive_pair` solid tier, theme-aware like month chips).
 fn calendar_check_color(swatch: Color32, dark: bool) -> Color32 {
@@ -4924,7 +4954,7 @@ fn draw_calendar_rows(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) -> 
         let is_primary = app.calendars[i].is_primary;
         let selected = app.calendars[i].is_selected;
         let staged = has_staged_reminders(app, &cal_id);
-        let dot = calendar_row_color(i, app.calendars[i].color_id, t);
+        let dot = calendar_row_color_for(app, i, t);
 
         let row_w = ui.available_width();
         let (row_rect, resp) =
@@ -4951,7 +4981,10 @@ fn draw_calendar_rows(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) -> 
             ui.make_persistent_id(("calendar_row_swatch", cal_id.as_str())),
             Sense::hover(),
         )
-        .on_hover_text(color_name(&app.locale, (i % 11 + 1) as u8));
+        .on_hover_text(match app.calendars[i].color_id {
+            Some(cid) if cid >= palette::FIRST_CUSTOM_ID => color_name_for(app, cid),
+            _ => color_name(&app.locale, (i % 11 + 1) as u8),
+        });
         ui.interact(
             dots_rect,
             ui.make_persistent_id(("calendar_row_dots", cal_id.as_str())),
@@ -5448,13 +5481,73 @@ fn sidebar(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
     });
 }
 
+/// 0.11.0: the user's custom event colours — the `custom_colors` settings
+/// row (a JSON array of hex strings). Invalid entries are dropped and
+/// duplicates collapse case-insensitively (see
+/// [`palette::sanitize_custom_colors`]); a missing/malformed row is empty.
+pub(crate) fn custom_event_colors(app: &GCalendarApp) -> Vec<String> {
+    let raw: Vec<String> = db_setting(app, "custom_colors")
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default();
+    palette::sanitize_custom_colors(&raw)
+}
+
+/// 0.11.0: persist the `custom_colors` JSON array settings row.
+fn write_custom_event_colors(app: &GCalendarApp, colors: &[String]) {
+    let cleaned = palette::sanitize_custom_colors(colors);
+    if let Ok(json) = serde_json::to_string(&cleaned) {
+        db_set(app, "custom_colors", &json);
+    }
+}
+
+/// 0.11.0: append one custom colour (normalised, case-insensitively deduped)
+/// to the `custom_colors` row. Returns its palette id (12, 13, …) when the
+/// colour is new or already present, `None` when the hex is invalid.
+fn add_custom_event_color(app: &GCalendarApp, raw_hex: &str) -> Option<u8> {
+    let hex = palette::normalize_custom_hex(raw_hex)?;
+    let mut colors = custom_event_colors(app);
+    if !colors.iter().any(|c| c.eq_ignore_ascii_case(&hex)) {
+        colors.push(hex.clone());
+        write_custom_event_colors(app, &colors);
+    }
+    palette::effective_palette(&active_preset_name(app), &colors)
+        .into_iter()
+        .find(|(_, h)| h.eq_ignore_ascii_case(&hex))
+        .map(|(id, _)| id)
+}
+
+/// 0.11.0: the `color_preset` settings row (`"default"` when unset).
+pub(crate) fn active_preset_name(app: &GCalendarApp) -> String {
+    db_setting(app, "color_preset").unwrap_or_else(|| "default".into())
+}
+
 /// 0.4.2: the 11 slots of the working palette — the canonical
 /// [`palette::EVENT_HEXES`] or the `color_preset` settings row's preset
-/// (unknown/unset falls back to the canonical table).
+/// (unknown/unset falls back to the canonical table). Kept for the grid /
+/// preset-row callers that only need the base 11 slots; 0.11.0 custom
+/// colours live in [`custom_event_colors`].
 fn active_event_colors(app: &GCalendarApp) -> [String; 11] {
-    match db_setting(app, "color_preset") {
-        Some(name) if name != "default" => palette::preset_event_colors(&name),
-        _ => palette::EVENT_HEXES.map(str::to_string),
+    palette::preset_event_colors(&active_preset_name(app))
+}
+
+/// 0.11.0: the effective event palette (preset slots 1..=11 + custom
+/// colours 12, 13, …) as `(id, hex)` pairs — the single source the grid,
+/// pickers, search chips and ICS export all read.
+pub(crate) fn effective_event_palette(app: &GCalendarApp) -> Vec<(u8, String)> {
+    palette::effective_palette(&active_preset_name(app), &custom_event_colors(app))
+}
+
+/// 0.11.0: palette-aware colour resolution — preset ids and custom ids both
+/// resolve through [`effective_event_palette`]; unknown ids fall back to the
+/// accent token.
+fn palette_color_for(app: &GCalendarApp, id: Option<u8>, t: &Tokens) -> Color32 {
+    let Some(id) = id else { return t.accent };
+    if (1..=11).contains(&id) {
+        return palette_color(Some(id), t);
+    }
+    match effective_event_palette(app).into_iter().find(|(n, _)| *n == id) {
+        Some((_, hex)) => hex_color(&hex, t.accent),
+        None => t.accent,
     }
 }
 
@@ -5896,7 +5989,7 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
             // D2: all-day chips are solid cards — the solid pair of the
             // event colour (solidBg + its AA foreground), never the old
             // accent container fill.
-            let fill = palette_color(span.color_id, t);
+            let fill = palette_color_for(app, span.color_id, t);
             let colors = card_colors(&color32_to_hex(fill), app.dark, CardStyle::Solid);
             let chip_bg = hex_color(&colors.bg, t.accent_container);
             let chip_fg = hex_color(&colors.fg, t.on_accent_container);
@@ -7000,7 +7093,7 @@ fn draw_card(
     let occ_end = *st + ev.end.signed_duration_since(ev.start);
     let (is_live, is_soon) = card_badges(*st, occ_end, now);
     let style = card_style(ev.all_day, is_live);
-    let fill = palette_color(ev.color_id, t);
+    let fill = palette_color_for(app, ev.color_id, t);
     let colors = card_colors(&color32_to_hex(fill), app.dark, style);
     let account_email = app
         .accounts
@@ -7416,7 +7509,7 @@ fn month_view(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
 
 /// Draw a single month-view event chip (~20px tall).
 fn draw_month_chip(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: &Event, st: &DateTime<Utc>) {
-    let fill = palette_color(ev.color_id, t);
+    let fill = palette_color_for(app, ev.color_id, t);
     let hex = color32_to_hex(fill);
     let ctx_mode = if app.dark { "soft-dark" } else { "soft-light" };
     let solid_ctx = if app.dark { "solid-dark" } else { "solid-light" };
@@ -7582,7 +7675,7 @@ fn render_month_overflow_popover(
                     .show(ui, |ui| {
                         for (ev, st) in &items {
                             ui.horizontal(|ui| {
-                                let fill = palette_color(ev.color_id, t);
+                                let fill = palette_color_for(app, ev.color_id, t);
                                 let hex = color32_to_hex(fill);
                                 let ctx_mode = if app.dark { "soft-dark" } else { "soft-light" };
                                 let pair = palette::derive_pair(&hex, ctx_mode);
@@ -8011,7 +8104,7 @@ fn agenda_view(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                 }
                 match row {
                     AgendaRow::Google(ev, st) => {
-                        let fill = palette_color(ev.color_id, t);
+                        let fill = palette_color_for(app, ev.color_id, t);
                         // D13: D2 soft card — surface fill, 8 px radius; the
                         // click → selected/editor_open behaviour is unchanged.
                         let card = egui::Frame::default()
@@ -8735,7 +8828,7 @@ fn detail(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut GCalendarApp, t: &To
     ui.horizontal(|ui| {
         let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
         ui.painter()
-            .circle_filled(dot.center(), 4.0, palette_color(ev.color_id, t));
+            .circle_filled(dot.center(), 4.0, palette_color_for(app, ev.color_id, t));
         ui.label(txt(
             cal_summary.clone().unwrap_or_default(),
             12.0,
@@ -9154,19 +9247,41 @@ fn detail(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut GCalendarApp, t: &To
             app.status_line = app.build_status_line();
         }
         let mut color = app.events[i].color_id.unwrap_or(7);
-        ui.horizontal(|ui| {
-            for n in 1..=11u8 {
+        // 0.11.0: the picker shows the effective palette (preset slots 1..=11
+        // plus user-defined custom colours 12, 13, …). Custom slots render as
+        // their own colour dot with the hex as the hover label; the trailing
+        // colour button is the "Add custom color" affordance.
+        let palette_now = effective_event_palette(app);
+        ui.horizontal_wrapped(|ui| {
+            for (n, hex) in palette_now.iter() {
+                let n = *n;
                 let label = if color == n { "●" } else { "○" };
-                if ui
-                    .selectable_label(color == n, label)
-                    .on_hover_text(color_name(&app.locale, n))
-                    .clicked()
-                {
+                let is_custom = n >= palette::FIRST_CUSTOM_ID;
+                let resp = if is_custom {
+                    ui.selectable_label(color == n, label).on_hover_text(hex.clone())
+                } else {
+                    ui.selectable_label(color == n, color_name(&app.locale, n))
+                };
+                if resp.clicked() {
                     color = n;
                     app.events[i].color_id = Some(n);
                     let updated = app.events[i].clone();
                     app.persist_event_update(&updated);
                 }
+            }
+            // Add custom colour — egui's SRGB button opens the full picker;
+            // any change appends the hex to `custom_colors` (dedup) and
+            // selects the new palette id for this event.
+            let mut srgb = [0xD5u8, 0x00, 0x00];
+            let add = egui::widgets::color_picker::color_edit_button_srgb(ui, &mut srgb)
+                .on_hover_text(gcalendar_i18n::tr(&app.locale, "colors.add_custom").unwrap_or_default());
+            if add.changed()
+                && let Some(new_id) = add_custom_event_color(app, &color32_to_hex(Color32::from_rgb(srgb[0], srgb[1], srgb[2])))
+            {
+                color = new_id;
+                app.events[i].color_id = Some(new_id);
+                let updated = app.events[i].clone();
+                app.persist_event_update(&updated);
             }
         });
         // 0.4.2: presets row — a click fills the edited slot with the preset's
@@ -10822,9 +10937,24 @@ fn recurrence_editor(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ev: 
     ui.ctx().data_mut(|d| d.insert_persisted(draft_id, draft));
 }
 
-/// Google palette colour name for the swatch hover/accessible label.
+/// Google palette colour name for the swatch hover/accessible label. 0.11.0:
+/// custom palette ids (>= 12) have no catalog name — they show their own
+/// `#RRGGBB` hex string.
 fn color_name(locale: &str, n: u8) -> String {
     gcalendar_i18n::tr(locale, &format!("color.{n}"))
+        .unwrap_or_else(|| n.to_string())
+}
+
+/// 0.11.0: palette-aware colour label — preset slots get their localized
+/// name, custom ids (>= 12) get the hex string from the effective palette.
+fn color_name_for(app: &GCalendarApp, n: u8) -> String {
+    if n < palette::FIRST_CUSTOM_ID {
+        return color_name(&app.locale, n);
+    }
+    effective_event_palette(app)
+        .into_iter()
+        .find(|(id, _)| *id == n)
+        .map(|(_, hex)| hex)
         .unwrap_or_else(|| n.to_string())
 }
 
@@ -10990,11 +11120,11 @@ fn palette(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
             // ---- 0.7.0: colour chips — multi-select OR over the 11 palette
             //     slots. A swatch toggles its slot id (1..=11) in
             //     `search_filter.color_ids`; an empty list = no colour
-            //     restriction. Swatches render the *active* event palette
-            //     (canonical or the `color_preset` row) via
-            //     `active_event_colors`, so the chips match what the grid
+            //     restriction. Swatches render the *effective* event palette
+            //     (preset slots 1..=11 + 0.11.0 custom colours 12+) via
+            //     `effective_event_palette`, so the chips match what the grid
             //     shows.
-            let cols = active_event_colors(app);
+            let cols = effective_event_palette(app);
             let color_on = !app.search_filter.color_ids.is_empty();
             ui.horizontal_wrapped(|ui| {
                 ui.label(txt(
@@ -11024,14 +11154,19 @@ fn palette(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                         app.palette_hits = None;
                     }
                 }
-                for (i, hex) in cols.iter().enumerate() {
-                    let n = (i + 1) as u8;
+                for (n, hex) in cols.iter() {
+                    let n = *n;
                     let picked = app.search_filter.color_ids.iter().any(|c| *c == n);
                     let sw = hex_color(hex, t.accent);
+                    let label = if n >= palette::FIRST_CUSTOM_ID {
+                        hex.clone()
+                    } else {
+                        color_name(&app.locale, n)
+                    };
                     if ui
                         .add(
                             egui::Button::new(txt(
-                                color_name(&app.locale, n),
+                                label,
                                 10.5,
                                 if picked { t.accent } else { t.text2 },
                             ))
@@ -13117,6 +13252,48 @@ fn section_appearance(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
     }).inner;
     if let Some(picked) = preset {
         db_set(app, "color_preset", &picked);
+        app.status_line = app.build_status_line();
+    }
+    ui.add_space(8.0);
+    // 0.11.0: User-defined custom colours — the `custom_colors` settings row
+    // (JSON array of hex strings). Each swatch appends a new colour to the
+    // effective palette (ids 12, 13, …) used by the grid, pickers, search
+    // chips and ICS export; × removes it.
+    settings_field_label(ui, t, &set_tr(app, "settings.custom_colors"));
+    let customs = custom_event_colors(app);
+    if customs.is_empty() {
+        ui.label(txt(set_tr(app, "settings.custom_colors_empty"), 11.0, t.muted));
+    }
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        let mut removed: Option<usize> = None;
+        for (idx, hex) in customs.iter().enumerate() {
+            let sw = hex_color(hex, t.accent);
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(20.0, 20.0), Sense::click());
+            ui.painter().rect_filled(rect, 5.0, sw);
+            let resp = resp.on_hover_text(format!("{hex}  (click to remove)"));
+            if resp.clicked() {
+                removed = Some(idx);
+            }
+        }
+        let mut srgb = [0xD5u8, 0x00, 0x00];
+        let add = egui::widgets::color_picker::color_edit_button_srgb(ui, &mut srgb)
+            .on_hover_text(set_tr(app, "colors.add_custom"));
+        if add.changed() {
+            let _ = add_custom_event_color(
+                app,
+                &color32_to_hex(Color32::from_rgb(srgb[0], srgb[1], srgb[2])),
+            );
+            changed = true;
+        }
+        if let Some(idx) = removed {
+            let mut next = customs.clone();
+            next.remove(idx);
+            write_custom_event_colors(app, &next);
+            changed = true;
+        }
+    });
+    if changed {
         app.status_line = app.build_status_line();
     }
 }

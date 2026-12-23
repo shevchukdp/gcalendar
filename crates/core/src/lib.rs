@@ -21,8 +21,8 @@ pub mod templates;
 pub use clock::{Clock, SystemClock};
 pub use grid::{snap_drag, snap_drag_minutes};
 pub use ics::{
-    dedup_by_uid, export_ics, export_ics_expanded, parse_ics, parse_ics_in, IcsError,
-    IcsEventDraft, IcsImport,
+    dedup_by_uid, export_ics, export_ics_expanded, export_ics_expanded_with_palette,
+    export_ics_with_palette, parse_ics, parse_ics_in, IcsError, IcsEventDraft, IcsImport,
 };
 pub use models::*;
 pub use providers::{classify_meeting, provider_for_action_hint, MeetingProvider};

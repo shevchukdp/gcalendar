@@ -370,7 +370,13 @@ fn export_rrule(s: &str) -> Option<String> {
 
 /// One VEVENT block for the master form (export_ics) or a single occurrence
 /// (export_ics_expanded).
-fn vevent(ev: &Event, instance: Option<DateTime<Utc>>, with_rrule: bool, now: DateTime<Utc>) -> String {
+fn vevent(
+    ev: &Event,
+    instance: Option<DateTime<Utc>>,
+    with_rrule: bool,
+    now: DateTime<Utc>,
+    palette: &[(u8, String)],
+) -> String {
     let start = instance.unwrap_or(ev.start);
     let end = if let Some(st) = instance {
         let dur = ev.end.signed_duration_since(ev.start);
@@ -410,6 +416,15 @@ fn vevent(ev: &Event, instance: Option<DateTime<Utc>>, with_rrule: bool, now: Da
     }
     if let Some(l) = ev.location.as_deref().filter(|l| !l.trim().is_empty()) {
         out.push_str(&fold_line("LOCATION", &escape_text(l)));
+        out.push('\n');
+    }
+    // 0.11.0: effective-palette colour (preset slot or user-defined hex) as
+    // the RFC 7986 `COLOR` property, so the exported file carries the colour
+    // the grid shows. Unknown ids (no palette entry) are omitted.
+    if let Some(cid) = ev.color_id
+        && let Some((_, hex)) = palette.iter().find(|(id, _)| *id == cid)
+    {
+        out.push_str(&fold_line("COLOR", hex));
         out.push('\n');
     }
     if with_rrule {
@@ -524,7 +539,28 @@ pub fn export_ics(events: &[Event], _time_zone: Option<&str>) -> String {
     out.push_str(&format!("PRODID:{PRODID}\n"));
     out.push_str("CALSCALE:GREGORIAN\n");
     for ev in events {
-        out.push_str(&vevent(ev, None, true, now));
+        out.push_str(&vevent(ev, None, true, now, &[]));
+    }
+    out.push_str("END:VCALENDAR\n");
+    out
+}
+
+/// 0.11.0: like [`export_ics`], with colour lines resolved through the
+/// effective event palette ([`crate::palette::effective_palette`]: preset
+/// slots 1..=11 + user-defined custom colours 12+).
+pub fn export_ics_with_palette(
+    events: &[Event],
+    _time_zone: Option<&str>,
+    palette: &[(u8, String)],
+) -> String {
+    let now = Utc::now();
+    let mut out = String::with_capacity(events.len() * 300);
+    out.push_str("BEGIN:VCALENDAR\n");
+    out.push_str("VERSION:2.0\n");
+    out.push_str(&format!("PRODID:{PRODID}\n"));
+    out.push_str("CALSCALE:GREGORIAN\n");
+    for ev in events {
+        out.push_str(&vevent(ev, None, true, now, palette));
     }
     out.push_str("END:VCALENDAR\n");
     out
@@ -533,6 +569,17 @@ pub fn export_ics(events: &[Event], _time_zone: Option<&str>) -> String {
 /// Export the occurrences inside `[from, to]` as single VEVENTs (no RRULE):
 /// "export this visible range".
 pub fn export_ics_expanded(events: &[Event], from: DateTime<Utc>, to: DateTime<Utc>) -> String {
+    export_ics_expanded_with_palette(events, from, to, &[])
+}
+
+/// 0.11.0: [`export_ics_expanded`] with colour lines resolved through the
+/// effective event palette.
+pub fn export_ics_expanded_with_palette(
+    events: &[Event],
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    palette: &[(u8, String)],
+) -> String {
     let now = Utc::now();
     let mut out = String::with_capacity(events.len() * 300);
     out.push_str("BEGIN:VCALENDAR\n");
@@ -542,7 +589,7 @@ pub fn export_ics_expanded(events: &[Event], from: DateTime<Utc>, to: DateTime<U
     for ev in events {
         let starts = crate::recurrence::expand_occurrences(ev, from, to);
         for st in starts {
-            out.push_str(&vevent(ev, Some(st), false, now));
+            out.push_str(&vevent(ev, Some(st), false, now, palette));
         }
     }
     out.push_str("END:VCALENDAR\n");

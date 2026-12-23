@@ -1,6 +1,6 @@
 [package]
 name = "gcalendar"
-version = "0.8.0"
+version = "0.11.0"
 edition = "2024"
 license = "MIT"
 
@@ -59,7 +59,7 @@ members = [
 exclude = ["src-tauri"]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.11.0"
 edition = "2024"
 license = "MIT"
 
