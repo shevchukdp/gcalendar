@@ -13,7 +13,7 @@ use gcalendar_core::models::{
 };
 use gcalendar_core::templates::EventTemplate;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 6;
+pub const CURRENT_SCHEMA_VERSION: i64 = 7;
 
 /// 0.4.0 saved-searches table: named query + filter snapshot (the filter is
 /// the JSON of a `gcalendar_core::search::SearchFilter`). Created on every
@@ -56,6 +56,19 @@ const EVENT_TEMPLATES_DDL: &str = "CREATE TABLE IF NOT EXISTS event_templates (
   recurrence TEXT,
   reminders_json TEXT,
   created_at TEXT NOT NULL
+);";
+
+/// 0.19.0 sync-issues table: durable per-target pull-failure records (one
+/// row per account+scope+target; `first_seen` survives re-recording). Created
+/// on every migration path so fresh and old stores end up identical.
+const SYNC_ISSUES_DDL: &str = "CREATE TABLE IF NOT EXISTS sync_issues (
+  account_id TEXT NOT NULL REFERENCES accounts(id),
+  scope TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  message TEXT NOT NULL,
+  first_seen TEXT NOT NULL,
+  last_seen TEXT NOT NULL,
+  PRIMARY KEY (account_id, scope, target_id)
 );";
 
 /// Settings-kv key prefix for staged (locally edited, not yet pushed)
@@ -160,6 +173,7 @@ pub const BACKUP_TABLES: &[&str] = &[
     "sync_queue",
     "sync_conflicts",
     "saved_searches",
+    "sync_issues",
 ];
 
 /// FK-safe delete order for a restore (children before parents: events /
@@ -170,6 +184,7 @@ const RESTORE_DELETE_ORDER: &[&str] = &[
     "tasks",
     "sync_queue",
     "sync_conflicts",
+    "sync_issues",
     "fired_reminders",
     "snoozed_reminders",
     "calendars",
@@ -338,6 +353,21 @@ pub struct SavedSearch {
     pub filter_json: String,
     /// RFC 3339 UTC; the list orders by it (creation order).
     pub created_at: String,
+}
+
+/// 0.19.0: one durable pull-failure record (a calendar, a task list, or the
+/// tasks section as a whole). `first_seen`/`last_seen` are RFC 3339 UTC
+/// strings — the same convention as [`SavedSearch::created_at`]. The row is
+/// keyed by (account, scope, target): re-recording a still-failing target
+/// refreshes `message`/`last_seen` and keeps `first_seen`.
+#[derive(Debug)]
+pub struct SyncIssue {
+    pub account_id: String,
+    pub scope: String,
+    pub target_id: String,
+    pub message: String,
+    pub first_seen: String,
+    pub last_seen: String,
 }
 
 pub struct Db {
@@ -693,6 +723,7 @@ impl Db {
             3 => self.migrate_v3_to_v4(),
             4 => self.migrate_v4_to_v5(),
             5 => self.migrate_v5_to_v6(),
+            6 => self.migrate_v6_to_v7(),
             v if v == CURRENT_SCHEMA_VERSION => Ok(()),
             v => Err(DbError::Other(format!("unknown schema version {v}"))),
         }
@@ -700,8 +731,8 @@ impl Db {
 
     /// Full schema (spec §5.4). V2 shape plus the calendars FTS table
     /// introduced at V3, the D33 `calendars.description` column (V4), the
-    /// 0.4.0 `saved_searches` table (V5) and the 0.5.1 `event_templates`
-    /// table (V6).
+    /// 0.4.0 `saved_searches` table (V5), the 0.5.1 `event_templates`
+    /// table (V6) and the 0.19.0 `sync_issues` table (V7).
     fn create_v2(&self) -> Result<()> {
         self.conn.execute_batch(
             r#"
@@ -868,9 +899,10 @@ CREATE VIRTUAL TABLE IF NOT EXISTS calendars_fts USING fts5(
         self.conn.execute_batch(SAVED_SEARCHES_DDL)?;
         self.conn.execute_batch(REMINDER_NOTIFICATIONS_DDL)?;
         self.conn.execute_batch(EVENT_TEMPLATES_DDL)?;
+        self.conn.execute_batch(SYNC_ISSUES_DDL)?;
         self.rebuild_fts()?;
         self.conn.execute(
-            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '6')",
+            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '7')",
             [],
         )?;
         Ok(())
@@ -1044,8 +1076,9 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
         self.conn.execute_batch(SAVED_SEARCHES_DDL)?;
         self.conn.execute_batch(REMINDER_NOTIFICATIONS_DDL)?;
         self.conn.execute_batch(EVENT_TEMPLATES_DDL)?;
+        self.conn.execute_batch(SYNC_ISSUES_DDL)?;
         self.conn.execute(
-            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '6')",
+            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '7')",
             [],
         )?;
         Ok(())
@@ -1145,6 +1178,18 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
         Ok(())
     }
 
+    /// 0.19.0: the durable `sync_issues` table lands without touching any
+    /// existing row — existing stores simply gain the (initially empty)
+    /// table on their next open.
+    fn migrate_v6_to_v7(&self) -> Result<()> {
+        self.conn.execute_batch(SYNC_ISSUES_DDL)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES('_schema_version', '7')",
+            [],
+        )?;
+        Ok(())
+    }
+
     /// Column names of a table (empty when the table is missing).
     fn column_names(&self, table: &str) -> Result<Vec<String>> {
         let mut st = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
@@ -1238,6 +1283,8 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
             .execute("DELETE FROM sync_queue WHERE account_id=?1", params![id])?;
         self.conn
             .execute("DELETE FROM sync_conflicts WHERE account_id=?1", params![id])?;
+        self.conn
+            .execute("DELETE FROM sync_issues WHERE account_id=?1", params![id])?;
         self.conn.execute(
             "DELETE FROM snoozed_reminders WHERE dedupe_key IN (SELECT dedupe_key FROM fired_reminders WHERE account_id=?1)",
             params![id],
@@ -2203,6 +2250,64 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
             "UPDATE sync_queue SET state='blocked', error=?2 WHERE tx_group=?1",
             params![group, error],
         )?)
+    }
+
+    // ---------- sync issues (0.19.0) ----------
+
+    /// Record (or refresh) a pull failure for one target. Re-recording the
+    /// same (account, scope, target) keeps `first_seen` and updates
+    /// `message` + `last_seen` — the UI shows how long a target has been
+    /// failing. Best-effort by contract: sync callers ignore the result.
+    pub fn record_sync_issue(
+        &self,
+        account_id: &str,
+        scope: &str,
+        target_id: &str,
+        message: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let now_s = now.to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO sync_issues(account_id, scope, target_id, message, first_seen, last_seen)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT(account_id, scope, target_id) DO UPDATE SET
+               message = excluded.message,
+               last_seen = excluded.last_seen",
+            params![account_id, scope, target_id, message, now_s],
+        )?;
+        Ok(())
+    }
+
+    /// All issue rows, newest failure first; `Some(account)` filters to one
+    /// account. Drives the sidebar's per-account warning chip.
+    pub fn list_sync_issues(&self, account_id: Option<&str>) -> Result<Vec<SyncIssue>> {
+        let mut st = self.conn.prepare(
+            "SELECT account_id, scope, target_id, message, first_seen, last_seen
+             FROM sync_issues
+             WHERE (?1 IS NULL OR account_id = ?1)
+             ORDER BY last_seen DESC, account_id, scope, target_id",
+        )?;
+        let rows = st.query_map(params![account_id], |r| {
+            Ok(SyncIssue {
+                account_id: r.get(0)?,
+                scope: r.get(1)?,
+                target_id: r.get(2)?,
+                message: r.get(3)?,
+                first_seen: r.get(4)?,
+                last_seen: r.get(5)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Drop one issue row — called when a previously failing target succeeds
+    /// again (or is dropped as remotely gone).
+    pub fn clear_sync_issue(&self, account_id: &str, scope: &str, target_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM sync_issues WHERE account_id=?1 AND scope=?2 AND target_id=?3",
+            params![account_id, scope, target_id],
+        )?;
+        Ok(())
     }
 
     // ---------- conflicts ----------
@@ -3260,10 +3365,11 @@ mod tests {
         .unwrap();
         let db = Db { conn, path: None };
         db.migrate().unwrap();
-        // D33: V1 lands straight at the current shape (V6) — the FTS batch
+        // D33: V1 lands straight at the current shape (V7) — the FTS batch
         // above already creates the description-widened calendars_fts, and
-        // the explicit V5→V6 batch adds reminder_notifications + event_templates.
-        assert_eq!(db.schema_version().unwrap(), 6);
+        // the explicit batches add reminder_notifications + event_templates
+        // + sync_issues.
+        assert_eq!(db.schema_version().unwrap(), 7);
         let accs = db.list_accounts().unwrap();
         assert!(accs.iter().any(|a| a.id == "google-1"));
         let evs = db.list_events(None, dt(0, 0), dt(23, 59)).unwrap();
@@ -3310,14 +3416,17 @@ mod tests {
             "description term must match via the widened FTS: {hits:?}"
         );
         // A second migrate run advances V4→V5 (saved_searches); a third
-        // advances V5→V6 (reminder_notifications + event_templates); a fourth is a
-        // no-op at the current version.
+        // advances V5→V6 (reminder_notifications + event_templates); a fourth
+        // advances V6→V7 (sync_issues); a fifth is a no-op at the current
+        // version.
         db.migrate().unwrap();
         assert_eq!(db.schema_version().unwrap(), 5);
         db.migrate().unwrap();
         assert_eq!(db.schema_version().unwrap(), 6);
         db.migrate().unwrap();
-        assert_eq!(db.schema_version().unwrap(), 6);
+        assert_eq!(db.schema_version().unwrap(), 7);
+        db.migrate().unwrap();
+        assert_eq!(db.schema_version().unwrap(), 7);
     }
 
     #[test]
@@ -3345,12 +3454,15 @@ mod tests {
             .add_saved_search("work", "standup", r#"{"calendar_ids":["c1"],"from":null,"to":null,"color_ids":[]}"#)
             .unwrap();
         assert_eq!(db.list_saved_searches().unwrap()[0].id, id);
-        // A second run finishes the upgrade: V5→V6 (reminder_notifications +
-        // event_templates); a further run is a no-op at the current version.
+        // A second run advances V5→V6 (reminder_notifications +
+        // event_templates); a third advances V6→V7 (sync_issues); a further
+        // run is a no-op at the current version.
         db.migrate().unwrap();
         assert_eq!(db.schema_version().unwrap(), 6);
         db.migrate().unwrap();
-        assert_eq!(db.schema_version().unwrap(), 6);
+        assert_eq!(db.schema_version().unwrap(), 7);
+        db.migrate().unwrap();
+        assert_eq!(db.schema_version().unwrap(), 7);
     }
 
     #[test]
@@ -3491,7 +3603,7 @@ mod tests {
         let path_s = path.to_string_lossy().to_string();
         {
             let db = Db::open(&path_s).unwrap();
-            assert_eq!(db.schema_version().unwrap(), 6);
+            assert_eq!(db.schema_version().unwrap(), 7);
             db.mark_notification_shown("ev1|0|2026-12-15", dt(9, 0)).unwrap();
             db.snooze_notification("ev2|0|2026-12-15", dt(9, 5)).unwrap();
         }
@@ -3516,6 +3628,34 @@ mod tests {
         assert_eq!(ev1.2, Some(dt(10, 0)));
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);    }
+
+    #[test]
+    fn sync_issues_roundtrip() {
+        let db = open(); // seeds account a1 (FK parent)
+        let t0 = dt(10, 0);
+        let t1 = dt(11, 30);
+        db.record_sync_issue("a1", "calendar", "c-dead", "calendar dead@x: boom", t0)
+            .unwrap();
+        // re-record: first_seen kept, message + last_seen refreshed
+        db.record_sync_issue("a1", "calendar", "c-dead", "calendar dead@x: still boom", t1)
+            .unwrap();
+        db.record_sync_issue("a1", "tasks", "tasks", "tasks: down", t1).unwrap();
+        let issues = db.list_sync_issues(None).unwrap();
+        assert_eq!(issues.len(), 2);
+        let cal = issues.iter().find(|i| i.scope == "calendar").unwrap();
+        assert_eq!(cal.first_seen, t0.to_rfc3339());
+        assert_eq!(cal.last_seen, t1.to_rfc3339());
+        assert_eq!(cal.message, "calendar dead@x: still boom");
+        // account filter
+        assert_eq!(db.list_sync_issues(Some("a1")).unwrap().len(), 2);
+        assert!(db.list_sync_issues(Some("other")).unwrap().is_empty());
+        // clear removes exactly one row
+        db.clear_sync_issue("a1", "calendar", "c-dead").unwrap();
+        assert_eq!(db.list_sync_issues(None).unwrap().len(), 1);
+        // account removal cascades the issues away
+        db.remove_account("a1").unwrap();
+        assert!(db.list_sync_issues(None).unwrap().is_empty());
+    }
 
     #[test]
     fn saved_searches_roundtrip() {

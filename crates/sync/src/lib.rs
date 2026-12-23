@@ -601,7 +601,12 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
                 Err(e) if is_auth_error(&e) => return Err(e),
                 Err(e) => {
                     eprintln!("gcalendar: pull failed for calendar {}: {e}", ext);
-                    failures.push(format!("calendar {ext}: {e}"));
+                    let msg = format!("calendar {ext}: {e}");
+                    failures.push(msg.clone());
+                    // 0.19.0: durable record — the sidebar chip surfaces it
+                    // until this calendar succeeds again.
+                    let _ =
+                        self.db.record_sync_issue(account_id, "calendar", &cal.id, &msg, Utc::now());
                     continue;
                 }
                 Ok(outcome) => match outcome {
@@ -619,6 +624,9 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
                             // swallow the Gone outcome.)
                             Ok(PullOutcome::Gone) => {
                                 self.db.remove_calendar(&cal.id)?;
+                                // the calendar is gone on the remote — any
+                                // durable failure record for it is stale
+                                let _ = self.db.clear_sync_issue(account_id, "calendar", &cal.id);
                             }
                             Ok(full) => {
                                 // the resync hands out a fresh cursor — store it,
@@ -627,11 +635,16 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
                                     self.db.set_calendar_sync_token(&cal.id, Some(tok))?;
                                 }
                                 self.apply_events(account_id, &cal.id, full, prev_sync);
+                                let _ = self.db.clear_sync_issue(account_id, "calendar", &cal.id);
                             }
                             Err(e) if is_auth_error(&e) => return Err(e),
                             Err(e) => {
                                 eprintln!("gcalendar: pull failed for calendar {}: {e}", ext);
-                                failures.push(format!("calendar {ext}: {e}"));
+                                let msg = format!("calendar {ext}: {e}");
+                                failures.push(msg.clone());
+                                let _ = self.db.record_sync_issue(
+                                    account_id, "calendar", &cal.id, &msg, Utc::now(),
+                                );
                                 continue;
                             }
                         }
@@ -641,6 +654,7 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
                             self.db.set_calendar_sync_token(&cal.id, Some(tok))?;
                         }
                         self.apply_events(account_id, &cal.id, other, prev_sync);
+                        let _ = self.db.clear_sync_issue(account_id, "calendar", &cal.id);
                     }
                 },
             }
@@ -651,11 +665,16 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
         // list upserts happen per list, so a `task_lists` failure skips the
         // whole section; a per-list failure skips only that list.
         let lists = match self.client.task_lists(t).await {
-            Ok(lists) => lists,
+            Ok(lists) => {
+                let _ = self.db.clear_sync_issue(account_id, "tasks", "tasks");
+                lists
+            }
             Err(e) if is_auth_error(&e) => return Err(e),
             Err(e) => {
                 eprintln!("gcalendar: pull failed for tasks: {e}");
-                failures.push(format!("tasks: {e}"));
+                let msg = format!("tasks: {e}");
+                failures.push(msg.clone());
+                let _ = self.db.record_sync_issue(account_id, "tasks", "tasks", &msg, Utc::now());
                 Vec::new()
             }
         };
@@ -664,11 +683,18 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
             let list = gcalendar_google::map_task_list(tl, account_id, &local_id);
             self.db.upsert_task_list(&list)?;
             let tasks = match self.client.tasks(t, &tl.id).await {
-                Ok(tasks) => tasks,
+                Ok(tasks) => {
+                    let _ = self.db.clear_sync_issue(account_id, "task_list", &tl.id);
+                    tasks
+                }
                 Err(e) if is_auth_error(&e) => return Err(e),
                 Err(e) => {
                     eprintln!("gcalendar: pull failed for task list {}: {e}", tl.id);
-                    failures.push(format!("tasks list {id}: {e}", id = tl.id));
+                    let msg = format!("tasks list {id}: {e}", id = tl.id);
+                    failures.push(msg.clone());
+                    let _ = self.db.record_sync_issue(
+                        account_id, "task_list", &tl.id, &msg, Utc::now(),
+                    );
                     continue;
                 }
             };
@@ -1843,6 +1869,14 @@ mod tests {
             .list_events(Some(&["a1".to_string()]), DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC)
             .unwrap();
         assert!(!evs.is_empty(), "healthy calendar's events must still land");
+        // 0.19.0: the failure also left a durable record for the dead calendar
+        let issues = db.list_sync_issues(None).unwrap();
+        assert!(
+            issues.iter().any(
+                |i| i.scope == "calendar" && i.message.contains("dead@group.calendar.google.com")
+            ),
+            "{issues:?}"
+        );
     }
 
     #[tokio::test]
@@ -1859,6 +1893,36 @@ mod tests {
             .list_events(Some(&["a1".to_string()]), DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC)
             .unwrap();
         assert!(!evs.is_empty(), "calendars apply before the tasks section");
+    }
+
+    #[tokio::test]
+    async fn sync_issue_cleared_when_the_failure_recovers() {
+        let db = seeded();
+        db.upsert_calendar(&calendar_row("c1", "a1", None)).unwrap();
+        let mut dead = calendar_row("c-dead", "a1", None);
+        dead.external_id = Some("dead@group.calendar.google.com".into());
+        dead.is_primary = false;
+        db.upsert_calendar(&dead).unwrap();
+        // pass 1: the dead calendar AND the tasks section both fail
+        {
+            let fake = Fake {
+                fail_cal_events: vec!["dead@group.calendar.google.com".into()],
+                fail_task_lists: true,
+                ..Default::default()
+            };
+            let engine = SyncEngine::new(&db, &fake);
+            let mut t = tokens("a", Some("r"));
+            engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+        }
+        let issues = db.list_sync_issues(None).unwrap();
+        assert_eq!(issues.len(), 2, "{issues:?}");
+        // pass 2: a healthy fake clears both records; nothing else regresses
+        let fake = Fake::default();
+        let engine = SyncEngine::new(&db, &fake);
+        let mut t = tokens("a", Some("r"));
+        let st = engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+        assert!(st.last_error.is_none(), "{:?}", st.last_error);
+        assert!(db.list_sync_issues(None).unwrap().is_empty());
     }
 
     #[test]

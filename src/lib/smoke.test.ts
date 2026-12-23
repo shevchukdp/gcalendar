@@ -163,6 +163,8 @@ describe("i18n", () => {
     "rec.make_one_off", "rec.make_one_off_title", "rec.make_one_off_exdate_confirm",
     // 0.17.0 partial-sync warning line
     "sync.partial",
+    // 0.19.0 durable sync-issue records (sidebar chip tooltip)
+    "sync.issues",
   ];
   it("key-set parity across the four TS catalogs (single ID source, spec §5.7)", () => {
     const enKeys = Object.keys(EN).sort();
