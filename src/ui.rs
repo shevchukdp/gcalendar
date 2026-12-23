@@ -2150,6 +2150,11 @@ fn open_make_recurring_modal(ctx: &egui::Context, app: &GCalendarApp, ev: &Event
                 bymonthday: own.day().to_string(),
                 nth: (own_weekday as i64).clamp(1, 4),
                 nth_weekday: own_weekday,
+            },
+        )
+    });
+}
+
 // ---------------------------------------------- 0.13.0: safe deletes
 
 /// 0.13.0: transient state for the template delete confirm dialog (same
@@ -2199,17 +2204,19 @@ fn open_template_delete_modal(ctx: &egui::Context, template: &gcalendar_core::te
 /// persists through the existing event-update path — the 0.12.0
 /// full-fidelity payload carries the new RRULE to Google, and the grid
 /// re-expands the fresh series on the next frame.
+/// 0.14.0: the “Make it repeat…” dialog — frequency presets (daily /
+/// weekly / monthly / yearly), weekly weekday chips, the monthly “on day N”
+/// / “on the Nth <weekday>” options and the ×1..×9 interval. Confirm runs
+/// the pure core [`gcalendar_core::make_recurring`] helper (assigns the
+/// rendered RRULE, clears stale EXDATEs, stamps master identity) and
+/// persists through the existing event-update path — the 0.12.0
+/// full-fidelity payload carries the new RRULE to Google, and the grid
+/// re-expands the fresh series on the next frame.
 fn make_recurring_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
     let id = make_recurring_modal_id();
     let mut modal = ctx
         .data_mut(|d| d.get_persisted::<MakeRecurringModal>(id))
-/// 0.13.0: the template delete confirm dialog — title, "Delete template
-/// “…”? This can’t be undone." prompt, Cancel + Delete (danger) pills.
-/// Mirrors [`calendar_delete_modal`]'s layout and pill style.
-fn template_delete_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
-    let id = template_delete_modal_id();
-    let mut modal = ctx
-        .data_mut(|d| d.get_persisted::<TemplateDeleteModal>(id))        .unwrap_or_default();
+        .unwrap_or_default();
     if !modal.open {
         return;
     }
@@ -2231,12 +2238,7 @@ fn template_delete_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
     egui::Window::new(tr("rec.make_recurring.title"))
         .id(egui::Id::unique("make-recurring-window"))
         .default_pos([360.0, 180.0])
-    let mut confirm = false;
-    let mut cancel = false;
-    let name = modal.template_name.clone();
-    egui::Window::new(tr("templates.delete_title"))
-        .id(egui::Id::unique("template-delete-window"))
-        .default_pos([360.0, 200.0])        .collapsible(false)
+        .collapsible(false)
         .resizable(false)
         .show(ctx, |ui| {
             ui.set_min_width(320.0);
@@ -2372,31 +2374,7 @@ fn template_delete_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
                     confirm = true;
                 }
                 let cancel_pill = egui::Button::new(txt(tr("rec.make_recurring.cancel"), 12.0, t.text2))
-            ui.set_max_width(CALENDAR_DELETE_MAX_W);
-            ui.add(egui::Label::new(strong(name.clone(), 14.0, t.text)).wrap());
-            ui.add_space(6.0);
-            let confirm_tpl = tr("templates.delete_confirm");
-            ui.add(
-                egui::Label::new(txt(
-                    gcalendar_i18n::fmt_msg(&confirm_tpl, &[&name]),
-                    12.0,
-                    t.text2,
-                ))
-                .wrap(),
-            );
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(6.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let delete_pill = egui::Button::new(txt(tr("calendars.delete_action"), 12.0, t.danger))
-                    .fill(t.danger_bg)
-                    .stroke(Stroke::new(1.0, t.danger_border))
                     .corner_radius(14.0)
-                    .min_size(Vec2::new(76.0, 28.0));
-                if ui.add(delete_pill).clicked() {
-                    confirm = true;
-                }
-                let cancel_pill = egui::Button::new(txt(tr("calendars.delete_cancel"), 12.0, t.text2))                    .corner_radius(14.0)
                     .min_size(Vec2::new(76.0, 28.0));
                 if ui.add(cancel_pill).clicked() {
                     cancel = true;
@@ -2442,13 +2420,76 @@ fn template_delete_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
             app.status_line = app.build_status_line();
             modal.close();
         }
+    }
+    ctx.data_mut(|d| d.insert_persisted(id, modal));
+}
+/// 0.13.0: the template delete confirm dialog — title, "Delete template
+/// “…”? This can’t be undone." prompt, Cancel + Delete (danger) pills.
+/// Mirrors [`calendar_delete_modal`]'s layout and pill style.
+fn template_delete_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
+    let id = template_delete_modal_id();
+    let mut modal = ctx
+        .data_mut(|d| d.get_persisted::<TemplateDeleteModal>(id))
+        .unwrap_or_default();
+    if !modal.open {
+        return;
+    }
+    let locale = app.locale.clone();
+    let tr = |k: &str| gcalendar_i18n::tr(&locale, k).unwrap_or_else(|| k.to_string());
+    let mut confirm = false;
+    let mut cancel = false;
+    let name = modal.template_name.clone();
+    egui::Window::new(tr("templates.delete_title"))
+        .id(egui::Id::unique("template-delete-window"))
+        .default_pos([360.0, 200.0])
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.set_min_width(320.0);
+            ui.set_max_width(CALENDAR_DELETE_MAX_W);
+            ui.add(egui::Label::new(strong(name.clone(), 14.0, t.text)).wrap());
+            ui.add_space(6.0);
+            let confirm_tpl = tr("templates.delete_confirm");
+            ui.add(
+                egui::Label::new(txt(
+                    gcalendar_i18n::fmt_msg(&confirm_tpl, &[&name]),
+                    12.0,
+                    t.text2,
+                ))
+                .wrap(),
+            );
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let delete_pill = egui::Button::new(txt(tr("calendars.delete_action"), 12.0, t.danger))
+                    .fill(t.danger_bg)
+                    .stroke(Stroke::new(1.0, t.danger_border))
+                    .corner_radius(14.0)
+                    .min_size(Vec2::new(76.0, 28.0));
+                if ui.add(delete_pill).clicked() {
+                    confirm = true;
+                }
+                let cancel_pill = egui::Button::new(txt(tr("calendars.delete_cancel"), 12.0, t.text2))
+                    .corner_radius(14.0)
+                    .min_size(Vec2::new(76.0, 28.0));
+                if ui.add(cancel_pill).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if cancel {
+        modal.close();
+    }
+    if confirm {
         if let Some(tid) = modal.template_id.clone() {
             app.remove_event_template(&tid);
         }
-        modal.close();    }
+        modal.close();
+    }
     ctx.data_mut(|d| d.insert_persisted(id, modal));
 }
-
 /// Esc on the “Make it repeat…” dialog ≈ its Cancel button: close and drop
 /// the drafts (nothing is persisted until Confirm). Mirrors the cancel
 /// branch of `make_recurring_modal` exactly.
@@ -2456,6 +2497,12 @@ pub fn close_make_recurring_modal(ctx: &egui::Context) {
     let id = make_recurring_modal_id();
     if let Some(mut modal) = ctx
         .data_mut(|d| d.get_persisted::<MakeRecurringModal>(id))
+        .filter(|m| m.open)
+    {
+        modal.close();
+        ctx.data_mut(|d| d.insert_persisted(id, modal));
+    }
+}
 /// 0.13.0: Esc on the template delete dialog ≈ its Cancel pill.
 pub fn close_template_delete_modal(ctx: &egui::Context) {
     let id = template_delete_modal_id();
@@ -2622,8 +2669,11 @@ pub fn persisted_modals_open(ctx: &egui::Context) -> (
         .data_mut(|d| d.get_persisted::<TemplateDeleteModal>(template_delete_modal_id()))
         .is_some_and(|m| m.open);
     let recurring_delete = ctx
-        .data_mut(|d| d.get_persisted::<RecurringDeleteModal>(recurring_delete_modal_id()))    let make_recurring = ctx
-        .data_mut(|d| d.get_persisted::<MakeRecurringModal>(make_recurring_modal_id()))        .is_some_and(|m| m.open);
+        .data_mut(|d| d.get_persisted::<RecurringDeleteModal>(recurring_delete_modal_id()))
+        .is_some_and(|m| m.open);
+    let make_recurring = ctx
+        .data_mut(|d| d.get_persisted::<MakeRecurringModal>(make_recurring_modal_id()))
+        .is_some_and(|m| m.open);
     (
         migration,
         reminders,
@@ -2632,7 +2682,8 @@ pub fn persisted_modals_open(ctx: &egui::Context) -> (
         calendar_share,
         template_delete,
         recurring_delete,
-        make_recurring,    )
+        make_recurring,
+    )
 }
 
 /// Esc on the demo-migration modal ≈ its "Later" button: dismiss without
@@ -16438,7 +16489,7 @@ let (_, _, open, _, _, _, _, _) = persisted_modals_open(&ctx);        assert!(!o
         assert!(got.open);
         assert_eq!(got.template_id.as_deref(), Some("et-1"));
         assert_eq!(got.template_name, "Standup");
-        let (_, _, _, _, _, tpl_open, _) = persisted_modals_open(&ctx);
+        let (_, _, _, _, _, tpl_open, _, _) = persisted_modals_open(&ctx);
         assert!(tpl_open);
         close_template_delete_modal(&ctx);
         let got = ctx
@@ -16447,7 +16498,7 @@ let (_, _, open, _, _, _, _, _) = persisted_modals_open(&ctx);        assert!(!o
         assert!(!got.open);
         assert!(got.template_id.is_none());
         assert!(got.template_name.is_empty());
-        let (_, _, _, _, _, tpl_open, _) = persisted_modals_open(&ctx);
+        let (_, _, _, _, _, tpl_open, _, _) = persisted_modals_open(&ctx);
         assert!(!tpl_open);
     }
 
@@ -16466,7 +16517,7 @@ let (_, _, open, _, _, _, _, _) = persisted_modals_open(&ctx);        assert!(!o
         assert!(got.open);
         assert_eq!(got.event_id.as_deref(), Some("ev-r"));
         assert_eq!(got.event_title, "Weekly sync");
-        let (_, _, _, _, _, _, rec_open) = persisted_modals_open(&ctx);
+        let (_, _, _, _, _, _, rec_open, _) = persisted_modals_open(&ctx);
         assert!(rec_open);
         close_recurring_delete_modal(&ctx);
         let got = ctx
@@ -16475,7 +16526,7 @@ let (_, _, open, _, _, _, _, _) = persisted_modals_open(&ctx);        assert!(!o
         assert!(!got.open);
         assert!(got.event_id.is_none());
         assert!(got.event_title.is_empty());
-        let (_, _, _, _, _, _, rec_open) = persisted_modals_open(&ctx);
+        let (_, _, _, _, _, _, rec_open, _) = persisted_modals_open(&ctx);
         assert!(!rec_open);
     }
 
