@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-23
+
+### Highlights
+
+- **Safer deletes — deleting a template or a whole recurring series now asks first, and any event can be saved as a reusable template from its detail panel.** Click Delete on a Quick Add template and a confirm dialog names the template before anything is removed; press the Trash icon on a recurring event and a second dialog makes it explicit that *every* occurrence of the series goes, not just the one you were looking at. Regular one-off events keep the one-click delete with its undo toast, and the existing "skip this occurrence" / "end this and following" buttons in the recurring-event detail panel are unchanged. Open any event and hit "Save event as a template": its title, description, location, duration, colour, calendar, recurrence rule and custom reminders are snapshotted, named after the event (editable) and appear in the Quick Add template picker straight away.
+
+### Added
+
+- `crates/core/src/templates.rs`: `template_from_event(ev, name) -> Option<EventTemplate>` — pure snapshot builder (id left empty for the store to mint, name trimmed, blank name refused, duration = `end - start` clamped at zero, `rrule` → `recurrence`, custom reminders → canonical JSON, `None` for calendar defaults); 3 unit tests.
+- `crates/core/src/models.rs`: `Event::reminders_json()` — canonical core-`Reminder` JSON array for the event's custom reminders (`None` when empty), used by the template snapshot.
+- `src/main.rs`: `GCalendarApp::save_event_as_template(&mut self, ev, name) -> bool` — persists through `db.add_event_template`, refreshes the template list, sets the `templates.saved` status line; 2 tests (persists + refreshes, blank name refused).
+- `src/ui.rs`: `TemplateDeleteModal` (`open_template_delete_modal` / `template_delete_modal` / `close_template_delete_modal`) and `RecurringDeleteModal` (`open_recurring_delete_modal` / `recurring_delete_modal` / `close_recurring_delete_modal`) — egui-persisted confirm dialogs following the `CalendarDeleteModal` pattern (unique ids, danger-fill Delete pill, Cancel pill, Esc = Cancel); `persisted_modals_open` extended to a 7-tuple; both rendered from `draw` after `calendar_delete_modal`.
+- `src/ui.rs`: Quick Add template Delete now opens the template confirm instead of calling `remove_event_template` directly; the detail panel's Trash glyph routes recurring events (`ev.is_recurring()`) to the series confirm and leaves single events on the immediate delete; a "Save event as a template" button + inline name field (prefilled from the event summary) in the detail body calls `save_event_as_template`.
+- `src/main.rs`: Esc cascade extended — `EscTarget::TemplateDelete` / `EscTarget::RecurringDelete`, `OverlaySnapshot::template_delete_modal` / `recurring_delete_modal`, `next_esc_target` checks the delete dialogs first (topmost), `apply_esc_target` arms call the close helpers; existing Esc-cascade tests updated (17 fields / 16 steps).
+- i18n: `templates.delete_title`, `templates.delete_confirm`, `templates.saved`, `templates.save_event`, `events.delete_series_title`, `events.delete_series_confirm`, `events.delete_series_action` in all four Rust catalogs (`crates/i18n/src/lib.rs`) and all four TS records (`src/lib/i18n.ts`), added to `NEW_KEYS` in `src/lib/smoke.test.ts`.
+- Tests: i18n key/render checks for all four locales (placeholder filled, no leftover `{}`), template-delete and recurring-delete modal open/close/Esc-mirrors-Cancel state tests, recurring-routing predicate test.
+
+### Changed
+
+- The detail panel's pre-existing skip-this / end-this-and-following buttons (`skip_occurrence` / `end_series_at`) are untouched — no confirm dialog added there.
+- Version 0.12.0 → 0.13.0 (workspace, Tauri, npm, installer, both lockfiles).
+
 ## [0.12.0] - 2026-12-23
 
 ### Highlights
