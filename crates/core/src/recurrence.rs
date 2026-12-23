@@ -766,6 +766,12 @@ pub enum RecurrenceFreq {
     Yearly,
 }
 
+impl Default for RecurrenceFreq {
+    fn default() -> Self {
+        RecurrenceFreq::Daily
+    }
+}
+
 /// Structured, locale-free view of an RRULE string — the pure half of the
 /// human description.
 ///
@@ -1006,8 +1012,9 @@ fn parse_until_date(value: &str) -> Option<chrono::NaiveDate> {
 
 /// The editor builder's configuration — [`rrule_from_builder`] renders it as
 /// the canonical RRULE string the expander's parser accepts.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RecurrenceConfig {
+    /// The frequency; `Default` = [`RecurrenceFreq::Daily`].
     pub freq: RecurrenceFreq,
     /// ×1..×99 in the UI; `1` = every day/week/month/year (omitted from the
     /// string, mirroring [`crate::nlp::RecurrenceHint::to_rrule`]).
@@ -1173,6 +1180,49 @@ pub fn preset_monthly_nth(pos: i64, weekday: u32) -> RecurrenceConfig {
         count: None,
         until: None,
     }
+}
+
+/// 0.14.0: convert a one-off event into the master of a new recurring series.
+///
+/// Renders `cfg` through [`rrule_from_builder`]; on success:
+/// - `ev.rrule` becomes the rendered rule (start/end and every other
+///   field are untouched);
+/// - `ev.exdates` is cleared — a freshly made series has no exceptions,
+///   and stale EXDATE rows would silently drop occurrences of the new
+///   series;
+/// - `ev.recurring_event_id` is set to `None` — the converted event IS
+///   the series master, mirroring the create-time NLP path (masters never
+///   reference themselves; only split-off occurrence rows point back at
+///   their master).
+///
+/// Returns `false`, leaving `ev` completely untouched, when `cfg` is
+/// unbuildable: a zero interval, a weekly `byday` entry outside the ISO
+/// 1..=7 weekday range, or a monthly `bymonthday` / `byday_nth` outside
+/// the ranges the builder itself accepts — the builder would silently
+/// drop such a value, turning the user's day/weekday choice into the RFC
+/// 5545 "event's own day" default.
+pub fn make_recurring(ev: &mut Event, cfg: &RecurrenceConfig) -> bool {
+    if cfg.interval == 0 {
+        return false;
+    }
+    if cfg.freq == RecurrenceFreq::Weekly && !cfg.byday.iter().all(|d| (1..=7).contains(d)) {
+        return false;
+    }
+    if cfg.freq == RecurrenceFreq::Monthly {
+        if cfg.bymonthday.is_some_and(|n| n == 0 || !(-31..=31).contains(&n)) {
+            return false;
+        }
+        if cfg
+            .byday_nth
+            .is_some_and(|(p, d)| !(p == -1 || (1..=4).contains(&p)) || !(1..=7).contains(&d))
+        {
+            return false;
+        }
+    }
+    ev.rrule = Some(rrule_from_builder(cfg.clone()));
+    ev.exdates.clear();
+    ev.recurring_event_id = None;
+    true
 }
 
 #[cfg(test)]
@@ -1614,5 +1664,173 @@ mod builder_tests {
         let starts = occurrence_starts(&s, from.naive_utc(), from.naive_utc(), to.naive_utc());
         assert_eq!(starts.len(), 3); // 14, 15, 16 Dec — the window runs to Jan
         assert_eq!(starts[2].date(), date(2026, 12, 16));
+    }
+}
+
+// ------------------------------------------------------- 0.14.0 make_recurring
+
+#[cfg(test)]
+mod make_recurring_tests {
+    use super::*;
+    use crate::models::{EventStatus, Visibility};
+
+    /// A one-off event: no rrule, no exdates, master identity. 2026-12-23 is
+    /// a Wednesday, so the "own weekday" default is Wednesday.
+    fn one_off() -> Event {
+        Event {
+            id: "e1".into(),
+            account_id: "a1".into(),
+            calendar_id: "c1".into(),
+            external_id: None,
+            source_key: None,
+            summary: "One-off".into(),
+            description: None,
+            location: None,
+            start: Utc.with_ymd_and_hms(2026, 12, 23, 9, 0, 0).unwrap(),
+            end: Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap(),
+            all_day: false,
+            start_timezone: None,
+            end_timezone: None,
+            rrule: None,
+            exdates: vec![],
+            rdates: vec![],
+            recurring_event_id: None,
+            original_start_time: None,
+            reminders: vec![],
+            attendees: vec![],
+            organizer: None,
+            conferences: vec![],
+            status: EventStatus::Confirmed,
+            visibility: Visibility::Default,
+            color_id: None,
+            etag: None,
+            deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn weekly_default_empty_byday_is_fired_as_bare_weekly() {
+        // Weekly with an empty byday is the documented "own weekday" shape:
+        // the builder emits a bare FREQ=WEEKLY (no BYDAY).
+        let mut ev = one_off();
+        let cfg = RecurrenceConfig {
+            freq: RecurrenceFreq::Weekly,
+            interval: 1,
+            byday: vec![],
+            ..Default::default()
+        };
+        assert!(make_recurring(&mut ev, &cfg));
+        assert_eq!(ev.rrule.as_deref(), Some("FREQ=WEEKLY"));
+        assert!(ev.exdates.is_empty());
+        // The converted event becomes the series master: it no longer points
+        // back at any other master (mirrors the create-time NLP path).
+        assert_eq!(ev.recurring_event_id, None);
+    }
+
+    #[test]
+    fn monthly_bymonthday_is_fired() {
+        let mut ev = one_off();
+        assert!(make_recurring(&mut ev, &preset_monthly_day(15)));
+        assert_eq!(ev.rrule.as_deref(), Some("FREQ=MONTHLY;BYMONTHDAY=15"));
+    }
+
+    #[test]
+    fn monthly_nth_weekday_is_fired() {
+        let mut ev = one_off();
+        assert!(make_recurring(&mut ev, &preset_monthly_nth(1, 5)));
+        assert_eq!(ev.rrule.as_deref(), Some("FREQ=MONTHLY;BYDAY=1FR"));
+    }
+
+    #[test]
+    fn yearly_is_fired() {
+        let mut ev = one_off();
+        assert!(make_recurring(&mut ev, &PRESET_YEARLY));
+        assert_eq!(ev.rrule.as_deref(), Some("FREQ=YEARLY"));
+    }
+
+    #[test]
+    fn interval_gt_1_is_emitted() {
+        let mut ev = one_off();
+        let cfg = RecurrenceConfig {
+            freq: RecurrenceFreq::Weekly,
+            interval: 2,
+            byday: vec![1, 3],
+            ..Default::default()
+        };
+        assert!(make_recurring(&mut ev, &cfg));
+        assert_eq!(ev.rrule.as_deref(), Some("FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE"));
+    }
+
+    #[test]
+    fn interval_1_is_omitted() {
+        let mut ev = one_off();
+        let cfg = RecurrenceConfig {
+            freq: RecurrenceFreq::Daily,
+            interval: 1,
+            ..Default::default()
+        };
+        assert!(make_recurring(&mut ev, &cfg));
+        // Interval 1 is the default cadence and is omitted from the string.
+        assert_eq!(ev.rrule.as_deref(), Some("FREQ=DAILY"));
+        assert!(!ev.rrule.as_deref().unwrap().contains("INTERVAL"));
+    }
+
+    #[test]
+    fn unbuildable_cfg_is_false_and_leaves_rrule_untouched() {
+        // Weekly with a byday outside the ISO 1..=7 range is unbuildable.
+        let mut ev = one_off();
+        // Pre-set a rule so we can prove an unbuildable cfg leaves it alone.
+        ev.rrule = Some("FREQ=DAILY".into());
+        ev.recurring_event_id = Some("master-1".into());
+        let cfg = RecurrenceConfig {
+            freq: RecurrenceFreq::Weekly,
+            interval: 1,
+            byday: vec![8],
+            ..Default::default()
+        };
+        assert!(!make_recurring(&mut ev, &cfg));
+        assert_eq!(ev.rrule.as_deref(), Some("FREQ=DAILY"));
+        // untouched identity too
+        assert_eq!(ev.recurring_event_id.as_deref(), Some("master-1"));
+
+        // Synthetic: the one-off shape (rrule pre-set to None) stays None on
+        // an unbuildable cfg.
+        let mut fresh = one_off();
+        assert!(fresh.rrule.is_none());
+        assert!(!make_recurring(&mut fresh, &cfg));
+        assert!(fresh.rrule.is_none());
+    }
+
+    #[test]
+    fn unbuildable_zero_interval_is_false() {
+        let mut ev = one_off();
+        ev.rrule = Some("FREQ=DAILY".into());
+        let cfg = RecurrenceConfig {
+            freq: RecurrenceFreq::Daily,
+            interval: 0,
+            ..Default::default()
+        };
+        assert!(!make_recurring(&mut ev, &cfg));
+        assert_eq!(ev.rrule.as_deref(), Some("FREQ=DAILY"));
+    }
+
+    #[test]
+    fn conversion_clears_stale_exdates_and_keeps_the_event_fields() {
+        let mut ev = one_off();
+        // A stale EXDATE (e.g. from a split-off occurrence) must not survive
+        // the conversion.
+        ev.exdates = vec!["20270104T090000Z".into()];
+        ev.recurring_event_id = Some("master-1".into());
+        let start = ev.start;
+        let end = ev.end;
+        let summary = ev.summary.clone();
+        assert!(make_recurring(&mut ev, &PRESET_DAILY));
+        assert_eq!(ev.rrule.as_deref(), Some("FREQ=DAILY"));
+        assert!(ev.exdates.is_empty(), "stale EXDATEs must be cleared");
+        assert_eq!(ev.recurring_event_id, None);
+        // start / end / summary are untouched by the conversion.
+        assert_eq!(ev.start, start);
+        assert_eq!(ev.end, end);
+        assert_eq!(ev.summary, summary);
     }
 }

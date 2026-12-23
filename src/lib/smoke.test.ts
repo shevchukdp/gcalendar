@@ -150,6 +150,9 @@ describe("i18n", () => {
     "event.duplicate", "event.duplicate_suffix",
     // 0.9.0 occurrence exceptions (detail panel: skip / end this and following)
     "rec.skip_this", "rec.end_this_and_following",
+    // 0.14.0 convert one-off events into recurring series
+    "rec.make_recurring", "rec.make_recurring.title", "rec.make_recurring.week_days",
+    "rec.make_recurring.confirm", "rec.make_recurring.cancel",
   ];
   it("key-set parity across the four TS catalogs (single ID source, spec §5.7)", () => {
     const enKeys = Object.keys(EN).sort();

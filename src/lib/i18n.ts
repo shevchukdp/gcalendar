@@ -299,6 +299,12 @@ export const EN: Cat = {
   "rec.ends.after": "After N occurrences",
   "rec.skip_this": "Skip this occurrence",
   "rec.end_this_and_following": "End recurring (this and following)",
+  // 0.14.0: convert a one-off event into a recurring series
+  "rec.make_recurring": "Make it repeat…",
+  "rec.make_recurring.title": "Repeat this event",
+  "rec.make_recurring.week_days": "Week days",
+  "rec.make_recurring.confirm": "Make it repeat",
+  "rec.make_recurring.cancel": "Cancel",
   // Calendar reminders editor (C4)
   "reminder_editor.open": "Reminders…",
   "reminder_editor.title": "Calendar Default Reminders",
@@ -863,6 +869,12 @@ export const RU: Cat = {
   "rec.ends.after": "После N повторов",
   "rec.skip_this": "Пропустить это",
   "rec.end_this_and_following": "Завершить серию (это и следующие)",
+  // 0.14.0: convert a one-off event into a recurring series
+  "rec.make_recurring": "Сделать повторяющимся…",
+  "rec.make_recurring.title": "Повторение события",
+  "rec.make_recurring.week_days": "Дни недели",
+  "rec.make_recurring.confirm": "Сделать повторяющимся",
+  "rec.make_recurring.cancel": "Отмена",
   // Calendar reminders editor (C4)
   "reminder_editor.open": "Напоминания…",
   "reminder_editor.title": "Напоминания календаря по умолчанию",
@@ -1424,6 +1436,12 @@ export const UK: Cat = {
   "rec.ends.after": "Після N повторів",
   "rec.skip_this": "Пропустити це",
   "rec.end_this_and_following": "Завершити серію (це та наступні)",
+  // 0.14.0: convert a one-off event into a recurring series
+  "rec.make_recurring": "Зробити повторюваним…",
+  "rec.make_recurring.title": "Повторення події",
+  "rec.make_recurring.week_days": "Дні тижня",
+  "rec.make_recurring.confirm": "Зробити повторюваним",
+  "rec.make_recurring.cancel": "Скасувати",
   // Calendar reminders editor (C4)
   "reminder_editor.open": "Нагадування…",
   "reminder_editor.title": "Нагадування календаря за замовчуванням",
@@ -1969,6 +1987,12 @@ export const DE: Cat = {
   "rec.ends.after": "Nach N Wiederholungen",
   "rec.skip_this": "Diesen Termin überspringen",
   "rec.end_this_and_following": "Wiederkehrend beenden (diesen und folgende)",
+  // 0.14.0: convert a one-off event into a recurring series
+  "rec.make_recurring": "Wiederholbar machen…",
+  "rec.make_recurring.title": "Termin wiederholen",
+  "rec.make_recurring.week_days": "Wochentage",
+  "rec.make_recurring.confirm": "Wiederholbar machen",
+  "rec.make_recurring.cancel": "Abbrechen",
   // Calendar reminders editor (C4)
   "reminder_editor.open": "Erinnerungen…",
   "reminder_editor.title": "Standard-Erinnerungen des Kalenders",
