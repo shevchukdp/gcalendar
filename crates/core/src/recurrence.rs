@@ -20,7 +20,17 @@ pub fn occurrence_starts(
     from: NaiveDateTime,
     to: NaiveDateTime,
 ) -> Vec<NaiveDateTime> {
-    let Ok(rr) = rrule_str.trim().parse::<RRule<Unvalidated>>() else {
+    // An all-day series' UNTIL is an RFC 5545 DATE token (`UNTIL=20260414`,
+    // see `close_rrule_until_with`). The `rrule` crate reads a bare DATE as
+    // `Tz::Local` and rejects it against the UTC DTSTART — so a cut all-day
+    // series returned only `first_start` (and nothing at all for later
+    // months). Expand the rule with the DATE UNTIL stripped and apply the
+    // date bound ourselves: keep occurrences on or before that calendar date.
+    let (rule_src, date_until) = match strip_date_until(rrule_str.trim()) {
+        Some((stripped, until)) => (stripped, Some(until)),
+        None => (rrule_str.trim().to_string(), None),
+    };
+    let Ok(rr) = rule_src.parse::<RRule<Unvalidated>>() else {
         return vec![first_start];
     };
     let dt_start = Tz::UTC.from_utc_datetime(&first_start);
@@ -32,12 +42,25 @@ pub fn occurrence_starts(
     // `OCCURRENCE_LIMIT` occurrences ago produced nothing for a recent window
     // (a long-running daily event vanished from the month grid). With the bounds
     // the iterator collects only hits inside `[from, to]` and stops at `to`.
+    // The effective end is the earlier of the query window and a DATE UNTIL.
+    let effective_to = match date_until {
+        Some(d) => {
+            let cut_end = d
+                .and_hms_opt(23, 59, 59)
+                .unwrap_or_else(|| d.and_hms_opt(0, 0, 0).unwrap_or(to));
+            to.min(cut_end)
+        }
+        None => to,
+    };
     let set = RRuleSet::new(dt_start)
         .rrule(validated)
         .after(Tz::UTC.from_utc_datetime(&from))
-        .before(Tz::UTC.from_utc_datetime(&to));
+        .before(Tz::UTC.from_utc_datetime(&effective_to));
     let result = set.all(OCCURRENCE_LIMIT);
     let mut out: Vec<NaiveDateTime> = result.dates.iter().map(|dt| dt.naive_utc()).collect();
+    if let Some(d) = date_until {
+        out.retain(|s| s.date() <= d);
+    }
     // The window may start after the anchor's own time, so keep the anchor as a
     // safety net whenever the expansion comes back empty.
     if out.is_empty() && first_start >= from && first_start <= to {
@@ -45,6 +68,35 @@ pub fn occurrence_starts(
     }
     out.sort();
     out
+}
+
+/// If `rrule` ends with a bare RFC 5545 DATE `UNTIL=YYYYMMDD` token (the
+/// shape written for all-day series), return the rule with that token removed
+/// plus the date itself. Returns `None` for DATE-TIME `UNTIL`s (timed series)
+/// and for rules without `UNTIL` — those go through the rrule engine as-is.
+fn strip_date_until(rrule: &str) -> Option<(String, chrono::NaiveDate)> {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut date = None;
+    for p in rrule.split(';') {
+        let t = p.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let up = t.to_ascii_uppercase();
+        if let Some(val) = up.strip_prefix("UNTIL=") {
+            // A DATE token is exactly 8 digits; anything with `T` (or other
+            // length) is a DATE-TIME and stays with the rrule engine.
+            if val.len() == 8
+                && val.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(d) = chrono::NaiveDate::parse_from_str(val, "%Y%m%d")
+            {
+                date = Some(d);
+                continue;
+            }
+        }
+        parts.push(t);
+    }
+    date.map(|d| (parts.join(";"), d))
 }
 
 /// All occurrence start times for an event, with EXDATE/RDATE applied.
@@ -436,6 +488,33 @@ mod tests {
         assert!(rule.ends_with(";UNTIL=20260414"), "all-day UNTIL must be a DATE token: {rule}");
         assert!(rule.starts_with("FREQ=MONTHLY;BYMONTHDAY=15"), "{rule}");
         assert!(!rule.contains("T00"), "DATE UNTIL must not carry a time: {rule}");
+    }
+
+    #[test]
+    fn all_day_date_until_still_expands_occurrences_before_the_cut() {
+        let (mut m, _, _) = all_day_monthly();
+        let cut = Utc.with_ymd_and_hms(2026, 4, 15, 0, 0, 0).unwrap();
+        end_series_at(&mut m, cut);
+        assert!(m.rrule.as_deref().unwrap().ends_with(";UNTIL=20260414"));
+        // February–March window: Feb 15 and Mar 15 survive the April cut.
+        let from = Utc.with_ymd_and_hms(2026, 2, 1, 0, 0, 0).unwrap();
+        let to = Utc.with_ymd_and_hms(2026, 3, 31, 23, 59, 59).unwrap();
+        let got: Vec<u32> = expand_occurrences(&m, from, to).iter().map(|d| d.day()).collect();
+        assert_eq!(got, vec![15, 15], "Feb 15 and Mar 15 must expand under a DATE UNTIL");
+        // March alone (the reviewer's repro window).
+        let mar_from = Utc.with_ymd_and_hms(2026, 3, 1, 0, 0, 0).unwrap();
+        let mar_to = Utc.with_ymd_and_hms(2026, 3, 31, 23, 59, 59).unwrap();
+        let mar = expand_occurrences(&m, mar_from, mar_to);
+        assert_eq!(mar.len(), 1);
+        assert_eq!(mar[0], Utc.with_ymd_and_hms(2026, 3, 15, 0, 0, 0).unwrap());
+        // April window: the cut occurrence (Apr 15) and anything later is gone.
+        let apr_from = Utc.with_ymd_and_hms(2026, 4, 1, 0, 0, 0).unwrap();
+        let apr_to = Utc.with_ymd_and_hms(2026, 4, 30, 23, 59, 59).unwrap();
+        assert!(expand_occurrences(&m, apr_from, apr_to).is_empty(), "April cut must be exclusive");
+        // And nothing after April either.
+        let may_from = Utc.with_ymd_and_hms(2026, 5, 1, 0, 0, 0).unwrap();
+        let may_to = Utc.with_ymd_and_hms(2026, 12, 31, 23, 59, 59).unwrap();
+        assert!(expand_occurrences(&m, may_from, may_to).is_empty());
     }
 
     #[test]
