@@ -12,6 +12,25 @@ pub const TASKS_BASE: &str = "https://tasks.googleapis.com/tasks/v1";
 pub const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const REVOKE_URL: &str = "https://oauth2.googleapis.com/revoke";
 
+/// Percent-encode a single URL path segment. Every byte outside
+/// `[A-Za-z0-9.~_-]` becomes `%XX` (uppercase hex), so API ids that carry
+/// `#`, `@`, spaces or slashes (e.g. the group calendar
+/// `uk.UA#holiday@group.v.calendar.google.com`) survive `reqwest`'s URL
+/// parsing — a raw `#` would be read as the start of a fragment.
+/// Pure: no dependencies, no allocation beyond the result.
+pub fn encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'~' | b'_' | b'-' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 #[derive(Debug, Error)]
 pub enum GoogleError {
     #[error("http: {0}")]
@@ -200,6 +219,33 @@ impl HttpGoogle {
         req.bearer_auth(&t.access_token)
     }
 
+    /// Derive the [`GoogleError::Api`] message for a non-success response
+    /// body. A JSON body carrying the standard `error` field keeps the
+    /// existing extraction semantics; everything else — a non-JSON body
+    /// (proxy/CDN HTML pages) or JSON without an `error` key — becomes a
+    /// bounded raw snippet (first 120 lossy-UTF-8 chars, trimmed) so the
+    /// failure is diagnosable instead of the opaque literal `"error"`.
+    fn error_message_from_body(body: &[u8]) -> String {
+        match serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| v.get("error").cloned())
+        {
+            Some(e) => match e {
+                serde_json::Value::Object(_) => e
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("error")
+                    .to_string(),
+                serde_json::Value::String(s) => s.clone(),
+                _ => "error".to_string(),
+            },
+            None => {
+                let snippet: String = String::from_utf8_lossy(body).chars().take(120).collect();
+                format!("unparseable response ({} bytes): {}", body.len(), snippet.trim())
+            }
+        }
+    }
+
     pub(crate) async fn check(resp: reqwest::Response) -> Result<reqwest::Response, GoogleError> {
         let status = resp.status();
         let retry_after = resp
@@ -212,19 +258,11 @@ impl HttpGoogle {
             return Err(GoogleError::Api { status: 410, message: "gone".into(), retry_after });
         }
         if !status.is_success() {
-            let body: serde_json::Value = resp.json().await.unwrap_or_default();
-            let msg = body
-                .get("error")
-                .map(|e| match e {
-                    serde_json::Value::Object(_) => e
-                        .get("message")
-                        .and_then(|m| m.as_str())
-                        .unwrap_or("error")
-                        .to_string(),
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => "error".to_string(),
-                })
-                .unwrap_or_else(|| "error".to_string());
+            let body = match resp.bytes().await {
+                Ok(b) => b,
+                Err(e) => return Err(GoogleError::Http(e)),
+            };
+            let msg = Self::error_message_from_body(&body);
             return Err(GoogleError::Api { status: code, message: msg, retry_after });
         }
         Ok(resp)
@@ -264,9 +302,10 @@ impl GoogleApi for HttpGoogle {
         calendar_id: &str,
         sync_token: Option<&str>,
     ) -> Result<PullOutcome, GoogleError> {
+        let cal = encode_path_segment(calendar_id);
         let mut req = self
             .http
-            .get(format!("{}/calendars/{calendar_id}/events", self.calendar))
+            .get(format!("{}/calendars/{cal}/events", self.calendar))
             .query(&[("maxResults", "250"), ("singleEvents", "false")]);
         let incremental = sync_token.is_some();
         if let Some(t) = sync_token {
@@ -305,9 +344,13 @@ impl GoogleApi for HttpGoogle {
         event_id: Option<&str>,
         send_updates: Option<SendUpdates>,
     ) -> Result<GEvent, GoogleError> {
+        let cal = encode_path_segment(calendar_id);
         let req = match event_id {
-            Some(id) => self.http.patch(format!("{}/calendars/{calendar_id}/events/{id}", self.calendar)),
-            None => self.http.post(format!("{}/calendars/{calendar_id}/events", self.calendar)),
+            Some(id) => {
+                let ev = encode_path_segment(id);
+                self.http.patch(format!("{}/calendars/{cal}/events/{ev}", self.calendar))
+            }
+            None => self.http.post(format!("{}/calendars/{cal}/events", self.calendar)),
         };
         let mut req = req.json(&payload);
         if let Some(su) = send_updates {
@@ -324,9 +367,11 @@ impl GoogleApi for HttpGoogle {
         event_id: &str,
         send_updates: Option<SendUpdates>,
     ) -> Result<(), GoogleError> {
+        let cal = encode_path_segment(calendar_id);
+        let ev = encode_path_segment(event_id);
         let mut req = self
             .http
-            .delete(format!("{}/calendars/{calendar_id}/events/{event_id}", self.calendar));
+            .delete(format!("{}/calendars/{cal}/events/{ev}", self.calendar));
         if let Some(su) = send_updates {
             req = req.query(&[("sendUpdates", su.wire())]);
         }
@@ -341,10 +386,15 @@ impl GoogleApi for HttpGoogle {
         event_id: &str,
         destination: &str,
     ) -> Result<GEvent, GoogleError> {
-        let req = self.http.post(format!(
-            "{}/calendars/{calendar_id}/events/{event_id}/move",
-            self.calendar
-        )).query(&[("destination", destination)]);
+        let cal = encode_path_segment(calendar_id);
+        let ev = encode_path_segment(event_id);
+        let req = self
+            .http
+            .post(format!(
+                "{}/calendars/{cal}/events/{ev}/move",
+                self.calendar
+            ))
+            .query(&[("destination", destination)]);
         let resp = Self::check(self.bearer(req, tokens).send().await?).await?;
         Ok(resp.json().await?)
     }
@@ -356,9 +406,10 @@ impl GoogleApi for HttpGoogle {
         payload: serde_json::Value,
         etag: Option<&str>,
     ) -> Result<(), GoogleError> {
+        let cal = encode_path_segment(calendar_id);
         let mut req = self
             .http
-            .patch(format!("{}/calendars/{calendar_id}", self.calendar))
+            .patch(format!("{}/calendars/{cal}", self.calendar))
             .json(&payload);
         if let Some(tag) = etag {
             req = req.header("If-Match", tag);
@@ -390,9 +441,10 @@ impl GoogleApi for HttpGoogle {
         tokens: &OAuthTokens,
         task_list_id: &str,
     ) -> Result<Vec<GTask>, GoogleError> {
+        let list = encode_path_segment(task_list_id);
         let resp = Self::check(
             self.bearer(
-                self.http.get(format!("{}/lists/{task_list_id}/tasks", self.tasks)),
+                self.http.get(format!("{}/lists/{list}/tasks", self.tasks)),
                 tokens,
             )
             .send()
@@ -413,9 +465,13 @@ impl GoogleApi for HttpGoogle {
         payload: serde_json::Value,
         task_id: Option<&str>,
     ) -> Result<GTask, GoogleError> {
+        let list = encode_path_segment(task_list_id);
         let req = match task_id {
-            Some(id) => self.http.patch(format!("{}/lists/{task_list_id}/tasks/{id}", self.tasks)),
-            None => self.http.post(format!("{}/lists/{task_list_id}/tasks", self.tasks)),
+            Some(id) => {
+                let tid = encode_path_segment(id);
+                self.http.patch(format!("{}/lists/{list}/tasks/{tid}", self.tasks))
+            }
+            None => self.http.post(format!("{}/lists/{list}/tasks", self.tasks)),
         };
         let resp = Self::check(self.bearer(req.json(&payload), tokens).send().await?).await?;
         Ok(resp.json().await?)
@@ -444,21 +500,20 @@ impl GoogleApi for HttpGoogle {
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
-        let body: serde_json::Value = resp.json().await.unwrap_or_default();
+        let body = match resp.bytes().await {
+            Ok(b) => b,
+            Err(e) => return Err(GoogleError::Http(e)),
+        };
         if status != 200 {
-            let code = body
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("error")
-                .to_string();
-            return Err(if code == "invalid_grant" {
-                GoogleError::Reauth(code)
+            let msg = Self::error_message_from_body(&body);
+            return Err(if msg == "invalid_grant" {
+                GoogleError::Reauth(msg)
             } else {
-                GoogleError::Api { status, message: code, retry_after }
+                GoogleError::Api { status, message: msg, retry_after }
             });
         }
         let tr: TokenResponse =
-            serde_json::from_value(body).map_err(|e| GoogleError::Auth(e.to_string()))?;
+            serde_json::from_slice(&body).map_err(|e| GoogleError::Auth(e.to_string()))?;
         Ok(OAuthTokens {
             access_token: tr.access_token,
             refresh_token: tr.refresh_token,
@@ -495,5 +550,29 @@ mod tests {
                 .unwrap();
         assert_eq!(tr.access_token, "a");
         assert_eq!(tr.expires_in, 3599);
+    }
+
+    #[test]
+    fn encode_path_segment_encodes_special_calendar_ids() {
+        // a group/holiday calendar id carries `#` and `@` — a raw `#` would
+        // be parsed as the start of a URL fragment
+        assert_eq!(
+            encode_path_segment("uk.UA#holiday@group.v.calendar.google.com"),
+            "uk.UA%23holiday%40group.v.calendar.google.com"
+        );
+    }
+
+    #[test]
+    fn encode_path_segment_leaves_safe_segments_untouched() {
+        assert_eq!(encode_path_segment("primary"), "primary");
+        assert_eq!(encode_path_segment("a.b-c~d"), "a.b-c~d");
+        assert_eq!(encode_path_segment(""), "");
+    }
+
+    #[test]
+    fn encode_path_segment_uppercase_hex_for_space_colon_slash() {
+        assert_eq!(encode_path_segment("a b"), "a%20b");
+        assert_eq!(encode_path_segment("user:x"), "user%3Ax");
+        assert_eq!(encode_path_segment("ev/1"), "ev%2F1");
     }
 }

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-23
+
+### Highlights
+
+- **Events from all your calendars arrive now, even when one calendar is "dead".** A single inaccessible calendar (a deleted shared calendar, a Tasks API hiccup, a transient error) used to abort the entire account sync — so no events arrived at all. Each calendar now syncs independently: the broken one is recorded as a warning ("synced X with warnings: …") while the healthy ones keep receiving events.
+- **Calendars with special characters in their id (holiday calendars like `uk.UA#holiday@…`) sync correctly now.** Such ids were previously cut at the `#` character when building the request URL, and Google answered 404 — the calendar never loaded and (in older builds) the whole sync aborted.
+- **Sync errors are diagnosable now.** When a response comes from something other than Google (e.g. a proxy or middlebox), the status line shows the beginning of that response instead of the opaque "error".
+
+### Changed
+
+- `crates/google/src/client.rs`: new `encode_path_segment` — percent-encoding of every path segment built from `calendar_id` / `event_id` / `task_list_id` / `task_id` (9 URL sites in client.rs); `check()` and `refresh()` now report unparseable error bodies as `unparseable response (N bytes): <snippet>` (JSON-error extraction semantics unchanged, 410 path unchanged)
+- `crates/google/src/acl.rs`: the same encoding applied at the 4 ACL URL sites
+- `crates/sync/src/lib.rs`: `pull_once` isolation contract — auth-class errors (401 / Reauth / Auth) keep propagating exactly as before (the account-level refresh machinery depends on them); every other per-calendar or per-task-list failure is recorded (eprintln + joined summary) and the pass continues; the summary rides out as `AccountSyncState::last_error`
+- `src/main.rs`: the status line shows the new `sync.partial` warning line when `last_error` is set, instead of a bare "synced"
+- i18n: `sync.partial` (two placeholders) in en/ru/uk/de — all four Rust catalogs + all four TS records + smoke NEW_KEYS + the all-locale catalog list
+- Tests: `one_dead_calendar_does_not_hide_the_others`, `tasks_failure_does_not_undo_applied_calendars` (sync); `encode_path_segment` ×3 (unit) + holiday-id `%23` path + unparseable-body snippet (http_client)
+- Docs: the [0.16.0] entry's inaccurate "9 core tests" count corrected (4 recurrence + 1 models)
+- Version 0.16.0 → 0.17.0 (workspace, Tauri, npm, installer, both lockfiles)
+
 ## [0.16.0] - 2026-12-23
 
 ### Highlights
@@ -16,7 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `crates/core/src/recurrence.rs`: new pure `make_one_off(ev: &mut Event) -> bool` — true only when an rrule is present; clears `rrule` + `exdates`, sets `recurring_event_id = None` (inverse of the 0.14.0 `make_recurring` stamping); the event is otherwise untouched. 9 core tests (recurring+EXDATEs cleared, no-rrule no-op, rrule-only, make_recurring round-trip after make_one_off)
+- `crates/core/src/recurrence.rs`: new pure `make_one_off(ev: &mut Event) -> bool` — true only when an rrule is present; clears `rrule` + `exdates`, sets `recurring_event_id = None` (inverse of the 0.14.0 `make_recurring` stamping); the event is otherwise untouched. Core tests: recurring+EXDATEs cleared, no-rrule no-op, rrule-only, make_recurring round-trip after make_one_off
 - `crates/core/src/models.rs`: `next_local_dup_id(taken)` — the next free `local-dup-{n}` id (scan-from-1, mirroring `next_local_calendar_id`); the 0.10.0 duplicate path (Quick Add) now mints unique ids through it; 0.10.0 payload tests keep pinning the shape
 - `src/ui.rs`: “Make it one-off” action in the event detail panel (recurring-only — the inverse gate of the 0.14.0 “Make it repeat…” action): direct action when `exdates` is empty, otherwise the 0.13.0 confirm-modal pattern (`MakeOneOffModal`, 9th persisted modal in the Esc cascade); confirms through the existing `persist_event_update` path, so the now-empty recurrence rides the 0.12.0 full-fidelity payload to Google
 - `src/main.rs`: the 9th persisted modal in the Esc cascade (`EscTarget::MakeOneOff`, snapshot field, topmost-first close order; cascade tests extended 19/18)

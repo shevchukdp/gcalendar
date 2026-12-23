@@ -1443,7 +1443,14 @@ impl GCalendarApp {
                                     )
                                 })
                                 .unwrap_or_default();
-                            oks.push(tr("sync.done", &[&a.account_email, &when]));
+                            match st.last_error.as_deref() {
+                                // 0.17.0: isolated per-calendar failures ride
+                                // out as a warning line, not a bare success
+                                Some(detail) => {
+                                    oks.push(tr("sync.partial", &[&a.account_email, detail]));
+                                }
+                                None => oks.push(tr("sync.done", &[&a.account_email, &when])),
+                            }
                         }
                         Err(e) => errs.push(format!("{}: {e}", a.account_email)),
                     }
