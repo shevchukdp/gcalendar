@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-24
+
+### Highlights
+
+- **Sync failures now stay visible in the sidebar instead of vanishing.** Previously, when a calendar or task list failed to sync you saw a transient status line and nothing else — a "dead" calendar left no trace once the pass ended. Now every failing target is recorded durably, and the account row in the sidebar grows a "⚠ N" chip: hover it to see exactly which calendar or task list is failing and with what error. The chip clears itself the moment the target syncs successfully again (or is removed on the server).
+
+### Changed
+
+- `crates/db/src/lib.rs`: new `sync_issues` table (schema version 6 → 7) with `migrate_v6_to_v7`; `record_sync_issue` (re-recording keeps `first_seen`, refreshes `message`/`last_seen`), `list_sync_issues` (optionally per-account), `clear_sync_issue`; wired into backup/restore (`BACKUP_TABLES`, `RESTORE_DELETE_ORDER`) and the `remove_account` cascade
+- `crates/sync/src/lib.rs`: every pull failure is recorded — per calendar (`events_list` and the Gone-retry path), the tasks section as a whole (`task_lists`), and each task list — and cleared when that target succeeds again or is dropped as remotely gone; all record/clear calls are best-effort and never block the sync pass
+- `src/main.rs`: `sync_issues` app state, loaded at startup, on `reload_from_db`, and on the setup path
+- `src/ui.rs`: per-account "⚠ N" chip in `draw_account_rows` with a tooltip listing each failing target (calendar summary lookup, falling back to the raw id) and its last error
+- i18n: `sync.issues` (en/ru/uk/de) — all four Rust catalogs + the all-locale catalog list + all four TS records + smoke NEW_KEYS
+- Tests: `sync_issues_roundtrip` (db: record/refresh/filter/clear/cascade), `sync_issue_cleared_when_the_failure_recovers` + the dead-calendar assertion in `one_dead_calendar_does_not_hide_the_others` (sync); migration-chain tests extended through V7
+- Version 0.18.0 → 0.19.0 (workspace, Tauri, npm, installer, both lockfiles)
+
 ## [0.18.0] - 2026-12-23
 
 ### Highlights
