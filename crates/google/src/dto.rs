@@ -41,11 +41,14 @@ pub struct GOverride {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GEntryPoint {
-    #[serde(default)]
+    // Write side (0.12.0): the outbox builders reuse these DTOs for the
+    // `conferenceData` block, so absent parts stay absent (no null noise);
+    // the read side is unchanged (`default`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_point_type: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uri: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
 }
 
@@ -60,11 +63,14 @@ pub struct GConference {
 #[serde(rename_all = "camelCase")]
 pub struct GAttendee {
     pub email: String,
-    #[serde(default)]
+    // Write side (0.12.0): the outbox builders serialize GAttendee for the
+    // `attendees`/`organizer` blocks — absent parts stay absent (no null
+    // noise); the read side is unchanged (`default`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_status: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optional: Option<bool>,
 }
 

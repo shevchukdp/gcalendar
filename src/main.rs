@@ -149,15 +149,64 @@ fn event_reminders_op_payload(e: &Event) -> serde_json::Value {
 /// op must carry the edited rule + exception lines or the remote series never
 /// sees them. Non-recurring events omit `recurrence` entirely (PATCH
 /// semantics: an absent field is not touched).
+///
+/// 0.12.0: full fidelity — the payload additionally carries the stored
+/// attendees, organizer, conference data, visibility, and the event's own
+/// `status` (not a hardcoded `"confirmed"`) via [`append_event_full_fidelity`],
+/// so a locally edited event can no longer drift from its Google row.
 fn event_update_op_payload(e: &Event) -> serde_json::Value {
     let mut payload = serde_json::json!({
         "calendarId": e.calendar_id,
         "summary": e.summary,
         "start": GCalendarApp::google_time(e, true),
         "end": GCalendarApp::google_time(e, false),
-        "status": "confirmed",
+        "status": e.status,
         "colorId": e.color_id.map(|c| c.to_string()),
     });
+    append_event_full_fidelity(&mut payload, e);
+    payload
+}
+
+/// 0.12.0: the Google POST body for an event `insert` op (Quick Add and the
+/// 0.10.0 duplicate path, both via `persist_event`). 0.9.0 shipped only
+/// summary/start/end/status, so a recurring or guest-bearing event reached
+/// Google without its `recurrence` lines or attendee list and the local row
+/// and the remote event diverged. Now the same full-fidelity optional fields
+/// ride along — omitted when empty/absent (no null noise, no `[]` fields).
+fn event_insert_op_payload(e: &Event) -> serde_json::Value {
+    let (start, end) = if e.all_day {
+        (
+            serde_json::json!({"date": e.start.format("%Y-%m-%d").to_string()}),
+            serde_json::json!({"date": e.end.format("%Y-%m-%d").to_string()}),
+        )
+    } else {
+        (
+            serde_json::json!({"dateTime": e.start.to_rfc3339(), "timeZone": e.start_timezone}),
+            serde_json::json!({"dateTime": e.end.to_rfc3339(), "timeZone": e.end_timezone}),
+        )
+    };
+    let mut payload = serde_json::json!({
+        "calendarId": e.calendar_id,
+        "summary": e.summary,
+        "start": start,
+        "end": end,
+        "status": e.status,
+    });
+    append_event_full_fidelity(&mut payload, e);
+    payload
+}
+
+/// 0.12.0: the full-fidelity optional fields shared by the `update` and
+/// `insert` op payloads. Every field is present only when the local row
+/// actually has data, so both the PATCH and POST bodies stay minimal
+/// (PATCH semantics: an absent field is not touched):
+/// - `recurrence`: RFC 5545 lines — `RRULE:` first, then `EXDATE:`, `RDATE:`;
+/// - `attendees`: the stored attendee list, serialized through the google
+///   crate's `GAttendee` wire shape (absent parts skipped, no null noise);
+/// - `organizer`: the stored organizer email (`GAttendee` with the email only);
+/// - `conferenceData`: the stored conference entry points (`uri` + `label`);
+/// - `visibility`: only when it deviates from Google's `default`.
+fn append_event_full_fidelity(payload: &mut serde_json::Value, e: &Event) {
     let mut lines: Vec<String> = Vec::new();
     if let Some(rr) = e.rrule.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         lines.push(format!("RRULE:{rr}"));
@@ -171,7 +220,51 @@ fn event_update_op_payload(e: &Event) -> serde_json::Value {
     if !lines.is_empty() {
         payload["recurrence"] = serde_json::json!(lines);
     }
-    payload
+    if !e.attendees.is_empty() {
+        // Wire shape = the google crate's `GAttendee` (the API model the
+        // flush deserializes responses into): `optional` only when true.
+        let attendees: Vec<gcalendar_google::dto::GAttendee> = e
+            .attendees
+            .iter()
+            .map(|a| gcalendar_google::dto::GAttendee {
+                email: a.email.clone(),
+                display_name: a.display_name.clone(),
+                response_status: a.response_status.clone(),
+                optional: a.optional.then_some(true),
+            })
+            .collect();
+        payload["attendees"] = serde_json::to_value(&attendees).expect("GAttendee serializes");
+    }
+    if let Some(org) = e.organizer.as_deref().filter(|s| !s.trim().is_empty()) {
+        let organizer = gcalendar_google::dto::GAttendee {
+            email: org.to_string(),
+            display_name: None,
+            response_status: None,
+            optional: None,
+        };
+        payload["organizer"] = serde_json::to_value(&organizer).expect("GAttendee serializes");
+    }
+    if !e.conferences.is_empty() {
+        // The local row keeps name + uri per conference; the entry point
+        // type is not tracked locally, so it is left to Google (absent).
+        let entries: Vec<gcalendar_google::dto::GEntryPoint> = e
+            .conferences
+            .iter()
+            .map(|c| gcalendar_google::dto::GEntryPoint {
+                entry_point_type: None,
+                uri: Some(c.entry_point.clone()),
+                label: Some(c.name.clone()),
+            })
+            .collect();
+        let conference = gcalendar_google::dto::GConference {
+            entry_points: entries,
+        };
+        payload["conferenceData"] =
+            serde_json::to_value(&conference).expect("GConference serializes");
+    }
+    if e.visibility != gcalendar_core::models::Visibility::Default {
+        payload["visibility"] = serde_json::to_value(e.visibility).expect("Visibility serializes");
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2235,6 +2328,9 @@ impl GCalendarApp {
 
     /// Persists a locally added event and queues its `insert` op, so Quick Add
     /// works offline and is flushed on the next sync (spec §5.6 outbox).
+    /// 0.12.0: the payload is built by [`event_insert_op_payload`] — full
+    /// fidelity (recurrence lines, attendees, organizer, conference data),
+    /// so the 0.10.0 duplicate path reaches Google without drift.
     pub fn persist_event(&mut self, e: &Event) {
         let Some(db) = self.db.as_ref() else { return };
         if db.upsert_event(e).is_err() {
@@ -2250,24 +2346,7 @@ impl GCalendarApp {
         if !is_google {
             return;
         }
-        let (start, end) = if e.all_day {
-            (
-                serde_json::json!({"date": e.start.format("%Y-%m-%d").to_string()}),
-                serde_json::json!({"date": e.end.format("%Y-%m-%d").to_string()}),
-            )
-        } else {
-            (
-                serde_json::json!({"dateTime": e.start.to_rfc3339(), "timeZone": e.start_timezone}),
-                serde_json::json!({"dateTime": e.end.to_rfc3339(), "timeZone": e.end_timezone}),
-            )
-        };
-        let payload = serde_json::json!({
-            "calendarId": e.calendar_id,
-            "summary": e.summary,
-            "start": start,
-            "end": end,
-            "status": "confirmed",
-        });
+        let payload = event_insert_op_payload(e);
         let key = format!("op-{}", e.id);
         let _ = db.enqueue(
             &e.account_id,
@@ -4321,7 +4400,8 @@ mod tests {
         MotionMode, OAuthWizard, OverlaySnapshot, QuickAddMode, SearchFilter, SystemClock,
         ThemeMode, ViewMode,
         data::{demo_accounts, demo_calendars, demo_events, demo_task_lists, demo_tasks},
-        demo_conflicts, draw_oauth_wizard, event_reminders_op_payload, event_update_op_payload,
+        demo_conflicts, draw_oauth_wizard, event_insert_op_payload, event_reminders_op_payload,
+        event_update_op_payload,
         key_action, mask_secret,
         next_esc_target, oauth_first_incomplete_step, oauth_step_complete,
         pending_events_for_calendar, plan_calendar_delete, sidebar_auto_collapsed, ui,
@@ -4633,6 +4713,156 @@ mod tests {
                 "RDATE:20261227T090000Z",
             ]),
         );
+    }
+
+    // ---- 0.12.0: full-fidelity payloads (recurrence + attendees) ----
+
+    /// A fully-dressed event: recurring, guest-bearing, organized, with a
+    /// conference and a non-default visibility — the 0.10.0 duplicate of a
+    /// synced Google event is exactly this shape.
+    fn fully_dressed_event(id: &str) -> gcalendar_core::models::Event {
+        let mut e = d34_ev(id, "cal-x");
+        e.rrule = Some("FREQ=WEEKLY;BYDAY=MO".into());
+        e.exdates = vec!["20270104T090000Z".into()];
+        e.rdates = vec!["20270201T090000Z".into()];
+        e.attendees = vec![
+            gcalendar_core::models::Attendee {
+                email: "guest@b.c".into(),
+                display_name: Some("Guest B".into()),
+                response_status: Some("accepted".into()),
+                optional: false,
+            },
+            gcalendar_core::models::Attendee {
+                email: "opt@b.c".into(),
+                display_name: None,
+                response_status: None,
+                optional: true,
+            },
+        ];
+        e.organizer = Some("org@b.c".into());
+        e.conferences = vec![gcalendar_core::models::Conference {
+            name: "Meet".into(),
+            entry_point: "https://meet.google.com/abc-defg-hij".into(),
+        }];
+        e.status = gcalendar_core::models::EventStatus::Tentative;
+        e.visibility = gcalendar_core::models::Visibility::Private;
+        e
+    }
+
+    #[test]
+    fn event_update_payload_recurring_with_attendees_carries_every_field() {
+        let e = fully_dressed_event("e1");
+        let payload = event_update_op_payload(&e);
+        // recurrence: RFC 5545 lines, RRULE first, then EXDATE/RDATE
+        assert_eq!(
+            payload["recurrence"],
+            serde_json::json!([
+                "RRULE:FREQ=WEEKLY;BYDAY=MO",
+                "EXDATE:20270104T090000Z",
+                "RDATE:20270201T090000Z",
+            ]),
+        );
+        // attendees: the GAttendee wire shape — absent parts skipped (no
+        // null noise: the required guest has no `optional` key at all).
+        assert_eq!(
+            payload["attendees"],
+            serde_json::json!([
+                { "email": "guest@b.c", "displayName": "Guest B", "responseStatus": "accepted" },
+                { "email": "opt@b.c", "optional": true },
+            ]),
+        );
+        assert_eq!(payload["organizer"], serde_json::json!({ "email": "org@b.c" }));
+        assert_eq!(
+            payload["conferenceData"],
+            serde_json::json!({
+                "entryPoints": [{ "uri": "https://meet.google.com/abc-defg-hij", "label": "Meet" }],
+            }),
+        );
+        assert_eq!(payload["visibility"], "private");
+        // the event's own status, not a hardcoded "confirmed"
+        assert_eq!(payload["status"], "tentative");
+        assert_eq!(payload["calendarId"], "cal-x");
+    }
+
+    #[test]
+    fn event_update_payload_plain_event_omits_the_full_fidelity_fields() {
+        let payload = event_update_op_payload(&d34_ev("e1", "cal-x"));
+        for key in ["recurrence", "attendees", "organizer", "conferenceData", "visibility"] {
+            assert!(payload.get(key).is_none(), "{key} must be absent: {payload}");
+        }
+        // `status` is always present — a plain event is `confirmed`
+        assert_eq!(payload["status"], "confirmed");
+    }
+
+    #[test]
+    fn event_insert_payload_recurring_event_carries_the_recurrence_lines() {
+        let mut e = d34_ev("e1", "cal-x");
+        e.rrule = Some("FREQ=DAILY;COUNT=10".into());
+        e.exdates = vec!["20261225T090000Z".into()];
+        let payload = event_insert_op_payload(&e);
+        assert_eq!(
+            payload["recurrence"],
+            serde_json::json!([
+                "RRULE:FREQ=DAILY;COUNT=10",
+                "EXDATE:20261225T090000Z",
+            ]),
+        );
+        // the base insert fields still ride along (shape unchanged)
+        assert_eq!(payload["calendarId"], "cal-x");
+        assert_eq!(payload["summary"], "event e1");
+        assert!(payload["start"]["dateTime"].is_string());
+        assert_eq!(payload["status"], "confirmed");
+        for key in ["attendees", "organizer", "conferenceData", "visibility"] {
+            assert!(payload.get(key).is_none(), "{key} must be absent: {payload}");
+        }
+    }
+
+    #[test]
+    fn event_insert_payload_plain_event_omits_the_full_fidelity_fields() {
+        let payload = event_insert_op_payload(&d34_ev("e1", "cal-x"));
+        for key in ["recurrence", "attendees", "organizer", "conferenceData", "visibility"] {
+            assert!(payload.get(key).is_none(), "{key} must be absent: {payload}");
+        }
+        assert_eq!(payload["status"], "confirmed");
+    }
+
+    /// 0.10.0 duplicate path: the copy goes through `persist_event` →
+    /// [`event_insert_op_payload`] and must carry the source event's
+    /// attendees/organizer/conferences or the Google insert diverges from
+    /// the local row.
+    #[test]
+    fn event_insert_payload_duplicate_with_attendees_carries_them() {
+        let source = fully_dressed_event("src");
+        // the 0.10.0 copy: fresh id/external identity, shifted start, every
+        // other field (recurrence, attendees, organizer, conferences, …)
+        // copied — asserted via the insert payload shape.
+        let mut copy = source.clone();
+        copy.id = "local-dup".into();
+        copy.external_id = None;
+        copy.source_key = None;
+        copy.etag = None;
+        let payload = event_insert_op_payload(&copy);
+        assert_eq!(
+            payload["attendees"],
+            serde_json::json!([
+                { "email": "guest@b.c", "displayName": "Guest B", "responseStatus": "accepted" },
+                { "email": "opt@b.c", "optional": true },
+            ]),
+        );
+        assert_eq!(payload["organizer"], serde_json::json!({ "email": "org@b.c" }));
+        assert_eq!(
+            payload["conferenceData"]["entryPoints"][0]["uri"],
+            "https://meet.google.com/abc-defg-hij"
+        );
+        assert_eq!(
+            payload["recurrence"],
+            serde_json::json!([
+                "RRULE:FREQ=WEEKLY;BYDAY=MO",
+                "EXDATE:20270104T090000Z",
+                "RDATE:20270201T090000Z",
+            ]),
+        );
+        assert_eq!(payload["visibility"], "private");
     }
 
     // ---- task D21: the Esc cascade priority ----

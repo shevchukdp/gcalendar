@@ -922,53 +922,125 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
     }
 }
 
+/// 0.12.0: the full-fidelity optional fields shared by every event op
+/// payload (both shells' `update`/`insert` builders and the conflict
+/// "restore local" re-push below). Built on the google crate's API DTOs
+/// (`GAttendee` / `GConference` / `GEntryPoint`) so the wire shape stays
+/// exactly what the flush deserializes responses into. Every field is
+/// present only when the local row actually has data — no null noise, and
+/// absent fields stay untouched on a Google PATCH:
+/// - `recurrence`: RFC 5545 lines in Google's `recurrence` array —
+///   `RRULE:` first, then `EXDATE:`, then `RDATE:`;
+/// - `attendees`: the stored list; absent parts of an attendee are skipped
+///   (`optional` only when true);
+/// - `organizer`: the stored organizer email (email-only `GAttendee`);
+/// - `conferenceData`: the stored entry points (`uri` + `label`; the entry
+///   point type is not tracked locally, so it is left to Google);
+/// - `visibility`: only when it deviates from Google's `default`.
+pub fn append_event_full_fidelity(payload: &mut serde_json::Value, e: &gcalendar_core::models::Event) {
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(rr) = e.rrule.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("RRULE:{rr}"));
+    }
+    if !e.exdates.is_empty() {
+        lines.push(format!("EXDATE:{}", e.exdates.join(",")));
+    }
+    if !e.rdates.is_empty() {
+        lines.push(format!("RDATE:{}", e.rdates.join(",")));
+    }
+    if !lines.is_empty() {
+        payload["recurrence"] = serde_json::json!(lines);
+    }
+    if !e.attendees.is_empty() {
+        let attendees: Vec<gcalendar_google::dto::GAttendee> = e
+            .attendees
+            .iter()
+            .map(|a| gcalendar_google::dto::GAttendee {
+                email: a.email.clone(),
+                display_name: a.display_name.clone(),
+                response_status: a.response_status.clone(),
+                optional: a.optional.then_some(true),
+            })
+            .collect();
+        payload["attendees"] = serde_json::to_value(&attendees).expect("GAttendee serializes");
+    }
+    if let Some(org) = e.organizer.as_deref().filter(|s| !s.trim().is_empty()) {
+        let organizer = gcalendar_google::dto::GAttendee {
+            email: org.to_string(),
+            display_name: None,
+            response_status: None,
+            optional: None,
+        };
+        payload["organizer"] = serde_json::to_value(&organizer).expect("GAttendee serializes");
+    }
+    if !e.conferences.is_empty() {
+        let entries: Vec<gcalendar_google::dto::GEntryPoint> = e
+            .conferences
+            .iter()
+            .map(|c| gcalendar_google::dto::GEntryPoint {
+                entry_point_type: None,
+                uri: Some(c.entry_point.clone()),
+                label: Some(c.name.clone()),
+            })
+            .collect();
+        let conference = gcalendar_google::dto::GConference {
+            entry_points: entries,
+        };
+        payload["conferenceData"] =
+            serde_json::to_value(&conference).expect("GConference serializes");
+    }
+    if e.visibility != gcalendar_core::models::Visibility::Default {
+        payload["visibility"] = serde_json::to_value(e.visibility).expect("Visibility serializes");
+    }
+}
+
 impl<'a, C: GoogleApi> SyncEngine<'a, C> {
     /// Google-shaped payload for the locally stored event, used as the
     /// conflict record's `local_json` so "restore local" can re-push it.
+    /// 0.12.0: the same full-fidelity shape as a regular `update` op —
+    /// recurrence lines, attendees, organizer, conference data and
+    /// visibility ride along, so restoring a local copy of a recurring or
+    /// guest-bearing event re-pushes the whole row, not just the basics.
     fn local_event_payload(&self, event_id: &str) -> serde_json::Value {
-        let row = self
+        // The row is materialized through the same read path the flush uses
+        // (see the insert remap in `exec_op`), so the payload reuses the
+        // shared full-fidelity mapping.
+        let Some(e) = self
             .db
-            .conn()
-            .query_row(
-                "SELECT e.summary, e.start, e.end, e.all_day, e.start_tz, e.end_tz, \
-                 e.status, e.color_id, c.external_id \
-                 FROM events e LEFT JOIN calendars c ON c.id = e.calendar_id \
-                 WHERE e.id = ?1",
-                rusqlite::params![event_id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)? != 0,
-                        r.get::<_, Option<String>>(4)?,
-                        r.get::<_, Option<String>>(5)?,
-                        r.get::<_, String>(6)?,
-                        r.get::<_, Option<i64>>(7)?,
-                        r.get::<_, Option<String>>(8)?,
-                    ))
-                },
-            )
-            .ok();
-        let Some((summary, start, end, all_day, start_tz, end_tz, status, color, cal_ext)) = row
+            .list_events(None, DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC)
+            .ok()
+            .and_then(|v| v.into_iter().find(|e| e.id == event_id))
         else {
             return serde_json::Value::Null;
         };
-        let time = |iso: &str, tz: &Option<String>| {
+        // The op flushes with the Google calendar id (the calendar row's
+        // external_id), never the local row id; a missing remote id falls
+        // back to `primary` (the 0.9.0 behaviour, kept).
+        let external = self
+            .db
+            .list_calendars(None)
+            .ok()
+            .into_iter()
+            .flatten()
+            .find(|c| c.id == e.calendar_id)
+            .and_then(|c| c.external_id);
+        let time = |d: &DateTime<Utc>, tz: Option<&str>, all_day: bool| {
             if all_day {
-                serde_json::json!({"date": iso.get(..10).unwrap_or(iso)})
+                serde_json::json!({"date": d.format("%Y-%m-%d").to_string()})
             } else {
-                serde_json::json!({"dateTime": iso, "timeZone": tz})
+                serde_json::json!({"dateTime": d.to_rfc3339(), "timeZone": tz})
             }
         };
-        serde_json::json!({
-            "calendarId": cal_ext.unwrap_or_else(|| "primary".to_string()),
-            "summary": summary,
-            "start": time(&start, &start_tz),
-            "end": time(&end, &end_tz),
-            "status": status,
-            "colorId": color.map(|c| c.to_string()),
-        })
+        let mut payload = serde_json::json!({
+            "calendarId": external.unwrap_or_else(|| "primary".to_string()),
+            "summary": e.summary,
+            "start": time(&e.start, e.start_timezone.as_deref(), e.all_day),
+            "end": time(&e.end, e.end_timezone.as_deref(), e.all_day),
+            "status": e.status,
+            "colorId": e.color_id.map(|c| c.to_string()),
+        });
+        append_event_full_fidelity(&mut payload, &e);
+        payload
     }
 }
 
