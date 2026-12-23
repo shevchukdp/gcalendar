@@ -58,7 +58,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Version 0.8.0 → 0.10.0 (workspace, Tauri, npm, installer, both lockfiles)## [0.9.0] - 2026-12-22
+- Version 0.8.0 → 0.10.0 (workspace, Tauri, npm, installer, both lockfiles)
+## [0.9.0] - 2026-12-22
 
 ### Highlights
 
