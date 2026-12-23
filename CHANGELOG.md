@@ -7,7 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-<<<<<<< HEAD
 ## [0.15.0] - 2026-12-23
 
 ### Highlights
@@ -28,8 +27,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tests: `template_delete_undo_reinserts_the_exact_template` (same id, every field intact), `series_delete_undo_restores_rrule_and_outbox_matches_oneoff` (rrule intact; outbox rows identical to a one-off delete + undo — the queued delete op is gone, only the restored row's own `update` op remains), and `second_undo_toast_replaces_the_first` (single-slot semantics: a second toast discards the first one's revert).
 - Version 0.13.0 → 0.15.0 (workspace, Tauri, npm, installer, both lockfiles). 0.14.0 (convert one-off events into recurring series) ships in parallel; this release targets the next version after it.
 
-=======
-<<<<<<< HEAD
 ## [0.14.0] - 2026-12-23
 
 ### Highlights
@@ -47,8 +44,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Version 0.12.0 → 0.14.0 (workspace, Tauri, npm, installer, both lockfiles).
-=======
->>>>>>> origin/main
 ## [0.13.0] - 2026-12-23
 
 ### Highlights
@@ -70,7 +65,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The detail panel's pre-existing skip-this / end-this-and-following buttons (`skip_occurrence` / `end_series_at`) are untouched — no confirm dialog added there.
 - Version 0.12.0 → 0.13.0 (workspace, Tauri, npm, installer, both lockfiles).
->>>>>>> origin/main
 
 ## [0.12.0] - 2026-12-23
 
@@ -107,6 +101,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Version 0.8.0 → 0.11.0 (workspace, Tauri, npm, installer, both lockfiles)
+
 ## [0.10.0] - 2026-12-23
 
 ### Highlights
@@ -124,6 +119,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Version 0.8.0 → 0.10.0 (workspace, Tauri, npm, installer, both lockfiles)
+
 ## [0.9.0] - 2026-12-22
 
 ### Highlights
@@ -145,6 +141,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Version 0.8.0 → 0.9.0 (workspace, Tauri, npm, installer, `package-lock.json`)
+
 ## [0.8.0] - 2026-12-22
 
 ### Highlights
