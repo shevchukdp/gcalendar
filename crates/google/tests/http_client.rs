@@ -128,7 +128,7 @@ async fn events_list_incremental_sends_sync_token_and_marks_outcome() {
     .await;
     let client = client_for(&server);
 
-    let out = client.events_list(&tokens(), "team%40group", Some("ev-sync-1")).await.unwrap();
+    let out = client.events_list(&tokens(), "team@group", Some("ev-sync-1")).await.unwrap();
     match out {
         PullOutcome::Incremental { items, next_sync_token } => {
             assert_eq!(items.len(), 1);
@@ -137,8 +137,29 @@ async fn events_list_incremental_sends_sync_token_and_marks_outcome() {
         }
         other => panic!("expected Incremental, got {other:?}"),
     }
-    // Calendar id is interpolated verbatim (caller must pre-encode).
+    // The calendar id is percent-encoded inside the client (`@` → `%40`).
     assert_eq!(server.records()[0].path, "/calendar/calendars/team%40group/events");
+}
+
+#[tokio::test]
+async fn events_list_percent_encodes_special_calendar_ids() {
+    // A group/holiday calendar id carries `#` and `@`. A raw `#` would be
+    // parsed as a URL fragment by reqwest, so the client encodes the segment.
+    let server = MockServer::start(vec![Reply::json(200, r#"{"items":[]}"#)]).await;
+    let client = client_for(&server);
+
+    let out = client
+        .events_list(&tokens(), "uk.UA#holiday@group.v.calendar.google.com", None)
+        .await
+        .unwrap();
+    assert!(matches!(out, PullOutcome::Full { .. }));
+
+    let reqs = server.records();
+    assert_eq!(
+        reqs[0].path,
+        "/calendar/calendars/uk.UA%23holiday%40group.v.calendar.google.com/events"
+    );
+    assert!(!reqs[0].path.contains('#'), "raw `#` leaked into the path");
 }
 
 #[tokio::test]
@@ -218,7 +239,11 @@ async fn error_body_without_message_uses_fallback() {
     assert_eq!(api_status(&err), Some((500, "error")));
 
     let err = client.calendar_list(&tokens(), None).await.unwrap_err();
-    assert_eq!(api_status(&err), Some((500, "error")));
+    // JSON without an `error` key is not the standard shape → bounded snippet
+    assert_eq!(
+        api_status(&err),
+        Some((500, "unparseable response (22 bytes): {\"unexpected\":\"shape\"}"))
+    );
 }
 
 #[tokio::test]
@@ -226,7 +251,26 @@ async fn non_json_error_body_still_maps_to_api_status() {
     let server = MockServer::start(vec![Reply::text(502, "<html>Bad Gateway</html>")]).await;
     let client = client_for(&server);
     let err = client.calendar_list(&tokens(), None).await.unwrap_err();
-    assert_eq!(api_status(&err), Some((502, "error")));
+    // a non-JSON body is still the Api variant, now with a raw snippet
+    assert_eq!(
+        api_status(&err),
+        Some((502, "unparseable response (24 bytes): <html>Bad Gateway</html>"))
+    );
+}
+
+#[tokio::test]
+async fn non_json_error_body_carries_a_bounded_snippet() {
+    // a proxy/CDN error page stays diagnosable: the message starts with the
+    // `unparseable response` prefix and carries the trimmed raw snippet
+    let server =
+        MockServer::start(vec![Reply::text(404, "<html>proxy error page</html>")]).await;
+    let client = client_for(&server);
+    let err = client.calendar_list(&tokens(), None).await.unwrap_err();
+    let (status, msg) =
+        api_status(&err).unwrap_or_else(|| panic!("expected Api, got {err:?}"));
+    assert_eq!(status, 404);
+    assert!(msg.starts_with("unparseable response ("), "got {msg}");
+    assert!(msg.contains("proxy error page"), "got {msg}");
 }
 
 #[tokio::test]
@@ -469,7 +513,8 @@ async fn event_delete_sends_delete_and_accepts_204() {
     client.event_delete(&tokens(), "primary", "ev/1", None).await.unwrap();
     let reqs = server.records();
     assert_eq!(reqs[0].method, "DELETE");
-    assert_eq!(reqs[0].path, "/calendar/calendars/primary/events/ev/1");
+    // the `/` inside the event id is percent-encoded by the client
+    assert_eq!(reqs[0].path, "/calendar/calendars/primary/events/ev%2F1");
     assert_eq!(reqs[0].header("authorization"), Some("Bearer test-access-token"));
     // B9: no choice passed → the param is absent entirely
     assert_eq!(reqs[0].query_param("sendUpdates"), None);
@@ -689,11 +734,15 @@ async fn refresh_other_error_maps_to_api_with_status_and_retry_after() {
 }
 
 #[tokio::test]
-async fn refresh_error_without_error_field_uses_placeholder() {
+async fn refresh_error_without_error_field_maps_to_unparseable_snippet() {
     let server = MockServer::start(vec![Reply::json(500, r#"{}"#)]).await;
     let client = client_for(&server);
     let err = client.refresh("cid", "secret", "r").await.unwrap_err();
-    assert_eq!(api_status(&err), Some((500, "error")));
+    // JSON without an `error` field → the same bounded snippet as `check()`
+    assert_eq!(
+        api_status(&err),
+        Some((500, "unparseable response (2 bytes): {}"))
+    );
 }
 
 #[tokio::test]

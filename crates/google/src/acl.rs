@@ -21,7 +21,7 @@
 use serde::Deserialize;
 
 use super::auth::OAuthTokens;
-use super::client::{GoogleError, HttpGoogle};
+use super::client::{encode_path_segment, GoogleError, HttpGoogle};
 
 /// A `calendarAcl.role` value — the access level a rule grants its scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,9 +190,10 @@ impl HttpGoogle {
         tokens: &OAuthTokens,
         calendar_id: &str,
     ) -> Result<Vec<CalendarAclRule>, GoogleError> {
+        let cal = encode_path_segment(calendar_id);
         let req = self
             .http
-            .get(format!("{}/calendars/{calendar_id}/acl", self.calendar));
+            .get(format!("{}/calendars/{cal}/acl", self.calendar));
         let resp = Self::check(self.bearer(req, tokens).send().await?).await?;
         let body: serde_json::Value = resp.json().await?;
         Ok(parse_acl_list(&body))
@@ -205,9 +206,10 @@ impl HttpGoogle {
         calendar_id: &str,
         payload: serde_json::Value,
     ) -> Result<CalendarAclRule, GoogleError> {
+        let cal = encode_path_segment(calendar_id);
         let req = self
             .http
-            .post(format!("{}/calendars/{calendar_id}/acl", self.calendar))
+            .post(format!("{}/calendars/{cal}/acl", self.calendar))
             .json(&payload);
         let resp = Self::check(self.bearer(req, tokens).send().await?).await?;
         let body: serde_json::Value = resp.json().await?;
@@ -223,10 +225,12 @@ impl HttpGoogle {
         rule_id: &str,
         payload: serde_json::Value,
     ) -> Result<CalendarAclRule, GoogleError> {
+        let cal = encode_path_segment(calendar_id);
+        let rule = encode_path_segment(rule_id);
         let req = self
             .http
             .put(format!(
-                "{}/calendars/{calendar_id}/acl/{rule_id}",
+                "{}/calendars/{cal}/acl/{rule}",
                 self.calendar
             ))
             .json(&payload);
@@ -243,10 +247,14 @@ impl HttpGoogle {
         calendar_id: &str,
         rule_id: &str,
     ) -> Result<(), GoogleError> {
-        let req = self.http.delete(format!(
-            "{}/calendars/{calendar_id}/acl/{rule_id}",
-            self.calendar
-        ));
+        let cal = encode_path_segment(calendar_id);
+        let rule = encode_path_segment(rule_id);
+        let req = self
+            .http
+            .delete(format!(
+                "{}/calendars/{cal}/acl/{rule}",
+                self.calendar
+            ));
         Self::check(self.bearer(req, tokens).send().await?).await?;
         Ok(())
     }
