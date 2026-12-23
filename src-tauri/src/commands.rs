@@ -435,23 +435,25 @@ fn calendar_save_in(
     // D33 swatch pair: background = the chosen palette hex, foreground = the
     // 0.35-luminance WCAG pick. No color chosen → columns keep their values.
     if let Some(cid) = cal.color_id {
-        let bg = if (1..=11).contains(&cid) {
+        let bg: &str = if (1..=11).contains(&cid) {
             gcalendar_core::palette::EVENT_HEXES[(cid - 1) as usize]
         } else {
             // 0.11.0: custom colour slot (id 12+) — resolve the hex from the
-            // `custom_colors` settings row; an empty slot (the colour was
+            // `custom_colors` settings row (a JSON array of hex strings, the
+            // same shape the UI writes); an empty slot (the colour was
             // removed afterwards) falls back to the last palette slot.
             let customs = db
                 .setting("custom_colors")
                 .ok()
                 .flatten()
-                .map(|raw| gcalendar_core::palette::sanitize_custom_colors(&[raw]))
+                .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+                .map(|v| gcalendar_core::palette::sanitize_custom_colors(&v))
                 .unwrap_or_default();
             let idx = (cid as usize).saturating_sub(gcalendar_core::palette::FIRST_CUSTOM_ID as usize);
             customs
                 .get(idx)
-                .cloned()
-                .unwrap_or_else(|| gcalendar_core::palette::EVENT_HEXES.last().unwrap().to_string())
+                .map(|s| s.as_str())
+                .unwrap_or(gcalendar_core::palette::EVENT_HEXES[10])
         };
         let fg = gcalendar_core::palette::calendar_foreground(bg);
         db.set_calendar_colors(&cal.id, bg, fg).map_err(err)?;
