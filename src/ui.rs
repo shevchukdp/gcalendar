@@ -12716,15 +12716,6 @@ fn quick_add(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                 });
         });
 
-    // 0.13.0: the schedule section's Delete button handed us a template to
-    // remove — open the confirm dialog outside the popover closure (the
-    // schedule section only has `&mut Ui`, not the egui context).
-    let pending_id = egui::Id::unique("pending-template-delete");
-    if let Some(tmpl) = ctx.data_mut(|d| d.get_persisted::<gcalendar_core::templates::EventTemplate>(pending_id)) {
-        ctx.data_mut(|d| d.remove::<gcalendar_core::templates::EventTemplate>(pending_id));
-        open_template_delete_modal(ctx, &tmpl);
-    }
-
     // Update anchor if we dragged the popover
     if let Some(drag) = &app.quickadd_popover_drag {
         app.quickadd_anchor = Some(drag.popover_pos);
