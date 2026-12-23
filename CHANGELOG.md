@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-23
+
+### Highlights
+
+- **Deleting a template or a whole recurring series is now truly safe — a 5-second undo toast offers to bring it right back.** Confirm the template-delete dialog or the recurring-series dialog and, instead of the row simply vanishing, a bottom undo toast appears for 5 seconds with an Undo button. Press it and the template is re-inserted under its own id (the Quick Add Templates row shows it again), or the whole series is restored with its repeat rule intact. Regular one-off events keep their existing undo toast, unchanged.
+
+### Added
+
+- `src/ui.rs`: the template-delete confirm dialog now snapshots the `EventTemplate` row before the delete and, when the row was found, pushes the existing single-slot undo toast with the new `templates.deleted_undo` message key. Its revert re-inserts the cloned row through the new store path and refreshes the list.
+- `src/ui.rs`: the recurring-series confirm dialog keeps using the shared delete path (`delete_event_from_detail`) but passes the new `events.series_deleted_undo` toast key; the shared revert re-inserts the event with its `rrule` intact and neutralises the queued outbox `delete` op exactly the way the one-off delete + undo does, so both undos end on identical outbox rows.
+- `src/ui.rs`: `delete_event_from_detail` gained a `message_key` parameter (the detail-panel trash keeps `detail.event_deleted`, behaviour unchanged); the former inline revert body is extracted to the shared `revert_deleted_event` helper used by both toast paths.
+- `crates/db`: `Db::upsert_event_template` — re-inserts a template under its existing id (`INSERT OR REPLACE`), so an undo restores the exact deleted row instead of a fresh millisecond id.
+- `src/main.rs`: `GCalendarApp::restore_event_template` — the undo revert: `upsert_event_template` + `reload_event_templates()` so the Quick Add Templates row shows the restored template again.
+- i18n: `templates.deleted_undo`, `events.series_deleted_undo` in all four Rust catalogs (`crates/i18n/src/lib.rs`, en/ru/uk/de, fixed wording — the toast appends its own Undo button, mirroring `detail.event_deleted`) and all four TS records (`src/lib/i18n.ts`), added to `NEW_KEYS` in `src/lib/smoke.test.ts` plus a new all-locale resolution test.
+
+### Changed
+
+- Tests: `template_delete_undo_reinserts_the_exact_template` (same id, every field intact), `series_delete_undo_restores_rrule_and_outbox_matches_oneoff` (rrule intact; outbox rows identical to a one-off delete + undo — the queued delete op is gone, only the restored row's own `update` op remains), and `second_undo_toast_replaces_the_first` (single-slot semantics: a second toast discards the first one's revert).
+- Version 0.13.0 → 0.15.0 (workspace, Tauri, npm, installer, both lockfiles). 0.14.0 (convert one-off events into recurring series) ships in parallel; this release targets the next version after it.
+
 ## [0.13.0] - 2026-12-23
 
 ### Highlights

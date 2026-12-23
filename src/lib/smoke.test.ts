@@ -154,6 +154,8 @@ describe("i18n", () => {
     "event.duplicate", "event.duplicate_suffix",
     // 0.9.0 occurrence exceptions (detail panel: skip / end this and following)
     "rec.skip_this", "rec.end_this_and_following",
+    // 0.15.0 undo toasts for the safe deletes (template + recurring series)
+    "templates.deleted_undo", "events.series_deleted_undo",
   ];
   it("key-set parity across the four TS catalogs (single ID source, spec §5.7)", () => {
     const enKeys = Object.keys(EN).sort();
