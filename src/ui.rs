@@ -8789,7 +8789,7 @@ fn detail(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut GCalendarApp, t: &To
             t.text2,
         ));
         // right_to_left: first inserted lands rightmost → visual order
-        // Pencil · Trash · X from left to right.
+        // Pencil · Copy · Trash · X from left to right.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if detail_icon_button(ui, t, DetailGlyph::Close, t.text2, &tr("detail.close")) {
                 // D21: Esc owns the overlay cascade; the X is the panel's own
@@ -8799,6 +8799,9 @@ fn detail(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut GCalendarApp, t: &To
             }
             if detail_icon_button(ui, t, DetailGlyph::Trash, t.danger, &tr("detail.delete")) {
                 delete_event_from_detail(app, ev);
+            }
+            if detail_icon_button(ui, t, DetailGlyph::Copy, t.text2, &tr("event.duplicate")) {
+                duplicate_event_from_detail(app, ev);
             }
             if detail_icon_button(ui, t, DetailGlyph::Pencil, t.text2, &tr("detail.view_full_details"))
             {
@@ -9350,6 +9353,7 @@ fn now_ms() -> i64 {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DetailGlyph {
     Pencil,
+    Copy,
     Trash,
     Close,
     Lock,
@@ -9384,6 +9388,19 @@ fn draw_detail_glyph(p: &egui::Painter, r: Rect, glyph: DetailGlyph, color: Colo
                 stroke,
             ));
             p.line_segment([pt(0.56, 0.34), pt(0.70, 0.48)], stroke);
+        }
+        DetailGlyph::Copy => {
+            // two offset sheets (lucide "copy"): the back sheet's visible
+            // top-left corner, then the full front sheet
+            p.line_segment([pt(0.17, 0.67), pt(0.17, 0.17)], stroke);
+            p.line_segment([pt(0.17, 0.17), pt(0.58, 0.17)], stroke);
+            p.line_segment([pt(0.58, 0.17), pt(0.58, 0.33)], stroke);
+            p.rect_stroke(
+                Rect::from_two_pos(pt(0.33, 0.33), pt(0.83, 0.83)),
+                2.0,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
         }
         DetailGlyph::Trash => {
             p.line_segment([pt(0.18, 0.26), pt(0.82, 0.26)], stroke); // lid
@@ -9552,6 +9569,29 @@ fn delete_event_from_detail(app: &mut GCalendarApp, ev: &Event) {
         app.persist_event_update(&restored);
         app.status_line = app.build_status_line();
     });
+}
+
+/// 0.10.0: duplicate the open event in one click (detail panel Copy glyph).
+/// The copy is an independent local event under a fresh `local-{ms}` id:
+/// title + localized suffix, `start` shifted to the next occurrence unit of
+/// the event's recurrence (core `duplicate_shift`: weekly +7 d, monthly
+/// +1 mo with end-of-month clamp, daily +1 d, yearly +1 y, none +1 d) with
+/// the original duration preserved, every other field (location,
+/// description, color, calendar, reminders, RRULE/EXDATE/RDATE) copied.
+/// The original stays untouched. The copy goes through the same persist
+/// path as Quick-Add (`persist_event`: local row + outbox `insert` for
+/// Google accounts) and becomes the selection, so it shows in the detail
+/// panel and grid immediately.
+fn duplicate_event_from_detail(app: &mut GCalendarApp, ev: &Event) {
+    let id = format!("local-{}", Utc::now().timestamp_millis());
+    let suffix = gcalendar_i18n::tr(&app.locale, "event.duplicate_suffix")
+        .unwrap_or_else(|| "(copy)".to_string());
+    let copy = gcalendar_core::recurrence::duplicate_event(ev, &id, &suffix);
+    app.persist_event(&copy);
+    app.events.push(copy);
+    app.selected = Some(id);
+    app.editor_open = false;
+    app.status_line = app.build_status_line();
 }
 
 /// The reminders the Bell row displays: the calendar defaults when the useDefault

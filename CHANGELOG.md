@@ -7,7 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.9.0] - 2026-12-22
+## [0.10.0] - 2026-12-23
+
+### Highlights
+
+- **Duplicate any event in one click — recurring events copy to the next occurrence, others to the next day.** Open an event and hit the copy icon in the detail panel's header: an independent copy appears, titled with the original name plus a localized "(copy)" marker. If the event repeats, the copy lands on the next occurrence (weekly → +7 days, monthly → +1 month, daily → +1 day, yearly → +1 year); anything else lands on the next day. Time of day and duration are preserved — a Jan 31 monthly event copies to Feb 28/29, not Mar 2/3.
+- **Everything carries over.** Location, description, colour, target calendar, reminders and the full recurrence rule (including exception dates and extra dates) are copied with the event. The original stays untouched, and the copy is a brand-new local event that syncs to Google like any quick-added one (queued in the outbox; works fully offline).
+
+### Added
+
+- `src/ui.rs`: "Duplicate" action in the event detail panel (painted `Copy` glyph in the header cluster, between Pencil and Trash) → `duplicate_event_from_detail`: fresh `local-{ms}` id, localized title suffix (`event.duplicate_suffix`), start via core `duplicate_shift`, original duration preserved; persisted through the existing Quick-Add path (`persist_event` = local row + outbox `insert` op for Google accounts); the copy is selected so it shows in the detail panel and grid immediately. No confirm dialog — same immediate-action style as the other panel actions.
+- `crates/core/src/recurrence.rs`: pure helpers `duplicate_shift(start, rrule)` (weekly +7 d, monthly +1 mo clamped to month end, daily +1 d, yearly +1 y, none/unparseable +1 d) and `duplicate_event(ev, new_id, title_suffix)` (copies all fields, resets identity: no external_id/etag/source_key/series linkage); re-exported from `gcalendar-core`
+- i18n: `event.duplicate` ("Duplicate" / "Дублировать" / "Дублювати" / "Duplizieren") and `event.duplicate_suffix` ("(copy)" / "(копия)" / "(копія)" / "(Kopie)") in all four Rust catalogs + all four TS records; `src/lib/smoke.test.ts` `NEW_KEYS` updated with both keys + authoritative value checks
+- Tests: recurrence unit tests (weekly/daily/none/unparseable shifts, monthly overflow Jan 31 → Feb 28 2027 and Feb 29 2028, field-copy + identity-reset behaviour, empty-title edge case) + db test `duplicate_event_produces_an_independent_copy` (reminders + weekly rule: both rows exist, different ids, copy shifted +7 d, original unchanged)
+
+### Changed
+
+- Version 0.8.0 → 0.10.0 (workspace, Tauri, npm, installer, both lockfiles)## [0.9.0] - 2026-12-22
 
 ### Highlights
 
@@ -28,7 +44,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Version 0.8.0 → 0.9.0 (workspace, Tauri, npm, installer, `package-lock.json`)
-
 ## [0.8.0] - 2026-12-22
 
 ### Highlights
