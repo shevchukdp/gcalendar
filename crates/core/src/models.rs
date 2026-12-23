@@ -59,6 +59,13 @@ pub struct Calendar {
     pub deleted_at: Option<DateTime<Utc>>,
 }
 
+/// 0.11.0: valid `color_id`s are the 11 Google palette slots (1..=11) plus
+/// user-defined custom colours (>= 12, allocated by
+/// `palette::effective_palette`). `0` is never valid.
+pub fn is_valid_color_id(cid: u8) -> bool {
+    cid >= 1
+}
+
 impl Calendar {
     /// Validate basic invariants; returns human-readable errors (mirrors
     /// [`Event::validate`]).
@@ -68,7 +75,7 @@ impl Calendar {
             errs.push("summary is required".into());
         }
         if let Some(cid) = self.color_id
-            && !(1..=11).contains(&cid)
+            && !is_valid_color_id(cid)
         {
             errs.push("color_id must be within the 11-color Google palette".into());
         }
@@ -275,7 +282,7 @@ impl Event {
             }
         }
         if let Some(cid) = self.color_id
-            && !(1..=11).contains(&cid)
+            && !is_valid_color_id(cid)
         {
             errs.push("color_id must be within the 11-color Google palette".into());
         }
@@ -522,11 +529,12 @@ mod tests {
             c.validate(),
             vec!["color_id must be within the 11-color Google palette".to_string()]
         );
+        // 0.11.0: custom palette ids (12+) are valid too.
         let mut c = calendar();
         c.color_id = Some(12);
-        assert!(!c.validate().is_empty());
-        // The full valid range passes.
-        for n in 1..=11u8 {
+        assert!(c.validate().is_empty());
+        // The full valid range passes (Google slots + custom ids).
+        for n in (1..=11u8).chain(12u8..=20) {
             let mut c = calendar();
             c.color_id = Some(n);
             assert!(c.validate().is_empty(), "slot {n}");

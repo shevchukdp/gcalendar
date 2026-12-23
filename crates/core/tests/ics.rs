@@ -642,3 +642,30 @@ fn round_trip_all_day_and_tzid() {
         Some("Europe/Kyiv")
     );
 }
+
+// ---- 0.11.0: custom colours resolve through the effective palette --------
+
+#[test]
+fn export_ics_with_palette_writes_color_for_preset_and_custom_ids() {
+    use gcalendar_core::ics::{export_ics_expanded_with_palette, export_ics_with_palette};
+    use gcalendar_core::palette::effective_palette;
+    let custom = vec!["#0a84ff".to_string()];
+    let palette = effective_palette("default", &custom);
+    let mut ev = event();
+    ev.color_id = Some(12); // first custom id
+    let ics = export_ics_with_palette(&[ev.clone()], None, &palette);
+    assert!(ics.contains("COLOR:#0A84FF\n"), "{ics}");
+    // No palette (the legacy entry points) means no COLOR line.
+    let plain = export_ics(&[ev.clone()], None);
+    assert!(!plain.contains("COLOR:"), "{plain}");
+    // Preset slot resolves to its hex too.
+    let mut slot = event();
+    slot.color_id = Some(1);
+    let ics2 = export_ics_with_palette(&[slot.clone()], None, &palette);
+    assert!(ics2.contains("COLOR:#D50000\n"), "{ics2}");
+    // Expanded range export carries the same line.
+    let from = ev.start - chrono::Duration::hours(1);
+    let to = ev.start + chrono::Duration::hours(2);
+    let exp = export_ics_expanded_with_palette(&[ev], from, to, &palette);
+    assert!(exp.contains("COLOR:#0A84FF\n"), "{exp}");
+}

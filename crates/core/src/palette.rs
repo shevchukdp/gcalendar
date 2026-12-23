@@ -145,6 +145,54 @@ pub fn preset_event_colors(name: &str) -> [String; 11] {
     table.map(|s| s.to_string())
 }
 
+/// 0.11.0: first palette id a user-defined custom colour gets (preset slots
+/// stay 1..=11, customs append 12, 13, …).
+pub const FIRST_CUSTOM_ID: u8 = 12;
+
+/// 0.11.0: normalise one user-supplied colour to `#RRGGBB` uppercase. A
+/// leading `#` is optional; anything that is not 6 hex digits is `None`.
+pub fn normalize_custom_hex(raw: &str) -> Option<String> {
+    parse_hex(raw).map(|[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}"))
+}
+
+/// 0.11.0: validate + dedup the `custom_colors` setting (JSON array of hex
+/// strings, but plain `Option<&str>`s are accepted too for robustness).
+/// Invalid entries are dropped, duplicates collapse case-insensitively
+/// (`#ff0000` and `#FF0000` are one colour), and the surviving order is
+/// preserved so ids stay stable as long as the list is append-only.
+pub fn sanitize_custom_colors(raw: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in raw {
+        let Some(hex) = normalize_custom_hex(item) else {
+            continue;
+        };
+        if !out.iter().any(|h| h.eq_ignore_ascii_case(&hex)) {
+            out.push(hex);
+        }
+    }
+    out
+}
+
+/// 0.11.0: the effective event palette — the preset's 11 colours (canonical
+/// [`EVENT_HEXES`] for `"default"` / unknown names, like
+/// [`preset_event_colors`]) followed by the user's custom colours, each as
+/// `(id, hex)` with ids 1..=11 for the preset slots and
+/// [`FIRST_CUSTOM_ID`] (12) upward for customs. Hex values are `#RRGGBB`
+/// uppercase. Invalid custom entries are dropped; with no (valid) customs
+/// the result is exactly the 11 preset entries.
+pub fn effective_palette(preset: &str, custom: &[String]) -> Vec<(u8, String)> {
+    let mut out: Vec<(u8, String)> = preset_event_colors(preset)
+        .into_iter()
+        .enumerate()
+        .map(|(i, hex)| ((i + 1) as u8, hex))
+        .collect();
+    for hex in sanitize_custom_colors(custom) {
+        let id = FIRST_CUSTOM_ID + (out.len() - 11) as u8;
+        out.push((id, hex));
+    }
+    out
+}
+
 /// A derived WCAG-checked colour pair for one base colour, display mode and
 /// contrast tier. All fields are `#RRGGBB` uppercase hex strings.
 ///
@@ -761,5 +809,80 @@ mod tests {
             let light = relative_luminance(r, g, b) >= CALENDAR_FG_LUMINANCE_THRESHOLD;
             assert_eq!(fg, if light { CALENDAR_FG_DARK } else { CALENDAR_FG_LIGHT }, "{hex}");
         }
+    }
+
+    // ---- 0.11.0: user-defined custom event colours ----------------------
+
+    #[test]
+    fn effective_palette_is_the_11_preset_colors_when_custom_is_empty() {
+        for preset in ["default", "Sunset", "Ocean", "Forest", "Berry", "nope"] {
+            let pal = effective_palette(preset, &[]);
+            assert_eq!(pal.len(), 11, "{preset}");
+            let want = preset_event_colors(preset);
+            for (i, (id, hex)) in pal.iter().enumerate() {
+                assert_eq!(*id, (i + 1) as u8, "{preset} slot {}", i + 1);
+                assert_eq!(hex, &want[i], "{preset} slot {}", i + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn effective_palette_appends_customs_with_ids_from_12() {
+        let custom = vec![
+            "#0a84ff".to_string(),
+            "#FF9F0A".to_string(),
+            "#30d158".to_string(),
+        ];
+        let pal = effective_palette("Ocean", &custom);
+        assert_eq!(pal.len(), 14);
+        // Preset slots 1..=11 are untouched by customs.
+        let ocean = preset_event_colors("Ocean");
+        for i in 0..11 {
+            assert_eq!(pal[i].0, (i + 1) as u8);
+            assert_eq!(pal[i].1, ocean[i]);
+        }
+        // Customs are normalised to uppercase `#RRGGBB` and numbered 12, 13, 14.
+        assert_eq!(pal[11], (12, "#0A84FF".to_string()));
+        assert_eq!(pal[12], (13, "#FF9F0A".to_string()));
+        assert_eq!(pal[13], (14, "#30D158".to_string()));
+        // A second custom colour gets the next id across presets.
+        let pal2 = effective_palette("default", &["#123456".to_string()]);
+        assert_eq!(pal2[11], (12, "#123456".to_string()));
+    }
+
+    #[test]
+    fn sanitize_custom_colors_dedups_case_insensitively_and_preserves_order() {
+        let raw = vec![
+            "#ff0000".to_string(),
+            "#FF0000".to_string(),
+            "#00ff00".to_string(),
+            "#ff0000".to_string(),
+            "00FF00".to_string(),
+        ];
+        assert_eq!(sanitize_custom_colors(&raw), vec!["#FF0000", "#00FF00"]);
+        // Effective palette carries the same single entry with one id.
+        let pal = effective_palette("default", &raw);
+        assert_eq!(pal.len(), 13);
+        assert_eq!(pal[11], (12, "#FF0000".to_string()));
+        assert_eq!(pal[12], (13, "#00FF00".to_string()));
+    }
+
+    #[test]
+    fn sanitize_custom_colors_drops_invalid_hex() {
+        let raw = vec![
+            "".to_string(),
+            "#12".to_string(),
+            "#GGGGGG".to_string(),
+            "#1234567".to_string(),
+            "not-a-color".to_string(),
+            "#abcdef".to_string(),
+        ];
+        assert_eq!(sanitize_custom_colors(&raw), vec!["#ABCDEF"]);
+        let pal = effective_palette("default", &raw);
+        assert_eq!(pal.len(), 12);
+        assert_eq!(pal[11], (12, "#ABCDEF".to_string()));
+        // Only-invalid customs collapse back to exactly the 11 preset slots.
+        let only_bad = vec!["#zzzzzz".to_string(), "blue".to_string()];
+        assert_eq!(effective_palette("default", &only_bad).len(), 11);
     }
 }

@@ -166,15 +166,18 @@ fn color_id_accepts_the_palette_and_rejects_the_edges() {
         ev.color_id = Some(id);
         assert_eq!(ev.validate(), Vec::<String>::new(), "color {id}");
     }
-    for id in [0u8, 12, 13, 255] {
+    // 0.11.0: custom palette ids (12+) are valid; only 0 is rejected.
+    for id in [12u8, 13, 255] {
         let mut ev = event();
         ev.color_id = Some(id);
-        assert_eq!(
-            ev.validate(),
-            vec!["color_id must be within the 11-color Google palette"],
-            "color {id}"
-        );
+        assert_eq!(ev.validate(), Vec::<String>::new(), "color {id}");
     }
+    let mut zero = event();
+    zero.color_id = Some(0);
+    assert_eq!(
+        zero.validate(),
+        vec!["color_id must be within the 11-color Google palette"]
+    );
     // None means "calendar default" and is valid.
     let mut none = event();
     none.color_id = None;

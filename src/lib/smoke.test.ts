@@ -143,10 +143,14 @@ describe("i18n", () => {
     "search.filter.color_all",
     // 0.8.0 colour filter chip label (was missing from the smoke list)
     "search.filter.color",
+    // 0.11.0 user-defined custom event colours
+    "colors.custom", "colors.add_custom", "settings.custom_colors",
+    "settings.custom_colors_empty",
     // 0.10.0 duplicate action (detail panel copy glyph + title suffix)
-    "event.duplicate", "event.duplicate_suffix",    // 0.9.0 occurrence exceptions (detail panel: skip / end this and following)
-    "rec.skip_this", "rec.end_this_and_following",  ];
-
+    "event.duplicate", "event.duplicate_suffix",
+    // 0.9.0 occurrence exceptions (detail panel: skip / end this and following)
+    "rec.skip_this", "rec.end_this_and_following",
+  ];
   it("key-set parity across the four TS catalogs (single ID source, spec §5.7)", () => {
     const enKeys = Object.keys(EN).sort();
     for (const [loc, cat] of [["ru", RU], ["uk", UK], ["de", DE]] as const) {
