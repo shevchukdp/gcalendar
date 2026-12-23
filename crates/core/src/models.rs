@@ -100,6 +100,26 @@ pub fn next_local_calendar_id(taken: &[String]) -> String {
     }
 }
 
+/// 0.16.0: the next free `local-dup-{n}` id for a duplicated event, given
+/// the already-taken ids. Mirrors [`next_local_calendar_id`] (scan n from
+/// 1 upward — NOT from the count of taken ids — and return the first
+/// `local-dup-{n}` absent from `taken`). The fixed `local-dup` id from the
+/// 0.10.0 review nit would collide on a second duplicate in the same
+/// session; the monotonic `{n}` suffix keeps the `local-dup` prefix stable
+/// (the shape pinned by the payload tests) while making every duplicate
+/// unique within the app instance and across restarts (taken ids include
+/// the persisted rows).
+pub fn next_local_dup_id(taken: &[String]) -> String {
+    let mut n = 1u32;
+    loop {
+        let candidate = format!("local-dup-{n}");
+        if !taken.iter().any(|id| id == &candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReminderMethod {
@@ -594,5 +614,22 @@ mod tests {
         // Only the primary-style ids taken: still starts at 1.
         let taken = vec!["primary".to_string()];
         assert_eq!(next_local_calendar_id(&taken), "cal-local-1");
+    }
+
+    #[test]
+    fn next_local_dup_id_scans_from_one_not_from_the_count() {
+        // 0.16.0: the 0.10.0 duplicate path mints `local-dup-{n}` ids —
+        // same scan-from-1 contract as the calendar id.
+        assert_eq!(next_local_dup_id(&[]), "local-dup-1");
+        // A contiguous run: 1..=2 taken → 3 (two duplicates in one app
+        // instance see two different ids).
+        let taken = vec!["local-dup-1".to_string(), "local-dup-2".to_string()];
+        assert_eq!(next_local_dup_id(&taken), "local-dup-3");
+        // A sparse set: 1 and 3 taken → 2 is free (count-based starts miss it).
+        let taken = vec!["local-dup-1".to_string(), "local-dup-3".to_string()];
+        assert_eq!(next_local_dup_id(&taken), "local-dup-2");
+        // Unrelated ids (ICS-import rows, Google ids) don't skip slots.
+        let taken = vec!["local-ics-123-0".to_string(), "g-abc".to_string()];
+        assert_eq!(next_local_dup_id(&taken), "local-dup-1");
     }
 }

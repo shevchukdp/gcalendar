@@ -1225,6 +1225,32 @@ pub fn make_recurring(ev: &mut Event, cfg: &RecurrenceConfig) -> bool {
     true
 }
 
+/// 0.16.0: the inverse of [`make_recurring`] — turn a recurring series back
+/// into a plain one-off event.
+///
+/// On success (the event actually carried a rule):
+/// - `ev.rrule` becomes `None` and `ev.exdates` is cleared — the event is a
+///   single one-off at its own start/end, and the skipped occurrences no
+///   longer apply (EXDATEs are the only dropped data; start, end, title,
+///   location, colour, reminders, attendees and every other field are
+///   untouched);
+/// - `ev.recurring_event_id` is set to `None` — the inverse of
+///   [`make_recurring`], which stamps master identity the same way (a
+///   single event never points back at a master, mirroring the create-time
+///   NLP path).
+///
+/// Returns `false`, leaving `ev` completely untouched, when the event has
+/// no RRULE — there is nothing to one-off.
+pub fn make_one_off(ev: &mut Event) -> bool {
+    if ev.rrule.is_none() {
+        return false;
+    }
+    ev.rrule = None;
+    ev.exdates.clear();
+    ev.recurring_event_id = None;
+    true
+}
+
 #[cfg(test)]
 mod builder_tests {
     use super::*;
@@ -1832,5 +1858,100 @@ mod make_recurring_tests {
         assert_eq!(ev.start, start);
         assert_eq!(ev.end, end);
         assert_eq!(ev.summary, summary);
+    }
+}
+
+// ------------------------------------------------------- 0.16.0 make_one_off
+
+#[cfg(test)]
+mod make_one_off_tests {
+    use super::*;
+    use crate::models::{EventStatus, Visibility};
+
+    /// A recurring series master: weekly rule, one skipped occurrence,
+    /// occurrence-row identity pointing back at itself's split parent.
+    fn series() -> Event {
+        Event {
+            id: "m1".into(),
+            account_id: "a1".into(),
+            calendar_id: "c1".into(),
+            external_id: None,
+            source_key: None,
+            summary: "Weekly sync".into(),
+            description: None,
+            location: None,
+            start: Utc.with_ymd_and_hms(2026, 12, 22, 9, 0, 0).unwrap(),
+            end: Utc.with_ymd_and_hms(2026, 12, 22, 9, 30, 0).unwrap(),
+            all_day: false,
+            start_timezone: None,
+            end_timezone: None,
+            rrule: Some("FREQ=WEEKLY;BYDAY=MO".into()),
+            exdates: vec!["20261229T090000Z".into()],
+            rdates: vec![],
+            recurring_event_id: Some("master-0".into()),
+            original_start_time: None,
+            reminders: vec![],
+            attendees: vec![],
+            organizer: None,
+            conferences: vec![],
+            status: EventStatus::Confirmed,
+            visibility: Visibility::Default,
+            color_id: None,
+            etag: None,
+            deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn recurring_with_exdates_is_cleared() {
+        let mut ev = series();
+        let start = ev.start;
+        let end = ev.end;
+        assert!(make_one_off(&mut ev));
+        assert!(ev.rrule.is_none());
+        assert!(ev.exdates.is_empty(), "EXDATEs are the only dropped data");
+        // a one-off never points back at a master (inverse of make_recurring)
+        assert_eq!(ev.recurring_event_id, None);
+        // everything else stays: the event is a single one-off at its own
+        // start/end.
+        assert_eq!(ev.start, start);
+        assert_eq!(ev.end, end);
+        assert_eq!(ev.summary, "Weekly sync");
+    }
+
+    #[test]
+    fn no_rrule_is_false_and_untouched() {
+        let mut ev = series();
+        ev.rrule = None;
+        ev.exdates = vec!["20261229T090000Z".into()];
+        let summary = ev.summary.clone();
+        assert!(!make_one_off(&mut ev));
+        // a one-off without a rule is already one-off: nothing changed
+        assert!(ev.rrule.is_none());
+        assert_eq!(ev.exdates, vec!["20261229T090000Z".to_string()]);
+        assert_eq!(ev.recurring_event_id.as_deref(), Some("master-0"));
+        assert_eq!(ev.summary, summary);
+    }
+
+    #[test]
+    fn rrule_only_without_exdates_is_cleared() {
+        let mut ev = series();
+        ev.exdates.clear();
+        assert!(make_one_off(&mut ev));
+        assert!(ev.rrule.is_none());
+        assert!(ev.exdates.is_empty());
+        assert_eq!(ev.recurring_event_id, None);
+    }
+
+    #[test]
+    fn make_recurring_after_one_off_round_trips_a_valid_series() {
+        let mut ev = series();
+        assert!(make_one_off(&mut ev));
+        assert!(ev.rrule.is_none());
+        // the inverse conversion back to a series works on the plain event
+        assert!(make_recurring(&mut ev, &PRESET_DAILY));
+        assert_eq!(ev.rrule.as_deref(), Some("FREQ=DAILY"));
+        assert!(ev.exdates.is_empty());
+        assert_eq!(ev.recurring_event_id, None);
     }
 }

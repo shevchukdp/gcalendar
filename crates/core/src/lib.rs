@@ -32,7 +32,8 @@ pub use policy::{
 };
 pub use search::{filter_hits, HitView, SearchFilter};
 pub use recurrence::{
-    duplicate_event, duplicate_shift, expand_occurrences, make_recurring, occurrence_starts,
+    duplicate_event, duplicate_shift, expand_occurrences, make_one_off, make_recurring,
+    occurrence_starts,
 };
 pub use reminder_due::{
     scan_due, scan_due_default, DueReminder, DueScan, DueScanInput, FixedInstant, ReminderState,
