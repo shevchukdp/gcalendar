@@ -7,7 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-<<<<<<< HEAD
 ## [0.12.0] - 2026-12-23
 
 ### Highlights
@@ -24,7 +23,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `crates/sync/src/lib.rs`: the op executor forwards the new optional fields through to the Google API request builders (recurrence lines and the attendee/organizer/conference blocks) — verified against the existing flush path, no behaviour change for accounts without Google.
 - Version 0.9.0 → 0.12.0 (workspace, Tauri, npm, installer, both lockfiles).
-=======
 ## [0.11.0] - 2026-12-23
 
 ### Highlights
@@ -60,9 +58,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Version 0.8.0 → 0.10.0 (workspace, Tauri, npm, installer, both lockfiles)
->>>>>>> origin/main
-## [0.9.0] - 2026-12-22
+- Version 0.8.0 → 0.10.0 (workspace, Tauri, npm, installer, both lockfiles)## [0.9.0] - 2026-12-22
 
 ### Highlights
 
