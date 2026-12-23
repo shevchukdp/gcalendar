@@ -23,8 +23,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Version 0.8.0 → 0.10.0 (workspace, Tauri, npm, installer, both lockfiles)
+- Version 0.8.0 → 0.10.0 (workspace, Tauri, npm, installer, both lockfiles)## [0.9.0] - 2026-12-22
 
+### Highlights
+
+- **Recurring events: skip a single occurrence or end the series from any occurrence, without touching the whole series.** Open the detail panel of a recurring event and, next to the recurrence line, two new actions appear — “Skip this occurrence” (hides only the occurrence you opened, everything else stays) and “End recurring (this and following)” (the series keeps the occurrences before the one you opened; the occurrence you opened and everything after it is gone — the cut is exclusive). No confirmation dialog — the action happens immediately and the change is saved to the database and queued for the Google sync, where the edited rule and the skipped occurrence are sent along as recurrence lines (RRULE + EXDATE).
+
+### Added
+
+- `crates/core/src/recurrence.rs`:
+  - `skip_occurrence(&mut Event, occ)` — appends the occurrence's exact start instant to the event's `exdates` (EXDATE); idempotent — an already-excluded instant (in any accepted format) is a no-op and returns `false`. Timed events write a UTC DATE-TIME token (`YYYYMMDDTHHMMSSZ`); all-day events write a DATE token (`YYYYMMDD`, RFC 5545 §3.3.10)
+  - `end_series_at(&mut Event, occ)` — closes the series **exclusively** before `occurrence`: timed events get `UNTIL = occurrence − 1 second`; all-day events get a DATE `UNTIL` = the cut date − 1 day (so the opened occurrence and everything after it is gone)
+  - `close_rrule_until(rrule, until)` — the UNTIL-close extracted from `split_this_and_following` (drops any previous `UNTIL` case-insensitively, no empty segments); all-day series write a DATE `UNTIL` token
+- `src/main.rs`: `GCalendarApp.selected_occurrence` — the start of the occurrence the user opened (set by every open path — grid card, month chip/overflow, agenda, up-next, detail re-open — and cleared on deselect, delete and master-level selections); the detail panel falls back to the master's base start only when it is `None`
+- `src/main.rs`: the queued `update` op payload now carries the edited recurrence lines (`recurrence: ["RRULE:…", "EXDATE:…", "RDATE:…"]`) so skips and series cuts reach Google, not just the local DB
+- `src/ui.rs`: the detail panel renders the two actions under the recurrence row (recurring events only); immediate actions on the existing `persist_event_update` path (local row + queued `update` op), grid refreshes on the next frame
+- i18n: `rec.skip_this` / `rec.end_this_and_following` — all four Rust locales, all four TS records, and `NEW_KEYS` in `src/lib/smoke.test.ts`
+- Core tests: skip removes exactly that occurrence from `expand_occurrences` output; duplicate skip is a no-op (including a differently-spelled instant); end-this-and-following is exclusive (the cut occurrence and everything after is gone), replaces (never doubles) an existing `UNTIL`, and other rule tokens survive the close; all-day series write DATE `EXDATE`/`UNTIL` tokens (`YYYYMMDD`) and an all-day skip removes exactly the excluded date
+
+### Changed
+
+- Version 0.8.0 → 0.9.0 (workspace, Tauri, npm, installer, `package-lock.json`)
 ## [0.8.0] - 2026-12-22
 
 ### Highlights
