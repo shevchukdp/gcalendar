@@ -500,8 +500,9 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
 }
 
 /// Task D24 undo toast state: one slot at a time. `message_key` names the
-/// mutation (`detail.event_moved|resized|deleted`), `revert` restores the
-/// pre-change event fields through the existing persistence path.
+/// mutation (`detail.event_moved|resized|deleted`, 0.15.0
+/// `templates.deleted_undo` / `events.series_deleted_undo`), `revert`
+/// restores the pre-change row through the existing persistence path.
 pub struct UndoToast {
     pub message_key: &'static str,
     pub shown_at: std::time::Instant,
@@ -2484,7 +2485,15 @@ fn template_delete_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
     }
     if confirm {
         if let Some(tid) = modal.template_id.clone() {
+            // 0.15.0: snapshot the row before the delete so the undo toast
+            // can re-insert it under the same id.
+            let restore = app.event_templates.iter().find(|t| t.id == tid).cloned();
             app.remove_event_template(&tid);
+            if let Some(tpl) = restore {
+                push_undo_toast(app, "templates.deleted_undo", move |app| {
+                    app.restore_event_template(&tpl);
+                });
+            }
         }
         modal.close();
     }
@@ -2618,7 +2627,12 @@ fn recurring_delete_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Token
         if let Some(eid) = modal.event_id.clone()
             && let Some(ev) = app.events.iter().find(|e| e.id == eid).cloned()
         {
-            delete_event_from_detail(app, &ev);
+            // 0.15.0: same delete path as a one-off event (tombstone +
+            // outbox `delete` op), but the undo toast names the series —
+            // the shared revert re-inserts the event with its rrule intact
+            // and neutralises the queued delete op exactly like the
+            // one-off undo does.
+            delete_event_from_detail(app, &ev, "events.series_deleted_undo");
         }
         // The event is already gone (or the stale target no longer exists):
         // nothing left to confirm — close like the calendar dialog's NotFound.
@@ -9484,7 +9498,7 @@ fn detail(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut GCalendarApp, t: &To
                 if ev.is_recurring() {
                     open_recurring_delete_modal(ctx, ev);
                 } else {
-                    delete_event_from_detail(app, ev);
+                    delete_event_from_detail(app, ev, "detail.event_deleted");
                 }
             }
             if detail_icon_button(ui, t, DetailGlyph::Copy, t.text2, &tr("event.duplicate")) {
@@ -10293,7 +10307,15 @@ fn detail_chip(
 /// Tauri delete queues its op. Local-only events (no external id) tombstone
 /// without an op — nothing to push. The row leaves `app.events` immediately
 /// so the panel closes; `list_events` filters tombstones on the next reload.
-fn delete_event_from_detail(app: &mut GCalendarApp, ev: &Event) {
+/// 0.15.0: the undo toast's `message_key` is a parameter — the detail-panel
+/// trash keeps `detail.event_deleted` (unchanged), the recurring-series
+/// confirm dialog passes `events.series_deleted_undo`. Both share the same
+/// persistence + outbox revert via [`revert_deleted_event`].
+pub fn delete_event_from_detail(
+    app: &mut GCalendarApp,
+    ev: &Event,
+    toast_key: &'static str,
+) {
     let restore = ev.clone();
     let mut tomb = ev.clone();
     tomb.deleted_at = Some(Utc::now());
@@ -10325,25 +10347,35 @@ fn delete_event_from_detail(app: &mut GCalendarApp, ev: &Event) {
     app.selected_occurrence = None;
     app.editor_open = false;
     app.status_line = app.build_status_line();
-    push_undo_toast(app, "detail.event_deleted", move |app| {
-        let restored = restore_deleted_event_in(&mut app.events, &restore);
-        // Drop the queued delete op before the restored row's own update op,
-        // or the next sync would erase it from Google again.
-        if let Some(ext) = restored.external_id.clone()
-            && let Some(db) = app.db.as_ref()
-            && let Ok(ops) = db.pending_ops(&restored.account_id)
-        {
-            let narrowed: Vec<_> = ops
-                .into_iter()
-                .map(|(seq, entity, entity_id, action, ..)| (seq, entity, entity_id, action))
-                .collect();
-            for seq in cancel_delete_op_seqs(&narrowed, &ext) {
-                let _ = db.complete_op(seq);
-            }
-        }
-        app.persist_event_update(&restored);
-        app.status_line = app.build_status_line();
+    push_undo_toast(app, toast_key, move |app| {
+        revert_deleted_event(app, &restore);
     });
+}
+
+/// Shared undo revert for a deleted event (0.15.0): put the row back
+/// tombstone-cleared, drop the queued Google `delete` op (otherwise the
+/// next sync would erase the restored row remotely), and re-enqueue the
+/// restored row's own `update` op — the exact outbox state a one-off
+/// delete + undo leaves. The recurring-series undo runs this same body, so
+/// both toasts end on identical outbox rows.
+pub fn revert_deleted_event(app: &mut GCalendarApp, restore: &Event) {
+    let restored = restore_deleted_event_in(&mut app.events, restore);
+    // Drop the queued delete op before the restored row's own update op,
+    // or the next sync would erase it from Google again.
+    if let Some(ext) = restored.external_id.clone()
+        && let Some(db) = app.db.as_ref()
+        && let Ok(ops) = db.pending_ops(&restored.account_id)
+    {
+        let narrowed: Vec<_> = ops
+            .into_iter()
+            .map(|(seq, entity, entity_id, action, ..)| (seq, entity, entity_id, action))
+            .collect();
+        for seq in cancel_delete_op_seqs(&narrowed, &ext) {
+            let _ = db.complete_op(seq);
+        }
+    }
+    app.persist_event_update(&restored);
+    app.status_line = app.build_status_line();
 }
 
 /// 0.10.0: duplicate the open event in one click (detail panel Copy glyph).

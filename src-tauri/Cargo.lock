@@ -1214,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "gcalendar-core"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -1224,7 +1224,7 @@ dependencies = [
 
 [[package]]
 name = "gcalendar-db"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -1237,7 +1237,7 @@ dependencies = [
 
 [[package]]
 name = "gcalendar-google"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -1255,7 +1255,7 @@ dependencies = [
 
 [[package]]
 name = "gcalendar-i18n"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "chrono",
  "serde",
@@ -1263,7 +1263,7 @@ dependencies = [
 
 [[package]]
 name = "gcalendar-native"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "chrono",
  "gcalendar-core",
@@ -1273,7 +1273,7 @@ dependencies = [
 
 [[package]]
 name = "gcalendar-shell"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "chrono",
  "deskband11lib",
@@ -1301,7 +1301,7 @@ dependencies = [
 
 [[package]]
 name = "gcalendar-sync"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "chrono",
  "gcalendar-core",

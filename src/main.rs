@@ -2182,6 +2182,19 @@ impl GCalendarApp {
         }
     }
 
+    /// 0.15.0: put a deleted template back under its own id (the undo
+    /// revert of the template-delete toast) and refresh the list so the
+    /// Quick Add Templates row shows it again. No-op without a store or on
+    /// a failed upsert.
+    pub fn restore_event_template(&mut self, t: &gcalendar_core::templates::EventTemplate) {
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        if db.upsert_event_template(t).is_ok() {
+            self.reload_event_templates();
+        }
+    }
+
     /// 0.5.1: prefill the open Quick Add draft from a saved template. The
     /// pure half is [`gcalendar_core::templates::apply_template`]; the
     /// start anchors on the draft's current start (the grid prefill, or
@@ -6143,6 +6156,179 @@ END:VCALENDAR
         assert!(app.event_templates.is_empty());
         assert!(app.db.as_ref().unwrap().list_event_templates().unwrap().is_empty());
         assert!(app.status_line.is_empty());
+    }
+
+    // ---- 0.15.0: undo-safe deletes (template + recurring-series toasts) ----
+
+    fn undo_safe_test_template() -> gcalendar_core::templates::EventTemplate {
+        gcalendar_core::templates::EventTemplate {
+            id: String::new(),
+            name: "standup".into(),
+            title: "Daily standup".into(),
+            description: "Agenda + blockers".into(),
+            location: "Room 4".into(),
+            duration_minutes: 45,
+            color_id: Some(7),
+            calendar_id: Some("cal".into()),
+            recurrence: Some("RRULE:FREQ=DAILY".into()),
+            reminders_json: Some(r#"[{"method":"popup","amount":10,"unit":"minute"}]"#.into()),
+        }
+    }
+
+    fn undo_safe_test_event(
+        id: &str,
+        account: &str,
+        calendar: &str,
+        external: &str,
+    ) -> gcalendar_core::models::Event {
+        gcalendar_core::models::Event {
+            id: id.into(),
+            account_id: account.into(),
+            calendar_id: calendar.into(),
+            external_id: Some(external.into()),
+            source_key: None,
+            summary: format!("series {id}"),
+            description: None,
+            location: None,
+            start: "2026-12-22T09:00:00Z".parse().unwrap(),
+            end: "2026-12-22T10:00:00Z".parse().unwrap(),
+            all_day: false,
+            start_timezone: None,
+            end_timezone: None,
+            rrule: Some("RRULE:FREQ=WEEKLY".into()),
+            exdates: vec![],
+            rdates: vec![],
+            recurring_event_id: None,
+            original_start_time: None,
+            reminders: vec![],
+            attendees: vec![],
+            organizer: None,
+            conferences: vec![],
+            status: gcalendar_core::models::EventStatus::Confirmed,
+            visibility: Default::default(),
+            color_id: None,
+            etag: None,
+            deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn template_delete_undo_reinserts_the_exact_template() {
+        let mut app = wizard_test_app();
+        let id = app
+            .db
+            .as_ref()
+            .unwrap()
+            .add_event_template(&undo_safe_test_template())
+            .unwrap();
+        app.reload_event_templates();
+        let row = app.event_templates.iter().find(|t| t.id == id).unwrap().clone();
+
+        // The confirm branch's flow: snapshot the row, delete, then run the
+        // toast's revert (restore_event_template = upsert under the same id
+        // + list refresh).
+        let restore = app.event_templates.iter().find(|t| t.id == id).cloned();
+        app.remove_event_template(&id);
+        assert!(
+            app.event_templates.iter().all(|t| t.id != id),
+            "deleted row gone from the list"
+        );
+        assert!(
+            app.db.as_ref().unwrap().list_event_templates().unwrap().is_empty(),
+            "deleted row gone from the store"
+        );
+        if let Some(tpl) = restore {
+            app.restore_event_template(&tpl);
+        }
+        let again = app
+            .event_templates
+            .iter()
+            .find(|t| t.id == id)
+            .expect("restored row back in the list");
+        assert_eq!(again, &row, "same id, every field intact");
+        assert!(
+            app.db.as_ref().unwrap().list_event_templates().unwrap().iter().any(|t| t.id == id),
+            "restored row durable in the store"
+        );
+    }
+
+    #[test]
+    fn series_delete_undo_restores_rrule_and_outbox_matches_oneoff() {
+        let mut app = wizard_test_app();
+        let db = app.db.as_ref().unwrap();
+        // The events table FKs its account: seed the demo accounts first.
+        for a in &app.accounts {
+            db.upsert_account(a).unwrap();
+        }
+        let series = undo_safe_test_event("e-ser", super::data::WORK, "cal-primary", "g-ser");
+        let oneoff = undo_safe_test_event("e-one", super::data::PERSONAL, "cal-fitness", "g-one");
+        db.upsert_event(&series).unwrap();
+        db.upsert_event(&oneoff).unwrap();
+        drop(db);
+        app.events.push(series.clone());
+        app.events.push(oneoff.clone());
+
+        // The recurring-series confirm path (series toast key) …
+        ui::delete_event_from_detail(&mut app, &series, "events.series_deleted_undo");
+        ui::revert_deleted_event(&mut app, &series);
+        // … and the one-off path (the unchanged D10 key).
+        ui::delete_event_from_detail(&mut app, &oneoff, "detail.event_deleted");
+        ui::revert_deleted_event(&mut app, &oneoff);
+
+        // The series master is back with its rrule intact.
+        let restored = app.events.iter().find(|e| e.id == "e-ser").unwrap();
+        assert_eq!(restored.rrule.as_deref(), Some("RRULE:FREQ=WEEKLY"));
+        assert_eq!(restored.external_id.as_deref(), Some("g-ser"));
+        assert!(restored.deleted_at.is_none());
+
+        // Outbox: the queued delete op was neutralised in both paths — each
+        // account is left with exactly the restored row's own `update` op,
+        // the identical state a one-off delete + undo leaves.
+        let ser_ops = app.db.as_ref().unwrap().pending_ops(super::data::WORK).unwrap();
+        assert_eq!(ser_ops.len(), 1, "delete op cancelled, only the update op remains");
+        assert_eq!(ser_ops[0].1, "event");
+        assert_eq!(ser_ops[0].2, "e-ser"); // local id — the restored row's own op
+        assert_eq!(ser_ops[0].3, "update");
+        let one_ops = app.db.as_ref().unwrap().pending_ops(super::data::PERSONAL).unwrap();
+        assert_eq!(one_ops.len(), 1);
+        assert_eq!(one_ops[0].1, "event");
+        assert_eq!(one_ops[0].3, "update");
+        // the two outbox states match in shape (no leftover delete op)
+        assert_eq!(
+            ser_ops.iter().map(|o| o.3.clone()).collect::<Vec<_>>(),
+            one_ops.iter().map(|o| o.3.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn second_undo_toast_replaces_the_first() {
+        let mut app = wizard_test_app();
+        let db = app.db.as_ref().unwrap();
+        for a in &app.accounts {
+            db.upsert_account(a).unwrap();
+        }
+        let a = undo_safe_test_event("e-a", super::data::WORK, "cal-primary", "g-a");
+        let b = undo_safe_test_event("e-b", super::data::WORK, "cal-event", "g-b");
+        db.upsert_event(&a).unwrap();
+        db.upsert_event(&b).unwrap();
+        drop(db);
+        app.events.push(a.clone());
+        app.events.push(b.clone());
+        let a = app.events.iter().find(|e| e.id == "e-a").cloned().unwrap();
+        let b = app.events.iter().find(|e| e.id == "e-b").cloned().unwrap();
+
+        ui::delete_event_from_detail(&mut app, &a, "detail.event_deleted");
+        assert_eq!(app.undo_toast.as_ref().unwrap().message_key, "detail.event_deleted");
+        // A second delete takes the same single slot (existing semantics):
+        ui::delete_event_from_detail(&mut app, &b, "events.series_deleted_undo");
+        let toast = app.undo_toast.take().expect("exactly one toast slot");
+        assert_eq!(toast.message_key, "events.series_deleted_undo");
+        // The first toast's revert was discarded with it: firing the second
+        // restores only `e-b`.
+        (toast.revert)(&mut app);
+        assert!(app.events.iter().any(|e| e.id == "e-b"));
+        assert!(!app.events.iter().any(|e| e.id == "e-a"));
+        assert!(app.undo_toast.is_none(), "the slot is empty after the revert ran");
     }
 
     #[test]
