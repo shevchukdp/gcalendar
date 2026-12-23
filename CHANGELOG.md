@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+<<<<<<< HEAD
 ## [0.15.0] - 2026-12-23
 
 ### Highlights
@@ -27,6 +28,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tests: `template_delete_undo_reinserts_the_exact_template` (same id, every field intact), `series_delete_undo_restores_rrule_and_outbox_matches_oneoff` (rrule intact; outbox rows identical to a one-off delete + undo — the queued delete op is gone, only the restored row's own `update` op remains), and `second_undo_toast_replaces_the_first` (single-slot semantics: a second toast discards the first one's revert).
 - Version 0.13.0 → 0.15.0 (workspace, Tauri, npm, installer, both lockfiles). 0.14.0 (convert one-off events into recurring series) ships in parallel; this release targets the next version after it.
 
+=======
+<<<<<<< HEAD
+## [0.14.0] - 2026-12-23
+
+### Highlights
+
+- **Turn any one-off event into a repeating series — pick daily/weekly/monthly/yearly, the day, and the interval, done.** Open a one-off event's detail panel and press "Make it repeat…": choose the frequency (daily / weekly / monthly / yearly), the weekday chips for a weekly series (your event's own weekday is preselected), "on day N" or "on the Nth <weekday>" for a monthly series (your event's own day is the default), and a ×1..×9 interval. Confirm and the event becomes the master of the new series — the first occurrences appear on the grid immediately, and the rule is pushed to your Google calendar on the next sync through the 0.12.0 full-fidelity update payload.
+
+### Added
+
+- `crates/core/src/recurrence.rs`: `make_recurring(ev: &mut Event, cfg: &RecurrenceConfig) -> bool` — the pure conversion helper: assigns `ev.rrule = Some(rrule_from_builder(cfg))`, clears `ev.exdates` (a freshly made series has no exceptions — stale EXDATEs would silently drop occurrences of the new series), and stamps master identity (`ev.recurring_event_id = None`, mirroring the create-time NLP path); start/end and every other field are untouched. Returns `false`, leaving the event completely untouched, for unbuildable configs (zero interval, a weekly `byday` outside ISO 1..=7, or a monthly `bymonthday`/`byday_nth` outside the ranges the builder accepts). 9 unit tests pin: weekly default (empty byday = bare `FREQ=WEEKLY`, the documented own-weekday shape), monthly BYMONTHDAY, monthly Nth-weekday, yearly, interval>1 emitted, interval=1 omitted, unbuildable cfg → `false` + rrule untouched (including the synthetic pre-set-None case), stale EXDATEs cleared, and start/end/summary untouched.
+- `crates/core/src/recurrence.rs`: `RecurrenceFreq`/`RecurrenceConfig` gained `Default` (daily, interval 1) so the helper and the UI can build a baseline config.
+- `src/ui.rs`: the detail panel now shows a "Make it repeat…" action for every non-recurring event (recurring events keep the 0.9.0 skip/end buttons); the action opens a new egui-persisted modal (`MakeRecurringModal`) following the existing modal/pill patterns — frequency preset pills (reusing `rec.freq.*`), weekly weekday chips (i18n weekday names), monthly "day N" / "Nth <weekday>" options (reusing `rec.day_of_month` / `rec.monthly.by_nth` / `rec.nth.*`), and a ×1..×9 interval control. Confirm runs `make_recurring` and persists through the existing `persist_event_update` path — no new commit path, no new widget types.
+- `src/main.rs`: the "Make it repeat…" dialog joined the D21 Esc cascade (`EscTarget::MakeRecurringModal`, `OverlaySnapshot.make_recurring_modal`, the eighth egui-persisted modal in `any_overlay_open` / `persisted_modals_open`, Esc ≈ its Cancel pill); the cascade tests extended.
+- i18n: `rec.make_recurring`, `rec.make_recurring.title`, `rec.make_recurring.week_days`, `rec.make_recurring.confirm`, `rec.make_recurring.cancel` in all four Rust catalogs (`crates/i18n/src/lib.rs`, de overlay included) and all four TS records (`src/lib/i18n.ts`), added to `NEW_KEYS` in `src/lib/smoke.test.ts` and the `rec_keys_exist_in_all_catalogs` key list.
+
+### Changed
+
+- Version 0.12.0 → 0.14.0 (workspace, Tauri, npm, installer, both lockfiles).
+=======
+>>>>>>> origin/main
 ## [0.13.0] - 2026-12-23
 
 ### Highlights
@@ -48,6 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The detail panel's pre-existing skip-this / end-this-and-following buttons (`skip_occurrence` / `end_series_at`) are untouched — no confirm dialog added there.
 - Version 0.12.0 → 0.13.0 (workspace, Tauri, npm, installer, both lockfiles).
+>>>>>>> origin/main
 
 ## [0.12.0] - 2026-12-23
 

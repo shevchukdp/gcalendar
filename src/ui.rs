@@ -8,12 +8,12 @@ use uuid::Uuid;
 use gcalendar_core::grid::{AllDaySpanInput, DragKind, Window, naive_to_utc, PackedInput, pack_all_day_spans, pack_timed_events_default};
 use gcalendar_core::models::{AccountStatus, Attendee, Calendar, Event, EventStatus, next_local_calendar_id, Provenance, Reminder, ReminderUnit, Task, TaskStatus};
 use gcalendar_core::palette;
-use gcalendar_core::policy::{snooze_new_due, task_due_state, DueState};
+use gcalendar_core::policy::{local_date, snooze_new_due, task_due_state, DueState};
 use gcalendar_core::Clock;
 use gcalendar_core::recurrence::{
-    end_series_at, parse_rrule, preset_monthly_day, preset_monthly_nth, preset_weekdays,
-    rrule_from_builder, skip_occurrence, RecurrenceConfig, RecurrenceFreq, RecurrenceParts,
-    PRESET_DAILY, PRESET_WEEKLY, PRESET_YEARLY,
+    end_series_at, make_recurring, parse_rrule, preset_monthly_day, preset_monthly_nth,
+    preset_weekdays, rrule_from_builder, skip_occurrence, RecurrenceConfig, RecurrenceFreq,
+    RecurrenceParts, PRESET_DAILY, PRESET_WEEKLY, PRESET_YEARLY,
 };
 
 use crate::data;
@@ -491,6 +491,7 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
     recurring_delete_modal(&ctx, app, &t);
     calendar_form_modal(&ctx, app, &t);
     calendar_share_modal(&ctx, app, &t);
+    make_recurring_modal(&ctx, app, &t);
     conflicts_modal(&ctx, app, &t);
     if app.reminders_enabled && !app.notifications.is_empty() {
         reminder_toasts(&ctx, app, &t);
@@ -2074,6 +2075,87 @@ fn calendar_delete_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
     ctx.data_mut(|d| d.insert_persisted(id, modal));
 }
 
+// ------------------------------------------------ 0.14.0: “Make it repeat…”
+
+/// 0.14.0: transient state for the “Make it repeat…” dialog — converts a
+/// one-off event into the master of a new recurring series. Same
+/// egui-persisted pattern as [`CalendarDeleteModal`]; one dialog for the
+/// whole app — the target event is re-stamped (and the frequency / day /
+/// interval controls re-prefilled from the event's own start) on each open.
+#[derive(Debug, Clone, Default)]
+struct MakeRecurringModal {
+    open: bool,
+    /// Target event id (live-snapshotted every frame; a vanished or
+    /// already-recurring target closes the dialog).
+    event_id: Option<String>,
+    /// Frequency pill row: 0 daily, 1 weekly, 2 monthly, 3 yearly.
+    freq: u8,
+    /// ×1..×9 interval (`1` = omitted from the RRULE string, per the
+    /// `RecurrenceConfig` docs).
+    interval: u32,
+    /// Weekly: ISO weekdays 1–7 as toggle chips; empty selection = the
+    /// event's own weekday (bare `FREQ=WEEKLY`, the builder's documented
+    /// default).
+    byday: [bool; 7],
+    /// Monthly: 0 = “on day N” (day of month), 1 = “on the Nth <weekday>”.
+    monthly_mode: u8,
+    /// Monthly “on day N” buffer (1..=31; default = the event's own day).
+    bymonthday: String,
+    /// Nth-weekday mode: `1..=4` or `-1` (last) + ISO weekday `1..=7`.
+    nth: i64,
+    nth_weekday: u32,
+}
+
+impl MakeRecurringModal {
+    /// Close and drop the target + drafts (Cancel / Esc / a vanished target).
+    fn close(&mut self) {
+        *self = Self { open: false, ..Self::default() };
+    }
+}
+
+/// Unique ID for the make-recurring modal's persisted state.
+fn make_recurring_modal_id() -> egui::Id {
+    egui::Id::unique("make-recurring-modal")
+}
+
+/// 0.14.0: open the “Make it repeat…” dialog for a one-off event. The
+/// frequency defaults to weekly with the event's own weekday preselected;
+/// the monthly mode defaults to the event's own day of month; the interval
+/// defaults to 1. “Own weekday” / “own day” are read from the event's
+/// LOCAL start (its IANA zone, falling back to the app's display zone —
+/// the same resolution as the detail panel's schedule line).
+fn open_make_recurring_modal(ctx: &egui::Context, app: &GCalendarApp, ev: &Event) {
+    let tz = ev
+        .start_timezone
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(|| app.display_tz.clone());
+    let own = local_date(tz.as_deref(), &ev.start);
+    let own_weekday = own.weekday().num_days_from_monday() as u32 + 1; // ISO 1..=7
+    let id = make_recurring_modal_id();
+    let byday = {
+        let mut b = [false; 7];
+        b[(own_weekday - 1) as usize] = true;
+        b
+    };
+    ctx.data_mut(|d| {
+        d.insert_persisted(
+            id,
+            MakeRecurringModal {
+                open: true,
+                event_id: Some(ev.id.clone()),
+                freq: 1, // weekly — the headline repeat pattern
+                interval: 1,
+                byday,
+                monthly_mode: 0,
+                bymonthday: own.day().to_string(),
+                nth: (own_weekday as i64).clamp(1, 4),
+                nth_weekday: own_weekday,
+            },
+        )
+    });
+}
+
 // ---------------------------------------------- 0.13.0: safe deletes
 
 /// 0.13.0: transient state for the template delete confirm dialog (same
@@ -2110,12 +2192,238 @@ fn open_template_delete_modal(ctx: &egui::Context, template: &gcalendar_core::te
             TemplateDeleteModal {
                 open: true,
                 template_id: Some(template.id.clone()),
-                template_name: template.name.clone(),
-            },
+                template_name: template.name.clone(),            },
         )
     });
 }
 
+/// 0.14.0: the “Make it repeat…” dialog — frequency presets (daily /
+/// weekly / monthly / yearly), weekly weekday chips, the monthly “on day N”
+/// / “on the Nth <weekday>” options and the ×1..×9 interval. Confirm runs
+/// the pure core [`gcalendar_core::make_recurring`] helper (assigns the
+/// rendered RRULE, clears stale EXDATEs, stamps master identity) and
+/// persists through the existing event-update path — the 0.12.0
+/// full-fidelity payload carries the new RRULE to Google, and the grid
+/// re-expands the fresh series on the next frame.
+/// 0.14.0: the “Make it repeat…” dialog — frequency presets (daily /
+/// weekly / monthly / yearly), weekly weekday chips, the monthly “on day N”
+/// / “on the Nth <weekday>” options and the ×1..×9 interval. Confirm runs
+/// the pure core [`gcalendar_core::make_recurring`] helper (assigns the
+/// rendered RRULE, clears stale EXDATEs, stamps master identity) and
+/// persists through the existing event-update path — the 0.12.0
+/// full-fidelity payload carries the new RRULE to Google, and the grid
+/// re-expands the fresh series on the next frame.
+fn make_recurring_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
+    let id = make_recurring_modal_id();
+    let mut modal = ctx
+        .data_mut(|d| d.get_persisted::<MakeRecurringModal>(id))
+        .unwrap_or_default();
+    if !modal.open {
+        return;
+    }
+    let locale = app.locale.clone();
+    let tr = |k: &str| gcalendar_i18n::tr(&locale, k).unwrap_or_else(|| k.to_string());
+    // Live snapshot each frame: a deleted target (or one a sync pull just
+    // made recurring) closes the dialog instead of double-converting.
+    let target = modal.event_id.clone().unwrap_or_default();
+    let ev_idx = app.events.iter().position(|e| e.id == target);
+    if ev_idx.map_or(true, |i| app.events[i].is_recurring()) {
+        modal.close();
+        ctx.data_mut(|d| d.insert_persisted(id, modal));
+        return;
+    }
+
+    let mut confirm = false;
+    let mut cancel = false;
+    let summary = app.events[ev_idx.unwrap()].summary.clone();
+    egui::Window::new(tr("rec.make_recurring.title"))
+        .id(egui::Id::unique("make-recurring-window"))
+        .default_pos([360.0, 180.0])
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.set_min_width(320.0);
+            // Header: the event's title.
+            ui.add(egui::Label::new(strong(summary.clone(), 14.0, t.text)).wrap());
+            ui.add_space(8.0);
+            // ---- frequency preset row (daily / weekly / monthly / yearly) ----
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (i, key) in [
+                    "rec.freq.daily",
+                    "rec.freq.weekly",
+                    "rec.freq.monthly",
+                    "rec.freq.yearly",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let active = modal.freq == i as u8;
+                    let fg = if active { t.on_accent_container } else { t.text2 };
+                    let pill = egui::Button::new(txt(tr(key), 11.0, fg))
+                        .fill(if active { t.accent_container } else { t.surface })
+                        .stroke(Stroke::new(1.0, t.border))
+                        .corner_radius(12.0);
+                    if ui.add(pill).clicked() {
+                        modal.freq = i as u8;
+                    }
+                }
+            });
+            // ---- interval (×1..×9; 1 is omitted from the RRULE string) ----
+            ui.horizontal(|ui| {
+                ui.label(txt(tr("rec.interval"), 11.0, t.muted));
+                if ui.add(egui::DragValue::new(&mut modal.interval).range(1..=9)).changed() {
+                    modal.interval = modal.interval.clamp(1, 9);
+                }
+            });
+            // ---- weekly: weekday chips (default = the event's own weekday) ----
+            if modal.freq == 1 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(txt(tr("rec.make_recurring.week_days"), 11.0, t.muted));
+                    let monday = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+                    for i in 0..7usize {
+                        let d = monday
+                            .checked_add_days(chrono::Days::new(i as u64))
+                            .unwrap_or(monday);
+                        let name = gcalendar_i18n::weekday_name(&locale, &d);
+                        if ui
+                            .add(egui::Button::selectable(modal.byday[i], name))
+                            .clicked()
+                        {
+                            modal.byday[i] = !modal.byday[i];
+                        }
+                    }
+                });
+            }
+            // ---- monthly: “on day N” | “on the Nth <weekday>” ----
+            if modal.freq == 2 {
+                ui.horizontal(|ui| {
+                    for (mode, key) in [
+                        (0u8, "rec.day_of_month"),
+                        (1u8, "rec.monthly.by_nth"),
+                    ] {
+                        if ui
+                            .add(egui::Button::selectable(modal.monthly_mode == mode, tr(key)))
+                            .clicked()
+                        {
+                            modal.monthly_mode = mode;
+                        }
+                    }
+                });
+                if modal.monthly_mode == 0 {
+                    // “on day N”: 1..=31, defaulting to the event's own day
+                    // (the buffer is stamped on open; a cleared or invalid
+                    // value falls back to the RFC 5545 own-day default on
+                    // confirm — the builder omits BYMONTHDAY then).
+                    ui.horizontal(|ui| {
+                        ui.label(txt(tr("rec.day_of_month"), 11.0, t.muted));
+                        ui.add(egui::TextEdit::singleline(&mut modal.bymonthday).desired_width(40.0));
+                    });
+                } else {
+                    // “on the Nth <weekday>”: ordinal chips + weekday chips.
+                    ui.horizontal(|ui| {
+                        for pos in [1i64, 2, 3, 4, -1] {
+                            let key = match pos {
+                                1 => "rec.nth.1",
+                                2 => "rec.nth.2",
+                                3 => "rec.nth.3",
+                                4 => "rec.nth.4",
+                                _ => "rec.nth.last",
+                            };
+                            if ui
+                                .add(egui::Button::selectable(modal.nth == pos, tr(key)))
+                                .clicked()
+                            {
+                                modal.nth = pos;
+                            }
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        let monday = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+                        for i in 0..7usize {
+                            let d = monday
+                                .checked_add_days(chrono::Days::new(i as u64))
+                                .unwrap_or(monday);
+                            let name = gcalendar_i18n::weekday_name(&locale, &d);
+                            if ui
+                                .add(
+                                    egui::Button::selectable(
+                                        modal.nth_weekday == (i as u32 + 1),
+                                        name,
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                modal.nth_weekday = i as u32 + 1;
+                            }
+                        }
+                    });
+                }
+            }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+            // Pills, right-aligned: confirm (accent) rightmost, Cancel left.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let confirm_pill = egui::Button::new(
+                    txt(tr("rec.make_recurring.confirm"), 12.0, t.canvas),
+                )
+                .fill(t.accent)
+                .corner_radius(14.0)
+                .min_size(Vec2::new(110.0, 28.0));
+                if ui.add(confirm_pill).clicked() {
+                    confirm = true;
+                }
+                let cancel_pill = egui::Button::new(txt(tr("rec.make_recurring.cancel"), 12.0, t.text2))
+                    .corner_radius(14.0)
+                    .min_size(Vec2::new(76.0, 28.0));
+                if ui.add(cancel_pill).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if cancel {
+        modal.close();
+    }
+    if confirm {
+        let cfg = RecurrenceConfig {
+            freq: match modal.freq {
+                0 => RecurrenceFreq::Daily,
+                1 => RecurrenceFreq::Weekly,
+                2 => RecurrenceFreq::Monthly,
+                _ => RecurrenceFreq::Yearly,
+            },
+            interval: modal.interval.clamp(1, 9),
+            byday: (0..7).filter(|i| modal.byday[*i]).map(|i| i as u32 + 1).collect(),
+            bymonthday: if modal.freq == 2 && modal.monthly_mode == 0 {
+                modal
+                    .bymonthday
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|n| (1..=31).contains(n))
+            } else {
+                None
+            },
+            byday_nth: (modal.freq == 2 && modal.monthly_mode == 1)
+                .then_some((modal.nth, modal.nth_weekday)),
+            count: None,
+            until: None,
+        };
+        // `make_recurring` returns false only for an unbuildable config;
+        // the dialog's controls can only produce buildable ones, so a false
+        // result keeps the dialog open (nothing was changed).
+        if let Some(i) = app.events.iter().position(|e| e.id == target)
+            && make_recurring(&mut app.events[i], &cfg)
+        {
+            let updated = app.events[i].clone();
+            app.persist_event_update(&updated);
+            app.status_line = app.build_status_line();
+            modal.close();
+        }
+    }
+    ctx.data_mut(|d| d.insert_persisted(id, modal));
+}
 /// 0.13.0: the template delete confirm dialog — title, "Delete template
 /// “…”? This can’t be undone." prompt, Cancel + Delete (danger) pills.
 /// Mirrors [`calendar_delete_modal`]'s layout and pill style.
@@ -2191,7 +2499,19 @@ fn template_delete_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
     }
     ctx.data_mut(|d| d.insert_persisted(id, modal));
 }
-
+/// Esc on the “Make it repeat…” dialog ≈ its Cancel button: close and drop
+/// the drafts (nothing is persisted until Confirm). Mirrors the cancel
+/// branch of `make_recurring_modal` exactly.
+pub fn close_make_recurring_modal(ctx: &egui::Context) {
+    let id = make_recurring_modal_id();
+    if let Some(mut modal) = ctx
+        .data_mut(|d| d.get_persisted::<MakeRecurringModal>(id))
+        .filter(|m| m.open)
+    {
+        modal.close();
+        ctx.data_mut(|d| d.insert_persisted(id, modal));
+    }
+}
 /// 0.13.0: Esc on the template delete dialog ≈ its Cancel pill.
 pub fn close_template_delete_modal(ctx: &egui::Context) {
     let id = template_delete_modal_id();
@@ -2325,8 +2645,7 @@ fn recurring_delete_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Token
 pub fn close_recurring_delete_modal(ctx: &egui::Context) {
     let id = recurring_delete_modal_id();
     if let Some(mut modal) = ctx
-        .data_mut(|d| d.get_persisted::<RecurringDeleteModal>(id))
-        .filter(|m| m.open)
+        .data_mut(|d| d.get_persisted::<RecurringDeleteModal>(id))        .filter(|m| m.open)
     {
         modal.close();
         ctx.data_mut(|d| d.insert_persisted(id, modal));
@@ -2341,9 +2660,11 @@ pub fn close_recurring_delete_modal(ctx: &egui::Context) {
 /// this module. Returns `(migration_modal_open, reminder_editor_modal_open,
 /// calendar_delete_modal_open, calendar_form_modal_open,
 /// calendar_share_modal_open, template_delete_modal_open,
-/// recurring_delete_modal_open)` for the current frame.
-pub fn persisted_modals_open(ctx: &egui::Context) -> (bool, bool, bool, bool, bool, bool, bool) {
-    let migration = ctx
+/// recurring_delete_modal_open, make_recurring_modal_open)` for the
+/// current frame.
+pub fn persisted_modals_open(ctx: &egui::Context) -> (
+    bool, bool, bool, bool, bool, bool, bool, bool,
+) {    let migration = ctx
         .data_mut(|d| d.get_persisted::<MigrationModal>(migration_modal_id()))
         .is_some_and(|m| m.open);
     let reminders = ctx
@@ -2364,6 +2685,9 @@ pub fn persisted_modals_open(ctx: &egui::Context) -> (bool, bool, bool, bool, bo
     let recurring_delete = ctx
         .data_mut(|d| d.get_persisted::<RecurringDeleteModal>(recurring_delete_modal_id()))
         .is_some_and(|m| m.open);
+    let make_recurring = ctx
+        .data_mut(|d| d.get_persisted::<MakeRecurringModal>(make_recurring_modal_id()))
+        .is_some_and(|m| m.open);
     (
         migration,
         reminders,
@@ -2372,6 +2696,7 @@ pub fn persisted_modals_open(ctx: &egui::Context) -> (bool, bool, bool, bool, bo
         calendar_share,
         template_delete,
         recurring_delete,
+        make_recurring,
     )
 }
 
@@ -9485,6 +9810,20 @@ fn detail(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut GCalendarApp, t: &To
             }
         });
     }
+    // 0.14.0: a one-off event becomes the master of a new series — the
+    // “Make it repeat…” action opens the frequency / day / interval surface
+    // and persists the new RRULE through the existing event-update path
+    // (recurring events instead carry the 0.9.0 skip/end actions above).
+    if !ev.is_recurring() {
+        ui.horizontal(|ui| {
+            if ui
+                .add(egui::Button::new(txt(tr("rec.make_recurring"), 11.0, t.accent)))
+                .clicked()
+            {
+                open_make_recurring_modal(ctx, app, ev);
+            }
+        });
+    }
     if let Some(loc) = ev.location.as_deref().filter(|s| !s.trim().is_empty()) {
         let maps = ev.maps_url();
         detail_row(ui, t, RowIcon::Painted(DetailGlyph::Pin), |ui| {
@@ -16068,8 +16407,7 @@ mod calendar_delete_dialog_tests {
             .is_none());
         // Open dialog: Esc ≈ Cancel drops target + error and clears the flag.
         open_calendar_delete_modal(&ctx, &cal("team", false));
-        let (_, _, open, _, _, _, _) = persisted_modals_open(&ctx);
-        assert!(open);
+let (_, _, open, _, _, _, _, _) = persisted_modals_open(&ctx);        assert!(open);
         close_calendar_delete_modal(&ctx);
         let got = ctx
             .data_mut(|d| d.get_persisted::<CalendarDeleteModal>(id))
@@ -16078,8 +16416,7 @@ mod calendar_delete_dialog_tests {
         assert!(got.calendar_id.is_none());
         assert!(got.calendar_name.is_empty());
         assert!(got.error.is_none());
-        let (_, _, open, _, _, _, _) = persisted_modals_open(&ctx);
-        assert!(!open);
+let (_, _, open, _, _, _, _, _) = persisted_modals_open(&ctx);        assert!(!open);
     }
 
     // ---- 0.13.0: safe deletes — template + recurring-series confirm ----
@@ -16184,7 +16521,7 @@ mod calendar_delete_dialog_tests {
         assert!(got.open);
         assert_eq!(got.template_id.as_deref(), Some("et-1"));
         assert_eq!(got.template_name, "Standup");
-        let (_, _, _, _, _, tpl_open, _) = persisted_modals_open(&ctx);
+        let (_, _, _, _, _, tpl_open, _, _) = persisted_modals_open(&ctx);
         assert!(tpl_open);
         close_template_delete_modal(&ctx);
         let got = ctx
@@ -16193,7 +16530,7 @@ mod calendar_delete_dialog_tests {
         assert!(!got.open);
         assert!(got.template_id.is_none());
         assert!(got.template_name.is_empty());
-        let (_, _, _, _, _, tpl_open, _) = persisted_modals_open(&ctx);
+        let (_, _, _, _, _, tpl_open, _, _) = persisted_modals_open(&ctx);
         assert!(!tpl_open);
     }
 
@@ -16212,7 +16549,7 @@ mod calendar_delete_dialog_tests {
         assert!(got.open);
         assert_eq!(got.event_id.as_deref(), Some("ev-r"));
         assert_eq!(got.event_title, "Weekly sync");
-        let (_, _, _, _, _, _, rec_open) = persisted_modals_open(&ctx);
+        let (_, _, _, _, _, _, rec_open, _) = persisted_modals_open(&ctx);
         assert!(rec_open);
         close_recurring_delete_modal(&ctx);
         let got = ctx
@@ -16221,7 +16558,7 @@ mod calendar_delete_dialog_tests {
         assert!(!got.open);
         assert!(got.event_id.is_none());
         assert!(got.event_title.is_empty());
-        let (_, _, _, _, _, _, rec_open) = persisted_modals_open(&ctx);
+        let (_, _, _, _, _, _, rec_open, _) = persisted_modals_open(&ctx);
         assert!(!rec_open);
     }
 
@@ -16286,8 +16623,7 @@ mod calendar_delete_dialog_tests {
         assert_eq!(got.color_id, Some(4));
         assert_eq!(got.time_zone, "Europe/Kyiv");
         // The form slot reports open through the persisted-modals helper.
-        let (_, _, _, form_open, _, _, _) = persisted_modals_open(&ctx);
-        assert!(form_open);
+let (_, _, _, form_open, _, _, _, _) = persisted_modals_open(&ctx);        assert!(form_open);
     }
 
     #[test]
@@ -16301,8 +16637,7 @@ mod calendar_delete_dialog_tests {
             .is_none());
         // Open modal: Esc ≈ Cancel drops target + drafts and clears the flag.
         open_calendar_form_modal(&ctx, Some(&cal("team", false)));
-        let (_, _, _, open, _, _, _) = persisted_modals_open(&ctx);
-        assert!(open);
+let (_, _, _, open, _, _, _, _) = persisted_modals_open(&ctx);        assert!(open);
         close_calendar_form_modal(&ctx);
         let got = ctx
             .data_mut(|d| d.get_persisted::<CalendarFormModal>(id))
@@ -16314,8 +16649,7 @@ mod calendar_delete_dialog_tests {
         assert_eq!(got.color_id, None);
         assert!(got.time_zone.is_empty());
         assert!(got.error.is_none());
-        let (_, _, _, open, _, _, _) = persisted_modals_open(&ctx);
-        assert!(!open);
+let (_, _, _, open, _, _, _, _) = persisted_modals_open(&ctx);        assert!(!open);
     }
 
     // ---- task: Calendar ACL / sharing — the Share modal ----
@@ -16357,8 +16691,7 @@ mod calendar_delete_dialog_tests {
                 },
             )
         });
-        let (_, _, _, _, share_open, _, _) = persisted_modals_open(&ctx);
-        assert!(share_open);
+let (_, _, _, _, share_open, _, _, _) = persisted_modals_open(&ctx);        assert!(share_open);
         close_calendar_share_modal(&ctx);
         let got = ctx
             .data_mut(|d| d.get_persisted::<CalendarShareModal>(id))
@@ -16370,8 +16703,7 @@ mod calendar_delete_dialog_tests {
         assert!(got.invite_email.is_empty());
         assert_eq!(got.invite_role, gcalendar_google::AclRole::Reader);
         assert!(got.error.is_none());
-        let (_, _, _, _, share_open, _, _) = persisted_modals_open(&ctx);
-        assert!(!share_open);
+let (_, _, _, _, share_open, _, _, _) = persisted_modals_open(&ctx);        assert!(!share_open);
     }
 
     #[test]
