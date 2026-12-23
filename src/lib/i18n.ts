@@ -297,6 +297,8 @@ export const EN: Cat = {
   "rec.ends.never": "Never",
   "rec.ends.on_date": "On date",
   "rec.ends.after": "After N occurrences",
+  "rec.skip_this": "Skip this occurrence",
+  "rec.end_this_and_following": "End recurring (this and following)",
   // Calendar reminders editor (C4)
   "reminder_editor.open": "Reminders…",
   "reminder_editor.title": "Calendar Default Reminders",
@@ -373,6 +375,8 @@ export const EN: Cat = {
   "detail.edit": "Edit",
   "detail.delete": "Delete",
   "detail.close": "Close",
+  // 0.10.0 duplicate action (detail panel copy glyph + title suffix)
+  "event.duplicate": "Duplicate", "event.duplicate_suffix": "(copy)",
   // calendar delete confirm dialog (task D34): plural-safe count line keys
   "calendars.delete_title": "Delete calendar",
   "calendars.delete_confirm": "Delete “{}”? This can’t be undone.",
@@ -857,6 +861,8 @@ export const RU: Cat = {
   "rec.ends.never": "Никогда",
   "rec.ends.on_date": "По дату",
   "rec.ends.after": "После N повторов",
+  "rec.skip_this": "Пропустить это",
+  "rec.end_this_and_following": "Завершить серию (это и следующие)",
   // Calendar reminders editor (C4)
   "reminder_editor.open": "Напоминания…",
   "reminder_editor.title": "Напоминания календаря по умолчанию",
@@ -931,6 +937,8 @@ export const RU: Cat = {
   "detail.edit": "Изменить",
   "detail.delete": "Удалить",
   "detail.close": "Закрыть",
+  // 0.10.0 duplicate action
+  "event.duplicate": "Дублировать", "event.duplicate_suffix": "(копия)",
   // calendar delete confirm dialog (task D34)
   "calendars.delete_title": "Удалить календарь",
   "calendars.delete_confirm": "Удалить «{}»? Это действие нельзя отменить.",
@@ -1414,6 +1422,8 @@ export const UK: Cat = {
   "rec.ends.never": "Ніколи",
   "rec.ends.on_date": "За датою",
   "rec.ends.after": "Після N повторів",
+  "rec.skip_this": "Пропустити це",
+  "rec.end_this_and_following": "Завершити серію (це та наступні)",
   // Calendar reminders editor (C4)
   "reminder_editor.open": "Нагадування…",
   "reminder_editor.title": "Нагадування календаря за замовчуванням",
@@ -1488,6 +1498,8 @@ export const UK: Cat = {
   "detail.edit": "Змінити",
   "detail.delete": "Видалити",
   "detail.close": "Закрити",
+  // 0.10.0 duplicate action
+  "event.duplicate": "Дублювати", "event.duplicate_suffix": "(копія)",
   // calendar delete confirm dialog (task D34)
   "calendars.delete_title": "Видалити календар",
   "calendars.delete_confirm": "Видалити «{}»? Цю дію не можна скасувати.",
@@ -1955,6 +1967,8 @@ export const DE: Cat = {
   "rec.ends.never": "Nie",
   "rec.ends.on_date": "Am Datum",
   "rec.ends.after": "Nach N Wiederholungen",
+  "rec.skip_this": "Diesen Termin überspringen",
+  "rec.end_this_and_following": "Wiederkehrend beenden (diesen und folgende)",
   // Calendar reminders editor (C4)
   "reminder_editor.open": "Erinnerungen…",
   "reminder_editor.title": "Standard-Erinnerungen des Kalenders",
@@ -2050,6 +2064,8 @@ export const DE: Cat = {
   "detail.edit": "Bearbeiten",
   "detail.delete": "Löschen",
   "detail.close": "Schließen",
+  // 0.10.0 duplicate action
+  "event.duplicate": "Duplizieren", "event.duplicate_suffix": "(Kopie)",
   // calendar delete confirm dialog (task D34)
   "calendars.delete_title": "Kalender löschen",
   "calendars.delete_confirm": "„{}“ löschen? Dies kann nicht rückgängig gemacht werden.",

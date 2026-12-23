@@ -26,7 +26,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Version 0.8.0 → 0.11.0 (workspace, Tauri, npm, installer, both lockfiles)
+## [0.10.0] - 2026-12-23
 
+### Highlights
+
+- **Duplicate any event in one click — recurring events copy to the next occurrence, others to the next day.** Open an event and hit the copy icon in the detail panel's header: an independent copy appears, titled with the original name plus a localized "(copy)" marker. If the event repeats, the copy lands on the next occurrence (weekly → +7 days, monthly → +1 month, daily → +1 day, yearly → +1 year); anything else lands on the next day. Time of day and duration are preserved — a Jan 31 monthly event copies to Feb 28/29, not Mar 2/3.
+- **Everything carries over.** Location, description, colour, target calendar, reminders and the full recurrence rule (including exception dates and extra dates) are copied with the event. The original stays untouched, and the copy is a brand-new local event that syncs to Google like any quick-added one (queued in the outbox; works fully offline).
+
+### Added
+
+- `src/ui.rs`: "Duplicate" action in the event detail panel (painted `Copy` glyph in the header cluster, between Pencil and Trash) → `duplicate_event_from_detail`: fresh `local-{ms}` id, localized title suffix (`event.duplicate_suffix`), start via core `duplicate_shift`, original duration preserved; persisted through the existing Quick-Add path (`persist_event` = local row + outbox `insert` op for Google accounts); the copy is selected so it shows in the detail panel and grid immediately. No confirm dialog — same immediate-action style as the other panel actions.
+- `crates/core/src/recurrence.rs`: pure helpers `duplicate_shift(start, rrule)` (weekly +7 d, monthly +1 mo clamped to month end, daily +1 d, yearly +1 y, none/unparseable +1 d) and `duplicate_event(ev, new_id, title_suffix)` (copies all fields, resets identity: no external_id/etag/source_key/series linkage); re-exported from `gcalendar-core`
+- i18n: `event.duplicate` ("Duplicate" / "Дублировать" / "Дублювати" / "Duplizieren") and `event.duplicate_suffix` ("(copy)" / "(копия)" / "(копія)" / "(Kopie)") in all four Rust catalogs + all four TS records; `src/lib/smoke.test.ts` `NEW_KEYS` updated with both keys + authoritative value checks
+- Tests: recurrence unit tests (weekly/daily/none/unparseable shifts, monthly overflow Jan 31 → Feb 28 2027 and Feb 29 2028, field-copy + identity-reset behaviour, empty-title edge case) + db test `duplicate_event_produces_an_independent_copy` (reminders + weekly rule: both rows exist, different ids, copy shifted +7 d, original unchanged)
+
+### Changed
+
+- Version 0.8.0 → 0.10.0 (workspace, Tauri, npm, installer, both lockfiles)
+## [0.9.0] - 2026-12-22
+
+### Highlights
+
+- **Recurring events: skip a single occurrence or end the series from any occurrence, without touching the whole series.** Open the detail panel of a recurring event and, next to the recurrence line, two new actions appear — “Skip this occurrence” (hides only the occurrence you opened, everything else stays) and “End recurring (this and following)” (the series keeps the occurrences before the one you opened; the occurrence you opened and everything after it is gone — the cut is exclusive). No confirmation dialog — the action happens immediately and the change is saved to the database and queued for the Google sync, where the edited rule and the skipped occurrence are sent along as recurrence lines (RRULE + EXDATE).
+
+### Added
+
+- `crates/core/src/recurrence.rs`:
+  - `skip_occurrence(&mut Event, occ)` — appends the occurrence's exact start instant to the event's `exdates` (EXDATE); idempotent — an already-excluded instant (in any accepted format) is a no-op and returns `false`. Timed events write a UTC DATE-TIME token (`YYYYMMDDTHHMMSSZ`); all-day events write a DATE token (`YYYYMMDD`, RFC 5545 §3.3.10)
+  - `end_series_at(&mut Event, occ)` — closes the series **exclusively** before `occurrence`: timed events get `UNTIL = occurrence − 1 second`; all-day events get a DATE `UNTIL` = the cut date − 1 day (so the opened occurrence and everything after it is gone)
+  - `close_rrule_until(rrule, until)` — the UNTIL-close extracted from `split_this_and_following` (drops any previous `UNTIL` case-insensitively, no empty segments); all-day series write a DATE `UNTIL` token
+- `src/main.rs`: `GCalendarApp.selected_occurrence` — the start of the occurrence the user opened (set by every open path — grid card, month chip/overflow, agenda, up-next, detail re-open — and cleared on deselect, delete and master-level selections); the detail panel falls back to the master's base start only when it is `None`
+- `src/main.rs`: the queued `update` op payload now carries the edited recurrence lines (`recurrence: ["RRULE:…", "EXDATE:…", "RDATE:…"]`) so skips and series cuts reach Google, not just the local DB
+- `src/ui.rs`: the detail panel renders the two actions under the recurrence row (recurring events only); immediate actions on the existing `persist_event_update` path (local row + queued `update` op), grid refreshes on the next frame
+- i18n: `rec.skip_this` / `rec.end_this_and_following` — all four Rust locales, all four TS records, and `NEW_KEYS` in `src/lib/smoke.test.ts`
+- Core tests: skip removes exactly that occurrence from `expand_occurrences` output; duplicate skip is a no-op (including a differently-spelled instant); end-this-and-following is exclusive (the cut occurrence and everything after is gone), replaces (never doubles) an existing `UNTIL`, and other rule tokens survive the close; all-day series write DATE `EXDATE`/`UNTIL` tokens (`YYYYMMDD`) and an all-day skip removes exactly the excluded date
+
+### Changed
+
+- Version 0.8.0 → 0.9.0 (workspace, Tauri, npm, installer, `package-lock.json`)
 ## [0.8.0] - 2026-12-22
 
 ### Highlights

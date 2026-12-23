@@ -690,18 +690,22 @@ fn until_before_dtstart_yields_the_anchor_only() {
 }
 
 #[test]
-fn until_date_only_is_rejected_and_falls_back_to_the_anchor() {
-    // documented: rrule 0.14 requires UNTIL to carry a time when DTSTART has
-    // one, so `UNTIL=20261220` fails validation and the event shows its single
-    // DTSTART instead of a truncated series. Google and the editor always write
-    // the full `%Y%m%dT%H%M%SZ` form (see the split tests below).
+fn until_date_only_is_a_date_bound_not_a_fallback() {
+    // rrule 0.14 would read a bare DATE UNTIL as `Tz::Local` and reject it
+    // against the UTC DTSTART; the expander strips the DATE token and applies
+    // the calendar-date bound itself — the series is truncated, not collapsed
+    // to the anchor (the all-day cut shape: `end_series_at` writes
+    // `UNTIL=YYYYMMDD`, and Google keeps that spelling on the wire).
     let got = occurrence_starts(
         "FREQ=DAILY;UNTIL=20261220",
         naive(2026, 12, 15, 9, 0),
         naive(2026, 12, 15, 0, 0),
         naive(2026, 12, 31, 23, 59),
     );
-    assert_eq!(rendered(&got), vec!["12-15T09:00"]);
+    assert_eq!(
+        rendered(&got),
+        vec!["12-15T09:00", "12-16T09:00", "12-17T09:00", "12-18T09:00", "12-19T09:00", "12-20T09:00"]
+    );
 }
 
 #[test]

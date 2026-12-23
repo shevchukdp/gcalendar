@@ -142,6 +142,38 @@ fn event_reminders_op_payload(e: &Event) -> serde_json::Value {
     })
 }
 
+/// 0.9.0: the Google PATCH body for an event update. Recurrence is written as
+/// RFC 5545 lines in Google's `recurrence` array (`RRULE:…` first, then
+/// `EXDATE:…`, `RDATE:…`). The occurrence-exception actions (`skip_occurrence`
+/// → EXDATE, `end_series_at` → UNTIL) edit the master row, so the `update`
+/// op must carry the edited rule + exception lines or the remote series never
+/// sees them. Non-recurring events omit `recurrence` entirely (PATCH
+/// semantics: an absent field is not touched).
+fn event_update_op_payload(e: &Event) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "calendarId": e.calendar_id,
+        "summary": e.summary,
+        "start": GCalendarApp::google_time(e, true),
+        "end": GCalendarApp::google_time(e, false),
+        "status": "confirmed",
+        "colorId": e.color_id.map(|c| c.to_string()),
+    });
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(rr) = e.rrule.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("RRULE:{rr}"));
+    }
+    if !e.exdates.is_empty() {
+        lines.push(format!("EXDATE:{}", e.exdates.join(",")));
+    }
+    if !e.rdates.is_empty() {
+        lines.push(format!("RDATE:{}", e.rdates.join(",")));
+    }
+    if !lines.is_empty() {
+        payload["recurrence"] = serde_json::json!(lines);
+    }
+    payload
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MotionMode {
     Full,
@@ -479,6 +511,12 @@ pub struct GCalendarApp {
     conflict_summaries: Vec<gcalendar_core::policy::ConflictSummary>,
 
     selected: Option<String>,
+    /// 0.9.0: the occurrence start the user opened for the selected event
+    /// (grid / overflow / agenda / up-next clicks set it; master-level
+    /// selection — palette, quick-add — clears it). The detail panel's
+    /// occurrence-exception actions act on this instant, falling back to
+    /// the master's base start when it is `None`.
+    selected_occurrence: Option<DateTime<Utc>>,
     palette_open: bool,
     palette_query: String,
     /// Cached FTS results for the current `palette_query` + account scope, so
@@ -853,6 +891,7 @@ impl GCalendarApp {
             conflicts,
             conflict_summaries,
             selected: None,
+            selected_occurrence: None,
             palette_open: false,
             palette_query: String::new(),
             palette_hits: None,
@@ -2137,6 +2176,7 @@ impl GCalendarApp {
         self.conflicts = conflicts;
         self.refresh_conflict_summaries();
         self.selected = None;
+        self.selected_occurrence = None;
         self.selected_account =
             self.accounts.iter().find(|a| a.is_primary).map(|a| a.id.clone());
         self.load_settings();
@@ -2513,14 +2553,7 @@ impl GCalendarApp {
         if db.upsert_event(e).is_err() {
             return;
         }
-        let payload = serde_json::json!({
-            "calendarId": e.calendar_id,
-            "summary": e.summary,
-            "start": Self::google_time(e, true),
-            "end": Self::google_time(e, false),
-            "status": "confirmed",
-            "colorId": e.color_id.map(|c| c.to_string()),
-        });
+        let payload = event_update_op_payload(e);
         let key = format!("op-{}-update", e.id);
         let _ = db.enqueue(
             &e.account_id,
@@ -2663,6 +2696,7 @@ impl GCalendarApp {
         self.notifications.retain(|n| !gone.contains(&n.event_id));
         if self.selected.as_deref().is_some_and(|id| gone.contains(id)) {
             self.selected = None;
+            self.selected_occurrence = None;
         }
         self.calendars.retain(|c| c.id != calendar_id);
         self.palette_hits = None;
@@ -3172,6 +3206,7 @@ impl GCalendarApp {
             }
             EscTarget::Detail => {
                 self.selected = None;
+                self.selected_occurrence = None;
                 self.editor_open = false;
             }
             EscTarget::MonthOverflow => {
@@ -4286,7 +4321,8 @@ mod tests {
         MotionMode, OAuthWizard, OverlaySnapshot, QuickAddMode, SearchFilter, SystemClock,
         ThemeMode, ViewMode,
         data::{demo_accounts, demo_calendars, demo_events, demo_task_lists, demo_tasks},
-        demo_conflicts, draw_oauth_wizard, event_reminders_op_payload, key_action, mask_secret,
+        demo_conflicts, draw_oauth_wizard, event_reminders_op_payload, event_update_op_payload,
+        key_action, mask_secret,
         next_esc_target, oauth_first_incomplete_step, oauth_step_complete,
         pending_events_for_calendar, plan_calendar_delete, sidebar_auto_collapsed, ui,
         SIDEBAR_AUTO_COLLAPSE_FLOOR_PX, REMINDER_TICK_SECS,
@@ -4561,6 +4597,42 @@ mod tests {
         assert_eq!(queued["reminders"]["overrides"][0]["method"], "email");
         assert_eq!(queued["reminders"]["overrides"][0]["minutes"], 30);
         assert_eq!(queued["sendUpdates"], "none");
+    }
+
+    // ---- 0.9.0: the update op carries the edited recurrence lines ----
+
+    #[test]
+    fn event_update_op_payload_carries_recurrence_lines_and_omits_them_when_not_recurring() {
+        // Non-recurring: no `recurrence` key at all (PATCH leaves it untouched).
+        let plain = d34_ev("e1", "cal-x");
+        let payload = event_update_op_payload(&plain);
+        assert!(payload.get("recurrence").is_none());
+        assert_eq!(payload["calendarId"], "cal-x");
+
+        // Skip this occurrence: the edited master's rule + EXDATE ride along
+        // as Google `recurrence` lines so the skip reaches the remote series.
+        let mut e = d34_ev("e1", "cal-x");
+        e.rrule = Some("FREQ=WEEKLY;BYDAY=SU".into());
+        e.exdates = vec!["20261220T090000Z".into()];
+        let payload = event_update_op_payload(&e);
+        assert_eq!(
+            payload["recurrence"],
+            serde_json::json!(["RRULE:FREQ=WEEKLY;BYDAY=SU", "EXDATE:20261220T090000Z"]),
+        );
+
+        // End this and following: the UNTIL cut is in the RRULE line; rdates
+        // (if any) are sent after EXDATE in RFC 5545 order.
+        let mut cut = d34_ev("e2", "cal-x");
+        cut.rrule = Some("FREQ=WEEKLY;BYDAY=SU;UNTIL=20261220T085959Z".into());
+        cut.rdates = vec!["20261227T090000Z".into()];
+        let payload = event_update_op_payload(&cut);
+        assert_eq!(
+            payload["recurrence"],
+            serde_json::json!([
+                "RRULE:FREQ=WEEKLY;BYDAY=SU;UNTIL=20261220T085959Z",
+                "RDATE:20261227T090000Z",
+            ]),
+        );
     }
 
     // ---- task D21: the Esc cascade priority ----
@@ -5174,6 +5246,7 @@ END:VCALENDAR
                 crate::parse_conflict_label,
             ),
             selected: None,
+            selected_occurrence: None,
             palette_open: false,
             palette_query: String::new(),
             palette_hits: None,

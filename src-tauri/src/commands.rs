@@ -427,7 +427,7 @@ fn calendar_save_in(
         }
     };
     // Same validation entries as events_create — Calendar::validate mirrors
-    // Event's rules (summary required, palette slot 1..=11).
+    // Event's rules (summary required, palette slot 1..=11 or custom colours 12+).
     for p in cal.validate() {
         return Err(localize_validation(locale, &p));
     }
@@ -435,7 +435,24 @@ fn calendar_save_in(
     // D33 swatch pair: background = the chosen palette hex, foreground = the
     // 0.35-luminance WCAG pick. No color chosen → columns keep their values.
     if let Some(cid) = cal.color_id {
-        let bg = gcalendar_core::palette::EVENT_HEXES[(cid - 1) as usize];
+        let bg = if (1..=11).contains(&cid) {
+            gcalendar_core::palette::EVENT_HEXES[(cid - 1) as usize]
+        } else {
+            // 0.11.0: custom colour slot (id 12+) — resolve the hex from the
+            // `custom_colors` settings row; an empty slot (the colour was
+            // removed afterwards) falls back to the last palette slot.
+            let customs = db
+                .setting("custom_colors")
+                .ok()
+                .flatten()
+                .map(|raw| gcalendar_core::palette::sanitize_custom_colors(&[raw]))
+                .unwrap_or_default();
+            let idx = (cid as usize).saturating_sub(gcalendar_core::palette::FIRST_CUSTOM_ID as usize);
+            customs
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| gcalendar_core::palette::EVENT_HEXES.last().unwrap().to_string())
+        };
         let fg = gcalendar_core::palette::calendar_foreground(bg);
         db.set_calendar_colors(&cal.id, bg, fg).map_err(err)?;
     }
@@ -2451,10 +2468,9 @@ mod tests {
             calendar_save_in(&db, "en", None, "   ", None, None, None).unwrap_err(),
             "summary is required"
         );
-        assert_eq!(
-            calendar_save_in(&db, "en", None, "X", None, Some(12), None).unwrap_err(),
-            "color_id must be within the 11-color Google palette"
-        );
+        // 0.11.0: custom colour ids (12+) are valid; slot 0 is not.
+        let stored = calendar_save_in(&db, "en", None, "X", None, Some(12), None).unwrap();
+        db.remove_calendar(&stored).unwrap();
         assert_eq!(
             calendar_save_in(&db, "en", None, "X", None, Some(0), None).unwrap_err(),
             "color_id must be within the 11-color Google palette"
@@ -4209,8 +4225,9 @@ END:VCALENDAR
             .unwrap_err(),
             "reminder amount must be 0..=40320 minutes"
         );
+        // 0.11.0: custom colour ids (12+) pass validation; 0 is out of range
         assert_eq!(
-            events_create(s.clone(), "a1".into(), "c1".into(), mk(json!({"colorId": 12}))).unwrap_err(),
+            events_create(s.clone(), "a1".into(), "c1".into(), mk(json!({"colorId": 0}))).unwrap_err(),
             "color_id must be within the 11-color Google palette"
         );
         // a colorId beyond u8 is refused, not truncated into the palette
