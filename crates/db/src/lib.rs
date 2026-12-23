@@ -1946,6 +1946,34 @@ CREATE VIRTUAL TABLE calendars_fts USING fts5(
         Ok(id)
     }
 
+    /// 0.15.0: re-insert a template under its *existing* id (the undo path of
+    /// the template-delete toast). Unlike [`Db::add_event_template`] — which
+    /// mints a fresh millisecond id for brand-new rows — this keeps the
+    /// deleted row's id so the restored template is byte-identical to the
+    /// one that was removed (`INSERT OR REPLACE`, `created_at` re-stamped).
+    pub fn upsert_event_template(&self, t: &EventTemplate) -> Result<()> {
+        debug_assert!(!t.id.is_empty(), "upsert keeps the stored id");
+        let now = Utc::now();
+        self.conn.execute(
+            "INSERT OR REPLACE INTO event_templates(id, name, title, description, location, duration_minutes, color_id, calendar_id, recurrence, reminders_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                t.id,
+                t.name,
+                t.title,
+                t.description,
+                t.location,
+                t.duration_minutes,
+                t.color_id,
+                t.calendar_id,
+                t.recurrence,
+                t.reminders_json,
+                iso(&now),
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Delete a template by id (no-op when the id is unknown — mirrors
     /// [`Db::delete_saved_search`]).
     pub fn delete_event_template(&self, id: &str) -> Result<()> {

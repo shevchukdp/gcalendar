@@ -162,6 +162,10 @@ fn en() -> HashMap<&'static str, &'static str> {
         "events.delete_series_title" => "Delete recurring series",
         "events.delete_series_confirm" => "Delete “{}”? The whole recurring series will be removed, not just this occurrence.",
         "events.delete_series_action" => "Delete series",
+        // 0.15.0 undo toasts for the safe deletes (fixed wording — the toast
+        // appends its own Undo button, mirroring `detail.event_deleted`)
+        "templates.deleted_undo" => "Template deleted",
+        "events.series_deleted_undo" => "Recurring series deleted",
         "quickadd.title_placeholder" => "Add a title",
         "quickadd.visibility" => "Visibility",
         "search" => "Search",
@@ -867,6 +871,9 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "events.delete_series_title" => "Удалить повторяющуюся серию",
         "events.delete_series_confirm" => "Удалить «{}»? Будет удалена вся повторяющаяся серия, а не только это событие.",
         "events.delete_series_action" => "Удалить серию",
+        // 0.15.0 toast отмены безопасного удаления (шаблон и серия)
+        "templates.deleted_undo" => "Шаблон удалён",
+        "events.series_deleted_undo" => "Повторяющаяся серия удалена",
         "quickadd.title_placeholder" => "Добавить название",
         "quickadd.visibility" => "Видимость",
         "search" => "Поиск",
@@ -1548,6 +1555,9 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "events.delete_series_title" => "Видалити повторювану серію",
         "events.delete_series_confirm" => "Видалити «{}»? Буде видалено всю повторювану серію, а не лише цю подію.",
         "events.delete_series_action" => "Видалити серію",
+        // 0.15.0 toast скасування безпечного видалення (шаблон і серія)
+        "templates.deleted_undo" => "Шаблон видалено",
+        "events.series_deleted_undo" => "Повторювану серію видалено",
         "quickadd.title_placeholder" => "Додати назву",
         "quickadd.visibility" => "Видимість",
         "search" => "Пошук",
@@ -2377,6 +2387,9 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "events.delete_series_title" => "Wiederkehrende Serie löschen",
         "events.delete_series_confirm" => "„{}“ löschen? Die gesamte wiederkehrende Serie wird entfernt, nicht nur dieser Termin.",
         "events.delete_series_action" => "Serie löschen",
+        // 0.15.0 Undo-Toast für das sichere Löschen (Vorlage und Serie)
+        "templates.deleted_undo" => "Vorlage gelöscht",
+        "events.series_deleted_undo" => "Wiederkehrende Serie gelöscht",
         "quickadd.title_placeholder" => "Titel hinzufügen",
         "quickadd.visibility" => "Sichtbarkeit",
         "search" => "Suche",
@@ -3452,6 +3465,26 @@ mod tests {
         }
         // de carries its own undo label, not the English one
         assert_eq!(tr("de", "common.undo").as_deref(), Some("Rückgängig"));
+    }
+
+    #[test]
+    fn s15_safe_delete_undo_keys_resolve_in_every_locale() {
+        // 0.15.0: the safe-delete undo toasts (`templates.deleted_undo`,
+        // `events.series_deleted_undo`) exist with real, locale-specific,
+        // non-empty values in all four catalogs — same rules as D24.
+        for tag in SUPPORTED_LOCALES {
+            for key in ["templates.deleted_undo", "events.series_deleted_undo"] {
+                let v = tr(tag, key).unwrap_or_else(|| panic!("{tag} missing {key}"));
+                assert!(!v.trim().is_empty(), "{tag} empty value for {key}");
+                assert_ne!(v, key, "{tag} fell back to the raw key {key}");
+            }
+        }
+        // ru/uk/de are real translations, not the English values
+        for key in ["templates.deleted_undo", "events.series_deleted_undo"] {
+            for tag in ["ru", "uk", "de"] {
+                assert_ne!(tr(tag, key), tr("en", key), "{tag} did not translate {key}");
+            }
+        }
     }
 
     #[test]
