@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+<<<<<<< HEAD
 ## [0.12.0] - 2026-12-23
 
 ### Highlights
@@ -17,12 +18,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `src/main.rs`: `event_insert_op_payload` (insert ops — Quick Add and the 0.10.0 duplicate path) and `append_event_full_fidelity` now ride along with both update and insert payloads: `recurrence` (RFC 5545 lines, RRULE first, then EXDATE/RDATE), `attendees` (the stored list, in the google crate's `GAttendee` wire shape), `organizer` (email), `conferenceData` (uri + label entry points), and `visibility` (only when it deviates from Google's default) — every field omitted when empty, so PATCH bodies stay minimal (an absent field is untouched).
 - `crates/google/src/dto.rs`: `GAttendee`/`GConference`/`GEntryPoint` gained `skip_serializing_if = "Option::is_none"` so the write side never emits null/empty noise; the read side (`default`) is unchanged.
-- 4 new payload-shape tests in `src/main.rs` (recurring + attendees carries every field; plain event omits all full-fidelity fields; insert recurring carries the recurrence lines; fully-dressed event round-trips).
+- 5 new payload-shape tests in `src/main.rs` (recurring + attendees carries every field; plain event omits all full-fidelity fields; insert recurring carries the recurrence lines; plain insert stays minimal; 0.10.0 duplicate with attendees carries them through).
 
 ### Changed
 
 - `crates/sync/src/lib.rs`: the op executor forwards the new optional fields through to the Google API request builders (recurrence lines and the attendee/organizer/conference blocks) — verified against the existing flush path, no behaviour change for accounts without Google.
 - Version 0.9.0 → 0.12.0 (workspace, Tauri, npm, installer, both lockfiles).
+=======
+## [0.11.0] - 2026-12-23
+
+### Highlights
+
+- **Add your own event colors — pick any hex and it appears everywhere: grid, pickers, search chips, ICS export.** In Settings → Appearance (or right inside the event color picker) choose any color with the color button; it is saved to the `custom_colors` setting and becomes a new slot in the event palette (ids 12, 13, …), so every surface that shows an event color — week/day/month/agenda grids, the calendar form swatches, the event detail picker, the 0.7.0 search color chips and `.ics` export — uses it consistently. Custom colors are case-insensitively de-duplicated, invalid hex is dropped, and removing a color in Appearance takes it out of the palette.
+
+### Added
+
+- `crates/core/src/palette.rs`: `FIRST_CUSTOM_ID` (12), `normalize_custom_hex` (`#RRGGBB` uppercase, trims, accepts optional `#`), `sanitize_custom_colors` (order-preserving, case-insensitive dedup, invalid entries dropped), `effective_palette(preset, custom)` returning the preset's 11 colors plus user customs with stable ids 12, 13, … — an empty custom list is exactly the 11 preset colors. 4 unit tests cover preset+custom ids, dedup, invalid-hex dropping and the empty case
+- `crates/core/src/models.rs`: `is_valid_color_id` (any id >= 1) shared by `Event::validate` and `Calendar::validate`, so custom ids 12..=255 are accepted while id 0 still errors with the same message; edge + inline tests updated
+- `crates/core/src/ics.rs`: `export_ics_with_palette` / `export_ics_expanded_with_palette` write the RFC 7986 `COLOR:#RRGGBB` line resolved through the effective palette (preset slots and custom ids); the legacy `export_ics` / `export_ics_expanded` signatures delegate with no palette and remain unchanged
+- `crates/core/tests/ics.rs`: palette export test — custom id 12 emits `COLOR:#0A84FF`, preset slot 1 emits `COLOR:#D50000`, legacy export has no `COLOR:` line
+- `src/ui.rs`: `custom_event_colors` / `write_custom_event_colors` / `add_custom_event_color` (persisted to the `custom_colors` settings row as a JSON array via `db_set`), `effective_event_palette`, `palette_color_for`, `color_name_for` (custom ids show their hex), `calendar_row_color_for`; grid cells, calendar form swatch grid, calendar delete dot, event detail picker, search color chips and the Appearance "Custom colors" section all read the effective palette; "Add custom color" color button in the event picker and Appearance
+- `src/main.rs`: `export_ics_range` uses `export_ics_expanded_with_palette` with the effective palette
+- i18n: `colors.custom`, `colors.add_custom`, `settings.custom_colors`, `settings.custom_colors_empty` in all four Rust catalogs (`crates/i18n/src/lib.rs`) and all four TS records (`src/lib/i18n.ts`), added to `NEW_KEYS` in `src/lib/smoke.test.ts`
+
+### Changed
+
+- Version 0.8.0 → 0.11.0 (workspace, Tauri, npm, installer, both lockfiles)
+## [0.10.0] - 2026-12-23
+
+### Highlights
+
+- **Duplicate any event in one click — recurring events copy to the next occurrence, others to the next day.** Open an event and hit the copy icon in the detail panel's header: an independent copy appears, titled with the original name plus a localized "(copy)" marker. If the event repeats, the copy lands on the next occurrence (weekly → +7 days, monthly → +1 month, daily → +1 day, yearly → +1 year); anything else lands on the next day. Time of day and duration are preserved — a Jan 31 monthly event copies to Feb 28/29, not Mar 2/3.
+- **Everything carries over.** Location, description, colour, target calendar, reminders and the full recurrence rule (including exception dates and extra dates) are copied with the event. The original stays untouched, and the copy is a brand-new local event that syncs to Google like any quick-added one (queued in the outbox; works fully offline).
+
+### Added
+
+- `src/ui.rs`: "Duplicate" action in the event detail panel (painted `Copy` glyph in the header cluster, between Pencil and Trash) → `duplicate_event_from_detail`: fresh `local-{ms}` id, localized title suffix (`event.duplicate_suffix`), start via core `duplicate_shift`, original duration preserved; persisted through the existing Quick-Add path (`persist_event` = local row + outbox `insert` op for Google accounts); the copy is selected so it shows in the detail panel and grid immediately. No confirm dialog — same immediate-action style as the other panel actions.
+- `crates/core/src/recurrence.rs`: pure helpers `duplicate_shift(start, rrule)` (weekly +7 d, monthly +1 mo clamped to month end, daily +1 d, yearly +1 y, none/unparseable +1 d) and `duplicate_event(ev, new_id, title_suffix)` (copies all fields, resets identity: no external_id/etag/source_key/series linkage); re-exported from `gcalendar-core`
+- i18n: `event.duplicate` ("Duplicate" / "Дублировать" / "Дублювати" / "Duplizieren") and `event.duplicate_suffix` ("(copy)" / "(копия)" / "(копія)" / "(Kopie)") in all four Rust catalogs + all four TS records; `src/lib/smoke.test.ts` `NEW_KEYS` updated with both keys + authoritative value checks
+- Tests: recurrence unit tests (weekly/daily/none/unparseable shifts, monthly overflow Jan 31 → Feb 28 2027 and Feb 29 2028, field-copy + identity-reset behaviour, empty-title edge case) + db test `duplicate_event_produces_an_independent_copy` (reminders + weekly rule: both rows exist, different ids, copy shifted +7 d, original unchanged)
+
+### Changed
+
+- Version 0.8.0 → 0.10.0 (workspace, Tauri, npm, installer, both lockfiles)
+>>>>>>> origin/main
 ## [0.9.0] - 2026-12-22
 
 ### Highlights
@@ -44,7 +83,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Version 0.8.0 → 0.9.0 (workspace, Tauri, npm, installer, `package-lock.json`)
-
 ## [0.8.0] - 2026-12-22
 
 ### Highlights

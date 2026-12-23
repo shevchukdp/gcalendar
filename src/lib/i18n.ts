@@ -375,6 +375,8 @@ export const EN: Cat = {
   "detail.edit": "Edit",
   "detail.delete": "Delete",
   "detail.close": "Close",
+  // 0.10.0 duplicate action (detail panel copy glyph + title suffix)
+  "event.duplicate": "Duplicate", "event.duplicate_suffix": "(copy)",
   // calendar delete confirm dialog (task D34): plural-safe count line keys
   "calendars.delete_title": "Delete calendar",
   "calendars.delete_confirm": "Delete “{}”? This can’t be undone.",
@@ -495,6 +497,10 @@ export const EN: Cat = {
   "preset.Ocean": "Ocean",
   "preset.Forest": "Forest",
   "preset.Berry": "Berry",
+  "colors.custom": "Custom color",
+  "colors.add_custom": "Add custom color",
+  "settings.custom_colors": "Custom colors",
+  "settings.custom_colors_empty": "No custom colors yet",
   "settings.section_calendar": "Calendar",
   "settings.default_view": "Default view",
   "settings.week_starts": "Week starts on",
@@ -931,6 +937,8 @@ export const RU: Cat = {
   "detail.edit": "Изменить",
   "detail.delete": "Удалить",
   "detail.close": "Закрыть",
+  // 0.10.0 duplicate action
+  "event.duplicate": "Дублировать", "event.duplicate_suffix": "(копия)",
   // calendar delete confirm dialog (task D34)
   "calendars.delete_title": "Удалить календарь",
   "calendars.delete_confirm": "Удалить «{}»? Это действие нельзя отменить.",
@@ -1050,6 +1058,10 @@ export const RU: Cat = {
   "preset.Ocean": "Океан",
   "preset.Forest": "Лес",
   "preset.Berry": "Ягода",
+  "colors.custom": "Свой цвет",
+  "colors.add_custom": "Добавить свой цвет",
+  "settings.custom_colors": "Свои цвета",
+  "settings.custom_colors_empty": "Своих цветов пока нет",
   "settings.section_calendar": "Календарь",
   "settings.default_view": "Представление по умолчанию",
   "settings.week_starts": "Неделя начинается с",
@@ -1486,6 +1498,8 @@ export const UK: Cat = {
   "detail.edit": "Змінити",
   "detail.delete": "Видалити",
   "detail.close": "Закрити",
+  // 0.10.0 duplicate action
+  "event.duplicate": "Дублювати", "event.duplicate_suffix": "(копія)",
   // calendar delete confirm dialog (task D34)
   "calendars.delete_title": "Видалити календар",
   "calendars.delete_confirm": "Видалити «{}»? Цю дію не можна скасувати.",
@@ -1605,6 +1619,10 @@ export const UK: Cat = {
   "preset.Ocean": "Океан",
   "preset.Forest": "Ліс",
   "preset.Berry": "Ягода",
+  "colors.custom": "Власний колір",
+  "colors.add_custom": "Додати власний колір",
+  "settings.custom_colors": "Власні кольори",
+  "settings.custom_colors_empty": "Власних кольорів ще немає",
   "settings.section_calendar": "Календар",
   "settings.default_view": "Подання за замовчуванням",
   "settings.week_starts": "Тиждень починається з",
@@ -2046,6 +2064,8 @@ export const DE: Cat = {
   "detail.edit": "Bearbeiten",
   "detail.delete": "Löschen",
   "detail.close": "Schließen",
+  // 0.10.0 duplicate action
+  "event.duplicate": "Duplizieren", "event.duplicate_suffix": "(Kopie)",
   // calendar delete confirm dialog (task D34)
   "calendars.delete_title": "Kalender löschen",
   "calendars.delete_confirm": "„{}“ löschen? Dies kann nicht rückgängig gemacht werden.",
@@ -2166,6 +2186,10 @@ export const DE: Cat = {
   "preset.Ocean": "Ozean",
   "preset.Forest": "Wald",
   "preset.Berry": "Beere",
+  "colors.custom": "Eigene Farbe",
+  "colors.add_custom": "Eigene Farbe hinzufügen",
+  "settings.custom_colors": "Eigene Farben",
+  "settings.custom_colors_empty": "Noch keine eigenen Farben",
   "settings.section_calendar": "Kalender",
   "settings.default_view": "Standardansicht",
   "settings.week_starts": "Woche beginnt am",

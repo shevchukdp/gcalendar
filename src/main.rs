@@ -2376,7 +2376,11 @@ impl GCalendarApp {
             .filter(|(ev, _)| seen.insert(ev.id.clone()))
             .map(|(ev, _)| ev)
             .collect();
-        let doc = gcalendar_core::export_ics_expanded(&events, from, to);
+        // 0.11.0: resolve colours against the effective palette (preset
+        // slots + user-defined custom colours) so exported files carry the
+        // same colour the grid shows.
+        let palette = ui::effective_event_palette(self);
+        let doc = gcalendar_core::export_ics_expanded_with_palette(&events, from, to, &palette);
         let dir = self.data_dir.clone().unwrap_or_else(std::env::temp_dir);
         let file = dir.join(format!("gcalendar-{}.ics", from.format("%Y-%m-%d")));
         self.status_line = match std::fs::write(&file, doc) {

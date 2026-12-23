@@ -393,18 +393,25 @@ fn status_visibility_color_mapping() {
 
 #[test]
 fn color_id_outside_palette_is_parsed_without_range_check() {
-    // Documented gap: `map_event` parses any `u8`, so "0" and "12" survive
-    // mapping even though Google's palette is 1..=11 (`Event::validate`
-    // flags them downstream). Guards against silent behaviour changes.
-    for wire in ["0", "12", "255"] {
+    // Documented gap: `map_event` parses any `u8`. Since 0.11.0,
+    // `Event::validate` accepts any id >= 1 (the 11 palette slots plus the
+    // custom-colour slots allocated from 12), so only "0" is flagged.
+    for wire in ["12", "255"] {
         let g = ev(&format!(r#"{{"id":"c","colorId":"{wire}","start":{{"date":"2026-12-15"}}}}"#));
         let e = map_event(&g, "a", "c", "l");
         assert_eq!(e.color_id, wire.parse::<u8>().ok());
         assert!(
-            e.validate().iter().any(|m| m.contains("color_id")),
-            "out-of-palette colorId {wire} must be rejected by validate()"
+            !e.validate().iter().any(|m| m.contains("color_id")),
+            "custom-range colorId {wire} is valid since 0.11.0"
         );
     }
+    let g = ev(r#"{"id":"c","colorId":"0","start":{"date":"2026-12-15"}}"#);
+    let e = map_event(&g, "a", "c", "l");
+    assert_eq!(e.color_id, Some(0));
+    assert!(
+        e.validate().iter().any(|m| m.contains("color_id")),
+        "colorId 0 must be rejected by validate()"
+    );
 }
 
 #[test]
