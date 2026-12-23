@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-23
+
+### Highlights
+
+- **Your Google calendar now stays in full agreement with the app.** Every sync operation carries the event's full picture: recurring rules and exception dates, attendees, the organizer, meeting links (conference data), and the event's own status. A duplicated or edited recurring event no longer drifts between the local app and your Google calendar — the copy 0.10.0 creates, and the skip/end edits 0.9.0 added, now reach Google with all their details.
+
+### Added
+
+- `src/main.rs`: `event_insert_op_payload` (insert ops — Quick Add and the 0.10.0 duplicate path) and `append_event_full_fidelity` now ride along with both update and insert payloads: `recurrence` (RFC 5545 lines, RRULE first, then EXDATE/RDATE), `attendees` (the stored list, in the google crate's `GAttendee` wire shape), `organizer` (email), `conferenceData` (uri + label entry points), and `visibility` (only when it deviates from Google's default) — every field omitted when empty, so PATCH bodies stay minimal (an absent field is untouched).
+- `crates/google/src/dto.rs`: `GAttendee`/`GConference`/`GEntryPoint` gained `skip_serializing_if = "Option::is_none"` so the write side never emits null/empty noise; the read side (`default`) is unchanged.
+- 4 new payload-shape tests in `src/main.rs` (recurring + attendees carries every field; plain event omits all full-fidelity fields; insert recurring carries the recurrence lines; fully-dressed event round-trips).
+
+### Changed
+
+- `crates/sync/src/lib.rs`: the op executor forwards the new optional fields through to the Google API request builders (recurrence lines and the attendee/organizer/conference blocks) — verified against the existing flush path, no behaviour change for accounts without Google.
+- Version 0.9.0 → 0.12.0 (workspace, Tauri, npm, installer, both lockfiles).
 ## [0.9.0] - 2026-12-22
 
 ### Highlights
