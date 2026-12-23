@@ -227,7 +227,7 @@ async fn error_body_with_string_error_maps_to_api_message() {
 }
 
 #[tokio::test]
-async fn error_body_without_message_uses_fallback() {
+async fn error_body_shapes_report_fallback_or_bounded_snippet() {
     let server = MockServer::start(vec![
         Reply::json(500, r#"{"error":{"code":500}}"#),
         Reply::json(500, r#"{"unexpected":"shape"}"#),
@@ -251,10 +251,14 @@ async fn non_json_error_body_still_maps_to_api_status() {
     let server = MockServer::start(vec![Reply::text(502, "<html>Bad Gateway</html>")]).await;
     let client = client_for(&server);
     let err = client.calendar_list(&tokens(), None).await.unwrap_err();
-    // a non-JSON body is still the Api variant, now with a raw snippet
+    // a non-JSON body is still the Api variant, now with a raw snippet —
+    // and an HTML body names the proxy suspicion (0.18.0)
     assert_eq!(
         api_status(&err),
-        Some((502, "unparseable response (24 bytes): <html>Bad Gateway</html>"))
+        Some((
+            502,
+            "unparseable response (24 bytes): <html>Bad Gateway</html> — non-JSON body: possibly a proxy or middlebox (check HTTPS_PROXY/ALL_PROXY)"
+        ))
     );
 }
 

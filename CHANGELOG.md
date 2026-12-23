@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-23
+
+### Highlights
+
+- **If a sync error comes from a proxy instead of Google, the status line now says so.** When the response body is an HTML page (what a proxy or middlebox returns in place of Google's JSON), the error message appends "non-JSON body: possibly a proxy or middlebox (check HTTPS_PROXY/ALL_PROXY)" — so a blocked or misconfigured proxy is obvious at a glance instead of an opaque "error".
+- **Under-the-hood cleanup, no behaviour changes:** dead code from the 0.13.0 template-delete hand-off removed, the "Saved as template" status line simplified, and a stale test name corrected.
+
+### Changed
+
+- `crates/google/src/client.rs`: `error_message_from_body` appends the proxy/middlebox hint when the unparseable body looks like HTML (starts with `<` or contains `<html`); JSON-error extraction and the plain-snippet path unchanged
+- `src/ui.rs`: dropped the dead `pending-template-delete` persisted block (nothing ever wrote the id; the live path calls `open_template_delete_modal` directly) — 0.13.0 review nit
+- `src/main.rs`: `save_event_as_template` status line joins the template name directly (`templates.saved` has no `{}` placeholder in any locale; the old `line == tpl` comparison was ceremony) — 0.13.0 review nit
+- `crates/google/tests/http_client.rs`: stale test name `error_body_without_message_uses_fallback` → `error_body_shapes_report_fallback_or_bounded_snippet`; the exact-message assertion now expects the proxy hint; the prefix/snippet assertions keep passing unchanged
+- Version 0.17.0 → 0.18.0 (workspace, Tauri, npm, installer, both lockfiles)
+
 ## [0.17.0] - 2026-12-23
 
 ### Highlights

@@ -241,7 +241,22 @@ impl HttpGoogle {
             },
             None => {
                 let snippet: String = String::from_utf8_lossy(body).chars().take(120).collect();
-                format!("unparseable response ({} bytes): {}", body.len(), snippet.trim())
+                let trimmed = snippet.trim();
+                // An HTML error page almost never comes from Google's APIs —
+                // it is a proxy or middlebox answering in our place (0.18.0:
+                // name that suspicion in the message so the status line is
+                // actionable in the field).
+                let looks_like_html =
+                    trimmed.starts_with('<') || trimmed.to_ascii_lowercase().contains("<html");
+                if looks_like_html {
+                    format!(
+                        "unparseable response ({} bytes): {} — non-JSON body: possibly a proxy or middlebox (check HTTPS_PROXY/ALL_PROXY)",
+                        body.len(),
+                        trimmed
+                    )
+                } else {
+                    format!("unparseable response ({} bytes): {}", body.len(), trimmed)
+                }
             }
         }
     }

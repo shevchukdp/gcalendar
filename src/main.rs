@@ -2169,12 +2169,10 @@ impl GCalendarApp {
         }
         self.reload_event_templates();
         let tpl = gcalendar_i18n::tr(&self.locale, "templates.saved").unwrap_or_default();
-        let line = gcalendar_i18n::fmt_msg(&tpl, &[&t.name]);
-        self.status_line = if line == tpl {
-            gcalendar_i18n::fmt_msg("{} — {}", &[&tpl, &t.name])
-        } else {
-            line
-        };
+        // templates.saved carries no {} placeholder in any locale, so the
+        // name is always appended via the join (0.18.0 housekeeping: the
+        // old `line == tpl` comparison was ceremony around that fact).
+        self.status_line = gcalendar_i18n::fmt_msg("{} — {}", &[&tpl, &t.name]);
         true
     }
 
