@@ -161,6 +161,8 @@ describe("i18n", () => {
     "rec.make_recurring.confirm", "rec.make_recurring.cancel",
     // 0.16.0 make-it-one-off
     "rec.make_one_off", "rec.make_one_off_title", "rec.make_one_off_exdate_confirm",
+    // 0.17.0 partial-sync warning line
+    "sync.partial",
   ];
   it("key-set parity across the four TS catalogs (single ID source, spec §5.7)", () => {
     const enKeys = Object.keys(EN).sort();

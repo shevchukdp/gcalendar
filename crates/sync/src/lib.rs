@@ -119,6 +119,14 @@ pub struct SyncEngine<'a, C: GoogleApi> {
     pub client: &'a C,
 }
 
+/// 0.17.0 isolation contract: auth-class errors keep propagating out of
+/// `pull_once` — the account-level refresh/Reauth machinery in
+/// `pull_account` depends on them. Every other error is a per-calendar /
+/// per-task-list failure that the pass records and continues past.
+fn is_auth_error(e: &GoogleError) -> bool {
+    matches!(e, GoogleError::Api { status: 401, .. } | GoogleError::Reauth(_) | GoogleError::Auth(_))
+}
+
 impl<'a, C: GoogleApi> SyncEngine<'a, C> {
     pub fn new(db: &'a Db, client: &'a C) -> Self {
         SyncEngine { db, client }
@@ -498,21 +506,21 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
             return Err(e);
         }
         match self.pull_once(tokens, account_id).await {
-            Ok(()) => Ok(AccountSyncState {
+            Ok(summary) => Ok(AccountSyncState {
                 account_id: account_id.to_string(),
                 last_sync: Some(Utc::now()),
                 attempt: 0,
-                last_error: None,
+                last_error: if summary.is_empty() { None } else { Some(summary) },
             }),
             Err(GoogleError::Api { status: 401, .. }) => {
                 // one refresh per pass, other accounts unaffected
                 self.refresh_once(account_id, tokens, client_id, client_secret).await?;
-                self.pull_once(tokens, account_id).await?;
+                let summary = self.pull_once(tokens, account_id).await?;
                 Ok(AccountSyncState {
                     account_id: account_id.to_string(),
                     last_sync: Some(Utc::now()),
                     attempt: 0,
-                    last_error: None,
+                    last_error: if summary.is_empty() { None } else { Some(summary) },
                 })
             }
             Err(GoogleError::Reauth(m)) => {
@@ -524,7 +532,14 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
     }
 
     /// One full pull pass for one account: calendars → events → tasks.
-    async fn pull_once(&self, t: &mut OAuthTokens, account_id: &str) -> Result<(), GoogleError> {
+    ///
+    /// Isolation contract (0.17.0): a failure on ONE calendar (or in the
+    /// tasks section) never aborts the rest of the account — it is recorded
+    /// in the returned string (failures joined with "; ", "" when clean)
+    /// and the pass continues. Auth-class errors are the exception: they
+    /// keep propagating exactly as before, because the account-level
+    /// refresh/Reauth machinery in `pull_account` depends on them.
+    async fn pull_once(&self, t: &mut OAuthTokens, account_id: &str) -> Result<String, GoogleError> {
         let (items, next) = self.client.calendar_list(t, None).await?;
         for (i, it) in items.iter().enumerate() {
             let local_id = format!("cal-{account_id}-{}", i.max(0));
@@ -571,6 +586,10 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
             .into_iter()
             .filter(|c| c.is_selected)
             .collect();
+        // 0.17.0 isolation: per-calendar / per-task-list failures are
+        // collected here instead of aborting the whole account pass; the
+        // joined summary rides out as `AccountSyncState::last_error`.
+        let mut failures: Vec<String> = Vec::new();
         for cal in selected {
             let Some(ext) = cal.external_id.clone() else {
                 // A local calendar whose remote insert has not landed yet:
@@ -578,50 +597,81 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
                 // id would 404), and the push direction creates it.
                 continue;
             };
-            let outcome = self.client.events_list(t, &ext, cal.sync_token.as_deref()).await?;
-            match outcome {
-                PullOutcome::Gone => {
-                    self.db.set_calendar_sync_token(&cal.id, None)?;
-                    match self.client.events_list(t, &ext, None).await {
-                        // Even the cursor-less full resync cannot find the
-                        // calendar: it is gone on the remote (deleted or
-                        // suspended). Drop the local row — its events and
-                        // outbox ops with it — so it 404s no more, and keep
-                        // syncing the rest of the account's calendars. One
-                        // dead calendar used to abort the whole pull and
-                        // hide every other calendar's events. (This arm must
-                        // come BEFORE `Ok(full)` or the catch-all would
-                        // swallow the Gone outcome.)
-                        Ok(PullOutcome::Gone) => {
-                            self.db.remove_calendar(&cal.id)?;
-                        }
-                        Ok(full) => {
-                            // the resync hands out a fresh cursor — store it,
-                            // or the calendar would full-re-pull on every pass
-                            if let Some(tok) = sync_token_of(&full) {
-                                self.db.set_calendar_sync_token(&cal.id, Some(tok))?;
+            match self.client.events_list(t, &ext, cal.sync_token.as_deref()).await {
+                Err(e) if is_auth_error(&e) => return Err(e),
+                Err(e) => {
+                    eprintln!("gcalendar: pull failed for calendar {}: {e}", ext);
+                    failures.push(format!("calendar {ext}: {e}"));
+                    continue;
+                }
+                Ok(outcome) => match outcome {
+                    PullOutcome::Gone => {
+                        self.db.set_calendar_sync_token(&cal.id, None)?;
+                        match self.client.events_list(t, &ext, None).await {
+                            // Even the cursor-less full resync cannot find the
+                            // calendar: it is gone on the remote (deleted or
+                            // suspended). Drop the local row — its events and
+                            // outbox ops with it — so it 404s no more, and keep
+                            // syncing the rest of the account's calendars. One
+                            // dead calendar used to abort the whole pull and
+                            // hide every other calendar's events. (This arm must
+                            // come BEFORE `Ok(full)` or the catch-all would
+                            // swallow the Gone outcome.)
+                            Ok(PullOutcome::Gone) => {
+                                self.db.remove_calendar(&cal.id)?;
                             }
-                            self.apply_events(account_id, &cal.id, full, prev_sync);
+                            Ok(full) => {
+                                // the resync hands out a fresh cursor — store it,
+                                // or the calendar would full-re-pull on every pass
+                                if let Some(tok) = sync_token_of(&full) {
+                                    self.db.set_calendar_sync_token(&cal.id, Some(tok))?;
+                                }
+                                self.apply_events(account_id, &cal.id, full, prev_sync);
+                            }
+                            Err(e) if is_auth_error(&e) => return Err(e),
+                            Err(e) => {
+                                eprintln!("gcalendar: pull failed for calendar {}: {e}", ext);
+                                failures.push(format!("calendar {ext}: {e}"));
+                                continue;
+                            }
                         }
-                        Err(e) => return Err(e),
                     }
-                }
-                other => {
-                    if let Some(tok) = sync_token_of(&other) {
-                        self.db.set_calendar_sync_token(&cal.id, Some(tok))?;
+                    other => {
+                        if let Some(tok) = sync_token_of(&other) {
+                            self.db.set_calendar_sync_token(&cal.id, Some(tok))?;
+                        }
+                        self.apply_events(account_id, &cal.id, other, prev_sync);
                     }
-                    self.apply_events(account_id, &cal.id, other, prev_sync);
-                }
+                },
             }
         }
 
-        // tasks
-        let lists = self.client.task_lists(t).await?;
+        // tasks — isolated exactly like the calendar loop above: a Tasks-API
+        // hiccup must not undo the calendars that already applied. The task
+        // list upserts happen per list, so a `task_lists` failure skips the
+        // whole section; a per-list failure skips only that list.
+        let lists = match self.client.task_lists(t).await {
+            Ok(lists) => lists,
+            Err(e) if is_auth_error(&e) => return Err(e),
+            Err(e) => {
+                eprintln!("gcalendar: pull failed for tasks: {e}");
+                failures.push(format!("tasks: {e}"));
+                Vec::new()
+            }
+        };
         for (i, tl) in lists.iter().enumerate() {
             let local_id = format!("tl-{account_id}-{i}");
             let list = gcalendar_google::map_task_list(tl, account_id, &local_id);
             self.db.upsert_task_list(&list)?;
-            let tasks = self.client.tasks(t, &tl.id).await?;
+            let tasks = match self.client.tasks(t, &tl.id).await {
+                Ok(tasks) => tasks,
+                Err(e) if is_auth_error(&e) => return Err(e),
+                Err(e) => {
+                    eprintln!("gcalendar: pull failed for task list {}: {e}", tl.id);
+                    failures.push(format!("tasks list {id}: {e}", id = tl.id));
+                    continue;
+                }
+            };
             for (j, gt) in tasks.iter().enumerate() {
                 let local_task_id = format!("task-{account_id}-{i}-{j}");
                 let task = gcalendar_google::map_task(gt, account_id, &list.id, &local_task_id);
@@ -632,10 +682,12 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
                 }
             }
         }
-        // advance the per-account cursor only after a clean pass
+        // Advance the per-account LWW cursor after the pass: isolated
+        // failures ride out via the returned summary (0.17.0), and each
+        // calendar's own sync token governs its next incremental pull.
         let now = Utc::now();
         self.db.set_setting(&format!("last_sync:{account_id}"), &now.to_rfc3339())?;
-        Ok(())
+        Ok(failures.join("; "))
     }
 
     // ---------- push: per-calendar default reminders (B8, best-effort) ----------
@@ -1120,6 +1172,11 @@ mod tests {
         refreshes: std::sync::atomic::AtomicUsize,
         /// `refresh` fails with `invalid_grant` (dead grant → Reauth)
         fail_refresh_reauth: bool,
+        /// 0.17.0 isolation tests: these calendar ext ids fail `events_list`
+        /// with a plain 500 (a dead shared calendar shape)
+        fail_cal_events: Vec<String>,
+        /// 0.17.0 isolation tests: `task_lists` fails with a plain 500
+        fail_task_lists: bool,
         /// B9: every `sendUpdates` choice handed to `event_upsert`/`event_delete`,
         /// in call order (`None` = param omitted)
         su_seen: std::sync::Mutex<Vec<Option<SendUpdates>>>,
@@ -1148,6 +1205,8 @@ mod tests {
                 fail_patch_status: std::sync::atomic::AtomicUsize::new(0),
                 refreshes: std::sync::atomic::AtomicUsize::new(0),
                 fail_refresh_reauth: false,
+                fail_cal_events: vec![],
+                fail_task_lists: false,
                 su_seen: std::sync::Mutex::new(vec![]),
                 upsert_bodies: std::sync::Mutex::new(vec![]),
             }
@@ -1212,6 +1271,9 @@ mod tests {
             sync: Option<&str>,
         ) -> Result<PullOutcome, GoogleError> {
             self.seen_sync_tokens.lock().unwrap().push(sync.map(str::to_string));
+            if self.fail_cal_events.iter().any(|c| c == _cal) {
+                return Err(GoogleError::Api { status: 500, message: "dead calendar".into(), retry_after: None });
+            }
             if self.gone_cals.iter().any(|c| c == _cal) {
                 return Ok(PullOutcome::Gone);
             }
@@ -1312,6 +1374,9 @@ mod tests {
         }
 
         async fn task_lists(&self, _t: &OAuthTokens) -> Result<Vec<GTaskList>, GoogleError> {
+            if self.fail_task_lists {
+                return Err(GoogleError::Api { status: 500, message: "tasks down".into(), retry_after: None });
+            }
             Ok(vec![GTaskList { id: "l1".into(), title: Some("Work".into()), etag: None }])
         }
 
@@ -1750,6 +1815,50 @@ mod tests {
         db.enqueue("a1", "event", "e1", "insert", "k", Some(r#"{"calendarId":"primary","summary":"S"}"#), None, 0).unwrap();
         let done = engine.flush_outbox("a1", &mut t, "cid", "sec").await.unwrap();
         assert_eq!(done, 1);
+    }
+
+    #[tokio::test]
+    async fn one_dead_calendar_does_not_hide_the_others() {
+        let db = seeded();
+        let mut dead = calendar_row("c-dead", "a1", None);
+        dead.external_id = Some("dead@group.calendar.google.com".into());
+        dead.is_primary = false;
+        db.upsert_calendar(&dead).unwrap();
+        let mut alive = calendar_row("c-alive", "a1", None);
+        alive.external_id = Some("alive@group.calendar.google.com".into());
+        alive.is_primary = false;
+        db.upsert_calendar(&alive).unwrap();
+        let fake = Fake {
+            fail_cal_events: vec!["dead@group.calendar.google.com".into()],
+            ..Default::default()
+        };
+        let engine = SyncEngine::new(&db, &fake);
+        let mut t = tokens("a", Some("r"));
+        let st = engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+        let err = st.last_error.expect("partial failure surfaced in last_error");
+        assert!(err.contains("dead@group.calendar.google.com"), "{err}");
+        assert!(st.last_sync.is_some());
+        // the healthy calendar's events still landed (Fake serves the default event)
+        let evs = db
+            .list_events(Some(&["a1".to_string()]), DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC)
+            .unwrap();
+        assert!(!evs.is_empty(), "healthy calendar's events must still land");
+    }
+
+    #[tokio::test]
+    async fn tasks_failure_does_not_undo_applied_calendars() {
+        let db = seeded();
+        db.upsert_calendar(&calendar_row("c1", "a1", None)).unwrap();
+        let fake = Fake { fail_task_lists: true, ..Default::default() };
+        let engine = SyncEngine::new(&db, &fake);
+        let mut t = tokens("a", Some("r"));
+        let st = engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+        let err = st.last_error.expect("tasks failure surfaced in last_error");
+        assert!(err.contains("tasks"), "{err}");
+        let evs = db
+            .list_events(Some(&["a1".to_string()]), DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC)
+            .unwrap();
+        assert!(!evs.is_empty(), "calendars apply before the tasks section");
     }
 
     #[test]
