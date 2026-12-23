@@ -31,7 +31,9 @@ pub use policy::{
     local_naive, lww_resolve, reminder_key, same_identity, snap_minutes,
 };
 pub use search::{filter_hits, HitView, SearchFilter};
-pub use recurrence::{duplicate_event, duplicate_shift, expand_occurrences, occurrence_starts};
+pub use recurrence::{
+    duplicate_event, duplicate_shift, expand_occurrences, make_recurring, occurrence_starts,
+};
 pub use reminder_due::{
     scan_due, scan_due_default, DueReminder, DueScan, DueScanInput, FixedInstant, ReminderState,
     OVERDUE_WINDOW_MINS,

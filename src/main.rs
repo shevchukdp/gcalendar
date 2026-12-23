@@ -3198,9 +3198,8 @@ impl GCalendarApp {
     /// Snapshot of every overlay surface gcalendar can show, for
     /// [`next_esc_target`] and [`GCalendarApp::any_overlay_open`] (task D21).
     /// The migration + reminder-editor + calendar delete + calendar form +
-    /// calendar share + template delete + recurring delete modals keep their
-    /// state in egui's persisted data (ui.rs), so they are read back through
-    /// `ui::persisted_modals_open`.
+    /// calendar share + template delete + recurring delete + make-recurring modals keep their
+    /// state in egui's persisted data (ui.rs), so they are read back through    /// `ui::persisted_modals_open`.
     pub fn overlay_snapshot(&self, ctx: &egui::Context) -> OverlaySnapshot {
         let (
             migration_modal,
@@ -3209,8 +3208,7 @@ impl GCalendarApp {
             calendar_form_modal,
             calendar_share_modal,
             template_delete_modal,
-            recurring_delete_modal,
-        ) = ui::persisted_modals_open(ctx);
+            recurring_delete_modal,            make_recurring_modal,        ) = ui::persisted_modals_open(ctx);
         OverlaySnapshot {
             grid_card_drag: self.grid_card_drag.is_some(),
             grid_drag: self.grid_drag.is_some(),
@@ -3225,6 +3223,7 @@ impl GCalendarApp {
             ics_import_open: self.ics_import_open,
             conflicts_modal: ui::conflicts_modal_open(ctx),
             backup_modal: ui::backup_modal_open(ctx),
+            make_recurring_modal,
             palette_open: self.palette_open,
             quickadd_open: self.quickadd_open,
             storage_prompt: self.storage_prompt,
@@ -3247,8 +3246,7 @@ impl GCalendarApp {
     /// calendar delete dialog, the template delete dialog and the recurring
     /// series delete dialog (0.13.0), the calendar form modal and the
     /// Share-calendar modal (seven egui-persisted), the 0.4.1 conflicts modal
-    /// (eighth egui-persisted), the 0.5.3 backup & restore modal (ninth
-    /// egui-persisted), `grid_drag`, `grid_card_drag`.
+    /// (eighth egui-persisted), the 0.5.3 backup & restore modal (ninth    /// egui-persisted), `grid_drag`, `grid_card_drag`.
     ///
     /// Deliberately NOT included: reminder toasts — they are passive,
     /// non-modal cards with explicit dismiss/snooze buttons, and a stray
@@ -3261,8 +3259,7 @@ impl GCalendarApp {
             calendar_form_modal,
             calendar_share_modal,
             template_delete_modal,
-            recurring_delete_modal,
-        ) = ui::persisted_modals_open(ctx);
+            recurring_delete_modal,            make_recurring_modal,        ) = ui::persisted_modals_open(ctx);
         self.palette_open
             || self.quickadd_open
             || self.editor_open
@@ -3281,6 +3278,7 @@ impl GCalendarApp {
             || recurring_delete_modal
             || calendar_form_modal
             || calendar_share_modal
+            || make_recurring_modal
             || self.month_overflow.is_some()
     }
 
@@ -3307,6 +3305,7 @@ impl GCalendarApp {
             EscTarget::IcsImport => self.ics_import_open = false,
             EscTarget::ConflictsModal => ui::close_conflicts_modal(ctx),
             EscTarget::BackupModal => ui::close_backup_modal(ctx),
+            EscTarget::MakeRecurringModal => ui::close_make_recurring_modal(ctx),
             EscTarget::Palette => self.palette_open = false,
             EscTarget::QuickAdd => {
                 self.quickadd_open = false;
@@ -3401,9 +3400,10 @@ impl GCalendarApp {
 ///
 /// gcalendar-only surfaces with no Tempora slot: the command palette
 /// (`palette_open`, the Ctrl+K search window), the .ics import window, the
-/// demo-migration modal and the Share-calendar modal (roadmap 0.3 Calendar
-/// ACL / sharing) — placed by modality: blocking dialogs first,
-/// then transient search, then the quick-create form, then the panel.
+/// demo-migration modal, the Share-calendar modal (roadmap 0.3 Calendar
+/// ACL / sharing) and the 0.14.0 “Make it repeat…” dialog — placed by
+/// modality: blocking dialogs first, then transient search, then the
+/// quick-create form, then the panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscTarget {
     /// Cancel the in-progress drag-to-reschedule gesture (≈ pending-reschedule).
@@ -3438,6 +3438,10 @@ pub enum EscTarget {
     /// Close the 0.5.3 backup & restore modal (dismiss without writing or
     /// restoring — mirrors its Cancel pill).
     BackupModal,
+    /// Close the 0.14.0 “Make it repeat…” dialog (dismiss without
+    /// converting — mirrors its Cancel pill; nothing is persisted until
+    /// Confirm).
+    MakeRecurringModal,
     /// Close the command palette / search window (Ctrl+K surface).
     Palette,
     /// Close Quick Add (≈ quick-create); also drops a stale grid prefill.
@@ -3476,6 +3480,9 @@ pub struct OverlaySnapshot {
     /// 0.5.3 backup & restore path modal (egui-persisted; closed by its
     /// Cancel / ✕ / Esc).
     pub backup_modal: bool,
+    /// 0.14.0 “Make it repeat…” dialog (egui-persisted; closed by its
+    /// Cancel / ✕ / Esc — the conversion only happens on Confirm).
+    pub make_recurring_modal: bool,
     pub palette_open: bool,
     pub quickadd_open: bool,
     pub storage_prompt: bool,
@@ -3500,6 +3507,7 @@ pub fn next_esc_target(s: &OverlaySnapshot) -> EscTarget {
         (s.conflicts_modal, EscTarget::ConflictsModal),
         (s.ics_import_open, EscTarget::IcsImport),
         (s.backup_modal, EscTarget::BackupModal),
+        (s.make_recurring_modal, EscTarget::MakeRecurringModal),
         (s.palette_open, EscTarget::Palette),
         (s.quickadd_open, EscTarget::QuickAdd),
         (s.storage_prompt, EscTarget::StoragePrompt),
@@ -4927,8 +4935,7 @@ mod tests {
     fn esc_cascade_each_overlay_maps_to_its_target() {
         // One field open at a time → the matching target, for every surface
         // in the cascade (the full overlay list the app can show).
-        let fields: [(&str, fn(&mut OverlaySnapshot), EscTarget); 17] = [
-            ("grid_card_drag", |s| s.grid_card_drag = true, EscTarget::GridCardDrag),
+        let fields: [(&str, fn(&mut OverlaySnapshot), EscTarget); 18] = [            ("grid_card_drag", |s| s.grid_card_drag = true, EscTarget::GridCardDrag),
             ("grid_drag", |s| s.grid_drag = true, EscTarget::GridDrag),
             ("calendar_delete_modal", |s| s.calendar_delete_modal = true, EscTarget::CalendarDelete),
             ("template_delete_modal", |s| s.template_delete_modal = true, EscTarget::TemplateDelete),
@@ -4940,6 +4947,11 @@ mod tests {
             ("reminder_editor_modal", |s| s.reminder_editor_modal = true, EscTarget::ReminderEditor),
             ("conflicts_modal", |s| s.conflicts_modal = true, EscTarget::ConflictsModal),
             ("backup_modal", |s| s.backup_modal = true, EscTarget::BackupModal),
+            (
+                "make_recurring_modal",
+                |s| s.make_recurring_modal = true,
+                EscTarget::MakeRecurringModal,
+            ),
             ("ics_import_open", |s| s.ics_import_open = true, EscTarget::IcsImport),
             ("palette_open", |s| s.palette_open = true, EscTarget::Palette),
             ("quickadd_open", |s| s.quickadd_open = true, EscTarget::QuickAdd),
@@ -4969,11 +4981,14 @@ mod tests {
         // Set the fields in reverse priority order (detail first, the card
         // drag last); after each addition the topmost open surface must win.
         // Pins the whole documented order in one test.
-        let steps: [(fn(&mut OverlaySnapshot), EscTarget); 16] = [
-            (|s| s.detail_open = true, EscTarget::Detail),
+        let steps: [(fn(&mut OverlaySnapshot), EscTarget); 17] = [            (|s| s.detail_open = true, EscTarget::Detail),
             (|s| s.storage_prompt = true, EscTarget::StoragePrompt),
             (|s| s.quickadd_open = true, EscTarget::QuickAdd),
             (|s| s.palette_open = true, EscTarget::Palette),
+            (
+                |s| s.make_recurring_modal = true,
+                EscTarget::MakeRecurringModal,
+            ),
             (|s| s.backup_modal = true, EscTarget::BackupModal),
             (|s| s.ics_import_open = true, EscTarget::IcsImport),
             (|s| s.reminder_editor_modal = true, EscTarget::ReminderEditor),
