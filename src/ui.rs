@@ -2243,11 +2243,17 @@ fn template_delete_modal_id() -> egui::Id {
     egui::Id::unique("template-delete-modal")
 }
 
+/// 0.21.0: the template-delete modal's Area id — the ONE source for both
+/// `ModalSpec.id` and the open-path fade reset.
+fn template_delete_area_id() -> egui::Id {
+    egui::Id::unique("template-delete-window")
+}
+
 /// 0.13.0: open the delete confirm dialog for one template. Replaces the
 /// old one-click delete in the Quick Add template row.
 fn open_template_delete_modal(ctx: &egui::Context, template: &gcalendar_core::templates::EventTemplate) {
     let id = template_delete_modal_id();
-    reset_modal_anim_start(ctx, egui::Id::unique("template-delete-window"));
+    reset_modal_anim_start(ctx, template_delete_area_id());
     ctx.data_mut(|d| {
         d.insert_persisted(
             id,
@@ -2493,7 +2499,7 @@ fn template_delete_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
     let tr = |k: &str| gcalendar_i18n::tr(&locale, k).unwrap_or_else(|| k.to_string());
     let name = modal.template_name.clone();
     let spec = ModalSpec {
-        id: egui::Id::unique("template-delete-window"),
+        id: template_delete_area_id(),
         title_key: "templates.delete_title",
         pos: [360.0, 200.0],
         min_width: 320.0,
@@ -14037,7 +14043,7 @@ fn modal_backdrop_clicked(close_on_outside: bool, clicked: bool) -> bool {
 /// each site's open path calls this every time it opens the modal (the helper
 /// does not guess first frames). Stored as `Option<Instant>` temp data under
 /// `modal_id.with("modal_anim_start")`; absent → progress resolves to 1.0.
-fn reset_modal_anim_start(ctx: &egui::Context, modal_id: egui::Id) {
+pub(crate) fn reset_modal_anim_start(ctx: &egui::Context, modal_id: egui::Id) {
     ctx.data_mut(|d| {
         d.insert_temp(
             modal_id.with("modal_anim_start"),
@@ -14047,40 +14053,43 @@ fn reset_modal_anim_start(ctx: &egui::Context, modal_id: egui::Id) {
 }
 
 /// 0.21.0: declarative descriptor for an Area-based modal panel.
-struct ModalSpec<'a> {
+pub(crate) struct ModalSpec<'a> {
     /// Explicit stable id (modal area geometry, temp anim data, tests).
-    id: egui::Id,
+    pub(crate) id: egui::Id,
     /// Localized panel title key (`tr(locale, title_key)`); rendered as the
     /// 18 px semibold header.
-    title_key: &'a str,
+    pub(crate) title_key: &'a str,
     /// Fixed top-left position, replicating the site's old Window `default_pos`.
-    pos: [f32; 2],
+    pub(crate) pos: [f32; 2],
     /// Content minimum width in px.
-    min_width: f32,
+    pub(crate) min_width: f32,
     /// Optional content maximum width in px.
-    max_width: Option<f32>,
+    pub(crate) max_width: Option<f32>,
     /// Whether a backdrop click dismisses the modal (true only for dismissible
     /// modals; blocking confirms ignore backdrop clicks).
-    close_on_outside: bool,
+    pub(crate) close_on_outside: bool,
 }
 
 /// 0.21.0: result of [`show_modal`]. The framework deliberately handles NO
 /// Escape (`main.rs`'s `next_esc_target` / `apply_esc_target` cascade remains
 /// the sole Escape authority) and never closes anything itself: the caller maps
 /// `backdrop_clicked` / `chrome_close_clicked` onto its existing close state.
-struct ModalResult<R> {
+pub(crate) struct ModalResult<R> {
     /// Return value of the panel content closure.
-    inner: R,
+    pub(crate) inner: R,
     /// Backdrop click, gated by `close_on_outside`.
-    backdrop_clicked: bool,
+    pub(crate) backdrop_clicked: bool,
     /// Click on the framework's top-right ✕ chrome button.
-    chrome_close_clicked: bool,
+    pub(crate) chrome_close_clicked: bool,
 }
 
 /// 0.21.0: Area-based modal framework: GM3 framed panel with a premultiplied
 /// scrim backdrop and fade-in enter animation over the tier's modal duration.
 /// Never consumes Escape (the caller's central Esc cascade stays authoritative).
-fn show_modal<R>(
+///
+/// Callers MUST call `reset_modal_anim_start(ctx, spec.id)` when opening the
+/// modal, otherwise the fade is skipped (p resolves to 1.0).
+pub(crate) fn show_modal<R>(
     ctx: &egui::Context,
     locale: &str,
     t: &Tokens,
@@ -15151,6 +15160,12 @@ fn section_conflicts(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
     }
 }
 
+/// 0.21.0: the conflicts modal's Area id — the ONE source for both
+/// `ModalSpec.id` and the open-path fade reset.
+fn conflicts_area_id() -> egui::Id {
+    egui::Id::unique("conflicts-modal-window")
+}
+
 /// 0.4.1: the conflicts modal — opened by the topbar ⚠ chip. Lists every
 /// stored conflict (newest-first, via `conflict_summaries`) with kind +
 /// both labels + both timestamps and per-row "Restore local" / "Keep
@@ -15167,7 +15182,7 @@ fn conflicts_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
     let locale = app.locale.clone();
     let tr = |k: &str| gcalendar_i18n::tr(&locale, k).unwrap_or_default();
     let spec = ModalSpec {
-        id: egui::Id::unique("conflicts-modal-window"),
+        id: conflicts_area_id(),
         title_key: "conflict.title",
         pos: [360.0, 200.0],
         min_width: 360.0,
@@ -15322,7 +15337,7 @@ fn conflicts_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
 
 /// 0.4.1: open the conflicts modal (topbar ⚠ chip).
 fn open_conflicts_modal(ctx: &egui::Context) {
-    reset_modal_anim_start(ctx, egui::Id::unique("conflicts-modal-window"));
+    reset_modal_anim_start(ctx, conflicts_area_id());
     ctx.data_mut(|d| d.insert_persisted(egui::Id::unique("conflicts-modal"), true));
 }
 
@@ -17175,31 +17190,24 @@ let (_, _, open, _, _, _, _, _, _) = persisted_modals_open(&ctx);
         assert!(!tpl_open);
     }
 
+    fn anim_start_for(ctx: &egui::Context, area_id: egui::Id) -> Option<std::time::Instant> {
+        ctx.data(|d| {
+            d.get_temp::<Option<std::time::Instant>>(area_id.with("modal_anim_start"))
+        })
+        .flatten()
+    }
+
     #[test]
     fn modal_open_paths_reset_fade_anim_start() {
         let ctx = egui::Context::default();
         open_conflicts_modal(&ctx);
-        let conflicts_anim = ctx
-            .data(|d| {
-                d.get_temp::<Option<std::time::Instant>>(
-                    egui::Id::unique("conflicts-modal-window").with("modal_anim_start"),
-                )
-            })
-            .flatten();
         assert!(
-            conflicts_anim.is_some(),
+            anim_start_for(&ctx, conflicts_area_id()).is_some(),
             "conflicts open path must reset the modal fade start instant"
         );
         open_template_delete_modal(&ctx, &tmpl("et-1", "Standup"));
-        let tpl_anim = ctx
-            .data(|d| {
-                d.get_temp::<Option<std::time::Instant>>(
-                    egui::Id::unique("template-delete-window").with("modal_anim_start"),
-                )
-            })
-            .flatten();
         assert!(
-            tpl_anim.is_some(),
+            anim_start_for(&ctx, template_delete_area_id()).is_some(),
             "template delete open path must reset the modal fade start instant"
         );
     }
