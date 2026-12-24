@@ -1119,6 +1119,10 @@ impl GCalendarApp {
             app.refresh_has_tokens();
         }
         app.status_line = app.build_status_line();
+        if app.storage_prompt {
+            // First-run chooser opens at startup: reset its fade start here.
+            ui::reset_modal_anim_start(&cc.egui_ctx, ui::storage_chooser_area_id());
+        }
         app
     }
 
@@ -2239,8 +2243,9 @@ impl GCalendarApp {
     }
 
     /// Opens the "where should data live?" chooser (first run, or on demand).
-    pub fn open_storage_prompt(&mut self) {
+    pub fn open_storage_prompt(&mut self, ctx: &egui::Context) {
         self.storage_prompt = true;
+        ui::reset_modal_anim_start(ctx, ui::storage_chooser_area_id());
     }
 
     /// Applies the highlighted location: checks the folder is writable, copies
@@ -6128,6 +6133,49 @@ END:VCALENDAR
         assert_eq!(
             secret_draft, "paste-secret",
             "pasted text did not land in the Client secret field (got {secret_draft:?})"
+        );
+    }
+
+    // ---- 0.22.0: app-backed modal open paths reset the fade start ----
+
+    fn modal_anim_start_for(
+        ctx: &egui::Context,
+        area_id: egui::Id,
+    ) -> Option<std::time::Instant> {
+        ctx.data(|d| d.get_temp::<Option<std::time::Instant>>(area_id.with("modal_anim_start")))
+            .flatten()
+    }
+
+    #[test]
+    fn modal_open_paths_reset_fade_anim_start_app_sites() {
+        let ctx = egui::Context::default();
+        ui::install(&ctx, false);
+        let mut app = wizard_test_app();
+
+        app.open_storage_prompt(&ctx);
+        assert!(
+            modal_anim_start_for(&ctx, ui::storage_chooser_area_id()).is_some(),
+            "storage chooser open path must reset the modal fade start instant"
+        );
+
+        ui::open_ics_import_window(&ctx, &mut app);
+        assert!(app.ics_import_open);
+        assert!(
+            modal_anim_start_for(&ctx, ui::ics_import_area_id()).is_some(),
+            "ics import open path must reset the modal fade start instant"
+        );
+
+        let ev = app.events.first().expect("demo event").clone();
+        ui::open_make_recurring_modal(&ctx, &app, &ev);
+        assert!(
+            modal_anim_start_for(&ctx, ui::make_recurring_area_id()).is_some(),
+            "make-recurring open path must reset the modal fade start instant"
+        );
+
+        ui::open_backup_modal(&ctx, &app, false);
+        assert!(
+            modal_anim_start_for(&ctx, ui::backup_area_id()).is_some(),
+            "backup open path must reset the modal fade start instant"
         );
     }
 
