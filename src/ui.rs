@@ -112,9 +112,7 @@ const MOTION_CHECK_MS: u32 = 160;
 // ----- 6-duration motion set (minimal tier, exact table) -----
 // 0.20.0: canonical order press, popover, modal, drawer, view, check.
 const MOTION_MINIMAL_MS: [u32; 6] = [90, 120, 120, 140, 100, 100];
-const MOTION_IDX_PRESS: usize = 0;
 const MOTION_IDX_POPOVER: usize = 1;
-const MOTION_IDX_MODAL: usize = 2;
 const MOTION_IDX_DRAWER: usize = 3;
 const MOTION_IDX_VIEW: usize = 4;
 const MOTION_IDX_CHECK: usize = 5;
