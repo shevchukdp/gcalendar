@@ -9,7 +9,7 @@ use tauri::State;
 
 use gcalendar_core::models::{Account, AccountStatus, Event};
 use gcalendar_core::nlp::{Confidence, NlpParse, RecurFreq};
-use gcalendar_db::Db;
+use gcalendar_db::{CURRENT_SCHEMA_VERSION, Db};
 use gcalendar_google::auth::OAuthTokens;
 use gcalendar_google::client::HttpGoogle;
 use gcalendar_google::token_store;
@@ -3699,7 +3699,7 @@ mod tests {
             tables["accounts"].as_array().unwrap()[0]["account_email"],
             "u@example.com"
         );
-        assert_eq!(snapshot["version"], 6);
+        assert_eq!(snapshot["version"], CURRENT_SCHEMA_VERSION);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
