@@ -9520,6 +9520,58 @@ fn tasks_rail(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
     });
 }
 
+/// 0.20.0: task-rail checkbox checkmark geometry relative to the box centre:
+/// a short descending stroke then the long ascending stroke (same glyph shape
+/// as the 16 px calendar swatch check). The path reveal is proportional to
+/// this polyline's total Euclidean length.
+const TASK_CHECK_START: Vec2 = Vec2::new(-3.2, 0.0);
+const TASK_CHECK_KNEE: Vec2 = Vec2::new(-1.0, 2.2);
+const TASK_CHECK_END: Vec2 = Vec2::new(3.2, -2.6);
+
+/// 0.20.0: the partial checkmark polyline for reveal progress `p`.
+/// `p <= 0` → empty, `p >= 1` → both segments, intermediate values reveal the
+/// first `p` fraction of the total path length (splitting the segment join
+/// proportionally). Pure.
+fn checkmark_reveal(p: f32) -> Vec<[Vec2; 2]> {
+    let p = p.clamp(0.0, 1.0);
+    if p <= 0.0 {
+        return Vec::new();
+    }
+    let segs = [
+        [TASK_CHECK_START, TASK_CHECK_KNEE],
+        [TASK_CHECK_KNEE, TASK_CHECK_END],
+    ];
+    let lens = [
+        (TASK_CHECK_KNEE - TASK_CHECK_START).length(),
+        (TASK_CHECK_END - TASK_CHECK_KNEE).length(),
+    ];
+    let total = lens[0] + lens[1];
+    let target = p * total;
+    let mut out = Vec::new();
+    let mut acc = 0.0;
+    for (i, seg) in segs.iter().enumerate() {
+        let len = lens[i];
+        if target <= acc {
+            break;
+        }
+        if target >= acc + len {
+            out.push(*seg);
+        } else {
+            let frac = (target - acc) / len;
+            let end = seg[0] + (seg[1] - seg[0]) * frac;
+            out.push([seg[0], end]);
+            break;
+        }
+        acc += len;
+    }
+    out
+}
+
+/// 0.20.0: persistent egui-data id for a task checkbox's draw-in animation.
+fn task_checkbox_anim_id(task_id: &str) -> egui::Id {
+    egui::Id::unique(("tasks_rail_check_anim", task_id))
+}
+
 /// D11: one task row in the rail — a durable checkbox (store + outbox via
 /// `persist_task_update`, never memory-only: FR-6) plus the due badge + snooze
 /// for open tasks (the same path as the agenda). This is the migrated body of
@@ -9530,13 +9582,72 @@ fn task_row(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, task: &Task) 
     // clone the title: the row keeps using `task` for the badge
     let title = task.title.clone();
     ui.horizontal(|ui| {
-        if ui.checkbox(&mut done, txt(title, 11.0, color)).clicked() {
+        // Keep the legacy checkbox leading slot (icon_width + icon_spacing = 18 px)
+        // so the title/badge start positions stay unchanged with the 16 px box.
+        let gap = (ui.spacing().icon_width + ui.spacing().icon_spacing - SWATCH).max(0.0);
+        let title_w = ui
+            .painter()
+            .layout_no_wrap(title.clone(), FontId::proportional(11.0), color)
+            .size()
+            .x;
+        let row_w = SWATCH + gap + title_w;
+        let row_h = ui.spacing().interact_size.y.max(SWATCH);
+        let (row_rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
+        let ctx = ui.ctx().clone();
+        let anim_id = task_checkbox_anim_id(task.id.as_str());
+        let anim_at: Option<std::time::Instant> = ctx
+            .data(|d| d.get_temp::<Option<std::time::Instant>>(anim_id))
+            .flatten();
+        let check_ms = motion_durations(t, app.animation)[MOTION_IDX_CHECK];
+        let raw = anim_at
+            .map(|at| anim_progress(at.elapsed().as_millis() as f32, check_ms))
+            .unwrap_or(1.0);
+        if done && raw < 1.0 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        let reveal_p = if done { settings_ease(raw) } else { 0.0 };
+        let vis = *ui.style().interact(&resp);
+        let box_rect = Rect::from_min_size(
+            Pos2::new(row_rect.left(), row_rect.center().y - SWATCH / 2.0),
+            Vec2::splat(SWATCH),
+        );
+        ui.painter().rect_filled(box_rect, 4.0, vis.bg_fill);
+        ui.painter().rect_stroke(
+            box_rect,
+            4.0,
+            vis.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        if done {
+            let center = box_rect.center();
+            let stroke = Stroke::new(1.6_f32, vis.fg_stroke.color);
+            for seg in checkmark_reveal(reveal_p) {
+                let a = Pos2::new(center.x + seg[0].x, center.y + seg[0].y);
+                let b = Pos2::new(center.x + seg[1].x, center.y + seg[1].y);
+                ui.painter().line_segment([a, b], stroke);
+            }
+        }
+        let text_pos = Pos2::new(box_rect.right() + gap, row_rect.center().y);
+        ui.painter().text(
+            text_pos,
+            egui::Align2::LEFT_CENTER,
+            title,
+            FontId::proportional(11.0),
+            color,
+        );
+        if resp.clicked() {
+            done = !done;
             if let Some(i) = app.tasks.iter().position(|x| x.id == task.id) {
                 app.tasks[i].status =
                     if done { TaskStatus::Completed } else { TaskStatus::NeedsAction };
                 // durable: store + outbox, never memory only (FR-6)
                 let updated = app.tasks[i].clone();
                 app.persist_task_update(&updated);
+            }
+            if done {
+                ctx.data_mut(|d| d.insert_temp(anim_id, Some(std::time::Instant::now())));
+            } else {
+                ctx.data_mut(|d| d.insert_temp(anim_id, None::<std::time::Instant>));
             }
         }
         // due badge + snooze for open tasks (same path as agenda)
@@ -15454,6 +15565,54 @@ mod tests {
         assert_eq!(anim_progress(60.0, 240), 0.25);
         assert_eq!(undo_toast_ease_scaled(120.0, 120), 1.0);
         assert!(undo_toast_ease_scaled(90.0, 120) > undo_toast_ease_scaled(90.0, 180));
+    }
+
+    // ---- 0.20.0 P4: task-rail checkmark draw-in reveal geometry ----
+
+    #[test]
+    fn checkmark_reveal_scales_monotonically_by_path_length() {
+        let seg1 = [TASK_CHECK_START, TASK_CHECK_KNEE];
+        let seg2 = [TASK_CHECK_KNEE, TASK_CHECK_END];
+        let seg1_len = (TASK_CHECK_KNEE - TASK_CHECK_START).length();
+        let seg2_len = (TASK_CHECK_END - TASK_CHECK_KNEE).length();
+        let total = seg1_len + seg2_len;
+        let len_of = |segs: &[[Vec2; 2]]| -> f32 {
+            segs.iter().map(|s| (s[1] - s[0]).length()).sum()
+        };
+
+        // p = 0 → nothing revealed.
+        assert!(checkmark_reveal(0.0).is_empty());
+
+        // p = 1 → full two-segment check with exact endpoints.
+        let full = checkmark_reveal(1.0);
+        assert_eq!(full.len(), 2);
+        assert_eq!(full[0], seg1);
+        assert_eq!(full[1], seg2);
+
+        // p = 0.5 → first segment complete, second split proportionally.
+        let half = checkmark_reveal(0.5);
+        assert_eq!(half.len(), 2);
+        assert_eq!(half[0], seg1);
+        assert_eq!(half[1][0], TASK_CHECK_KNEE);
+        let frac2 = (0.5 * total - seg1_len) / seg2_len;
+        let expected_end = TASK_CHECK_KNEE + (TASK_CHECK_END - TASK_CHECK_KNEE) * frac2;
+        assert!((half[1][1] - expected_end).length() < 1e-6);
+        assert!((len_of(&half) - 0.5 * total).abs() < 1e-5);
+
+        // Revealed length is monotonic across progress.
+        let mut prev = 0.0;
+        for p in [0.0_f32, 0.1, 0.25, 0.5, 0.75, 1.0] {
+            let len = len_of(&checkmark_reveal(p));
+            assert!(len >= prev - 1e-6, "reveal length dropped at p={p}");
+            prev = len;
+        }
+        assert!((prev - total).abs() < 1e-5);
+
+        // Animation temp-data ids are keyed by task id.
+        assert_ne!(
+            task_checkbox_anim_id("task-a"),
+            task_checkbox_anim_id("task-b")
+        );
     }
 
     // ---- task D35: the per-event reminder editor's 5-row cap ----
