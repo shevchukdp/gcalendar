@@ -6026,7 +6026,23 @@ fn draw_account_rows(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
         )
         .on_hover_text(title.clone());
         let name_pos = Pos2::new(ring.right() + 6.0, row_rect.center().y);
-        let name_max_w = (row_rect.right() - 4.0 - name_pos.x).max(10.0);
+        // 0.19.0: per-account pull-failure chip — durable sync issues stay
+        // visible between passes (a dead calendar used to be invisible).
+        let issues: Vec<&gcalendar_db::SyncIssue> = app
+            .sync_issues
+            .iter()
+            .filter(|i| i.account_id == a.id)
+            .collect();
+        let chip_galley = if issues.is_empty() {
+            None
+        } else {
+            Some(
+                ui.painter()
+                    .layout_no_wrap(format!("⚠ {}", issues.len()), egui::FontId::proportional(11.0), t.now),
+            )
+        };
+        let chip_w = chip_galley.as_ref().map(|g| g.size().x + 10.0).unwrap_or(0.0);
+        let name_max_w = (row_rect.right() - 4.0 - chip_w - name_pos.x).max(10.0);
         paint_text_truncated(
             ui.painter(),
             name_pos,
@@ -6035,6 +6051,35 @@ fn draw_account_rows(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
             t.text,
             name_max_w,
         );
+        if let Some(galley) = &chip_galley {
+            let top_left = Pos2::new(
+                row_rect.right() - 4.0 - galley.size().x,
+                row_rect.center().y - galley.size().y / 2.0,
+            );
+            ui.painter().galley(top_left, galley.clone(), t.now);
+            let mut tip = gcalendar_i18n::tr(&app.locale, "sync.issues").unwrap_or_default();
+            for i in &issues {
+                let name = app
+                    .calendars
+                    .iter()
+                    .find(|c| c.id == i.target_id)
+                    .map(|c| c.summary.clone())
+                    .unwrap_or_else(|| i.target_id.clone());
+                tip.push_str(&format!("\n{name}: {}", i.message));
+            }
+            ui.interact(
+                Rect::from_center_size(
+                    Pos2::new(
+                        row_rect.right() - 4.0 - galley.size().x / 2.0,
+                        row_rect.center().y,
+                    ),
+                    galley.size() + Vec2::new(8.0, 6.0),
+                ),
+                ui.make_persistent_id(("account_issue_chip", i)),
+                Sense::hover(),
+            )
+            .on_hover_text(tip);
+        }
         if resp.clicked() {
             app.selected_account = id;
         }

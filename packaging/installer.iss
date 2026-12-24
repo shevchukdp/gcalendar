@@ -27,7 +27,7 @@
 ; =============================================================================
 
 #define AppName "gcalendar"
-#define AppVersion "0.18.0"
+#define AppVersion "0.19.0"
 #define AppPublisher "gcalendar"
 #define UninstallDisplayIcon "{app}\gcalendar.exe"
 

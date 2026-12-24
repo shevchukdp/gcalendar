@@ -602,6 +602,10 @@ pub struct GCalendarApp {
     /// 0.4.1: UI view of `conflicts` (newest-first, TTL-flagged), rebuilt by
     /// `refresh_conflict_summaries` after every load/resolve/sync tick.
     conflict_summaries: Vec<gcalendar_core::policy::ConflictSummary>,
+    /// 0.19.0: durable pull-failure records (per calendar / task list),
+    /// rebuilt by `reload_from_db` after every load/sync tick; drives the
+    /// sidebar's per-account warning chip.
+    sync_issues: Vec<gcalendar_db::SyncIssue>,
 
     selected: Option<String>,
     /// 0.9.0: the occurrence start the user opened for the selected event
@@ -959,6 +963,11 @@ impl GCalendarApp {
             .as_ref()
             .and_then(|d| d.setting("obsidian_note_folder").ok().flatten())
             .unwrap_or_default();
+        // 0.19.0: durable sync-failure records for the sidebar chip.
+        let sync_issues = db
+            .as_ref()
+            .map(|d| d.list_sync_issues(None).unwrap_or_default())
+            .unwrap_or_default();
         let initial_anchor = gcalendar_core::policy::local_date(display_tz.as_deref(), &now);
         // 0.4.1: derive the conflicts-panel view before the app takes ownership.
         let conflict_summaries = gcalendar_core::policy::summarize_conflicts(
@@ -983,6 +992,7 @@ impl GCalendarApp {
             tasks,
             conflicts,
             conflict_summaries,
+            sync_issues,
             selected: None,
             selected_occurrence: None,
             palette_open: false,
@@ -1988,7 +1998,8 @@ impl GCalendarApp {
 
     /// Re-read the snapshot from the store (after an account action).
     pub fn reload_from_db(&mut self) {
-        let (accounts, calendars, events, task_lists, tasks, conflicts) = match self.db.as_ref() {
+        let (accounts, calendars, events, task_lists, tasks, conflicts, sync_issues) =
+            match self.db.as_ref() {
             Some(db) => {
                 let task_lists = db.list_task_lists(None).unwrap_or_default();
                 let tasks = task_lists
@@ -2003,6 +2014,7 @@ impl GCalendarApp {
                 task_lists,
                     tasks,
                     db.list_conflicts(None).unwrap_or_default(),
+                    db.list_sync_issues(None).unwrap_or_default(),
                 )
             }
             None => return,
@@ -2015,6 +2027,7 @@ impl GCalendarApp {
         self.task_lists = task_lists;
         self.tasks = tasks;
         self.conflicts = conflicts;
+        self.sync_issues = sync_issues;
         // The palette's cached FTS results may now be stale.
         self.palette_hits = None;
         // 0.4.1: keep the conflicts-panel view in step with the fresh rows.
@@ -2314,6 +2327,11 @@ impl GCalendarApp {
         self.tasks = tasks;
         self.conflicts = conflicts;
         self.refresh_conflict_summaries();
+        self.sync_issues = self
+            .db
+            .as_ref()
+            .map(|d| d.list_sync_issues(None).unwrap_or_default())
+            .unwrap_or_default();
         self.selected = None;
         self.selected_occurrence = None;
         self.selected_account =
@@ -5591,6 +5609,7 @@ END:VCALENDAR
                 now,
                 crate::parse_conflict_label,
             ),
+            sync_issues: Vec::new(),
             selected: None,
             selected_occurrence: None,
             palette_open: false,
