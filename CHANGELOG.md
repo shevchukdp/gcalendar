@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-25
+
+### Highlights
+
+- **Dialogs now open over a dimmed backdrop and fade in.** Modals no longer pop up flat against the app — a scrim darkens the background and the panel fades in over a fraction of a second (instant when motion is set to Off). This is the first wave of the new dialog framework: the conflicts modal and the template-delete confirmation use it now; the remaining dialogs follow in the next release.
+- **Consistent dialog chrome.** Converted dialogs get a unified rounded surface panel with a title and a close (✕) button in the top-right, replacing the bare window title bar. Dismissible dialogs (like conflicts) also close on a backdrop click; destructive confirms ignore backdrop clicks so they can't be dismissed accidentally.
+
+### Changed
+
+- `src/ui.rs`: new Area-based modal framework — `show_modal` + `ModalSpec`/`ModalResult`; GM3 frame chrome (surface fill, 1 px border, 12 px radius, 8 px margin, `shadow_md`); the previously dead `Tokens::scrim` is now live as a premultiplied fade via `Color32::gamma_multiply`; panel + content fade via `multiply_opacity`; fade progress is `settings_ease(anim_progress(...))` over the tier's modal slot (full 200 / minimal 120 / off 0 → instant, no repaints); repaints every 16 ms while animating; the animation start is reset by each open path (`reset_modal_anim_start`, `Option<Instant>` in egui temp data)
+- `src/ui.rs`: the framework never handles Escape (the central `next_esc_target`/`apply_esc_target` cascade remains the sole authority), never calls `ModalResponse::should_close()` (which would consume Escape), and never closes anything itself — callers map `backdrop_clicked` (gated by `close_on_outside`) / `chrome_close_clicked` onto their existing close semantics
+- `src/ui.rs`: converted the conflicts modal (dismissible: backdrop click + ✕ + Esc) and the template-delete confirm (blocking: Cancel/✕/Esc; backdrop ignored) — geometry (position 360,200; width bounds 360–480 and 320–448) and all content/actions preserved; the conflicts modal's old in-body ✕ row is replaced by the framework chrome ✕ (same `popover.close` tooltip)
+- Tests: +6 — tier fade progress, backdrop-click gating, premultiplied frame/scrim fade at p=0/0.5/1, `popover.close` present in all four catalogs, open-path animation reset, and a headless egui pass where a scrim click outside the panel dismisses the conflicts modal
+- Version 0.20.0 → 0.21.0 (workspace, Tauri, npm, installer, both lockfiles)
+
 ## [0.20.0] - 2026-12-24
 
 ### Highlights
