@@ -6131,6 +6131,29 @@ END:VCALENDAR
         );
     }
 
+    // ---- 0.21.0: conflicts modal backdrop click dismisses ----
+
+    #[test]
+    fn conflicts_modal_backdrop_click_dismisses_in_headless_pass() {
+        let ctx = egui::Context::default();
+        ui::install(&ctx, false);
+        let mut app = wizard_test_app();
+        app.oauth_wizard = None;
+        // Open via the persisted flag; an absent fade instant resolves to p = 1.
+        ctx.data_mut(|d| d.insert_persisted(egui::Id::unique("conflicts-modal"), true));
+        // Frame 1 is the modal area's sizing pass (egui hides/non-interacts
+        // the first frame); frame 2 onward is interactive.
+        wizard_frame(&mut app, &ctx, wizard_raw_input(wizard_screen_size()));
+        assert!(ui::conflicts_modal_open(&ctx), "conflicts modal must be open");
+        // Click the scrim outside the panel rect (fixed pos [360, 200]); the
+        // dismissible modal has close_on_outside: true.
+        wizard_click_frame(&mut app, &ctx, egui::pos2(50.0, 50.0));
+        assert!(
+            !ui::conflicts_modal_open(&ctx),
+            "backdrop click outside the conflicts modal must dismiss it"
+        );
+    }
+
     // ---- 0.13.0: save an existing event as a template ----
 
     fn save_template_test_event() -> gcalendar_core::models::Event {
