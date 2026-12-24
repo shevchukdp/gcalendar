@@ -9590,11 +9590,28 @@ fn task_row(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, task: &Task) 
             .layout_no_wrap(title.clone(), FontId::proportional(11.0), color)
             .size()
             .x;
+        let max_title_w = (ui.available_size().x - SWATCH - gap).max(0.0);
+        let title_w = title_w.min(max_title_w);
         let row_w = SWATCH + gap + title_w;
         let row_h = ui.spacing().interact_size.y.max(SWATCH);
         let (row_rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
         let ctx = ui.ctx().clone();
         let anim_id = task_checkbox_anim_id(task.id.as_str());
+        if resp.clicked() {
+            done = !done;
+            if let Some(i) = app.tasks.iter().position(|x| x.id == task.id) {
+                app.tasks[i].status =
+                    if done { TaskStatus::Completed } else { TaskStatus::NeedsAction };
+                // durable: store + outbox, never memory only (FR-6)
+                let updated = app.tasks[i].clone();
+                app.persist_task_update(&updated);
+            }
+            if done {
+                ctx.data_mut(|d| d.insert_temp(anim_id, Some(std::time::Instant::now())));
+            } else {
+                ctx.data_mut(|d| d.insert_temp(anim_id, None::<std::time::Instant>));
+            }
+        }
         let anim_at: Option<std::time::Instant> = ctx
             .data(|d| d.get_temp::<Option<std::time::Instant>>(anim_id))
             .flatten();
@@ -9628,28 +9645,7 @@ fn task_row(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, task: &Task) 
             }
         }
         let text_pos = Pos2::new(box_rect.right() + gap, row_rect.center().y);
-        ui.painter().text(
-            text_pos,
-            egui::Align2::LEFT_CENTER,
-            title,
-            FontId::proportional(11.0),
-            color,
-        );
-        if resp.clicked() {
-            done = !done;
-            if let Some(i) = app.tasks.iter().position(|x| x.id == task.id) {
-                app.tasks[i].status =
-                    if done { TaskStatus::Completed } else { TaskStatus::NeedsAction };
-                // durable: store + outbox, never memory only (FR-6)
-                let updated = app.tasks[i].clone();
-                app.persist_task_update(&updated);
-            }
-            if done {
-                ctx.data_mut(|d| d.insert_temp(anim_id, Some(std::time::Instant::now())));
-            } else {
-                ctx.data_mut(|d| d.insert_temp(anim_id, None::<std::time::Instant>));
-            }
-        }
+        paint_text_truncated(ui.painter(), text_pos, &title, 11.0, color, title_w);
         // due badge + snooze for open tasks (same path as agenda)
         if !done {
             task_due_badge(ui, app, t, task);
