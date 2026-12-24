@@ -109,6 +109,16 @@ const MOTION_DRAWER_MS: u32 = 240;
 const MOTION_VIEW_MS: u32 = 160;
 const MOTION_CHECK_MS: u32 = 160;
 
+// ----- 6-duration motion set (minimal tier, exact table) -----
+// 0.20.0: canonical order press, popover, modal, drawer, view, check.
+const MOTION_MINIMAL_MS: [u32; 6] = [90, 120, 120, 140, 100, 100];
+const MOTION_IDX_PRESS: usize = 0;
+const MOTION_IDX_POPOVER: usize = 1;
+const MOTION_IDX_MODAL: usize = 2;
+const MOTION_IDX_DRAWER: usize = 3;
+const MOTION_IDX_VIEW: usize = 4;
+const MOTION_IDX_CHECK: usize = 5;
+
 /// `#RRGGBB` const → [`Color32`] (compile-time checked by
 /// [`palette::rgb_from_hex`]; malformed literals fail the build).
 const fn c32(hex: &str) -> Color32 {
@@ -534,13 +544,17 @@ fn undo_toast_ease(elapsed_ms: f32) -> f32 {
     1.0 - (1.0 - p).powi(3)
 }
 
-/// 0.4.2: the undo-toast enter progress with the animation tier applied
-/// (`Off` → 1.0 instant, `Minimal` → half the ramp duration). Pure.
-fn undo_toast_ease_scaled(elapsed_ms: f32, scale: f32) -> f32 {
-    if scale <= 0.0 {
+/// 0.20.0: the undo-toast enter progress over the resolved tier duration
+/// (`Off` → 1.0 instant, `Minimal` → exact popover duration 120 ms). Pure.
+fn undo_toast_ease_scaled(elapsed_ms: f32, duration_ms: u32) -> f32 {
+    if duration_ms == 0 {
         return 1.0;
     }
-    undo_toast_ease(elapsed_ms / scale)
+    if duration_ms as f32 == UNDO_TOAST_ENTER_MS {
+        return undo_toast_ease(elapsed_ms);
+    }
+    let p = (elapsed_ms / duration_ms as f32).clamp(0.0, 1.0);
+    1.0 - (1.0 - p).powi(3)
 }
 
 /// Replaces the single undo-toast slot with a fresh message + revert closure.
@@ -621,7 +635,8 @@ fn undo_toast(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
         return;
     }
     let lifetime = std::time::Duration::from_millis(UNDO_TOAST_MS);
-    let eased = undo_toast_ease_scaled(elapsed.as_secs_f32() * 1000.0, anim_scale(app));
+    let popover_ms = motion_durations(t, app.animation)[MOTION_IDX_POPOVER];
+    let eased = undo_toast_ease_scaled(elapsed.as_secs_f32() * 1000.0, popover_ms);
     let alpha = eased;
     let slide_y = (1.0 - eased) * UNDO_TOAST_SLIDE_PX;
 
@@ -8759,11 +8774,11 @@ fn agenda_scope_seg(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
             }
             let new_idx = agenda_scope_seg_index(app.agenda_scope);
             let anim: Option<AgendaSegAnim> = ctx.data(|d| d.get_temp(anim_id));
-            let scale = anim_scale(app);
+            let view_ms = motion_durations(t, app.animation)[MOTION_IDX_VIEW];
             let (raw, from_idx) = anim
                 .map(|a| {
                     (
-                        anim_progress(a.at.elapsed().as_millis() as f32, t.view_ms, scale),
+                        anim_progress(a.at.elapsed().as_millis() as f32, view_ms),
                         a.from,
                     )
                 })
@@ -13839,20 +13854,31 @@ fn settings_ease(p: f32) -> f32 {
     1.0 - (1.0 - p).powi(3)
 }
 
-/// 0.4.2: animation scale for the current [`MotionMode`] (1.0 full / 0.5
-/// minimal / 0.0 off). Consumed at the drawer + agenda-segment + undo-toast
-/// easing sites; a 0.0 scale collapses the ease to its instant end state.
-fn anim_scale(app: &GCalendarApp) -> f32 {
-    app.animation.scale()
+/// 0.20.0: resolve the six motion durations (ms) for the current tier.
+/// Full → the full-tier `Tokens` values, Minimal → the exact minimal table,
+/// Off → all zero (instant animations).
+fn motion_durations(t: &Tokens, mode: crate::MotionMode) -> [u32; 6] {
+    match mode {
+        crate::MotionMode::Full => [
+            t.press_ms,
+            t.popover_ms,
+            t.modal_ms,
+            t.drawer_ms,
+            t.view_ms,
+            t.check_ms,
+        ],
+        crate::MotionMode::Minimal => MOTION_MINIMAL_MS,
+        crate::MotionMode::Off => [0; 6],
+    }
 }
 
-/// 0.4.2: progress of a timed ease over `duration_ms` scaled by the
-/// animation tier. `scale == 0.0` (Off) → instant completion (1.0). Pure.
-fn anim_progress(elapsed_ms: f32, duration_ms: u32, scale: f32) -> f32 {
-    if scale <= 0.0 {
+/// 0.20.0: progress of a timed ease over the resolved tier `duration_ms`.
+/// `duration_ms == 0` (Off) → instant completion (1.0). Pure.
+fn anim_progress(elapsed_ms: f32, duration_ms: u32) -> f32 {
+    if duration_ms == 0 {
         return 1.0;
     }
-    (elapsed_ms / (duration_ms.max(1) as f32 * scale)).clamp(0.0, 1.0)
+    (elapsed_ms / duration_ms as f32).clamp(0.0, 1.0)
 }
 
 /// Task D8: the taskbar-host badge state. Derived from the two settings the
@@ -15315,14 +15341,13 @@ fn section_backup(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ctx: &e
 /// action; closed by the X (the Esc cascade in `main.rs` owns Esc).
 pub fn settings_drawer(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
     // slide-in animation (gm3-drawer-right, 240 ms): width eases 0 → 460.
-    let scale = anim_scale(app);
+    let drawer_ms = motion_durations(t, app.animation)[MOTION_IDX_DRAWER];
     let anim_p = app
         .settings_anim_at
         .map(|at| {
             settings_ease(anim_progress(
                 at.elapsed().as_millis() as f32,
-                t.drawer_ms,
-                scale,
+                drawer_ms,
             ))
         })
         .unwrap_or(1.0);
@@ -15401,17 +15426,34 @@ pub fn settings_drawer(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) 
 mod tests {
     use super::*;
 
-    // ---- 0.4.2 appearance: animation scale at the easing sites ----
+    // ---- 0.20.0 appearance: exact per-tier motion durations ----
 
     #[test]
     fn anim_progress_scales_with_the_motion_tier() {
-        // Off (0.0) → instant completion regardless of elapsed time, even at 0 ms.
-        assert_eq!(anim_progress(0.0, 240, 0.0), 1.0);
-        assert_eq!(undo_toast_ease_scaled(0.0, 0.0), 1.0);
-        // Minimal (0.5) reaches the end state in half the full duration.
-        assert_eq!(anim_progress(120.0, 240, 0.5), 1.0);
-        assert_eq!(anim_progress(60.0, 240, 1.0), 0.25);
-        assert!(undo_toast_ease_scaled(90.0, 0.5) > undo_toast_ease_scaled(90.0, 1.0));
+        for dark in [false, true] {
+            let t = tokens(dark);
+            assert_eq!(
+                motion_durations(&t, crate::MotionMode::Full),
+                [140, 180, 200, 240, 160, 160]
+            );
+            assert_eq!(
+                motion_durations(&t, crate::MotionMode::Minimal),
+                [90, 120, 120, 140, 100, 100]
+            );
+            assert_eq!(
+                motion_durations(&t, crate::MotionMode::Off),
+                [0, 0, 0, 0, 0, 0]
+            );
+        }
+        // Off (0 ms) → instant completion regardless of elapsed time, even at 0 ms.
+        assert_eq!(anim_progress(0.0, 0), 1.0);
+        assert_eq!(undo_toast_ease_scaled(0.0, 0), 1.0);
+        // Minimal uses exact durations, not a uniform 0.5× scale.
+        assert_eq!(anim_progress(140.0, 140), 1.0);
+        assert_eq!(anim_progress(120.0, 240), 0.5);
+        assert_eq!(anim_progress(60.0, 240), 0.25);
+        assert_eq!(undo_toast_ease_scaled(120.0, 120), 1.0);
+        assert!(undo_toast_ease_scaled(90.0, 120) > undo_toast_ease_scaled(90.0, 180));
     }
 
     // ---- task D35: the per-event reminder editor's 5-row cap ----
