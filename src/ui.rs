@@ -2247,6 +2247,7 @@ fn template_delete_modal_id() -> egui::Id {
 /// old one-click delete in the Quick Add template row.
 fn open_template_delete_modal(ctx: &egui::Context, template: &gcalendar_core::templates::EventTemplate) {
     let id = template_delete_modal_id();
+    reset_modal_anim_start(ctx, egui::Id::unique("template-delete-window"));
     ctx.data_mut(|d| {
         d.insert_persisted(
             id,
@@ -2490,50 +2491,53 @@ fn template_delete_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
     }
     let locale = app.locale.clone();
     let tr = |k: &str| gcalendar_i18n::tr(&locale, k).unwrap_or_else(|| k.to_string());
-    let mut confirm = false;
-    let mut cancel = false;
     let name = modal.template_name.clone();
-    egui::Window::new(tr("templates.delete_title"))
-        .id(egui::Id::unique("template-delete-window"))
-        .default_pos([360.0, 200.0])
-        .collapsible(false)
-        .resizable(false)
-        .show(ctx, |ui| {
-            ui.set_min_width(320.0);
-            ui.set_max_width(CALENDAR_DELETE_MAX_W);
-            ui.add(egui::Label::new(strong(name.clone(), 14.0, t.text)).wrap());
-            ui.add_space(6.0);
-            let confirm_tpl = tr("templates.delete_confirm");
-            ui.add(
-                egui::Label::new(txt(
-                    gcalendar_i18n::fmt_msg(&confirm_tpl, &[&name]),
-                    12.0,
-                    t.text2,
-                ))
-                .wrap(),
-            );
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(6.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let delete_pill = egui::Button::new(txt(tr("calendars.delete_action"), 12.0, t.danger))
-                    .fill(t.danger_bg)
-                    .stroke(Stroke::new(1.0, t.danger_border))
-                    .corner_radius(14.0)
-                    .min_size(Vec2::new(76.0, 28.0));
-                if ui.add(delete_pill).clicked() {
-                    confirm = true;
-                }
-                let cancel_pill = egui::Button::new(txt(tr("calendars.delete_cancel"), 12.0, t.text2))
-                    .corner_radius(14.0)
-                    .min_size(Vec2::new(76.0, 28.0));
-                if ui.add(cancel_pill).clicked() {
-                    cancel = true;
-                }
-            });
+    let spec = ModalSpec {
+        id: egui::Id::unique("template-delete-window"),
+        title_key: "templates.delete_title",
+        pos: [360.0, 200.0],
+        min_width: 320.0,
+        max_width: Some(CALENDAR_DELETE_MAX_W),
+        close_on_outside: false,
+    };
+    let result = show_modal(ctx, &locale, t, app.animation, spec, |ui| {
+        let mut confirm = false;
+        let mut cancel = false;
+        ui.add(egui::Label::new(strong(name.clone(), 14.0, t.text)).wrap());
+        ui.add_space(6.0);
+        let confirm_tpl = tr("templates.delete_confirm");
+        ui.add(
+            egui::Label::new(txt(
+                gcalendar_i18n::fmt_msg(&confirm_tpl, &[&name]),
+                12.0,
+                t.text2,
+            ))
+            .wrap(),
+        );
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let delete_pill = egui::Button::new(txt(tr("calendars.delete_action"), 12.0, t.danger))
+                .fill(t.danger_bg)
+                .stroke(Stroke::new(1.0, t.danger_border))
+                .corner_radius(14.0)
+                .min_size(Vec2::new(76.0, 28.0));
+            if ui.add(delete_pill).clicked() {
+                confirm = true;
+            }
+            let cancel_pill = egui::Button::new(txt(tr("calendars.delete_cancel"), 12.0, t.text2))
+                .corner_radius(14.0)
+                .min_size(Vec2::new(76.0, 28.0));
+            if ui.add(cancel_pill).clicked() {
+                cancel = true;
+            }
         });
+        (confirm, cancel)
+    });
 
-    if cancel {
+    let (confirm, cancel) = result.inner;
+    if cancel || result.chrome_close_clicked {
         modal.close();
     }
     if confirm {
@@ -15162,162 +15166,152 @@ fn conflicts_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
     }
     let locale = app.locale.clone();
     let tr = |k: &str| gcalendar_i18n::tr(&locale, k).unwrap_or_default();
-    let mut resolve_one: Option<(String, bool)> = None;
-    let mut resolve_all = false;
-    egui::Window::new(tr("conflict.title"))
-        .id(egui::Id::unique("conflicts-modal-window"))
-        .default_pos([360.0, 200.0])
-        .collapsible(false)
-        .resizable(false)
-        .show(ctx, |ui| {
-            ui.set_min_width(360.0);
-            ui.set_max_width(480.0);
-            // The window is non-collapsible (no title-bar X), so the explicit
-            // ✕ is the only in-surface dismiss affordance (Esc mirrors it).
-            ui.horizontal(|ui| {
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        if ui
-                            .small_button(txt("✕", 10.0, t.muted))
-                            .on_hover_text(tr("popover.close"))
-                            .clicked()
-                        {
-                            close_conflicts_modal(ctx);
-                        }
-                    },
-                );
-            });
-            let open_count = app
-                .conflict_summaries
-                .iter()
-                .filter(|s| !s.expired)
-                .count();
-            if open_count == 0 {
-                ui.add(egui::Label::new(txt(tr("conflict.empty"), 11.5, t.muted)).wrap());
+    let spec = ModalSpec {
+        id: egui::Id::unique("conflicts-modal-window"),
+        title_key: "conflict.title",
+        pos: [360.0, 200.0],
+        min_width: 360.0,
+        max_width: Some(480.0),
+        close_on_outside: true,
+    };
+    let result = show_modal(ctx, &locale, t, app.animation, spec, |ui| {
+        let mut resolve_one: Option<(String, bool)> = None;
+        let mut resolve_all = false;
+        let open_count = app
+            .conflict_summaries
+            .iter()
+            .filter(|s| !s.expired)
+            .count();
+        if open_count == 0 {
+            ui.add(egui::Label::new(txt(tr("conflict.empty"), 11.5, t.muted)).wrap());
+        }
+        // Bulk action: drop every row keeping the remote side.
+        if open_count > 0 {
+            if ui
+                .small_button(txt(tr("conflict.resolve_all"), 11.0, t.text2))
+                .on_hover_text(tr("conflict.resolve_all"))
+                .clicked()
+            {
+                resolve_all = true;
             }
-            // Bulk action: drop every row keeping the remote side.
-            if open_count > 0 {
-                if ui
-                    .small_button(txt(tr("conflict.resolve_all"), 11.0, t.text2))
-                    .on_hover_text(tr("conflict.resolve_all"))
-                    .clicked()
-                {
-                    resolve_all = true;
-                }
-                ui.add_space(6.0);
-            }
-            egui::ScrollArea::vertical()
-                .max_height(320.0)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    // Pair each summary with its stored row: the buttons act
-                    // on the record id (the summaries carry entity ids only).
-                    let rows: Vec<(
-                        gcalendar_core::policy::ConflictSummary,
-                        gcalendar_core::policy::ConflictRecord,
-                    )> = app
-                        .conflict_summaries
-                        .iter()
-                        .filter_map(|s| {
-                            app.conflicts
-                                .iter()
-                                .find(|c| c.entity == format!("{}:{}", s.kind, s.entity_id))
-                                .map(|c| (s.clone(), c.clone()))
-                        })
-                        .collect();
-                    for (s, rec) in rows {
-                        settings_warning_card(ui, t, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(txt("⚠", 12.0, t.warning));
-                                ui.label(strong(conflict_title(app, &rec), 12.0, t.text));
-                                if s.expired {
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(txt(tr("conflict.expires"), 10.0, t.muted));
-                                        },
-                                    );
-                                }
-                            });
-                            ui.add_space(4.0);
-                            // local-vs-remote rows: label + change time per side
-                            egui::Frame::default()
-                                .fill(t.surface)
-                                .corner_radius(8.0)
-                                .inner_margin(egui::Margin::same(8))
-                                .show(ui, |ui| {
-                                    for (label, at, key) in [
-                                        (
-                                            s.local_label.clone(),
-                                            s.local_at,
-                                            "settings.conflict_local",
-                                        ),
-                                        (
-                                            s.remote_label.clone(),
-                                            s.remote_at,
-                                            "settings.conflict_remote",
-                                        ),
-                                    ] {
-                                        ui.horizontal(|ui| {
-                                            ui.label(txt(
-                                                format!("{}:", set_tr(app, key)),
-                                                10.5,
-                                                t.accent,
-                                            ));
-                                            ui.label(txt(
-                                                if label.is_empty() { "—".into() } else { label },
-                                                10.5,
-                                                t.text2,
-                                            ));
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.label(txt(
-                                                        gcalendar_i18n::format_datetime(
-                                                            &locale,
-                                                            &at,
-                                                            gcalendar_i18n::DateFormat::Short,
-                                                        ),
-                                                        10.0,
-                                                        t.muted,
-                                                    ));
-                                                },
-                                            );
-                                        });
-                                    }
-                                });
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
+            ui.add_space(6.0);
+        }
+        egui::ScrollArea::vertical()
+            .max_height(320.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // Pair each summary with its stored row: the buttons act
+                // on the record id (the summaries carry entity ids only).
+                let rows: Vec<(
+                    gcalendar_core::policy::ConflictSummary,
+                    gcalendar_core::policy::ConflictRecord,
+                )> = app
+                    .conflict_summaries
+                    .iter()
+                    .filter_map(|s| {
+                        app.conflicts
+                            .iter()
+                            .find(|c| c.entity == format!("{}:{}", s.kind, s.entity_id))
+                            .map(|c| (s.clone(), c.clone()))
+                    })
+                    .collect();
+                for (s, rec) in rows {
+                    settings_warning_card(ui, t, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(txt("⚠", 12.0, t.warning));
+                            ui.label(strong(conflict_title(app, &rec), 12.0, t.text));
+                            if s.expired {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if settings_primary(
-                                            ui,
-                                            t,
-                                            app.dark,
-                                            &format!("↺ {}", tr("conflict.restore_local")),
-                                        ) {
-                                            resolve_one = Some((rec.id.clone(), true));
-                                        }
-                                        ui.add_space(8.0);
-                                        if ui
-                                            .small_button(
-                                                txt(tr("conflict.keep_remote"), 11.0, t.text2),
-                                            )
-                                            .clicked()
-                                        {
-                                            resolve_one = Some((rec.id.clone(), false));
-                                        }
+                                        ui.label(txt(tr("conflict.expires"), 10.0, t.muted));
                                     },
                                 );
-                            });
+                            }
                         });
-                        ui.add_space(8.0);
-                    }
-                });
-        });
-    // Mutations happen after the window closes so `app` stays borrowed once.
+                        ui.add_space(4.0);
+                        // local-vs-remote rows: label + change time per side
+                        egui::Frame::default()
+                            .fill(t.surface)
+                            .corner_radius(8.0)
+                            .inner_margin(egui::Margin::same(8))
+                            .show(ui, |ui| {
+                                for (label, at, key) in [
+                                    (
+                                        s.local_label.clone(),
+                                        s.local_at,
+                                        "settings.conflict_local",
+                                    ),
+                                    (
+                                        s.remote_label.clone(),
+                                        s.remote_at,
+                                        "settings.conflict_remote",
+                                    ),
+                                ] {
+                                    ui.horizontal(|ui| {
+                                        ui.label(txt(
+                                            format!("{}:", set_tr(app, key)),
+                                            10.5,
+                                            t.accent,
+                                        ));
+                                        ui.label(txt(
+                                            if label.is_empty() { "—".into() } else { label },
+                                            10.5,
+                                            t.text2,
+                                        ));
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(txt(
+                                                    gcalendar_i18n::format_datetime(
+                                                        &locale,
+                                                        &at,
+                                                        gcalendar_i18n::DateFormat::Short,
+                                                    ),
+                                                    10.0,
+                                                    t.muted,
+                                                ));
+                                            },
+                                        );
+                                    });
+                                }
+                            });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if settings_primary(
+                                        ui,
+                                        t,
+                                        app.dark,
+                                        &format!("↺ {}", tr("conflict.restore_local")),
+                                    ) {
+                                        resolve_one = Some((rec.id.clone(), true));
+                                    }
+                                    ui.add_space(8.0);
+                                    if ui
+                                        .small_button(
+                                            txt(tr("conflict.keep_remote"), 11.0, t.text2),
+                                        )
+                                        .clicked()
+                                    {
+                                        resolve_one = Some((rec.id.clone(), false));
+                                    }
+                                },
+                            );
+                        });
+                    });
+                    ui.add_space(8.0);
+                }
+            });
+        (resolve_one, resolve_all)
+    });
+    if result.backdrop_clicked || result.chrome_close_clicked {
+        close_conflicts_modal(ctx);
+    }
+    let (resolve_one, resolve_all) = result.inner;
+    // Mutations happen after the modal closes so `app` stays borrowed once.
     if let Some((id, restore)) = resolve_one {
         app.resolve_conflict(&id, restore);
     }
@@ -15328,6 +15322,7 @@ fn conflicts_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
 
 /// 0.4.1: open the conflicts modal (topbar ⚠ chip).
 fn open_conflicts_modal(ctx: &egui::Context) {
+    reset_modal_anim_start(ctx, egui::Id::unique("conflicts-modal-window"));
     ctx.data_mut(|d| d.insert_persisted(egui::Id::unique("conflicts-modal"), true));
 }
 
@@ -17178,6 +17173,35 @@ let (_, _, open, _, _, _, _, _, _) = persisted_modals_open(&ctx);
         assert!(got.template_name.is_empty());
         let (_, _, _, _, _, tpl_open, _, _, _) = persisted_modals_open(&ctx);
         assert!(!tpl_open);
+    }
+
+    #[test]
+    fn modal_open_paths_reset_fade_anim_start() {
+        let ctx = egui::Context::default();
+        open_conflicts_modal(&ctx);
+        let conflicts_anim = ctx
+            .data(|d| {
+                d.get_temp::<Option<std::time::Instant>>(
+                    egui::Id::unique("conflicts-modal-window").with("modal_anim_start"),
+                )
+            })
+            .flatten();
+        assert!(
+            conflicts_anim.is_some(),
+            "conflicts open path must reset the modal fade start instant"
+        );
+        open_template_delete_modal(&ctx, &tmpl("et-1", "Standup"));
+        let tpl_anim = ctx
+            .data(|d| {
+                d.get_temp::<Option<std::time::Instant>>(
+                    egui::Id::unique("template-delete-window").with("modal_anim_start"),
+                )
+            })
+            .flatten();
+        assert!(
+            tpl_anim.is_some(),
+            "template delete open path must reset the modal fade start instant"
+        );
     }
 
     #[test]
