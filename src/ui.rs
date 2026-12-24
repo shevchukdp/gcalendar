@@ -113,6 +113,8 @@ const MOTION_CHECK_MS: u32 = 160;
 // 0.20.0: canonical order press, popover, modal, drawer, view, check.
 const MOTION_MINIMAL_MS: [u32; 6] = [90, 120, 120, 140, 100, 100];
 const MOTION_IDX_POPOVER: usize = 1;
+/// 0.21.0: modal fade-in slot (`--dur-modal`; now used by [`show_modal`]).
+const MOTION_IDX_MODAL: usize = 2;
 const MOTION_IDX_DRAWER: usize = 3;
 const MOTION_IDX_VIEW: usize = 4;
 const MOTION_IDX_CHECK: usize = 5;
@@ -13986,6 +13988,165 @@ fn anim_progress(elapsed_ms: f32, duration_ms: u32) -> f32 {
     (elapsed_ms / duration_ms as f32).clamp(0.0, 1.0)
 }
 
+/// 0.21.0: GM3 modal panel chrome frame — rounded surface panel with the
+/// subtle border stroke, 12 px radius, 8 px inner margin and the `shadow_md`
+/// layer (mirrors the existing month-overflow popup chrome).
+fn gm3_frame(t: &Tokens) -> egui::Frame {
+    egui::Frame::default()
+        .fill(t.surface)
+        .stroke(Stroke::new(1.0, t.border))
+        .corner_radius(12.0)
+        .inner_margin(egui::Margin::same(8))
+        .shadow(egui::epaint::Shadow {
+            color: t.shadow_md,
+            offset: [0, 4],
+            blur: 12,
+            spread: 0,
+        })
+}
+
+/// 0.21.0: modal frame at fade progress `p` — fill, stroke and shadow faded.
+fn modal_frame(t: &Tokens, p: f32) -> egui::Frame {
+    gm3_frame(t).multiply_with_opacity(p)
+}
+
+/// 0.21.0: premultiplied scrim at fade progress `p`. `Tokens::scrim` is stored
+/// premultiplied (`Color32::from_rgba_unmultiplied_const`), so
+/// `gamma_multiply` scales all four channels — the correct premultiplied fade.
+fn modal_scrim(t: &Tokens, p: f32) -> Color32 {
+    t.scrim.gamma_multiply(p)
+}
+
+/// 0.21.0: modal fade ease over the tier's modal duration (ms). Off (0 ms)
+/// resolves to instant completion (1.0). Pure.
+fn modal_eased_progress(elapsed_ms: f32, duration_ms: u32) -> f32 {
+    settings_ease(anim_progress(elapsed_ms, duration_ms))
+}
+
+/// 0.21.0: backdrop-click dismissal gate: only dismissible modals report a
+/// backdrop click; blocking confirms always force `false`. Pure.
+fn modal_backdrop_clicked(close_on_outside: bool, clicked: bool) -> bool {
+    close_on_outside && clicked
+}
+
+/// 0.21.0: reset the modal fade-in start instant. The ONE reset mechanism:
+/// each site's open path calls this every time it opens the modal (the helper
+/// does not guess first frames). Stored as `Option<Instant>` temp data under
+/// `modal_id.with("modal_anim_start")`; absent → progress resolves to 1.0.
+fn reset_modal_anim_start(ctx: &egui::Context, modal_id: egui::Id) {
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            modal_id.with("modal_anim_start"),
+            Some(std::time::Instant::now()),
+        )
+    });
+}
+
+/// 0.21.0: declarative descriptor for an Area-based modal panel.
+struct ModalSpec<'a> {
+    /// Explicit stable id (modal area geometry, temp anim data, tests).
+    id: egui::Id,
+    /// Localized panel title key (`tr(locale, title_key)`); rendered as the
+    /// 18 px semibold header.
+    title_key: &'a str,
+    /// Fixed top-left position, replicating the site's old Window `default_pos`.
+    pos: [f32; 2],
+    /// Content minimum width in px.
+    min_width: f32,
+    /// Optional content maximum width in px.
+    max_width: Option<f32>,
+    /// Whether a backdrop click dismisses the modal (true only for dismissible
+    /// modals; blocking confirms ignore backdrop clicks).
+    close_on_outside: bool,
+}
+
+/// 0.21.0: result of [`show_modal`]. The framework deliberately handles NO
+/// Escape (`main.rs`'s `next_esc_target` / `apply_esc_target` cascade remains
+/// the sole Escape authority) and never closes anything itself: the caller maps
+/// `backdrop_clicked` / `chrome_close_clicked` onto its existing close state.
+struct ModalResult<R> {
+    /// Return value of the panel content closure.
+    inner: R,
+    /// Backdrop click, gated by `close_on_outside`.
+    backdrop_clicked: bool,
+    /// Click on the framework's top-right ✕ chrome button.
+    chrome_close_clicked: bool,
+}
+
+/// 0.21.0: Area-based modal framework: GM3 framed panel with a premultiplied
+/// scrim backdrop and fade-in enter animation over the tier's modal duration.
+/// Never consumes Escape (the caller's central Esc cascade stays authoritative).
+fn show_modal<R>(
+    ctx: &egui::Context,
+    locale: &str,
+    t: &Tokens,
+    motion: crate::MotionMode,
+    spec: ModalSpec<'_>,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> ModalResult<R> {
+    let duration_ms = motion_durations(t, motion)[MOTION_IDX_MODAL];
+    let anim_id = spec.id.with("modal_anim_start");
+    let anim_at: Option<std::time::Instant> = ctx
+        .data(|d| d.get_temp::<Option<std::time::Instant>>(anim_id))
+        .flatten();
+    let elapsed_ms = anim_at
+        .map(|at| at.elapsed().as_millis() as f32)
+        .unwrap_or(duration_ms as f32);
+    let p = modal_eased_progress(elapsed_ms, duration_ms);
+    if p < 1.0 {
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+
+    let title = gcalendar_i18n::tr(locale, spec.title_key)
+        .unwrap_or_else(|| spec.title_key.to_string());
+    let close_label = gcalendar_i18n::tr(locale, "popover.close").unwrap_or_default();
+
+    let area = egui::Area::new(spec.id)
+        .kind(egui::UiKind::Modal)
+        .order(egui::Order::Foreground)
+        .fixed_pos(egui::pos2(spec.pos[0], spec.pos[1]))
+        .fade_in(false)
+        .sense(egui::Sense::hover())
+        .interactable(true);
+    let mut chrome_close_clicked = false;
+    let modal_resp = egui::Modal::new(spec.id)
+        .area(area)
+        .frame(modal_frame(t, p))
+        .backdrop_color(modal_scrim(t, p))
+        .show(ctx, |ui| {
+            ui.multiply_opacity(p);
+            ui.set_min_width(spec.min_width);
+            if let Some(max_width) = spec.max_width {
+                ui.set_max_width(max_width);
+            }
+            ui.horizontal(|ui| {
+                ui.label(strong(title, 18.0, t.text));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(txt("✕", 13.0, t.text2))
+                                .frame(false)
+                                .corner_radius(16.0),
+                        )
+                        .on_hover_text(close_label)
+                        .clicked()
+                    {
+                        chrome_close_clicked = true;
+                    }
+                });
+            });
+            add_contents(ui)
+        });
+    ModalResult {
+        inner: modal_resp.inner,
+        backdrop_clicked: modal_backdrop_clicked(
+            spec.close_on_outside,
+            modal_resp.backdrop_response.clicked(),
+        ),
+        chrome_close_clicked,
+    }
+}
+
 /// Task D8: the taskbar-host badge state. Derived from the two settings the
 /// deskband host writes (`taskbar_enabled` + `taskbar_spike_ok`) through the
 /// same decision function the Tauri shell uses
@@ -15559,6 +15720,94 @@ mod tests {
         assert_eq!(anim_progress(60.0, 240), 0.25);
         assert_eq!(undo_toast_ease_scaled(120.0, 120), 1.0);
         assert!(undo_toast_ease_scaled(90.0, 120) > undo_toast_ease_scaled(90.0, 180));
+    }
+
+    // ---- 0.21.0: Area-based modal framework pure helpers ----
+
+    #[test]
+    fn modal_fade_progress_follows_each_motion_tier() {
+        for dark in [false, true] {
+            let t = tokens(dark);
+            let full = motion_durations(&t, crate::MotionMode::Full)[MOTION_IDX_MODAL];
+            let minimal = motion_durations(&t, crate::MotionMode::Minimal)[MOTION_IDX_MODAL];
+            let off = motion_durations(&t, crate::MotionMode::Off)[MOTION_IDX_MODAL];
+            assert_eq!(full, 200);
+            assert_eq!(minimal, 120);
+            assert_eq!(off, 0);
+            // Full: 0 ms → p=0, half duration → eased cubic 0.875, full → 1.0.
+            assert_eq!(modal_eased_progress(0.0, full), 0.0);
+            assert!((modal_eased_progress(100.0, full) - 0.875).abs() < 1e-6);
+            assert!((modal_eased_progress(200.0, full) - 1.0).abs() < 1e-6);
+            assert_eq!(modal_eased_progress(250.0, full), 1.0);
+            // Minimal: 120 ms slot, half duration still eased to 0.875.
+            assert!((modal_eased_progress(60.0, minimal) - 0.875).abs() < 1e-6);
+            // Off: instant completion at any elapsed time.
+            assert_eq!(modal_eased_progress(0.0, off), 1.0);
+            assert_eq!(modal_eased_progress(999.0, off), 1.0);
+        }
+    }
+
+    #[test]
+    fn modal_backdrop_click_is_gated_by_close_on_outside() {
+        assert!(!modal_backdrop_clicked(false, true));
+        assert!(!modal_backdrop_clicked(false, false));
+        assert!(modal_backdrop_clicked(true, true));
+        assert!(!modal_backdrop_clicked(true, false));
+    }
+
+    #[test]
+    fn modal_frame_and_scrim_fade_premultiplied() {
+        for dark in [false, true] {
+            let t = tokens(dark);
+            let frame = gm3_frame(&t);
+            assert_eq!(frame.fill, t.surface);
+            assert_eq!(frame.stroke.color, t.border);
+            assert_eq!(frame.stroke.width, 1.0);
+            assert_eq!(frame.corner_radius, egui::CornerRadius::same(12));
+            assert_eq!(frame.inner_margin, egui::Margin::same(8));
+            assert_eq!(frame.shadow.color, t.shadow_md);
+            assert_eq!(frame.shadow.offset, [0, 4]);
+            assert_eq!(frame.shadow.blur, 12);
+            assert_eq!(frame.shadow.spread, 0);
+
+            // p = 1: exact GM3 frame/scrim (backdrop == Tokens::scrim).
+            assert_eq!(modal_frame(&t, 1.0), frame);
+            assert_eq!(modal_scrim(&t, 1.0), t.scrim);
+
+            // p = 0: fully transparent frame + scrim.
+            let zero_frame = modal_frame(&t, 0.0);
+            assert_eq!(zero_frame.fill, Color32::TRANSPARENT);
+            assert_eq!(zero_frame.stroke.color, Color32::TRANSPARENT);
+            assert_eq!(zero_frame.shadow.color, Color32::TRANSPARENT);
+            assert_eq!(modal_scrim(&t, 0.0), Color32::TRANSPARENT);
+
+            // p = 0.5: every channel scales (premultiplied fade, not alpha-only).
+            let scaled = |c: u8| (c as f32 * 0.5 + 0.5) as u8;
+            let scrim = modal_scrim(&t, 0.5);
+            assert_eq!(
+                scrim.to_array(),
+                t.scrim.to_array().map(scaled),
+                "scrim fade must scale all four premultiplied channels"
+            );
+            assert_eq!(scrim.a(), scaled(t.scrim.a()));
+            let half_frame = modal_frame(&t, 0.5);
+            assert_eq!(half_frame.fill, t.surface.gamma_multiply(0.5));
+            assert_eq!(half_frame.stroke.color, t.border.gamma_multiply(0.5));
+            assert_eq!(half_frame.shadow.color, t.shadow_md.gamma_multiply(0.5));
+
+            // Premultiplied sanity: scrim alpha values match Tokens::scrim.
+            assert_eq!(modal_scrim(&t, 1.0).a(), if dark { 148 } else { 92 });
+        }
+    }
+
+    #[test]
+    fn modal_chrome_close_label_exists_in_all_four_catalogs() {
+        for loc in ["en", "ru", "uk", "de"] {
+            let v = gcalendar_i18n::tr(loc, "popover.close")
+                .unwrap_or_else(|| panic!("{loc}: popover.close missing"));
+            assert!(!v.trim().is_empty(), "{loc}: popover.close empty");
+            assert_ne!(v, "popover.close", "{loc}: fell back to raw key");
+        }
     }
 
     // ---- 0.20.0 P4: task-rail checkmark draw-in reveal geometry ----
