@@ -292,15 +292,6 @@ impl MotionMode {
             _ => MotionMode::Full,
         }
     }
-
-    /// 0.4.2 animation scale: 1.0 full, 0.5 minimal, 0.0 off (instant).
-    pub fn scale(self) -> f32 {
-        match self {
-            MotionMode::Full => 1.0,
-            MotionMode::Minimal => 0.5,
-            MotionMode::Off => 0.0,
-        }
-    }
 }
 
 /// 0.4.2 appearance: theme selection persisted in the `theme_mode` settings
@@ -4541,10 +4532,7 @@ mod tests {
     }
 
     #[test]
-    fn animation_scale_maps_tiers_to_one_half_zero() {
-        assert_eq!(MotionMode::Full.scale(), 1.0);
-        assert_eq!(MotionMode::Minimal.scale(), 0.5);
-        assert_eq!(MotionMode::Off.scale(), 0.0);
+    fn animation_tiers_map_from_stored() {
         assert_eq!(MotionMode::from_stored("off"), MotionMode::Off);
         assert_eq!(MotionMode::from_stored("minimal"), MotionMode::Minimal);
         assert_eq!(MotionMode::from_stored("nope"), MotionMode::Full);

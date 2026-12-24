@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-24
+
+### Highlights
+
+- **Animations now follow per-element durations instead of one blunt speed multiplier.** Picking the Minimal motion setting used to halve every animation duration uniformly; now each animation slot carries its own tuned duration per tier (popover, modal, drawer, view switch, checkmark), so Minimal stays crisp without feeling rushed while Full keeps its established pacing. Off still means instant, exactly as before.
+- **Checking off a task now draws the checkmark.** Ticking a task in the tasks rail reveals the check stroke progressively — short stroke first, then the long one — over the configured check duration, instead of popping in fully drawn. With motion set to Off it still appears instantly, and long task titles now truncate cleanly inside the rail instead of overflowing.
+
+### Changed
+
+- `src/main.rs`: removed `MotionMode::scale()` (the uniform 1.0 / 0.5 / 0.0 multiplier); tier resolution now goes through a duration table
+- `src/ui.rs`: new minimal-tier duration table (press 90, popover 120, modal 120, drawer 140, view 100, check 100 ms) with canonical index constants; `motion_durations(&Tokens, MotionMode)` resolves the full (140 / 180 / 200 / 240 / 160 / 160), minimal, and off (all 0) tables; the undo toast, agenda-scope pill, and settings-drawer animations resolve their duration per tier instead of scaling
+- `src/ui.rs`: task-rail rows paint a custom 16 px checkbox whose two-segment checkmark (~9.5 px path) is revealed by path length with cubic ease-out at the tier-resolved check duration (full 160 / minimal 100 / off 0 ms), repainting every 16 ms while animating; the animation start is recorded per task id in egui temp data so the draw-in begins on the click frame; titles are truncated to the 264 px rail via `paint_text_truncated`
+- Tests: tier-table assertions across all three tiers for both themes; `checkmark_reveal` unit tests cover p=0 (empty), p=1 (full path), proportional mid-split, and monotonic length
+- Version 0.19.0 → 0.20.0 (workspace, Tauri, npm, installer, both lockfiles)
+
 ## [0.19.0] - 2026-12-24
 
 ### Highlights

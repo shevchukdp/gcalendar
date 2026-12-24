@@ -109,6 +109,14 @@ const MOTION_DRAWER_MS: u32 = 240;
 const MOTION_VIEW_MS: u32 = 160;
 const MOTION_CHECK_MS: u32 = 160;
 
+// ----- 6-duration motion set (minimal tier, exact table) -----
+// 0.20.0: canonical order press, popover, modal, drawer, view, check.
+const MOTION_MINIMAL_MS: [u32; 6] = [90, 120, 120, 140, 100, 100];
+const MOTION_IDX_POPOVER: usize = 1;
+const MOTION_IDX_DRAWER: usize = 3;
+const MOTION_IDX_VIEW: usize = 4;
+const MOTION_IDX_CHECK: usize = 5;
+
 /// `#RRGGBB` const → [`Color32`] (compile-time checked by
 /// [`palette::rgb_from_hex`]; malformed literals fail the build).
 const fn c32(hex: &str) -> Color32 {
@@ -534,13 +542,17 @@ fn undo_toast_ease(elapsed_ms: f32) -> f32 {
     1.0 - (1.0 - p).powi(3)
 }
 
-/// 0.4.2: the undo-toast enter progress with the animation tier applied
-/// (`Off` → 1.0 instant, `Minimal` → half the ramp duration). Pure.
-fn undo_toast_ease_scaled(elapsed_ms: f32, scale: f32) -> f32 {
-    if scale <= 0.0 {
+/// 0.20.0: the undo-toast enter progress over the resolved tier duration
+/// (`Off` → 1.0 instant, `Minimal` → exact popover duration 120 ms). Pure.
+fn undo_toast_ease_scaled(elapsed_ms: f32, duration_ms: u32) -> f32 {
+    if duration_ms == 0 {
         return 1.0;
     }
-    undo_toast_ease(elapsed_ms / scale)
+    if duration_ms as f32 == UNDO_TOAST_ENTER_MS {
+        return undo_toast_ease(elapsed_ms);
+    }
+    let p = (elapsed_ms / duration_ms as f32).clamp(0.0, 1.0);
+    1.0 - (1.0 - p).powi(3)
 }
 
 /// Replaces the single undo-toast slot with a fresh message + revert closure.
@@ -621,7 +633,8 @@ fn undo_toast(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
         return;
     }
     let lifetime = std::time::Duration::from_millis(UNDO_TOAST_MS);
-    let eased = undo_toast_ease_scaled(elapsed.as_secs_f32() * 1000.0, anim_scale(app));
+    let popover_ms = motion_durations(t, app.animation)[MOTION_IDX_POPOVER];
+    let eased = undo_toast_ease_scaled(elapsed.as_secs_f32() * 1000.0, popover_ms);
     let alpha = eased;
     let slide_y = (1.0 - eased) * UNDO_TOAST_SLIDE_PX;
 
@@ -8759,11 +8772,11 @@ fn agenda_scope_seg(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
             }
             let new_idx = agenda_scope_seg_index(app.agenda_scope);
             let anim: Option<AgendaSegAnim> = ctx.data(|d| d.get_temp(anim_id));
-            let scale = anim_scale(app);
+            let view_ms = motion_durations(t, app.animation)[MOTION_IDX_VIEW];
             let (raw, from_idx) = anim
                 .map(|a| {
                     (
-                        anim_progress(a.at.elapsed().as_millis() as f32, t.view_ms, scale),
+                        anim_progress(a.at.elapsed().as_millis() as f32, view_ms),
                         a.from,
                     )
                 })
@@ -9505,6 +9518,58 @@ fn tasks_rail(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
     });
 }
 
+/// 0.20.0: task-rail checkbox checkmark geometry relative to the box centre:
+/// a short descending stroke then the long ascending stroke (same glyph shape
+/// as the 16 px calendar swatch check). The path reveal is proportional to
+/// this polyline's total Euclidean length.
+const TASK_CHECK_START: Vec2 = Vec2::new(-3.2, 0.0);
+const TASK_CHECK_KNEE: Vec2 = Vec2::new(-1.0, 2.2);
+const TASK_CHECK_END: Vec2 = Vec2::new(3.2, -2.6);
+
+/// 0.20.0: the partial checkmark polyline for reveal progress `p`.
+/// `p <= 0` → empty, `p >= 1` → both segments, intermediate values reveal the
+/// first `p` fraction of the total path length (splitting the segment join
+/// proportionally). Pure.
+fn checkmark_reveal(p: f32) -> Vec<[Vec2; 2]> {
+    let p = p.clamp(0.0, 1.0);
+    if p <= 0.0 {
+        return Vec::new();
+    }
+    let segs = [
+        [TASK_CHECK_START, TASK_CHECK_KNEE],
+        [TASK_CHECK_KNEE, TASK_CHECK_END],
+    ];
+    let lens = [
+        (TASK_CHECK_KNEE - TASK_CHECK_START).length(),
+        (TASK_CHECK_END - TASK_CHECK_KNEE).length(),
+    ];
+    let total = lens[0] + lens[1];
+    let target = p * total;
+    let mut out = Vec::new();
+    let mut acc = 0.0;
+    for (i, seg) in segs.iter().enumerate() {
+        let len = lens[i];
+        if target <= acc {
+            break;
+        }
+        if target >= acc + len {
+            out.push(*seg);
+        } else {
+            let frac = (target - acc) / len;
+            let end = seg[0] + (seg[1] - seg[0]) * frac;
+            out.push([seg[0], end]);
+            break;
+        }
+        acc += len;
+    }
+    out
+}
+
+/// 0.20.0: persistent egui-data id for a task checkbox's draw-in animation.
+fn task_checkbox_anim_id(task_id: &str) -> egui::Id {
+    egui::Id::unique(("tasks_rail_check_anim", task_id))
+}
+
 /// D11: one task row in the rail — a durable checkbox (store + outbox via
 /// `persist_task_update`, never memory-only: FR-6) plus the due badge + snooze
 /// for open tasks (the same path as the agenda). This is the migrated body of
@@ -9515,7 +9580,23 @@ fn task_row(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, task: &Task) 
     // clone the title: the row keeps using `task` for the badge
     let title = task.title.clone();
     ui.horizontal(|ui| {
-        if ui.checkbox(&mut done, txt(title, 11.0, color)).clicked() {
+        // Keep the legacy checkbox leading slot (icon_width + icon_spacing = 18 px)
+        // so the title/badge start positions stay unchanged with the 16 px box.
+        let gap = (ui.spacing().icon_width + ui.spacing().icon_spacing - SWATCH).max(0.0);
+        let title_w = ui
+            .painter()
+            .layout_no_wrap(title.clone(), FontId::proportional(11.0), color)
+            .size()
+            .x;
+        let max_title_w = (ui.available_size().x - SWATCH - gap).max(0.0);
+        let title_w = title_w.min(max_title_w);
+        let row_w = SWATCH + gap + title_w;
+        let row_h = ui.spacing().interact_size.y.max(SWATCH);
+        let (row_rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
+        let ctx = ui.ctx().clone();
+        let anim_id = task_checkbox_anim_id(task.id.as_str());
+        if resp.clicked() {
+            done = !done;
             if let Some(i) = app.tasks.iter().position(|x| x.id == task.id) {
                 app.tasks[i].status =
                     if done { TaskStatus::Completed } else { TaskStatus::NeedsAction };
@@ -9523,7 +9604,46 @@ fn task_row(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, task: &Task) 
                 let updated = app.tasks[i].clone();
                 app.persist_task_update(&updated);
             }
+            if done {
+                ctx.data_mut(|d| d.insert_temp(anim_id, Some(std::time::Instant::now())));
+            } else {
+                ctx.data_mut(|d| d.insert_temp(anim_id, None::<std::time::Instant>));
+            }
         }
+        let anim_at: Option<std::time::Instant> = ctx
+            .data(|d| d.get_temp::<Option<std::time::Instant>>(anim_id))
+            .flatten();
+        let check_ms = motion_durations(t, app.animation)[MOTION_IDX_CHECK];
+        let raw = anim_at
+            .map(|at| anim_progress(at.elapsed().as_millis() as f32, check_ms))
+            .unwrap_or(1.0);
+        if done && raw < 1.0 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        let reveal_p = if done { settings_ease(raw) } else { 0.0 };
+        let vis = *ui.style().interact(&resp);
+        let box_rect = Rect::from_min_size(
+            Pos2::new(row_rect.left(), row_rect.center().y - SWATCH / 2.0),
+            Vec2::splat(SWATCH),
+        );
+        ui.painter().rect_filled(box_rect, 4.0, vis.bg_fill);
+        ui.painter().rect_stroke(
+            box_rect,
+            4.0,
+            vis.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        if done {
+            let center = box_rect.center();
+            let stroke = Stroke::new(1.6_f32, vis.fg_stroke.color);
+            for seg in checkmark_reveal(reveal_p) {
+                let a = Pos2::new(center.x + seg[0].x, center.y + seg[0].y);
+                let b = Pos2::new(center.x + seg[1].x, center.y + seg[1].y);
+                ui.painter().line_segment([a, b], stroke);
+            }
+        }
+        let text_pos = Pos2::new(box_rect.right() + gap, row_rect.center().y);
+        paint_text_truncated(ui.painter(), text_pos, &title, 11.0, color, title_w);
         // due badge + snooze for open tasks (same path as agenda)
         if !done {
             task_due_badge(ui, app, t, task);
@@ -13839,20 +13959,31 @@ fn settings_ease(p: f32) -> f32 {
     1.0 - (1.0 - p).powi(3)
 }
 
-/// 0.4.2: animation scale for the current [`MotionMode`] (1.0 full / 0.5
-/// minimal / 0.0 off). Consumed at the drawer + agenda-segment + undo-toast
-/// easing sites; a 0.0 scale collapses the ease to its instant end state.
-fn anim_scale(app: &GCalendarApp) -> f32 {
-    app.animation.scale()
+/// 0.20.0: resolve the six motion durations (ms) for the current tier.
+/// Full → the full-tier `Tokens` values, Minimal → the exact minimal table,
+/// Off → all zero (instant animations).
+fn motion_durations(t: &Tokens, mode: crate::MotionMode) -> [u32; 6] {
+    match mode {
+        crate::MotionMode::Full => [
+            t.press_ms,
+            t.popover_ms,
+            t.modal_ms,
+            t.drawer_ms,
+            t.view_ms,
+            t.check_ms,
+        ],
+        crate::MotionMode::Minimal => MOTION_MINIMAL_MS,
+        crate::MotionMode::Off => [0; 6],
+    }
 }
 
-/// 0.4.2: progress of a timed ease over `duration_ms` scaled by the
-/// animation tier. `scale == 0.0` (Off) → instant completion (1.0). Pure.
-fn anim_progress(elapsed_ms: f32, duration_ms: u32, scale: f32) -> f32 {
-    if scale <= 0.0 {
+/// 0.20.0: progress of a timed ease over the resolved tier `duration_ms`.
+/// `duration_ms == 0` (Off) → instant completion (1.0). Pure.
+fn anim_progress(elapsed_ms: f32, duration_ms: u32) -> f32 {
+    if duration_ms == 0 {
         return 1.0;
     }
-    (elapsed_ms / (duration_ms.max(1) as f32 * scale)).clamp(0.0, 1.0)
+    (elapsed_ms / duration_ms as f32).clamp(0.0, 1.0)
 }
 
 /// Task D8: the taskbar-host badge state. Derived from the two settings the
@@ -15315,14 +15446,13 @@ fn section_backup(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, ctx: &e
 /// action; closed by the X (the Esc cascade in `main.rs` owns Esc).
 pub fn settings_drawer(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
     // slide-in animation (gm3-drawer-right, 240 ms): width eases 0 → 460.
-    let scale = anim_scale(app);
+    let drawer_ms = motion_durations(t, app.animation)[MOTION_IDX_DRAWER];
     let anim_p = app
         .settings_anim_at
         .map(|at| {
             settings_ease(anim_progress(
                 at.elapsed().as_millis() as f32,
-                t.drawer_ms,
-                scale,
+                drawer_ms,
             ))
         })
         .unwrap_or(1.0);
@@ -15401,17 +15531,82 @@ pub fn settings_drawer(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) 
 mod tests {
     use super::*;
 
-    // ---- 0.4.2 appearance: animation scale at the easing sites ----
+    // ---- 0.20.0 appearance: exact per-tier motion durations ----
 
     #[test]
     fn anim_progress_scales_with_the_motion_tier() {
-        // Off (0.0) → instant completion regardless of elapsed time, even at 0 ms.
-        assert_eq!(anim_progress(0.0, 240, 0.0), 1.0);
-        assert_eq!(undo_toast_ease_scaled(0.0, 0.0), 1.0);
-        // Minimal (0.5) reaches the end state in half the full duration.
-        assert_eq!(anim_progress(120.0, 240, 0.5), 1.0);
-        assert_eq!(anim_progress(60.0, 240, 1.0), 0.25);
-        assert!(undo_toast_ease_scaled(90.0, 0.5) > undo_toast_ease_scaled(90.0, 1.0));
+        for dark in [false, true] {
+            let t = tokens(dark);
+            assert_eq!(
+                motion_durations(&t, crate::MotionMode::Full),
+                [140, 180, 200, 240, 160, 160]
+            );
+            assert_eq!(
+                motion_durations(&t, crate::MotionMode::Minimal),
+                [90, 120, 120, 140, 100, 100]
+            );
+            assert_eq!(
+                motion_durations(&t, crate::MotionMode::Off),
+                [0, 0, 0, 0, 0, 0]
+            );
+        }
+        // Off (0 ms) → instant completion regardless of elapsed time, even at 0 ms.
+        assert_eq!(anim_progress(0.0, 0), 1.0);
+        assert_eq!(undo_toast_ease_scaled(0.0, 0), 1.0);
+        // Minimal uses exact durations, not a uniform 0.5× scale.
+        assert_eq!(anim_progress(140.0, 140), 1.0);
+        assert_eq!(anim_progress(120.0, 240), 0.5);
+        assert_eq!(anim_progress(60.0, 240), 0.25);
+        assert_eq!(undo_toast_ease_scaled(120.0, 120), 1.0);
+        assert!(undo_toast_ease_scaled(90.0, 120) > undo_toast_ease_scaled(90.0, 180));
+    }
+
+    // ---- 0.20.0 P4: task-rail checkmark draw-in reveal geometry ----
+
+    #[test]
+    fn checkmark_reveal_scales_monotonically_by_path_length() {
+        let seg1 = [TASK_CHECK_START, TASK_CHECK_KNEE];
+        let seg2 = [TASK_CHECK_KNEE, TASK_CHECK_END];
+        let seg1_len = (TASK_CHECK_KNEE - TASK_CHECK_START).length();
+        let seg2_len = (TASK_CHECK_END - TASK_CHECK_KNEE).length();
+        let total = seg1_len + seg2_len;
+        let len_of = |segs: &[[Vec2; 2]]| -> f32 {
+            segs.iter().map(|s| (s[1] - s[0]).length()).sum()
+        };
+
+        // p = 0 → nothing revealed.
+        assert!(checkmark_reveal(0.0).is_empty());
+
+        // p = 1 → full two-segment check with exact endpoints.
+        let full = checkmark_reveal(1.0);
+        assert_eq!(full.len(), 2);
+        assert_eq!(full[0], seg1);
+        assert_eq!(full[1], seg2);
+
+        // p = 0.5 → first segment complete, second split proportionally.
+        let half = checkmark_reveal(0.5);
+        assert_eq!(half.len(), 2);
+        assert_eq!(half[0], seg1);
+        assert_eq!(half[1][0], TASK_CHECK_KNEE);
+        let frac2 = (0.5 * total - seg1_len) / seg2_len;
+        let expected_end = TASK_CHECK_KNEE + (TASK_CHECK_END - TASK_CHECK_KNEE) * frac2;
+        assert!((half[1][1] - expected_end).length() < 1e-6);
+        assert!((len_of(&half) - 0.5 * total).abs() < 1e-5);
+
+        // Revealed length is monotonic across progress.
+        let mut prev = 0.0;
+        for p in [0.0_f32, 0.1, 0.25, 0.5, 0.75, 1.0] {
+            let len = len_of(&checkmark_reveal(p));
+            assert!(len >= prev - 1e-6, "reveal length dropped at p={p}");
+            prev = len;
+        }
+        assert!((prev - total).abs() < 1e-5);
+
+        // Animation temp-data ids are keyed by task id.
+        assert_ne!(
+            task_checkbox_anim_id("task-a"),
+            task_checkbox_anim_id("task-b")
+        );
     }
 
     // ---- task D35: the per-event reminder editor's 5-row cap ----
