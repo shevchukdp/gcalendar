@@ -1390,9 +1390,16 @@ fn reminder_editor_modal_id() -> egui::Id {
     egui::Id::unique("reminder-editor-modal")
 }
 
+/// 0.22.0: the reminder-editor modal's Area id — the ONE source for both
+/// `ModalSpec.id` and the open-path fade reset.
+fn reminder_editor_area_id() -> egui::Id {
+    egui::Id::unique("reminder-editor-window")
+}
+
 /// Open the reminder editor for a specific calendar.
 fn open_reminder_editor_modal(ctx: &egui::Context, calendar_id: String, calendar_name: String) {
     let id = reminder_editor_modal_id();
+    reset_modal_anim_start(ctx, reminder_editor_area_id());
     let mut modal = ctx
         .data_mut(|d| d.get_persisted::<ReminderEditorModal>(id))
         .unwrap_or_default();
@@ -1535,16 +1542,19 @@ fn reminder_editor_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
     }
 
     if modal.open {
+        let locale = app.locale.clone();
         let mut close = false;
         let mut save = false;
 
-        let title = gcalendar_i18n::tr(&app.locale, "reminder_editor.title").unwrap_or_default();
-        egui::Window::new(title)
-            .id(egui::Id::unique("reminder-editor-window"))
-            .default_pos([340.0, 160.0])
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
+        let spec = ModalSpec {
+            id: reminder_editor_area_id(),
+            title_key: "reminder_editor.title",
+            pos: [340.0, 160.0],
+            min_width: 0.0,
+            max_width: None,
+            close_on_outside: false,
+        };
+        let result = show_modal(ctx, &locale, t, app.animation, spec, |ui| {
                 if modal.busy {
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -1863,7 +1873,7 @@ fn reminder_editor_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
         if save {
             save_reminder_editor_modal(app, &mut modal);
         }
-        if close {
+        if close || result.chrome_close_clicked {
             modal.open = false;
             modal.calendar_id = None;
             modal.calendar_name.clear();
@@ -3014,6 +3024,12 @@ fn calendar_form_modal_id() -> egui::Id {
     egui::Id::unique("calendar-form-modal")
 }
 
+/// 0.22.0: the calendar-form modal's Area id — the ONE source for both
+/// `ModalSpec.id` and the open-path fade reset.
+fn calendar_form_area_id() -> egui::Id {
+    egui::Id::unique("calendar-form-window")
+}
+
 /// D33: open the form modal. `calendar` None = create mode (empty form for
 /// a new local calendar); Some = edit mode, prefilled from the stored
 /// calendar.
@@ -3030,6 +3046,7 @@ fn open_calendar_form_modal(ctx: &egui::Context, calendar: Option<&Calendar>) {
         None => (None, false, String::new(), String::new(), None, String::new()),
     };
     let id = calendar_form_modal_id();
+    reset_modal_anim_start(ctx, calendar_form_area_id());
     ctx.data_mut(|d| {
         d.insert_persisted(
             id,
@@ -3095,15 +3112,15 @@ fn calendar_form_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) 
     let mut time_zone = modal.time_zone.clone();
     let mut color_id = modal.color_id;
 
-    egui::Window::new(tr("calendars.form_title"))
-        .id(egui::Id::unique("calendar-form-window"))
-        .default_pos([360.0, 160.0])
-        .collapsible(false)
-        .resizable(false)
-        .show(ctx, |ui| {
-            // max-w-md, min 320 px so short forms keep the pill row airy.
-            ui.set_min_width(320.0);
-            ui.set_max_width(CALENDAR_FORM_MAX_W);
+    let spec = ModalSpec {
+        id: calendar_form_area_id(),
+        title_key: "calendars.form_title",
+        pos: [360.0, 160.0],
+        min_width: 320.0,
+        max_width: Some(CALENDAR_FORM_MAX_W),
+        close_on_outside: false,
+    };
+    let result = show_modal(ctx, &locale, t, app.animation, spec, |ui| {
             // Header: title + source badge (Google-backed vs local).
             let badge_key = if modal.google_backed {
                 "calendars.form_google"
@@ -3226,7 +3243,7 @@ fn calendar_form_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) 
     modal.time_zone = time_zone;
     modal.color_id = color_id;
 
-    if cancel {
+    if cancel || result.chrome_close_clicked {
         modal.close();
     }
     if save {
@@ -3446,6 +3463,22 @@ fn calendar_share_modal_id() -> egui::Id {
     egui::Id::unique("calendar-share-modal")
 }
 
+/// 0.22.0: the share modal's Area id — the ONE source for both
+/// `ModalSpec.id` and the open-path fade reset.
+pub(crate) fn calendar_share_area_id() -> egui::Id {
+    egui::Id::unique("calendar-share-window")
+}
+
+/// 0.22.0: test accessor — the persisted invite-role draft of the calendar
+/// share modal (`None` while the modal state is absent). Used by the
+/// headless popup-in-modal test in `main.rs`.
+pub(crate) fn calendar_share_invite_role(
+    ctx: &egui::Context,
+) -> Option<gcalendar_google::AclRole> {
+    ctx.data_mut(|d| d.get_persisted::<CalendarShareModal>(calendar_share_modal_id()))
+        .map(|m| m.invite_role)
+}
+
 /// The existing auth-failure path (the sync engine's `mark_status` rule): a
 /// 401/dead grant marks THIS account Reauth without touching the others —
 /// store + in-memory snapshot, so the auth banner reflects it.
@@ -3577,7 +3610,11 @@ fn spawn_acl_job(
 /// menu renders the item disabled with the hint; this is the second layer).
 /// Stamps the target + account, then kicks the ACL list fetch as a live
 /// background call.
-fn open_calendar_share_modal(ctx: &egui::Context, app: &mut GCalendarApp, calendar: &Calendar) {
+pub(crate) fn open_calendar_share_modal(
+    ctx: &egui::Context,
+    app: &mut GCalendarApp,
+    calendar: &Calendar,
+) {
     if !calendar_shareable(calendar) {
         return;
     }
@@ -3589,6 +3626,7 @@ fn open_calendar_share_modal(ctx: &egui::Context, app: &mut GCalendarApp, calend
         .clone()
         .unwrap_or_else(|| calendar.id.clone());
     let id = calendar_share_modal_id();
+    reset_modal_anim_start(ctx, calendar_share_area_id());
     let job = std::sync::Arc::new(std::sync::Mutex::new(AclJob::default()));
     ctx.data_mut(|d| {
         d.insert_persisted(
@@ -3651,6 +3689,7 @@ pub fn open_share_modal_for_capture(
         },
     };
     let id = calendar_share_modal_id();
+    reset_modal_anim_start(ctx, calendar_share_area_id());
     ctx.data_mut(|d| {
         d.insert_persisted(
             id,
@@ -3784,15 +3823,15 @@ fn calendar_share_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens)
     let account_email = modal.account_email.clone();
     let entries: Vec<gcalendar_google::CalendarAclRule> = modal.entries.clone();
 
-    egui::Window::new(tr("calendar.share.title"))
-        .id(egui::Id::unique("calendar-share-window"))
-        .default_pos([360.0, 180.0])
-        .collapsible(false)
-        .resizable(false)
-        .show(ctx, |ui| {
-            // max-w-md, min 320 px so short dialogs keep the pill row airy.
-            ui.set_min_width(320.0);
-            ui.set_max_width(CALENDAR_SHARE_MAX_W);
+    let spec = ModalSpec {
+        id: calendar_share_area_id(),
+        title_key: "calendar.share.title",
+        pos: [360.0, 180.0],
+        min_width: 320.0,
+        max_width: Some(CALENDAR_SHARE_MAX_W),
+        close_on_outside: false,
+    };
+    let result = show_modal(ctx, &locale, t, app.animation, spec, |ui| {
             // Header: title + the calendar name.
             ui.horizontal(|ui| {
                 ui.add(egui::Label::new(strong(tr("calendar.share.title"), 14.0, t.text)));
@@ -3890,7 +3929,7 @@ fn calendar_share_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens)
     }
     modal.invite_role = invite_role;
 
-    if cancel {
+    if cancel || result.chrome_close_clicked {
         modal.close();
     }
     if invite && !job_busy {
@@ -6190,7 +6229,7 @@ fn sidebar(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                 .button(gcalendar_i18n::tr(&app.locale, "add_account").unwrap_or_default())
                 .clicked()
             {
-                app.start_login();
+                app.start_login(ui.ctx());
             }
             if ui
                 .button(gcalendar_i18n::tr(&app.locale, "default_account").unwrap_or_default())
@@ -14514,7 +14553,7 @@ fn section_google(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                     ui.label(txt(set_tr(app, "settings.expired_session"), 12.0, t.warning));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if settings_primary(ui, t, app.dark, &set_tr(app, "settings.reconnect")) {
-                            app.start_login();
+                            app.start_login(ui.ctx());
                         }
                     });
                 });
@@ -14580,7 +14619,7 @@ fn section_google(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                     ui.label(txt(set_tr(app, "settings.not_connected"), 12.0, t.text2));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if settings_primary(ui, t, app.dark, &set_tr(app, "settings.connect")) {
-                            app.start_login();
+                            app.start_login(ui.ctx());
                         }
                     });
                 });
@@ -17318,6 +17357,24 @@ let (_, _, open, _, _, _, _, _, _) = persisted_modals_open(&ctx);
         assert!(
             anim_start_for(&ctx, recurring_delete_area_id()).is_some(),
             "recurring delete open path must reset the modal fade start instant"
+        );
+
+        open_reminder_editor_modal(&ctx, "cal-x".into(), "Team".into());
+        assert!(
+            anim_start_for(&ctx, reminder_editor_area_id()).is_some(),
+            "reminder editor open path must reset the modal fade start instant"
+        );
+
+        open_calendar_form_modal(&ctx, None);
+        assert!(
+            anim_start_for(&ctx, calendar_form_area_id()).is_some(),
+            "calendar form open path must reset the modal fade start instant"
+        );
+
+        open_share_modal_for_capture(&ctx, &cal("team", false), "u@e.c");
+        assert!(
+            anim_start_for(&ctx, calendar_share_area_id()).is_some(),
+            "calendar share capture open path must reset the modal fade start instant"
         );
     }
 

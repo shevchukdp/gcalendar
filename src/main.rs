@@ -1713,7 +1713,7 @@ impl GCalendarApp {
     /// OAuth sign-in (spec §5.5): PKCE + S256, loopback redirect. The browser
     /// wait happens on a background thread so the window never blocks; the
     /// result is posted through `login_rx` and applied in `update`.
-    pub fn start_login(&mut self) {
+    pub fn start_login(&mut self, ctx: &egui::Context) {
         if self.login_in_flight {
             return;
         }
@@ -1733,7 +1733,7 @@ impl GCalendarApp {
             self.status_line = tf("login.needs_creds", &[]);
             // task B7: nothing configured anywhere — open the in-app
             // credentials wizard right next to the login path.
-            self.open_oauth_wizard();
+            self.open_oauth_wizard(ctx);
             return;
         }
         // Ephemeral loopback port (RFC 8252 §7.3): bind 0, hand the number to
@@ -1869,10 +1869,11 @@ impl GCalendarApp {
     /// Opens the client-credentials wizard (task B7) with a fresh snapshot:
     /// the keyring is read once here (never per frame), the draft starts
     /// empty, and the env flag drives the "stored from environment" hint.
-    fn open_oauth_wizard(&mut self) {
+    fn open_oauth_wizard(&mut self, ctx: &egui::Context) {
         if self.oauth_wizard.is_some() {
             return;
         }
+        ui::reset_modal_anim_start(ctx, oauth_wizard_area_id());
         self.oauth_wizard = Some(OAuthWizard {
             id_draft: String::new(),
             secret_draft: String::new(),
@@ -3963,6 +3964,12 @@ const OAUTH_CONSOLE_URL: &str = "https://console.cloud.google.com/apis/library";
 /// `max-w-lg` (32rem = 512 px); egui has no rem, so the pixel value is pinned.
 const OAUTH_WIZARD_WIDTH: f32 = 512.0;
 
+/// 0.22.0: the OAuth wizard modal's Area id — the ONE source for both the
+/// `ModalSpec.id` and the open-path fade reset.
+fn oauth_wizard_area_id() -> egui::Id {
+    egui::Id::unique("oauth-wizard-window")
+}
+
 /// Step-completion predicate for the 3-step OAuth wizard (task D28).
 ///
 /// - Steps 1 and 2 are Google-Console instructions with no in-app input, so
@@ -4075,17 +4082,18 @@ fn draw_oauth_wizard(ctx: &egui::Context, app: &mut GCalendarApp) {
     // Read the login state before the window closure borrows `app`: the
     // Connect pill's connecting/connected states (task D28).
     let login_in_flight = app.login_in_flight;
-    let mut open = true;
     let mut save = false;
     let mut test = false;
     let mut connect = false;
-    egui::Window::new(tr("oauth.title"))
-        .default_pos([430.0, 150.0])
-        .resizable(false)
-        .collapsible(false)
-        .open(&mut open)
-        .show(ctx, |ui| {
-            ui.set_width(OAUTH_WIZARD_WIDTH);
+    let spec = ui::ModalSpec {
+        id: oauth_wizard_area_id(),
+        title_key: "oauth.title",
+        pos: [430.0, 150.0],
+        min_width: OAUTH_WIZARD_WIDTH,
+        max_width: Some(OAUTH_WIZARD_WIDTH),
+        close_on_outside: false,
+    };
+    let result = ui::show_modal(ctx, &locale, &t, app.animation, spec, |ui| {
             let Some(wiz) = app.oauth_wizard.as_mut() else { return };
             // where credentials currently come from: a saved-credentials
             // notice (+ masked preview) when the keyring already holds them,
@@ -4201,7 +4209,7 @@ fn draw_oauth_wizard(ctx: &egui::Context, app: &mut GCalendarApp) {
                 });
             });
         });
-    if !open {
+    if result.chrome_close_clicked {
         app.oauth_wizard = None;
     }
     if save {
@@ -4228,10 +4236,10 @@ fn draw_oauth_wizard(ctx: &egui::Context, app: &mut GCalendarApp) {
             .unwrap_or(false);
         if has_draft {
             if save_oauth_draft(app) {
-                app.start_login();
+                app.start_login(ctx);
             }
         } else if has_creds {
-            app.start_login();
+            app.start_login(ctx);
         } else {
             app.status_line =
                 gcalendar_i18n::tr(&app.locale, "oauth.missing").unwrap_or_default();
@@ -4504,9 +4512,9 @@ mod tests {
     use eframe::egui;
 
     use super::{
-        resolve_theme, DeleteCalendarOutcome, EscTarget, GCalendarApp, KeyAction, KeyGate,
-        MotionMode, OAuthWizard, OverlaySnapshot, QuickAddMode, SearchFilter, SystemClock,
-        ThemeMode, ViewMode,
+        oauth_wizard_area_id, resolve_theme, DeleteCalendarOutcome, EscTarget, GCalendarApp,
+        KeyAction, KeyGate, MotionMode, OAuthWizard, OverlaySnapshot, QuickAddMode, SearchFilter,
+        SystemClock, ThemeMode, ViewMode,
         data::{demo_accounts, demo_calendars, demo_events, demo_task_lists, demo_tasks},
         demo_conflicts, draw_oauth_wizard, event_insert_op_payload, event_reminders_op_payload,
         event_update_op_payload,
@@ -5904,30 +5912,27 @@ END:VCALENDAR
         out.textures_delta.clear();
     }
 
-    /// The wizard window's on-screen rect, looked up the way egui derives a
-    /// `Window`'s id (from its title atoms). `None` when the window is not
-    /// shown — the tests use it so a geometry drift fails loudly instead of
-    /// clicking into the void.
+    /// The wizard panel's on-screen rect. Since 0.22.0 the wizard is a
+    /// framework modal (no `Window` title bar), so the rect is looked up by
+    /// its Area id. `None` when the modal is not shown — the tests use it so
+    /// a geometry drift fails loudly instead of clicking into the void.
     fn wizard_window_rect(ctx: &egui::Context) -> Option<egui::Rect> {
-        let title = gcalendar_i18n::tr("en", "oauth.title").unwrap_or_default();
-        ctx.memory(|m| {
-            m.area_rect(egui::Id::unique(Some(std::borrow::Cow::Borrowed(
-                title.as_str(),
-            ))))
-        })
+        ctx.memory(|m| m.area_rect(oauth_wizard_area_id()))
     }
 
-    /// Click points verified empirically against the window laid out on a
-    /// 1180×720 screen: `default_pos [430,150]`, 512-wide content, a 348 px
-    /// tall window ending at y=498. The Client ID row spans y≈370-405, the
-    /// Client secret row y≈415-445. (An earlier revision of this harness
-    /// clicked at y=570 — below the window entirely — which made the repro
-    /// test fail for the wrong reason.)
+    /// Click points verified empirically against the modal panel laid out on
+    /// a 1180×720 screen (0.22.0: the wizard is a framework modal now — panel
+    /// rect `[430,150]–[960,494]`, fixed_pos [430,150], 512 px content, the
+    /// frame adds ~9 px per side, chrome title row ~34 px). The Client ID
+    /// TextEdit band spans y≈369–389, the Client secret band y≈417–437, so
+    /// these points sit at the centre of each band. (An earlier revision of
+    /// this harness clicked at y=570 — below the window entirely — which made
+    /// the repro test fail for the wrong reason.)
     fn wizard_client_id_click() -> egui::Pos2 {
-        egui::pos2(686.0, 385.0)
+        egui::pos2(695.0, 379.0)
     }
     fn wizard_client_secret_click() -> egui::Pos2 {
-        egui::pos2(686.0, 430.0)
+        egui::pos2(695.0, 427.0)
     }
 
     /// One frame with a full primary-button click at `at` (move + press +
@@ -6176,6 +6181,152 @@ END:VCALENDAR
         assert!(
             modal_anim_start_for(&ctx, ui::backup_area_id()).is_some(),
             "backup open path must reset the modal fade start instant"
+        );
+
+        let share_cal = app
+            .calendars
+            .iter()
+            .find(|c| c.id == "cal-event")
+            .cloned()
+            .expect("demo calendar cal-event");
+        ui::open_calendar_share_modal(&ctx, &mut app, &share_cal);
+        assert!(
+            modal_anim_start_for(&ctx, ui::calendar_share_area_id()).is_some(),
+            "calendar share open path must reset the modal fade start instant"
+        );
+
+        app.oauth_wizard = None;
+        app.open_oauth_wizard(&ctx);
+        assert!(app.oauth_wizard.is_some());
+        assert!(
+            modal_anim_start_for(&ctx, oauth_wizard_area_id()).is_some(),
+            "oauth wizard open path must reset the modal fade start instant"
+        );
+    }
+
+    // ---- 0.22.0: ComboBox popup above a converted modal ----
+
+    /// A ComboBox popup opened from a widget INSIDE a converted modal must
+    /// render above the modal layer and stay interactable — the modal is an
+    /// `Order::Foreground` Area and so is the popup; this proves the popup
+    /// still hit-tests on top. Probe: scan the share modal's panel with
+    /// clicks until a popup opens (that is the invite-role combo button —
+    /// bottom-up, so the chrome ✕ at the top is the last thing touched),
+    /// then click straight down into the option list. If the popup were
+    /// BELOW the modal (z-order regression), those clicks would land on the
+    /// modal instead and close the popup without changing the selection.
+    #[test]
+    fn combo_popup_opens_and_selects_above_converted_modal() {
+        let ctx = egui::Context::default();
+        ui::install(&ctx, false);
+        let mut app = wizard_test_app();
+        app.oauth_wizard = None;
+
+        let share_cal = app
+            .calendars
+            .iter()
+            .find(|c| c.id == "cal-event")
+            .cloned()
+            .expect("demo calendar cal-event");
+        ui::open_calendar_share_modal(&ctx, &mut app, &share_cal);
+
+        // Frame 1 is the modal area's sizing pass (non-interactive); frame 2
+        // onward is live — same idiom as the conflicts backdrop test.
+        wizard_frame(&mut app, &ctx, wizard_raw_input(wizard_screen_size()));
+        wizard_frame(&mut app, &ctx, wizard_raw_input(wizard_screen_size()));
+
+        let panel = ctx
+            .memory(|m| m.area_rect(ui::calendar_share_area_id()))
+            .expect("share modal panel not shown");
+        // Precondition: the share modal is open and the invite-role draft
+        // starts at the Reader default — the option click below proves the
+        // change against it.
+        assert_eq!(
+            ui::calendar_share_invite_role(&ctx),
+            Some(gcalendar_google::AclRole::Reader),
+            "the share modal must be open with its Reader-default role draft"
+        );
+
+        // Find the role combo: walk the panel interior with clicks until a
+        // popup opens. Bottom-up rows, left-to-right columns. The band
+        // excludes the chrome row at the top (its ✕ would dismiss) and the
+        // Share/Cancel pills at the bottom (Cancel would dismiss); the
+        // invite row — the panel's last content row — sits inside the band.
+        let mut combo_at = None;
+        'rows: for yi in 0..14 {
+            let y = panel.max.y - 50.0 - yi as f32 * 10.0;
+            if y < panel.min.y + 40.0 {
+                break;
+            }
+            let mut xi = 0;
+            while xi < 24 {
+                let x = panel.min.x + 16.0 + xi as f32 * 18.0;
+                if x > panel.max.x - 12.0 {
+                    break;
+                }
+                wizard_click_frame(&mut app, &ctx, egui::pos2(x, y));
+                if egui::Popup::is_any_open(&ctx) {
+                    combo_at = Some(egui::pos2(x, y));
+                    break 'rows;
+                }
+                xi += 1;
+            }
+        }
+        assert!(
+            combo_at.is_some(),
+            "no combo popup opened from inside the share modal"
+        );
+
+        // One idle frame: the popup area leaves its one-frame sizing pass,
+        // so it becomes interactable and its rect settles.
+        wizard_frame(&mut app, &ctx, wizard_raw_input(wizard_screen_size()));
+
+        // Z-order: the popup's layer must be the top Foreground layer — the
+        // modal must not win. (Both are Order::Foreground; the popup area is
+        // inserted after the modal, so it stacks above it.)
+        let modal_layer =
+            egui::LayerId::new(egui::Order::Foreground, ui::calendar_share_area_id());
+        let popup_layer = ctx
+            .memory(|m| m.areas().top_layer_id(egui::Order::Foreground))
+            .expect("no Foreground layer while the combo popup is open");
+        assert_ne!(
+            popup_layer.id, modal_layer.id,
+            "the modal layer must not be the top Foreground layer while its combo popup is open"
+        );
+
+        // Hit-test: where the popup overlaps the panel, the popup's layer —
+        // not the modal's — must win.
+        let popup_rect = ctx
+            .memory(|m| m.area_rect(popup_layer.id))
+            .expect("the popup layer has no rect");
+        assert!(
+            popup_rect.intersects(panel),
+            "the popup ({popup_rect:?}) must overlap the panel ({panel:?}) for the z-order proof"
+        );
+        let at_center = ctx
+            .memory(|m| {
+                m.areas()
+                    .layer_id_at(popup_rect.center(), &Default::default())
+            })
+            .expect("no layer at the popup center");
+        assert_eq!(
+            at_center.id, popup_layer.id,
+            "the hit-test at the popup center must resolve to the popup layer, not {at_center:?}"
+        );
+
+        // Interactability: click the first option (GRANTABLE[0] =
+        // FreeBusyReader, which differs from the default Reader draft) — a
+        // popup hidden below the modal layer would eat this click instead.
+        let opt = egui::pos2(
+            popup_rect.center().x,
+            popup_rect.min.y + popup_rect.height() * 0.15,
+        );
+        wizard_click_frame(&mut app, &ctx, opt);
+        let after = ui::calendar_share_invite_role(&ctx);
+        assert_eq!(
+            after,
+            Some(gcalendar_google::AclRole::FreeBusyReader),
+            "clicking the first popup option above the modal layer must change the role draft"
         );
     }
 
