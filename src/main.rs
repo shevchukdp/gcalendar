@@ -966,6 +966,21 @@ impl GCalendarApp {
             .as_ref()
             .and_then(|d| d.setting("obsidian_note_folder").ok().flatten())
             .unwrap_or_default();
+        // 0.23.0: the network proxy (`proxy_url` settings row; the same
+        // inline-row pattern as every setting above — the boot path, NOT
+        // `load_settings`, which only runs on the storage-confirmation
+        // path). Empty/missing = direct connection. Recorded process-wide
+        // here so every Google-bound client built after boot (sync, ACL,
+        // revoke, OAuth) routes through it; the settings drawer's
+        // live-commit gate keeps the row valid, and `http_client` degrades
+        // an unparseable value to a direct connection with a log line.
+        let proxy_url = db
+            .as_ref()
+            .and_then(|d| d.setting("proxy_url").ok().flatten())
+            .unwrap_or_default();
+        if !proxy_url.trim().is_empty() {
+            gcalendar_google::client::set_http_proxy(Some(proxy_url.clone()));
+        }
         // 0.19.0: durable sync-failure records for the sidebar chip.
         let sync_issues = db
             .as_ref()
@@ -1032,10 +1047,11 @@ impl GCalendarApp {
             taskbar_enabled,
             sync_policy,
             reminders_enabled,
-            // 0.23.0: empty = direct connection; `load_settings` (called on
-            // the storage-confirmation boot path) fills these from the row.
-            proxy_url: String::new(),
-            proxy_draft: String::new(),
+            // 0.23.0: loaded from the `proxy_url` row at boot (above); the
+            // drawer's live-commit gate and `load_settings` keep both in
+            // sync afterwards.
+            proxy_url: proxy_url.clone(),
+            proxy_draft: proxy_url,
             proxy_error: None,
             frame: 0,
             screenshot,
@@ -2391,20 +2407,20 @@ impl GCalendarApp {
         // binds to `proxy_draft` (a mirror), so loading resets both; the
         // value is also recorded process-wide so every Google-bound client
         // (HttpGoogle + the bare OAuth clients) picks the route up. Empty =
-        // direct connection. The row is only ever written with a validated
-        // value (the drawer's live-commit gate), but an unparseable value
-        // degrades safely: the client build logs and talks direct.
-        if let Ok(Some(v)) = db.setting("proxy_url") {
-            self.proxy_url = v.clone();
-            self.proxy_draft = v;
-            gcalendar_google::client::set_http_proxy(
-                if self.proxy_url.trim().is_empty() {
-                    None
-                } else {
-                    Some(self.proxy_url.clone())
-                },
-            );
-        }
+        // direct connection. A missing row or a read error ALSO resets —
+        // `confirm_storage_choice` may have just switched to a fresh store,
+        // and a stale route must not survive that switch. The row is only
+        // ever written with a validated value (the drawer's live-commit
+        // gate), but an unparseable value degrades safely: the client build
+        // logs and talks direct.
+        let proxy = db.setting("proxy_url").ok().flatten().unwrap_or_default();
+        self.proxy_url = proxy.clone();
+        self.proxy_draft = proxy.clone();
+        gcalendar_google::client::set_http_proxy(if proxy.trim().is_empty() {
+            None
+        } else {
+            Some(proxy)
+        });
         // Obsidian Phase 1: the vault connector rows follow the store.
         if let Ok(Some(v)) = db.setting("obsidian_enabled") {
             self.obsidian_enabled = v == "1" || v.eq_ignore_ascii_case("true");
@@ -5304,6 +5320,21 @@ mod tests {
         app.load_settings();
         assert_eq!(app.proxy_url, "");
         assert_eq!(app.proxy_draft, "");
+
+        // A store WITHOUT the row (the `confirm_storage_choice` switch to a
+        // fresh store) resets the route too — a stale proxy must not
+        // survive the switch.
+        let db = app.db.as_ref().unwrap();
+        db.set_setting("proxy_url", "http://127.0.0.1:3128").unwrap();
+        app.load_settings();
+        assert_eq!(app.proxy_url, "http://127.0.0.1:3128");
+        app.db = gcalendar_db::Db::open_in_memory().ok();
+        app.load_settings();
+        assert_eq!(
+            app.proxy_url, "",
+            "a store without the row resets to the direct connection"
+        );
+        assert_eq!(app.proxy_draft, "");
     }
 
     #[test]
@@ -5336,6 +5367,16 @@ mod tests {
         assert_eq!(
             app.db.as_ref().unwrap().setting("proxy_url").unwrap().as_deref(),
             Some("http://127.0.0.1:3128")
+        );
+
+        // After a valid commit, an invalid draft keeps the committed route:
+        // the error shows, but the route and the store stay on the last
+        // valid value.
+        assert!(!ui::proxy_commit(&mut app, "garbage"));
+        assert_eq!(app.proxy_error, Some("settings.proxy_invalid"));
+        assert_eq!(
+            app.proxy_url, "http://127.0.0.1:3128",
+            "an invalid draft must keep the last valid route"
         );
 
         // Clearing (empty draft) restores the direct route in the store.

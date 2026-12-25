@@ -679,9 +679,16 @@ mod tests {
         assert!(proxy_url_valid("http://127.0.0.1:3128"));
         assert!(proxy_url_valid("https://proxy.example:8443"));
         assert!(proxy_url_valid("http://user:pass@127.0.0.1:3128"));
+        // The scheme check is case-insensitive (the URL crate lowercases it
+        // during parse, so `Proxy::all` accepts it too).
+        assert!(proxy_url_valid("HTTP://127.0.0.1:3128"));
         // Everything else is rejected up front rather than failing at
         // request time.
         assert!(!proxy_url_valid("socks5://127.0.0.1:1080"));
+        // The prefix matches but there is no host — `Proxy::all` rejects
+        // it, so the gate does too (rather than accepting a value that
+        // would only fail at request time).
+        assert!(!proxy_url_valid("http://"));
         assert!(!proxy_url_valid("ftp://127.0.0.1"));
         assert!(!proxy_url_valid("127.0.0.1:3128")); // no scheme
         assert!(!proxy_url_valid("not a url"));

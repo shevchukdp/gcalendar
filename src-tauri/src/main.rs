@@ -27,6 +27,17 @@ thread_local! {
 
 fn main() {
     let db = Db::open_in_memory_or_file();
+    // 0.23.0: seed the process-wide proxy from the persisted row so the
+    // shell's Google clients (sync, ACL, OAuth exchange/userinfo — all built
+    // on `HttpGoogle::new` / `http_client`) route through it like the main
+    // binary. `settings_update("proxy_url", …)` keeps it current while the
+    // shell runs; an unparseable value degrades safely (the client build
+    // logs and talks direct).
+    if let Ok(Some(v)) = db.setting("proxy_url") {
+        if !v.trim().is_empty() {
+            gcalendar_google::client::set_http_proxy(Some(v));
+        }
+    }
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _pre| {

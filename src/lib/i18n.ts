@@ -1622,7 +1622,7 @@ export const UK: Cat = {
   "settings.section_proxy": "Мережевий проксі",
   "settings.proxy_label": "Адреса проксі",
   "settings.proxy_hint": "Направляйте синхронізацію Google через HTTP-проксі (http:// або https://). Залиште порожнім для прямого підключення.",
-  "settings.proxy_invalid": "Невірний адреса проксі. Використовуйте http:// або https:// (host:port).",
+  "settings.proxy_invalid": "Невірна адреса проксі. Використовуйте http:// або https:// (host:port).",
   "settings.connected_as": "Увійшло як {}",
   "settings.last_synced": "Остання синхронізація: {}",
   "settings.reconnect": "Під'єднатися знову",
