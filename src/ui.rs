@@ -14628,6 +14628,70 @@ fn section_google(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
     });
 }
 
+// ------------------------------------------------------ 0.23.0 network proxy
+
+/// 0.23.0: the proxy field's live-commit gate (the drawer's commit-per-
+/// keystroke pattern, with a validation gate the obsidian path doesn't
+/// need). Empty or a parseable `http://` / `https://` URL commits to
+/// `proxy_url` + the `proxy_url` settings row + the process-wide client
+/// setting, so the next Google-bound client picks the route up; anything
+/// else only records the inline error and keeps the last valid route.
+/// Returns `true` when the draft committed. `pub(crate)`: the app-level
+/// tests drive it directly (the drawer itself has no headless tests).
+pub(crate) fn proxy_commit(app: &mut GCalendarApp, draft: &str) -> bool {
+    if !gcalendar_google::client::proxy_url_valid(draft) {
+        app.proxy_error = Some("settings.proxy_invalid");
+        return false;
+    }
+    app.proxy_error = None;
+    app.proxy_url = draft.trim().to_string();
+    db_set(app, "proxy_url", &app.proxy_url);
+    gcalendar_google::client::set_http_proxy(
+        if app.proxy_url.is_empty() {
+            None
+        } else {
+            Some(app.proxy_url.clone())
+        },
+    );
+    true
+}
+
+/// 0.23.0: Network proxy — route every Google-bound request (sync, ACL,
+/// revoke, OAuth sign-in) through an HTTP CONNECT proxy. The 404-from-
+/// middlebox failure mode had no escape hatch before this: reqwest is built
+/// without system/env proxy support, so the route was always direct.
+fn section_proxy(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
+    settings_section(
+        ui,
+        t,
+        "⇄",
+        t.accent,
+        &set_tr(app, "settings.section_proxy"),
+    );
+    ui.add(
+        egui::Label::new(txt(set_tr(app, "settings.proxy_hint"), 11.0, t.muted))
+            .wrap(),
+    );
+    ui.add_space(6.0);
+    settings_field_label(ui, t, &set_tr(app, "settings.proxy_label"));
+    let mut draft = app.proxy_draft.clone();
+    if ui
+        .add(
+            egui::TextEdit::singleline(&mut draft)
+                .desired_width(260.0)
+                .hint_text("http://proxy:3128"),
+        )
+        .changed()
+    {
+        app.proxy_draft = draft.clone();
+        proxy_commit(app, &draft);
+    }
+    if let Some(err) = app.proxy_error {
+        ui.add_space(4.0);
+        ui.label(txt(set_tr(app, err), 11.5, t.danger));
+    }
+}
+
 /// Task D8 §②: Appearance & Language — header name · language · theme ·
 /// animation. Theme + animation are live (app state + install/repaint); the
 /// choice is persisted so the shell/Svelte mirror can fan it out
@@ -15800,6 +15864,10 @@ pub fn settings_drawer(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) 
                         .show(ui, |ui| {
                             ui.add_space(4.0);
                             section_google(ui, app, t);
+                            settings_divider(ui, t);
+                            // 0.23.0: the network proxy sits right after the
+                            // Google account — it is the route TO Google.
+                            section_proxy(ui, app, t);
                             settings_divider(ui, t);
                             section_appearance(ui, app, t);
                             settings_divider(ui, t);
@@ -16998,6 +17066,11 @@ mod card_tests {
         for loc in ["en", "ru", "uk", "de"] {
             let keys = [
                 "settings.section_google",
+                // 0.23.0: the network-proxy section (right after Google).
+                "settings.section_proxy",
+                "settings.proxy_label",
+                "settings.proxy_hint",
+                "settings.proxy_invalid",
                 "settings.section_appearance",
                 "settings.section_calendar",
                 "settings.section_desktop",

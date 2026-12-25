@@ -165,6 +165,9 @@ describe("i18n", () => {
     "sync.partial",
     // 0.19.0 durable sync-issue records (sidebar chip tooltip)
     "sync.issues",
+    // 0.23.0 network proxy (settings-drawer section + live-commit gate)
+    "settings.section_proxy", "settings.proxy_label", "settings.proxy_hint",
+    "settings.proxy_invalid",
   ];
   it("key-set parity across the four TS catalogs (single ID source, spec §5.7)", () => {
     const enKeys = Object.keys(EN).sort();

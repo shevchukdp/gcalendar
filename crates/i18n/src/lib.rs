@@ -690,6 +690,10 @@ fn en() -> HashMap<&'static str, &'static str> {
         // Settings drawer (task D8): the 460 px right drawer, live-apply, no
         // Save. One block, appended after the detail-drawer keys.
         "settings.section_google" => "Google Account",
+        "settings.section_proxy" => "Network proxy",
+        "settings.proxy_label" => "Proxy URL",
+        "settings.proxy_hint" => "Route Google sync through an HTTP proxy (http:// or https://). Leave empty for a direct connection.",
+        "settings.proxy_invalid" => "Invalid proxy URL. Use http:// or https:// (host:port).",
         "settings.connected_as" => "Connected as {}",
         "settings.last_synced" => "Last synced {}",
         "settings.reconnect" => "Reconnect",
@@ -1376,6 +1380,10 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "popover.no_calendars" => "Нет календарей",
         // Settings drawer (task D8)
         "settings.section_google" => "Аккаунт Google",
+        "settings.section_proxy" => "Сетевой прокси",
+        "settings.proxy_label" => "Адрес прокси",
+        "settings.proxy_hint" => "Направляйте синхронизацию Google через HTTP-прокси (http:// или https://). Оставьте пустым для прямого подключения.",
+        "settings.proxy_invalid" => "Неверный адрес прокси. Используйте http:// или https:// (host:port).",
         "settings.connected_as" => "Вы вошли как {}",
         "settings.last_synced" => "Последняя синхронизация: {}",
         "settings.reconnect" => "Переподключить",
@@ -2062,6 +2070,10 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "popover.no_calendars" => "Немає календарів",
         // Settings drawer (task D8)
         "settings.section_google" => "Обліковий запис Google",
+        "settings.section_proxy" => "Мережевий проксі",
+        "settings.proxy_label" => "Адреса проксі",
+        "settings.proxy_hint" => "Направляйте синхронізацію Google через HTTP-проксі (http:// або https://). Залиште порожнім для прямого підключення.",
+        "settings.proxy_invalid" => "Невірний адреса проксі. Використовуйте http:// або https:// (host:port).",
         "settings.connected_as" => "Увійшло як {}",
         "settings.last_synced" => "Остання синхронізація: {}",
         "settings.reconnect" => "Під'єднатися знову",
@@ -2835,6 +2847,10 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         // Settings drawer (task D8) — German values override the en spread,
         // keeping de at 100% coverage like the rest of the overlay.
         "settings.section_google" => "Google-Konto",
+        "settings.section_proxy" => "Netzwerk-Proxy",
+        "settings.proxy_label" => "Proxy-URL",
+        "settings.proxy_hint" => "Richten Sie die Google-Synchronisierung über einen HTTP-Proxy (http:// oder https://) ein. Leer lassen für eine direkte Verbindung.",
+        "settings.proxy_invalid" => "Ungültige Proxy-URL. Verwenden Sie http:// oder https:// (Host:Port).",
         "settings.connected_as" => "Verbunden als {}",
         "settings.last_synced" => "Zuletzt synchronisiert: {}",
         "settings.reconnect" => "Neu verbinden",

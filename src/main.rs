@@ -680,6 +680,18 @@ pub struct GCalendarApp {
     /// 0.5.0: "Reminders" settings toggle (`reminders_enabled` settings row).
     /// Off silences the in-app reminder toasts; default on.
     reminders_enabled: bool,
+    /// 0.23.0: the persisted HTTP proxy (`proxy_url` settings row; empty =
+    /// direct connection). Mirrored into the process-wide client setting by
+    /// [`GCalendarApp::load_settings`] and the drawer's live-commit handler,
+    /// so every Google-bound client (sync, ACL, revoke, OAuth) routes
+    /// through it. Validated (`http://` / `https://`) before it lands here.
+    proxy_url: String,
+    /// The drawer field's binding — a mirror of `proxy_url` the user edits;
+    /// valid values commit to `proxy_url` + the store, invalid ones only
+    /// show the inline error (the client keeps the last valid route).
+    proxy_draft: String,
+    /// Inline validation error key for the proxy field (`None` = valid).
+    proxy_error: Option<&'static str>,
 
     frame: u32,
     screenshot: Option<String>,
@@ -1020,6 +1032,11 @@ impl GCalendarApp {
             taskbar_enabled,
             sync_policy,
             reminders_enabled,
+            // 0.23.0: empty = direct connection; `load_settings` (called on
+            // the storage-confirmation boot path) fills these from the row.
+            proxy_url: String::new(),
+            proxy_draft: String::new(),
+            proxy_error: None,
             frame: 0,
             screenshot,
             data_dir,
@@ -1771,10 +1788,10 @@ impl GCalendarApp {
                     let code = r.code.clone().unwrap();
                     match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                         Ok(rt) => {
-                            let http = reqwest::Client::builder()
-                                .use_rustls_tls()
-                                .build()
-                                .unwrap_or_default();
+                            // 0.23.0: the shared client builder — rustls +
+                            // the process-wide proxy setting, so sign-in
+                            // routes through the configured proxy too.
+                            let http = gcalendar_google::client::http_client();
                             let (email, name, tokens) =
                                 match rt.block_on(
                                     gcalendar_google::auth::exchange_code(
@@ -1925,10 +1942,9 @@ impl GCalendarApp {
                 else {
                     return tr("oauth.test_failed", &[]);
                 };
-                let http = reqwest::Client::builder()
-                    .use_rustls_tls()
-                    .build()
-                    .unwrap_or_default();
+                // 0.23.0: shared client builder — the credentials dry-run
+                // honours the process-wide proxy setting like real traffic.
+                let http = gcalendar_google::client::http_client();
                 let result = rt.block_on(async {
                     let resp = http
                         .post(gcalendar_google::client::TOKEN_URL)
@@ -2370,6 +2386,24 @@ impl GCalendarApp {
             if !v.is_empty() {
                 self.sync_policy = v;
             }
+        }
+        // 0.23.0: the network proxy row follows the store. The drawer field
+        // binds to `proxy_draft` (a mirror), so loading resets both; the
+        // value is also recorded process-wide so every Google-bound client
+        // (HttpGoogle + the bare OAuth clients) picks the route up. Empty =
+        // direct connection. The row is only ever written with a validated
+        // value (the drawer's live-commit gate), but an unparseable value
+        // degrades safely: the client build logs and talks direct.
+        if let Ok(Some(v)) = db.setting("proxy_url") {
+            self.proxy_url = v.clone();
+            self.proxy_draft = v;
+            gcalendar_google::client::set_http_proxy(
+                if self.proxy_url.trim().is_empty() {
+                    None
+                } else {
+                    Some(self.proxy_url.clone())
+                },
+            );
         }
         // Obsidian Phase 1: the vault connector rows follow the store.
         if let Ok(Some(v)) = db.setting("obsidian_enabled") {
@@ -5245,6 +5279,74 @@ mod tests {
 
     // ---- 0.5.0: event reminders that actually notify ----
 
+    // ---- 0.23.0 network proxy ----
+
+    #[test]
+    fn proxy_settings_load_from_store() {
+        // The `proxy_url` row follows the settings-row pattern: missing/empty
+        // → direct connection; a value loads into the app fields (the drawer
+        // field binds to the `proxy_draft` mirror). Global-side effects are
+        // covered by the google crate's round-trip test (separate process);
+        // asserting them here would race sibling tests that write the global.
+        let mut app = wizard_test_app();
+        assert_eq!(app.proxy_url, "", "default must be a direct connection");
+        let db = app.db.as_ref().unwrap();
+        db.set_setting("proxy_url", "http://127.0.0.1:3128").unwrap();
+        app.load_settings();
+        assert_eq!(app.proxy_url, "http://127.0.0.1:3128");
+        assert_eq!(
+            app.proxy_draft, "http://127.0.0.1:3128",
+            "the field mirror follows the row"
+        );
+        // Clearing the row restores the direct connection on reload.
+        let db = app.db.as_ref().unwrap();
+        db.set_setting("proxy_url", "").unwrap();
+        app.load_settings();
+        assert_eq!(app.proxy_url, "");
+        assert_eq!(app.proxy_draft, "");
+    }
+
+    #[test]
+    fn proxy_commit_gates_invalid_and_persists_valid() {
+        let mut app = wizard_test_app();
+        assert_eq!(app.proxy_url, "");
+        assert_eq!(app.proxy_error, None);
+
+        // An invalid draft only records the inline error — the route, the
+        // store and (per the google crate's contract) the client stay on the
+        // last valid value. `socks5://` is rejected up front: the workspace
+        // builds reqwest without the `socks` feature.
+        assert!(!ui::proxy_commit(&mut app, "socks5://127.0.0.1:1080"));
+        assert_eq!(app.proxy_error, Some("settings.proxy_invalid"));
+        assert_eq!(
+            app.proxy_url, "",
+            "an invalid draft must not change the route"
+        );
+        assert_eq!(
+            app.db.as_ref().unwrap().setting("proxy_url").unwrap(),
+            None,
+            "an invalid draft must not reach the store"
+        );
+
+        // A valid http URL commits: route + store. Surrounding whitespace is
+        // trimmed on commit.
+        assert!(ui::proxy_commit(&mut app, "  http://127.0.0.1:3128  "));
+        assert_eq!(app.proxy_error, None);
+        assert_eq!(app.proxy_url, "http://127.0.0.1:3128");
+        assert_eq!(
+            app.db.as_ref().unwrap().setting("proxy_url").unwrap().as_deref(),
+            Some("http://127.0.0.1:3128")
+        );
+
+        // Clearing (empty draft) restores the direct route in the store.
+        assert!(ui::proxy_commit(&mut app, ""));
+        assert_eq!(app.proxy_url, "");
+        assert_eq!(
+            app.db.as_ref().unwrap().setting("proxy_url").unwrap().as_deref(),
+            Some("")
+        );
+    }
+
     #[test]
     fn reminders_settings_toggle_defaults_on_and_loads_from_store() {
         // The "Reminders" setting follows the existing settings-row pattern:
@@ -5647,6 +5749,9 @@ END:VCALENDAR
             taskbar_enabled: true,
             sync_policy: "incremental".into(),
             reminders_enabled: true,
+            proxy_url: String::new(),
+            proxy_draft: String::new(),
+            proxy_error: None,
             frame: 0,
             screenshot: None,
             data_dir: None,
