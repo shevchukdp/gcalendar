@@ -886,19 +886,28 @@ fn reminder_toasts(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
     }
 }
 
+/// 0.22.0: the storage chooser's Area id — the ONE source for both
+/// `ModalSpec.id` and the open-path fade reset.
+pub(crate) fn storage_chooser_area_id() -> egui::Id {
+    egui::Id::unique("storage-chooser-window")
+}
+
 /// First-run / "Change…" modal: pick where the SQLite store lives (spec §5.4).
 /// Nothing is written until the user confirms, so a fresh install stays clean
 /// until the choice is made.
 fn storage_chooser(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
+    let locale = app.locale.clone();
+    let spec = ModalSpec {
+        id: storage_chooser_area_id(),
+        title_key: "storage.title",
+        pos: [320.0, 180.0],
+        min_width: 0.0,
+        max_width: None,
+        close_on_outside: false,
+    };
     let mut confirm = false;
     let mut cancel = false;
-    egui::Window::new(
-        gcalendar_i18n::tr(&app.locale, "storage.title").unwrap_or_default(),
-    )
-    .default_pos([320.0, 180.0])
-    .collapsible(false)
-    .resizable(false)
-    .show(ctx, |ui| {
+    let result = show_modal(ctx, &locale, t, app.animation, spec, |ui| {
         ui.add_space(2.0);
         for loc in crate::storage::DataLocation::ALL {
             let path = loc.dir().map(|p| p.display().to_string()).unwrap_or_default();
@@ -960,7 +969,7 @@ fn storage_chooser(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
     });
     if confirm {
         app.confirm_storage_choice();
-    } else if cancel && app.data_dir.is_none() {
+    } else if (cancel || result.chrome_close_clicked) && app.data_dir.is_none() {
         // No store chosen: keep running on the in-memory demo snapshot but stop
         // asking on every frame.
         app.storage_prompt = false;
@@ -1037,6 +1046,12 @@ fn migration_modal_id() -> egui::Id {
     egui::Id::unique("demo-migration-modal")
 }
 
+/// 0.22.0: the demo-migration modal's Area id — the ONE source for both
+/// `ModalSpec.id` and the open-path fade reset.
+fn migration_area_id() -> egui::Id {
+    egui::Id::unique("demo-migration-window")
+}
+
 fn migration_inventory(app: &GCalendarApp) -> gcalendar_core::migration::DemoInventory {
     gcalendar_core::migration::classify_demo_rows(
         &app.calendars,
@@ -1057,6 +1072,7 @@ fn has_demo_rows(inventory: &gcalendar_core::migration::DemoInventory) -> bool {
 /// happens after the first account with tokens appears (see `migration_modal`).
 fn open_migration_modal(ctx: &egui::Context) {
     let id = migration_modal_id();
+    reset_modal_anim_start(ctx, migration_area_id());
     let mut modal = ctx
         .data_mut(|d| d.get_persisted::<MigrationModal>(id))
         .unwrap_or_default();
@@ -1154,6 +1170,7 @@ fn migration_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
     let inventory = migration_inventory(app);
     let demo_rows = has_demo_rows(&inventory);
 
+    let was_open = modal.open;
     if !demo_rows && modal.result.is_none() && !busy {
         modal.open = false;
     }
@@ -1167,22 +1184,27 @@ fn migration_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
     {
         modal.open = true;
     }
+    if modal.open && !was_open {
+        reset_modal_anim_start(ctx, migration_area_id());
+    }
 
     if modal.open {
+        let locale = app.locale.clone();
         let mut start = None;
         let mut back = false;
         let mut defer = false;
         let mut close = false;
         let events = inventory.events.len().to_string();
         let tasks = inventory.tasks.len().to_string();
-        egui::Window::new(
-            gcalendar_i18n::tr(&app.locale, "migration.title").unwrap_or_default(),
-        )
-        .id(egui::Id::unique("demo-migration-window"))
-        .default_pos([340.0, 160.0])
-        .collapsible(false)
-        .resizable(false)
-        .show(ctx, |ui| {
+        let spec = ModalSpec {
+            id: migration_area_id(),
+            title_key: "migration.title",
+            pos: [340.0, 160.0],
+            min_width: 0.0,
+            max_width: None,
+            close_on_outside: false,
+        };
+        let result = show_modal(ctx, &locale, t, app.animation, spec, |ui| {
             if busy {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -1343,7 +1365,7 @@ fn migration_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
         if back {
             modal.confirm = None;
         }
-        if defer {
+        if defer || result.chrome_close_clicked {
             modal.open = false;
             modal.dismissed = true;
             modal.confirm = None;
@@ -1368,9 +1390,16 @@ fn reminder_editor_modal_id() -> egui::Id {
     egui::Id::unique("reminder-editor-modal")
 }
 
+/// 0.22.0: the reminder-editor modal's Area id — the ONE source for both
+/// `ModalSpec.id` and the open-path fade reset.
+fn reminder_editor_area_id() -> egui::Id {
+    egui::Id::unique("reminder-editor-window")
+}
+
 /// Open the reminder editor for a specific calendar.
 fn open_reminder_editor_modal(ctx: &egui::Context, calendar_id: String, calendar_name: String) {
     let id = reminder_editor_modal_id();
+    reset_modal_anim_start(ctx, reminder_editor_area_id());
     let mut modal = ctx
         .data_mut(|d| d.get_persisted::<ReminderEditorModal>(id))
         .unwrap_or_default();
@@ -1513,16 +1542,19 @@ fn reminder_editor_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
     }
 
     if modal.open {
+        let locale = app.locale.clone();
         let mut close = false;
         let mut save = false;
 
-        let title = gcalendar_i18n::tr(&app.locale, "reminder_editor.title").unwrap_or_default();
-        egui::Window::new(title)
-            .id(egui::Id::unique("reminder-editor-window"))
-            .default_pos([340.0, 160.0])
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
+        let spec = ModalSpec {
+            id: reminder_editor_area_id(),
+            title_key: "reminder_editor.title",
+            pos: [340.0, 160.0],
+            min_width: 0.0,
+            max_width: None,
+            close_on_outside: false,
+        };
+        let result = show_modal(ctx, &locale, t, app.animation, spec, |ui| {
                 if modal.busy {
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -1841,7 +1873,7 @@ fn reminder_editor_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
         if save {
             save_reminder_editor_modal(app, &mut modal);
         }
-        if close {
+        if close || result.chrome_close_clicked {
             modal.open = false;
             modal.calendar_id = None;
             modal.calendar_name.clear();
@@ -1888,6 +1920,12 @@ fn calendar_delete_modal_id() -> egui::Id {
     egui::Id::unique("calendar-delete-modal")
 }
 
+/// 0.22.0: the calendar-delete modal's Area id — the ONE source for both
+/// `ModalSpec.id` and the open-path fade reset.
+fn calendar_delete_area_id() -> egui::Id {
+    egui::Id::unique("calendar-delete-window")
+}
+
 /// Plural-safe catalog key for the `N events will be deleted` line: the
 /// suffix follows the locale's CLDR category ([`gcalendar_i18n::plural`]),
 /// so ru/uk pick one / few / many and en/de pick one / other.
@@ -1909,6 +1947,7 @@ fn open_calendar_delete_modal(ctx: &egui::Context, calendar: &Calendar) {
         return;
     }
     let id = calendar_delete_modal_id();
+    reset_modal_anim_start(ctx, calendar_delete_area_id());
     ctx.data_mut(|d| {
         d.insert_persisted(
             id,
@@ -1963,15 +2002,15 @@ fn calendar_delete_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
     let mut confirm = false;
     let mut cancel = false;
     let name = modal.calendar_name.clone();
-    egui::Window::new(tr("calendars.delete_title"))
-        .id(egui::Id::unique("calendar-delete-window"))
-        .default_pos([360.0, 200.0])
-        .collapsible(false)
-        .resizable(false)
-        .show(ctx, |ui| {
-            // max-w-md, min 320 px so short dialogs keep the pill row airy.
-            ui.set_min_width(320.0);
-            ui.set_max_width(CALENDAR_DELETE_MAX_W);
+    let spec = ModalSpec {
+        id: calendar_delete_area_id(),
+        title_key: "calendars.delete_title",
+        pos: [360.0, 200.0],
+        min_width: 320.0,
+        max_width: Some(CALENDAR_DELETE_MAX_W),
+        close_on_outside: false,
+    };
+    let result = show_modal(ctx, &locale, t, app.animation, spec, |ui| {
             // Header: the calendar dot + name.
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -2066,7 +2105,7 @@ fn calendar_delete_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
             });
         });
 
-    if cancel {
+    if cancel || result.chrome_close_clicked {
         modal.close();
     }
     if confirm && !blocked {
@@ -2134,13 +2173,20 @@ fn make_recurring_modal_id() -> egui::Id {
     egui::Id::unique("make-recurring-modal")
 }
 
+/// 0.22.0: the make-recurring modal's Area id — the ONE source for both
+/// `ModalSpec.id` and the open-path fade reset.
+pub(crate) fn make_recurring_area_id() -> egui::Id {
+    egui::Id::unique("make-recurring-window")
+}
+
 /// 0.14.0: open the “Make it repeat…” dialog for a one-off event. The
 /// frequency defaults to weekly with the event's own weekday preselected;
 /// the monthly mode defaults to the event's own day of month; the interval
 /// defaults to 1. “Own weekday” / “own day” are read from the event's
 /// LOCAL start (its IANA zone, falling back to the app's display zone —
 /// the same resolution as the detail panel's schedule line).
-fn open_make_recurring_modal(ctx: &egui::Context, app: &GCalendarApp, ev: &Event) {
+pub(crate) fn open_make_recurring_modal(ctx: &egui::Context, app: &GCalendarApp, ev: &Event) {
+    reset_modal_anim_start(ctx, make_recurring_area_id());
     let tz = ev
         .start_timezone
         .clone()
@@ -2200,11 +2246,18 @@ fn make_one_off_modal_id() -> egui::Id {
     egui::Id::unique("make-one-off-modal")
 }
 
+/// 0.22.0: the make-one-off modal's Area id — the ONE source for both
+/// `ModalSpec.id` and the open-path fade reset.
+fn make_one_off_area_id() -> egui::Id {
+    egui::Id::unique("make-one-off-window")
+}
+
 /// 0.16.0: open the make-it-one-off confirm dialog for one recurring series
 /// whose skipped occurrences (EXDATEs) would be dropped by clearing the
 /// repeat.
 fn open_make_one_off_modal(ctx: &egui::Context, ev: &Event) {
     let id = make_one_off_modal_id();
+    reset_modal_anim_start(ctx, make_one_off_area_id());
     ctx.data_mut(|d| {
         d.insert_persisted(
             id,
@@ -2243,11 +2296,17 @@ fn template_delete_modal_id() -> egui::Id {
     egui::Id::unique("template-delete-modal")
 }
 
+/// 0.21.0: the template-delete modal's Area id — the ONE source for both
+/// `ModalSpec.id` and the open-path fade reset.
+fn template_delete_area_id() -> egui::Id {
+    egui::Id::unique("template-delete-window")
+}
+
 /// 0.13.0: open the delete confirm dialog for one template. Replaces the
 /// old one-click delete in the Quick Add template row.
 fn open_template_delete_modal(ctx: &egui::Context, template: &gcalendar_core::templates::EventTemplate) {
     let id = template_delete_modal_id();
-    reset_modal_anim_start(ctx, egui::Id::unique("template-delete-window"));
+    reset_modal_anim_start(ctx, template_delete_area_id());
     ctx.data_mut(|d| {
         d.insert_persisted(
             id,
@@ -2290,13 +2349,15 @@ fn make_recurring_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens)
     let mut confirm = false;
     let mut cancel = false;
     let summary = app.events[ev_idx.unwrap()].summary.clone();
-    egui::Window::new(tr("rec.make_recurring.title"))
-        .id(egui::Id::unique("make-recurring-window"))
-        .default_pos([360.0, 180.0])
-        .collapsible(false)
-        .resizable(false)
-        .show(ctx, |ui| {
-            ui.set_min_width(320.0);
+    let spec = ModalSpec {
+        id: make_recurring_area_id(),
+        title_key: "rec.make_recurring.title",
+        pos: [360.0, 180.0],
+        min_width: 320.0,
+        max_width: None,
+        close_on_outside: false,
+    };
+    let result = show_modal(ctx, &locale, t, app.animation, spec, |ui| {
             // Header: the event's title.
             ui.add(egui::Label::new(strong(summary.clone(), 14.0, t.text)).wrap());
             ui.add_space(8.0);
@@ -2437,7 +2498,7 @@ fn make_recurring_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens)
             });
         });
 
-    if cancel {
+    if cancel || result.chrome_close_clicked {
         modal.close();
     }
     if confirm {
@@ -2493,7 +2554,7 @@ fn template_delete_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens
     let tr = |k: &str| gcalendar_i18n::tr(&locale, k).unwrap_or_else(|| k.to_string());
     let name = modal.template_name.clone();
     let spec = ModalSpec {
-        id: egui::Id::unique("template-delete-window"),
+        id: template_delete_area_id(),
         title_key: "templates.delete_title",
         pos: [360.0, 200.0],
         min_width: 320.0,
@@ -2590,14 +2651,15 @@ fn make_one_off_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
     let mut confirm = false;
     let mut cancel = false;
     let name = modal.event_title.clone();
-    egui::Window::new(tr("rec.make_one_off_title"))
-        .id(egui::Id::unique("make-one-off-window"))
-        .default_pos([360.0, 200.0])
-        .collapsible(false)
-        .resizable(false)
-        .show(ctx, |ui| {
-            ui.set_min_width(320.0);
-            ui.set_max_width(CALENDAR_DELETE_MAX_W);
+    let spec = ModalSpec {
+        id: make_one_off_area_id(),
+        title_key: "rec.make_one_off_title",
+        pos: [360.0, 200.0],
+        min_width: 320.0,
+        max_width: Some(CALENDAR_DELETE_MAX_W),
+        close_on_outside: false,
+    };
+    let result = show_modal(ctx, &locale, t, app.animation, spec, |ui| {
             ui.add(egui::Label::new(strong(name.clone(), 14.0, t.text)).wrap());
             ui.add_space(6.0);
             ui.add(
@@ -2625,7 +2687,7 @@ fn make_one_off_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
             });
         });
 
-    if cancel {
+    if cancel || result.chrome_close_clicked {
         modal.close();
     }
     if confirm {
@@ -2689,11 +2751,18 @@ fn recurring_delete_modal_id() -> egui::Id {
     egui::Id::unique("recurring-delete-modal")
 }
 
+/// 0.22.0: the recurring-delete modal's Area id — the ONE source for both
+/// `ModalSpec.id` and the open-path fade reset.
+fn recurring_delete_area_id() -> egui::Id {
+    egui::Id::unique("recurring-delete-window")
+}
+
 /// 0.13.0: open the delete confirm dialog for one recurring series. The
 /// detail panel's Trash glyph routes recurring events here; non-recurring
 /// events keep the immediate delete with its undo toast.
 fn open_recurring_delete_modal(ctx: &egui::Context, ev: &Event) {
     let id = recurring_delete_modal_id();
+    reset_modal_anim_start(ctx, recurring_delete_area_id());
     ctx.data_mut(|d| {
         d.insert_persisted(
             id,
@@ -2722,14 +2791,15 @@ fn recurring_delete_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Token
     let mut confirm = false;
     let mut cancel = false;
     let name = modal.event_title.clone();
-    egui::Window::new(tr("events.delete_series_title"))
-        .id(egui::Id::unique("recurring-delete-window"))
-        .default_pos([360.0, 200.0])
-        .collapsible(false)
-        .resizable(false)
-        .show(ctx, |ui| {
-            ui.set_min_width(320.0);
-            ui.set_max_width(CALENDAR_DELETE_MAX_W);
+    let spec = ModalSpec {
+        id: recurring_delete_area_id(),
+        title_key: "events.delete_series_title",
+        pos: [360.0, 200.0],
+        min_width: 320.0,
+        max_width: Some(CALENDAR_DELETE_MAX_W),
+        close_on_outside: false,
+    };
+    let result = show_modal(ctx, &locale, t, app.animation, spec, |ui| {
             ui.add(egui::Label::new(strong(name.clone(), 14.0, t.text)).wrap());
             ui.add_space(6.0);
             let confirm_tpl = tr("events.delete_series_confirm");
@@ -2762,7 +2832,7 @@ fn recurring_delete_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Token
             });
         });
 
-    if cancel {
+    if cancel || result.chrome_close_clicked {
         modal.close();
     }
     if confirm {
@@ -2954,6 +3024,12 @@ fn calendar_form_modal_id() -> egui::Id {
     egui::Id::unique("calendar-form-modal")
 }
 
+/// 0.22.0: the calendar-form modal's Area id — the ONE source for both
+/// `ModalSpec.id` and the open-path fade reset.
+fn calendar_form_area_id() -> egui::Id {
+    egui::Id::unique("calendar-form-window")
+}
+
 /// D33: open the form modal. `calendar` None = create mode (empty form for
 /// a new local calendar); Some = edit mode, prefilled from the stored
 /// calendar.
@@ -2970,6 +3046,7 @@ fn open_calendar_form_modal(ctx: &egui::Context, calendar: Option<&Calendar>) {
         None => (None, false, String::new(), String::new(), None, String::new()),
     };
     let id = calendar_form_modal_id();
+    reset_modal_anim_start(ctx, calendar_form_area_id());
     ctx.data_mut(|d| {
         d.insert_persisted(
             id,
@@ -3035,15 +3112,15 @@ fn calendar_form_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) 
     let mut time_zone = modal.time_zone.clone();
     let mut color_id = modal.color_id;
 
-    egui::Window::new(tr("calendars.form_title"))
-        .id(egui::Id::unique("calendar-form-window"))
-        .default_pos([360.0, 160.0])
-        .collapsible(false)
-        .resizable(false)
-        .show(ctx, |ui| {
-            // max-w-md, min 320 px so short forms keep the pill row airy.
-            ui.set_min_width(320.0);
-            ui.set_max_width(CALENDAR_FORM_MAX_W);
+    let spec = ModalSpec {
+        id: calendar_form_area_id(),
+        title_key: "calendars.form_title",
+        pos: [360.0, 160.0],
+        min_width: 320.0,
+        max_width: Some(CALENDAR_FORM_MAX_W),
+        close_on_outside: false,
+    };
+    let result = show_modal(ctx, &locale, t, app.animation, spec, |ui| {
             // Header: title + source badge (Google-backed vs local).
             let badge_key = if modal.google_backed {
                 "calendars.form_google"
@@ -3166,7 +3243,7 @@ fn calendar_form_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) 
     modal.time_zone = time_zone;
     modal.color_id = color_id;
 
-    if cancel {
+    if cancel || result.chrome_close_clicked {
         modal.close();
     }
     if save {
@@ -3386,6 +3463,22 @@ fn calendar_share_modal_id() -> egui::Id {
     egui::Id::unique("calendar-share-modal")
 }
 
+/// 0.22.0: the share modal's Area id — the ONE source for both
+/// `ModalSpec.id` and the open-path fade reset.
+pub(crate) fn calendar_share_area_id() -> egui::Id {
+    egui::Id::unique("calendar-share-window")
+}
+
+/// 0.22.0: test accessor — the persisted invite-role draft of the calendar
+/// share modal (`None` while the modal state is absent). Used by the
+/// headless popup-in-modal test in `main.rs`.
+pub(crate) fn calendar_share_invite_role(
+    ctx: &egui::Context,
+) -> Option<gcalendar_google::AclRole> {
+    ctx.data_mut(|d| d.get_persisted::<CalendarShareModal>(calendar_share_modal_id()))
+        .map(|m| m.invite_role)
+}
+
 /// The existing auth-failure path (the sync engine's `mark_status` rule): a
 /// 401/dead grant marks THIS account Reauth without touching the others —
 /// store + in-memory snapshot, so the auth banner reflects it.
@@ -3517,7 +3610,11 @@ fn spawn_acl_job(
 /// menu renders the item disabled with the hint; this is the second layer).
 /// Stamps the target + account, then kicks the ACL list fetch as a live
 /// background call.
-fn open_calendar_share_modal(ctx: &egui::Context, app: &mut GCalendarApp, calendar: &Calendar) {
+pub(crate) fn open_calendar_share_modal(
+    ctx: &egui::Context,
+    app: &mut GCalendarApp,
+    calendar: &Calendar,
+) {
     if !calendar_shareable(calendar) {
         return;
     }
@@ -3529,6 +3626,7 @@ fn open_calendar_share_modal(ctx: &egui::Context, app: &mut GCalendarApp, calend
         .clone()
         .unwrap_or_else(|| calendar.id.clone());
     let id = calendar_share_modal_id();
+    reset_modal_anim_start(ctx, calendar_share_area_id());
     let job = std::sync::Arc::new(std::sync::Mutex::new(AclJob::default()));
     ctx.data_mut(|d| {
         d.insert_persisted(
@@ -3591,6 +3689,7 @@ pub fn open_share_modal_for_capture(
         },
     };
     let id = calendar_share_modal_id();
+    reset_modal_anim_start(ctx, calendar_share_area_id());
     ctx.data_mut(|d| {
         d.insert_persisted(
             id,
@@ -3724,15 +3823,15 @@ fn calendar_share_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens)
     let account_email = modal.account_email.clone();
     let entries: Vec<gcalendar_google::CalendarAclRule> = modal.entries.clone();
 
-    egui::Window::new(tr("calendar.share.title"))
-        .id(egui::Id::unique("calendar-share-window"))
-        .default_pos([360.0, 180.0])
-        .collapsible(false)
-        .resizable(false)
-        .show(ctx, |ui| {
-            // max-w-md, min 320 px so short dialogs keep the pill row airy.
-            ui.set_min_width(320.0);
-            ui.set_max_width(CALENDAR_SHARE_MAX_W);
+    let spec = ModalSpec {
+        id: calendar_share_area_id(),
+        title_key: "calendar.share.title",
+        pos: [360.0, 180.0],
+        min_width: 320.0,
+        max_width: Some(CALENDAR_SHARE_MAX_W),
+        close_on_outside: false,
+    };
+    let result = show_modal(ctx, &locale, t, app.animation, spec, |ui| {
             // Header: title + the calendar name.
             ui.horizontal(|ui| {
                 ui.add(egui::Label::new(strong(tr("calendar.share.title"), 14.0, t.text)));
@@ -3830,7 +3929,7 @@ fn calendar_share_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens)
     }
     modal.invite_role = invite_role;
 
-    if cancel {
+    if cancel || result.chrome_close_clicked {
         modal.close();
     }
     if invite && !job_busy {
@@ -4184,8 +4283,7 @@ fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                     .button(gcalendar_i18n::tr(&locale, "ics.import").unwrap_or_default())
                     .clicked()
                 {
-                    app.ics_import_path.clear();
-                    app.ics_import_open = true;
+                    open_ics_import_window(&ctx, app);
                 }
                 if let Some((cal_id, cal_name)) = &reminder_cal
                     && ui
@@ -5963,8 +6061,7 @@ fn render_calendar_menu(
     }
     if import_ics {
         // The same typed-path import window the gear menu opens.
-        app.ics_import_path.clear();
-        app.ics_import_open = true;
+        open_ics_import_window(ctx, app);
     }
     if export_ics {
         // Materialises the visible range as an expanded .ics (same pure path
@@ -6132,7 +6229,7 @@ fn sidebar(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                 .button(gcalendar_i18n::tr(&app.locale, "add_account").unwrap_or_default())
                 .clicked()
             {
-                app.start_login();
+                app.start_login(ui.ctx());
             }
             if ui
                 .button(gcalendar_i18n::tr(&app.locale, "default_account").unwrap_or_default())
@@ -6273,7 +6370,7 @@ fn sidebar(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
             .on_hover_text(gcalendar_i18n::tr(&app.locale, "storage.note").unwrap_or_default())
             .clicked()
         {
-            app.open_storage_prompt();
+            app.open_storage_prompt(ui.ctx());
         }
     });
 }
@@ -13872,6 +13969,20 @@ fn submit_quick_add(app: &mut GCalendarApp) {
     };
 }
 
+/// 0.22.0: the .ics import modal's Area id — the ONE source for both
+/// `ModalSpec.id` and the open-path fade reset.
+pub(crate) fn ics_import_area_id() -> egui::Id {
+    egui::Id::unique("ics-import-window")
+}
+
+/// 0.22.0: the one .ics import open path (gear menu + calendar menu): clear
+/// the typed path, raise the open flag and reset the modal fade start.
+pub(crate) fn open_ics_import_window(ctx: &egui::Context, app: &mut GCalendarApp) {
+    app.ics_import_path.clear();
+    app.ics_import_open = true;
+    reset_modal_anim_start(ctx, ics_import_area_id());
+}
+
 /// .ics import window (header menu "Import .ics…"): a path TextEdit instead
 /// of a native file dialog — this stack ships no `rfd`/dialog crate and new
 /// deps are off the table, so it mirrors the first-run `storage_chooser`
@@ -13881,12 +13992,19 @@ fn submit_quick_add(app: &mut GCalendarApp) {
 /// longer checks Escape locally — a higher-priority overlay must not be
 /// closed by the same press).
 fn ics_import_window(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
-    let mut open = app.ics_import_open;
-    egui::Window::new(gcalendar_i18n::tr(&app.locale, "ics.title").unwrap_or_default())
-        .open(&mut open)
-        .default_pos([380.0, 140.0])
-        .resizable(false)
-        .show(ctx, |ui| {
+    if !app.ics_import_open {
+        return;
+    }
+    let locale = app.locale.clone();
+    let spec = ModalSpec {
+        id: ics_import_area_id(),
+        title_key: "ics.title",
+        pos: [380.0, 140.0],
+        min_width: 0.0,
+        max_width: None,
+        close_on_outside: true,
+    };
+    let result = show_modal(ctx, &locale, t, app.animation, spec, |ui| {
             ui.label(txt(
                 gcalendar_i18n::tr(&app.locale, "ics.path_hint").unwrap_or_default(),
                 11.0,
@@ -13915,9 +14033,10 @@ fn ics_import_window(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                 }
             });
         });
-    // The window's own X (`.open`) closes it; the Esc cascade in `main.rs`
-    // closes it through `EscTarget::IcsImport`. Either way never re-open it.
-    if !open {
+    // The framework ✕ and backdrop click map onto the same open flag as the
+    // Cancel button; the Esc cascade in `main.rs` closes it through
+    // `EscTarget::IcsImport`.
+    if result.backdrop_clicked || result.chrome_close_clicked {
         app.ics_import_open = false;
     }
 }
@@ -14037,7 +14156,7 @@ fn modal_backdrop_clicked(close_on_outside: bool, clicked: bool) -> bool {
 /// each site's open path calls this every time it opens the modal (the helper
 /// does not guess first frames). Stored as `Option<Instant>` temp data under
 /// `modal_id.with("modal_anim_start")`; absent → progress resolves to 1.0.
-fn reset_modal_anim_start(ctx: &egui::Context, modal_id: egui::Id) {
+pub(crate) fn reset_modal_anim_start(ctx: &egui::Context, modal_id: egui::Id) {
     ctx.data_mut(|d| {
         d.insert_temp(
             modal_id.with("modal_anim_start"),
@@ -14047,40 +14166,43 @@ fn reset_modal_anim_start(ctx: &egui::Context, modal_id: egui::Id) {
 }
 
 /// 0.21.0: declarative descriptor for an Area-based modal panel.
-struct ModalSpec<'a> {
+pub(crate) struct ModalSpec<'a> {
     /// Explicit stable id (modal area geometry, temp anim data, tests).
-    id: egui::Id,
+    pub(crate) id: egui::Id,
     /// Localized panel title key (`tr(locale, title_key)`); rendered as the
     /// 18 px semibold header.
-    title_key: &'a str,
+    pub(crate) title_key: &'a str,
     /// Fixed top-left position, replicating the site's old Window `default_pos`.
-    pos: [f32; 2],
+    pub(crate) pos: [f32; 2],
     /// Content minimum width in px.
-    min_width: f32,
+    pub(crate) min_width: f32,
     /// Optional content maximum width in px.
-    max_width: Option<f32>,
+    pub(crate) max_width: Option<f32>,
     /// Whether a backdrop click dismisses the modal (true only for dismissible
     /// modals; blocking confirms ignore backdrop clicks).
-    close_on_outside: bool,
+    pub(crate) close_on_outside: bool,
 }
 
 /// 0.21.0: result of [`show_modal`]. The framework deliberately handles NO
 /// Escape (`main.rs`'s `next_esc_target` / `apply_esc_target` cascade remains
 /// the sole Escape authority) and never closes anything itself: the caller maps
 /// `backdrop_clicked` / `chrome_close_clicked` onto its existing close state.
-struct ModalResult<R> {
+pub(crate) struct ModalResult<R> {
     /// Return value of the panel content closure.
-    inner: R,
+    pub(crate) inner: R,
     /// Backdrop click, gated by `close_on_outside`.
-    backdrop_clicked: bool,
+    pub(crate) backdrop_clicked: bool,
     /// Click on the framework's top-right ✕ chrome button.
-    chrome_close_clicked: bool,
+    pub(crate) chrome_close_clicked: bool,
 }
 
 /// 0.21.0: Area-based modal framework: GM3 framed panel with a premultiplied
 /// scrim backdrop and fade-in enter animation over the tier's modal duration.
 /// Never consumes Escape (the caller's central Esc cascade stays authoritative).
-fn show_modal<R>(
+///
+/// Callers MUST call `reset_modal_anim_start(ctx, spec.id)` when opening the
+/// modal, otherwise the fade is skipped (p resolves to 1.0).
+pub(crate) fn show_modal<R>(
     ctx: &egui::Context,
     locale: &str,
     t: &Tokens,
@@ -14431,7 +14553,7 @@ fn section_google(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                     ui.label(txt(set_tr(app, "settings.expired_session"), 12.0, t.warning));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if settings_primary(ui, t, app.dark, &set_tr(app, "settings.reconnect")) {
-                            app.start_login();
+                            app.start_login(ui.ctx());
                         }
                     });
                 });
@@ -14497,7 +14619,7 @@ fn section_google(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                     ui.label(txt(set_tr(app, "settings.not_connected"), 12.0, t.text2));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if settings_primary(ui, t, app.dark, &set_tr(app, "settings.connect")) {
-                            app.start_login();
+                            app.start_login(ui.ctx());
                         }
                     });
                 });
@@ -15151,6 +15273,12 @@ fn section_conflicts(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
     }
 }
 
+/// 0.21.0: the conflicts modal's Area id — the ONE source for both
+/// `ModalSpec.id` and the open-path fade reset.
+fn conflicts_area_id() -> egui::Id {
+    egui::Id::unique("conflicts-modal-window")
+}
+
 /// 0.4.1: the conflicts modal — opened by the topbar ⚠ chip. Lists every
 /// stored conflict (newest-first, via `conflict_summaries`) with kind +
 /// both labels + both timestamps and per-row "Restore local" / "Keep
@@ -15167,7 +15295,7 @@ fn conflicts_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
     let locale = app.locale.clone();
     let tr = |k: &str| gcalendar_i18n::tr(&locale, k).unwrap_or_default();
     let spec = ModalSpec {
-        id: egui::Id::unique("conflicts-modal-window"),
+        id: conflicts_area_id(),
         title_key: "conflict.title",
         pos: [360.0, 200.0],
         min_width: 360.0,
@@ -15322,7 +15450,7 @@ fn conflicts_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
 
 /// 0.4.1: open the conflicts modal (topbar ⚠ chip).
 fn open_conflicts_modal(ctx: &egui::Context) {
-    reset_modal_anim_start(ctx, egui::Id::unique("conflicts-modal-window"));
+    reset_modal_anim_start(ctx, conflicts_area_id());
     ctx.data_mut(|d| d.insert_persisted(egui::Id::unique("conflicts-modal"), true));
 }
 
@@ -15363,7 +15491,7 @@ fn section_storage(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
         .on_hover_text(set_tr(app, "storage.note"))
         .clicked()
     {
-        app.open_storage_prompt();
+        app.open_storage_prompt(ui.ctx());
     }
 }
 
@@ -15390,8 +15518,15 @@ fn backup_modal_id() -> egui::Id {
     egui::Id::unique("backup-modal")
 }
 
-fn open_backup_modal(ctx: &egui::Context, app: &GCalendarApp, restore: bool) {
+/// 0.22.0: the backup modal's Area id — the ONE source for both
+/// `ModalSpec.id` and the open-path fade reset.
+pub(crate) fn backup_area_id() -> egui::Id {
+    egui::Id::unique("backup-modal-window")
+}
+
+pub(crate) fn open_backup_modal(ctx: &egui::Context, app: &GCalendarApp, restore: bool) {
     let id = backup_modal_id();
+    reset_modal_anim_start(ctx, backup_area_id());
     let mut modal = ctx
         .data_mut(|d| d.get_persisted::<BackupModal>(id))
         .unwrap_or_default();
@@ -15452,13 +15587,15 @@ fn backup_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
     let mut path_draft = modal.path.clone();
     let inspect = modal.inspect.clone();
     let error = modal.error.clone();
-    egui::Window::new(tr("backup.title"))
-        .id(egui::Id::unique("backup-modal-window"))
-        .default_pos([380.0, 160.0])
-        .collapsible(false)
-        .resizable(false)
-        .show(ctx, |ui| {
-            ui.set_min_width(380.0);
+    let spec = ModalSpec {
+        id: backup_area_id(),
+        title_key: "backup.title",
+        pos: [380.0, 160.0],
+        min_width: 380.0,
+        max_width: None,
+        close_on_outside: false,
+    };
+    let result = show_modal(ctx, &locale, t, app.animation, spec, |ui| {
             ui.add(egui::Label::new(txt(tr("backup.path_label"), 11.0, t.muted)).wrap());
             if ui
                 .add(
@@ -15539,7 +15676,7 @@ fn backup_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
             return;
         }
     }
-    if cancel {
+    if cancel || result.chrome_close_clicked {
         modal.open = false;
         modal.inspect = None;
         modal.error = None;
@@ -17175,32 +17312,69 @@ let (_, _, open, _, _, _, _, _, _) = persisted_modals_open(&ctx);
         assert!(!tpl_open);
     }
 
+    fn anim_start_for(ctx: &egui::Context, area_id: egui::Id) -> Option<std::time::Instant> {
+        ctx.data(|d| {
+            d.get_temp::<Option<std::time::Instant>>(area_id.with("modal_anim_start"))
+        })
+        .flatten()
+    }
+
     #[test]
     fn modal_open_paths_reset_fade_anim_start() {
         let ctx = egui::Context::default();
         open_conflicts_modal(&ctx);
-        let conflicts_anim = ctx
-            .data(|d| {
-                d.get_temp::<Option<std::time::Instant>>(
-                    egui::Id::unique("conflicts-modal-window").with("modal_anim_start"),
-                )
-            })
-            .flatten();
         assert!(
-            conflicts_anim.is_some(),
+            anim_start_for(&ctx, conflicts_area_id()).is_some(),
             "conflicts open path must reset the modal fade start instant"
         );
         open_template_delete_modal(&ctx, &tmpl("et-1", "Standup"));
-        let tpl_anim = ctx
-            .data(|d| {
-                d.get_temp::<Option<std::time::Instant>>(
-                    egui::Id::unique("template-delete-window").with("modal_anim_start"),
-                )
-            })
-            .flatten();
         assert!(
-            tpl_anim.is_some(),
+            anim_start_for(&ctx, template_delete_area_id()).is_some(),
             "template delete open path must reset the modal fade start instant"
+        );
+
+        // ---- 0.22.0 bulk conversions (ctx-only open paths) ----
+        open_migration_modal(&ctx);
+        assert!(
+            anim_start_for(&ctx, migration_area_id()).is_some(),
+            "migration open path must reset the modal fade start instant"
+        );
+
+        open_calendar_delete_modal(&ctx, &cal("team", false));
+        assert!(
+            anim_start_for(&ctx, calendar_delete_area_id()).is_some(),
+            "calendar delete open path must reset the modal fade start instant"
+        );
+
+        let ev = recurring_event("ev-r", Some("RRULE:FREQ=WEEKLY"));
+        open_make_one_off_modal(&ctx, &ev);
+        assert!(
+            anim_start_for(&ctx, make_one_off_area_id()).is_some(),
+            "make-one-off open path must reset the modal fade start instant"
+        );
+
+        open_recurring_delete_modal(&ctx, &ev);
+        assert!(
+            anim_start_for(&ctx, recurring_delete_area_id()).is_some(),
+            "recurring delete open path must reset the modal fade start instant"
+        );
+
+        open_reminder_editor_modal(&ctx, "cal-x".into(), "Team".into());
+        assert!(
+            anim_start_for(&ctx, reminder_editor_area_id()).is_some(),
+            "reminder editor open path must reset the modal fade start instant"
+        );
+
+        open_calendar_form_modal(&ctx, None);
+        assert!(
+            anim_start_for(&ctx, calendar_form_area_id()).is_some(),
+            "calendar form open path must reset the modal fade start instant"
+        );
+
+        open_share_modal_for_capture(&ctx, &cal("team", false), "u@e.c");
+        assert!(
+            anim_start_for(&ctx, calendar_share_area_id()).is_some(),
+            "calendar share capture open path must reset the modal fade start instant"
         );
     }
 
