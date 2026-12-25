@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-25
+
+### Highlights
+
+- **Every remaining dialog now uses the new dialog framework.** The storage chooser, demo migration, calendar delete, make-recurring, make-one-off, recurring-series delete, ICS import, backup, reminder editor, calendar form, calendar share, and the Google sign-in wizard all open over a dimmed backdrop with a fade-in panel and a unified ✕ close button — the same treatment the conflicts and template-delete dialogs got in 0.21.0. The passive reminder widget and the search palette stay regular windows (they are not dialogs).
+- **Dismissible dialogs close on a backdrop click; destructive ones don't.** ICS import (dismissible) closes on a backdrop click or ✕; every blocking confirm ignores backdrop clicks so it can't be dismissed accidentally.
+- **Menus inside dialogs work.** A new headless test proves combo-box dropdowns (e.g. the invite-role picker in calendar share) open above the dialog layer and stay fully interactable.
+
+### Changed
+
+- `src/ui.rs`: converted 11 more `egui::Window` sites to `show_modal` — storage chooser, demo migration, calendar delete, make-recurring, make-one-off, recurring delete, ICS import (dismissible), backup, reminder editor, calendar form, calendar share. Each replicates its previous geometry exactly (position, width bounds), keeps its persisted open-state and close semantics, and maps `backdrop_clicked` / `chrome_close_clicked` onto the existing close paths. The framework still never handles Escape — the central cascade remains the sole authority.
+- `src/main.rs`: converted the OAuth credentials wizard to the framework (512 px wide at 430,150) and re-baselined its geometry tests to the new panel: the rect is looked up by Area id, and the click points were re-measured against the modal (Client ID row y≈369–389, Client secret row y≈417–437).
+- `src/ui.rs`, `src/main.rs`: centralized each modal's Area id in one helper used by both `ModalSpec.id` and the open-path fade reset, so the two can never drift; extended the open-path reset assertions to all 14 converted sites and documented the `reset_modal_anim_start` contract on `show_modal`.
+- Tests: +2 — a headless ComboBox-popup-in-modal test (layer-registry z-order, hit-test, and option selection) and an app-sites open-path reset assertion test.
+- Version 0.21.0 → 0.22.0 (workspace, Tauri, npm, installer, both lockfiles)
+
 ## [0.21.0] - 2026-12-25
 
 ### Highlights
