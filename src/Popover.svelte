@@ -732,8 +732,7 @@
     <div class="account-bar" role="group" aria-label={L("accounts")}>
       <button
         type="button"
-        class="acct-tab"
-        class:active={selectedAccount === null}
+        class={{ "acct-tab": true, active: selectedAccount === null }}
         aria-pressed={selectedAccount === null}
         aria-label={L("all_accounts")}
         title={L("all_accounts")}
@@ -744,8 +743,7 @@
       {#each accounts as a (a.id)}
         <button
           type="button"
-          class="acct-tab"
-          class:active={selectedAccount === a.id}
+          class={{ "acct-tab": true, active: selectedAccount === a.id }}
           aria-pressed={selectedAccount === a.id}
           aria-label={a.account_email}
           title={a.account_email}
@@ -760,13 +758,13 @@
   {#if spotlightEvents.length > 0}
     <div class="hero-wrap">
       {#if spotlightEvents.length === 1}
-        {@const ev = spotlightEvents[0]}
-        {@const live = isEventRunning(ev, nowMs)}
-        {@const focused = isFocused(ev)}
-        {@const action = primaryActionFor(ev)}
-        <section class="hero-card gm3-reveal-actions" class:focused>
+        {const ev = $derived(spotlightEvents[0])}
+        {const live = $derived(isEventRunning(ev, nowMs))}
+        {const focused = $derived(isFocused(ev))}
+        {const action = $derived(primaryActionFor(ev))}
+        <section class={{ "hero-card": true, "gm3-reveal-actions": true, focused }}>
           <div class="hero-top">
-            <span class="countdown" class:live>
+            <span class={{ "countdown": true, live }}>
               <svg class="ico xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="10" />
                 <path d="M12 6v6l4 2" />
@@ -835,14 +833,14 @@
 
           <div class="overlap-list">
             {#each spotlightEvents as ev (ev.id)}
-              {@const live = isEventRunning(ev, nowMs)}
-              {@const focused = isFocused(ev)}
-              {@const action = primaryActionFor(ev)}
-              <div class="overlap-row gm3-reveal-actions" class:focused>
+              {const live = $derived(isEventRunning(ev, nowMs))}
+              {const focused = $derived(isFocused(ev))}
+              {const action = $derived(primaryActionFor(ev))}
+              <div class={{ "overlap-row": true, "gm3-reveal-actions": true, focused }}>
                 <span class="row-bar" style="background-color: {colorFor(ev.calendar)}"></span>
                 <div class="overlap-body">
                   <div class="overlap-top">
-                    <span class="countdown small" class:live>
+                    <span class={{ "countdown": true, "small": true, live }}>
                       <svg class="ico xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <circle cx="12" cy="12" r="10" />
                         <path d="M12 6v6l4 2" />
@@ -909,13 +907,12 @@
     </div>
   {/if}
 
-  <section class="schedule" class:tight={spotlightEvents.length === 0}>
+  <section class={{ "schedule": true, tight: spotlightEvents.length === 0 }}>
     <div class="toolbar">
       <div class="scope-group" role="group" aria-label={L("popover.upcoming_list")}>
         <button
           type="button"
-          class="scope-btn"
-          class:active={scope === "upcoming"}
+          class={{ "scope-btn": true, active: scope === "upcoming" }}
           aria-pressed={scope === "upcoming"}
           onclick={() => void setScope("upcoming")}
         >
@@ -923,8 +920,7 @@
         </button>
         <button
           type="button"
-          class="scope-btn"
-          class:active={scope === "all"}
+          class={{ "scope-btn": true, active: scope === "all" }}
           aria-pressed={scope === "all"}
           onclick={() => void setScope("all")}
         >
@@ -965,26 +961,26 @@
     {:else}
       <div class="agenda" bind:this={listEl}>
         {#each displayedDays as grp (grp.ymd)}
-          {@const isTodayDay = grp.ymd === todayYmd}
-          {@const isPastDay = grp.ymd < todayYmd}
+          {const isTodayDay = $derived(grp.ymd === todayYmd)}
+          {const isPastDay = $derived(grp.ymd < todayYmd)}
           <div class="day-group" data-popover-ymd={grp.ymd}>
-            <div class="day-header" class:today={isTodayDay} class:past={isPastDay}>
+            <div class={{ "day-header": true, today: isTodayDay, past: isPastDay }}>
               {headerLabel(grp)}
             </div>
             {#each grp.events as ev (ev.id)}
-              {@const declined = isEventDeclined(ev)}
-              <div class="agenda-row gm3-reveal-actions" class:past-item={isPastItem(ev, grp.ymd)}>
+              {const declined = $derived(isEventDeclined(ev))}
+              <div class={{ "agenda-row": true, "gm3-reveal-actions": true, "past-item": isPastItem(ev, grp.ymd) }}>
                 <button type="button" class="row-main" onclick={() => void openInMain()}>
                   <span class="dot" style="background-color: {colorFor(ev.calendar)}"></span>
                   <span class="row-text">
-                    <span class="row-title" class:declined>
+                    <span class={{ "row-title": true, declined }}>
                       {ev.summary || L("popover.untitled")}
                     </span>
                     <span class="row-time nums">{eventTimeLabel(ev)}</span>
                   </span>
                 </button>
                 {#if isSpotlightActive(ev, nowMs)}
-                  {@const rowAction = primaryActionFor(ev)}
+                  {const rowAction = $derived(primaryActionFor(ev))}
                   <button
                     type="button"
                     class="row-chip"

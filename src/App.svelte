@@ -138,7 +138,7 @@
   <span class="period" title={periodTitle}>{periodTitle}</span>
   <nav>
     {#each ["month", "week", "day", "agenda"] as v}
-      <button class:active={view === v} onclick={() => (view = v as "month")}>{tr(locale, `view.${v}`)}</button>
+      <button class={{ active: view === v }} onclick={() => (view = v as "month")}>{tr(locale, `view.${v}`)}</button>
     {/each}
     <button onclick={() => (palette = true)}>{tr(locale, "shortcut.search_hint")}</button>
   </nav>
@@ -175,7 +175,7 @@
       {#each month as w}
         <tr>
           {#each w as d}
-            <td class:today={d.toISOString().slice(0, 10) === now.toISOString().slice(0, 10)}>
+            <td class={{ today: d.toISOString().slice(0, 10) === now.toISOString().slice(0, 10) }}>
               <span>{d.getUTCDate()}</span>
               {#each onDay(d, filtered) as e}
                 <div class="chip">{fmtTime(new Date(e.start), locale)} {e.summary}</div>
