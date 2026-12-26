@@ -5861,9 +5861,10 @@ END:VCALENDAR
 
         /// Standard documentation frame size (docs/screenshots.md).
         const SHOT: [f32; 2] = [1180.0, 720.0];
-        /// Tall frame for the settings drawer: at 2200 px every section —
-        /// Obsidian included, the fifth of seven — fits without scrolling.
-        const SETTINGS_SHOT: [f32; 2] = [1180.0, 2200.0];
+        /// Tall frame for the settings drawer: at 2500 px every section —
+        /// Obsidian included, the sixth of nine (0.23.0 added the network
+        /// proxy section after Google) — fits without scrolling.
+        const SETTINGS_SHOT: [f32; 2] = [1180.0, 2500.0];
 
         fn shots_dir() -> Option<std::path::PathBuf> {
             std::env::var_os("GCAL_SHOTS_DIR").map(std::path::PathBuf::from)

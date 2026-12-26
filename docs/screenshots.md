@@ -116,15 +116,15 @@ Windows).
 | File | Scene | What it shows |
 | --- | --- | --- |
 | `docs/screenshot-obsidian.png` | agenda | Vault events/tasks merged into the agenda with the "vault" source badge + the read-only daily-note panel |
-| `docs/screenshot-obsidian-settings.png` | settings drawer | The Obsidian section: enable toggle, vault path, note folder, rescan |
+| `docs/screenshot-obsidian-settings.png` | settings drawer | The whole drawer: Google, network proxy (0.23.0), appearance, calendar, desktop, Obsidian (enable toggle, vault path, note folder, rescan), conflicts, storage, backup |
 | `docs/screenshot-share.png` | Share modal | The ACL list (subject + role + "(you)" + Revoke) and the invite row, seeded with demo rules |
 | `docs/screenshot-detail-join.png` | event detail | The Join CTA (accent pill + copy-link) for a Google Meet event, plus its reminder row |
 | `docs/screenshot-reminder.png` | reminder toasts | The "Up next" card with open / join / snooze / dismiss actions |
 
 Frame notes: the four standard-size frames are 1180×720 like the set above;
-`screenshot-obsidian-settings.png` is a deliberately tall 1180×2200 frame so
-all seven settings sections (Obsidian included, the fifth) fit without
-scrolling the drawer. The Share modal is seeded through
+`screenshot-obsidian-settings.png` is a deliberately tall 1180×2500 frame so
+all nine settings sections (the 0.23.0 network-proxy section included,
+Obsidian the sixth) fit without scrolling the drawer. The Share modal is seeded through
 `ui::open_share_modal_for_capture` (demo ACL rules, no network, no token
 check), because the live modal state lives in egui's persisted data, which
 the capture context starts empty. The capture context also reports the

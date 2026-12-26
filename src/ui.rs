@@ -3690,6 +3690,18 @@ pub fn open_share_modal_for_capture(
     };
     let id = calendar_share_modal_id();
     reset_modal_anim_start(ctx, calendar_share_area_id());
+    // Settle the fade-in for the still frame: the capture path renders a
+    // single frame, so a fresh `Instant::now()` would leave the panel
+    // mid-fade (anim_p ≈ 0 → translucent scrim + panel). Backdating the
+    // start makes progress resolve to 1.0 — the settled, fully-opaque state
+    // the documentation shows. Production open paths keep the fresh reset
+    // (above) so the fade plays there.
+    let settled = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(5))
+        .unwrap_or_else(std::time::Instant::now);
+    ctx.data_mut(|d| {
+        d.insert_temp(calendar_share_area_id().with("modal_anim_start"), Some(settled));
+    });
     ctx.data_mut(|d| {
         d.insert_persisted(
             id,
