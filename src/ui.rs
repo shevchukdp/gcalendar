@@ -493,6 +493,10 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
     if app.settings_open {
         settings_drawer(&ctx, app, &t);
     }
+    // 0.24.0: the sync-log overlay panel (top-right of the main frame).
+    if app.log_window {
+        sync_log_panel(&ctx, app, &t);
+    }
     migration_modal(&ctx, app, &t);
     backup_modal(&ctx, app, &t);
     reminder_editor_modal(&ctx, app, &t);
@@ -15112,6 +15116,27 @@ fn section_desktop(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
             }
         }
         ui.add_space(6.0);
+        // 0.24.0: log-window mode — the sync-log panel floats over the main
+        // frame. The persisted row is the source of truth (`load_settings`
+        // reads it back); the checkbox mirrors a change into `log_window`
+        // right away since no reload follows a click (taskbar pattern).
+        let log_on = db_setting(app, "log_window")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(app.log_window);
+        if let Some(v) = settings_checkbox(
+            ui,
+            t,
+            log_on,
+            &set_tr(app, "settings.log_window_label"),
+        ) {
+            app.log_window = v;
+            db_set(app, "log_window", if v { "1" } else { "0" });
+        }
+        ui.add(
+            egui::Label::new(txt(set_tr(app, "settings.log_window_hint"), 11.0, t.muted))
+                .wrap(),
+        );
+        ui.add_space(6.0);
         // Host-status badge: docked=success / floating=warning / disabled=neutral.
         let flag_on = db_setting(app, "taskbar_enabled")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -15896,6 +15921,127 @@ pub fn settings_drawer(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) 
                             section_backup(ui, app, t, ctx);
                             ui.add_space(16.0);
                         });
+                });
+        });
+}
+
+/// 0.24.0: the sync-log window — a top-right overlay panel INSIDE the main
+/// frame (eframe's multi-window feature is not enabled, so this docks
+/// instead of opening a native window; it steps left of the settings drawer
+/// when that is open). "Recent" = the in-memory ring of timestamped sync
+/// lines (newest at the bottom); "Issues" = the durable `sync_issues` rows
+/// (account · kind · message · when, read-only). The ✕ close control
+/// persists the setting back to OFF (row + field).
+pub fn sync_log_panel(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
+    const W: f32 = 430.0;
+    let screen = ctx.input(|i| {
+        i.viewport()
+            .monitor_size
+            .unwrap_or(egui::Vec2::new(1920.0, 1080.0))
+    });
+    // Below the 68 px topbar; left of the drawer when it is open.
+    let right_gap = if app.settings_open {
+        SETTINGS_DRAWER_WIDTH + 16.0
+    } else {
+        16.0
+    };
+    egui::Area::new(egui::Id::new("sync_log_panel"))
+        .fixed_pos(Pos2::new((screen.x - right_gap - W).max(8.0), 76.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::default()
+                .fill(t.surface)
+                .stroke(Stroke::new(1.0, t.border))
+                .corner_radius(12.0)
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(W);
+                    // header: title + close (the close persists OFF)
+                    ui.horizontal(|ui| {
+                        ui.label(strong(set_tr(app, "synclog.title"), 13.0, t.text));
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(txt("✕", 13.0, t.text2))
+                                            .frame(false)
+                                            .corner_radius(16.0),
+                                    )
+                                    .on_hover_text(set_tr(app, "popover.close"))
+                                    .clicked()
+                                {
+                                    app.log_window = false;
+                                    db_set(app, "log_window", "0");
+                                }
+                            },
+                        );
+                    });
+                    settings_divider(ui, t);
+                    // (a) Recent — scrollable monospace-ish list, newest last.
+                    ui.label(txt(set_tr(app, "synclog.recent"), 11.5, t.text2));
+                    ui.add_space(4.0);
+                    if app.sync_log_lines.is_empty() {
+                        ui.add(
+                            egui::Label::new(txt(set_tr(app, "synclog.empty"), 11.0, t.muted))
+                                .wrap(),
+                        );
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .max_height(220.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                for line in &app.sync_log_lines {
+                                    ui.label(num(line.clone(), 10.5, t.text2));
+                                }
+                            });
+                    }
+                    settings_divider(ui, t);
+                    // (b) Issues — the durable pull-failure rows (read-only):
+                    // account · kind · message · when.
+                    ui.label(txt(set_tr(app, "synclog.issues"), 11.5, t.text2));
+                    ui.add_space(4.0);
+                    if app.sync_issues.is_empty() {
+                        ui.add(
+                            egui::Label::new(txt(set_tr(app, "synclog.empty"), 11.0, t.muted))
+                                .wrap(),
+                        );
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .max_height(160.0)
+                            .show(ui, |ui| {
+                                for issue in &app.sync_issues {
+                                    let account = app
+                                        .accounts
+                                        .iter()
+                                        .find(|a| a.id == issue.account_id)
+                                        .map(|a| a.account_email.clone())
+                                        .unwrap_or_else(|| issue.account_id.clone());
+                                    let when = DateTime::parse_from_rfc3339(&issue.last_seen)
+                                        .map(|d| {
+                                            gcalendar_i18n::format_datetime(
+                                                &app.locale,
+                                                &d.with_timezone(&Utc),
+                                                gcalendar_i18n::DateFormat::Short,
+                                            )
+                                        })
+                                        .unwrap_or_else(|_| issue.last_seen.clone());
+                                    ui.add(
+                                        egui::Label::new(
+                                            txt(
+                                                format!(
+                                                    "{account} · {} · {} · {when}",
+                                                    issue.scope, issue.message
+                                                ),
+                                                10.5,
+                                                t.text2,
+                                            ),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            });
+                    }
                 });
         });
 }
@@ -17086,6 +17232,9 @@ mod card_tests {
                 "settings.section_appearance",
                 "settings.section_calendar",
                 "settings.section_desktop",
+                // 0.24.0: the log-window toggle + hint (Desktop section).
+                "settings.log_window_label",
+                "settings.log_window_hint",
                 // Obsidian Phase 1: the vault connector is a drawer section too.
                 "obsidian.section",
                 "settings.section_conflicts",

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **For you:** a sync log window you can switch on/off in Settings → Desktop & Notifications. It floats over the calendar showing recent detailed sync lines (e.g. "synced user@gmail.com with warnings: tasks: status 404…") plus the durable issues list; closing it (✕) switches the setting back off.
+- Technical: new `log_window` settings row (default "0", read at boot and in `load_settings`); the sync thread posts timestamped `sync.done`/`sync.partial`/`sync.failed` lines over the existing `SyncOutcome` channel into a 200-line in-memory ring (`sync_log_lines`/`sync_log_dirty`); a top-right `egui::Area` overlay panel (eframe multi-window is not enabled) renders Recent + Issues; 6 new i18n keys × 4 Rust locales + 4 TS catalogs.
+
 ## [0.23.0] - 2026-12-26
 
 ### Highlights

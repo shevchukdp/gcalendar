@@ -43,6 +43,10 @@ const REMINDER_TICK_SECS: u64 = 30;
 /// once the watcher goes quiet for this long.
 const VAULT_DEBOUNCE_MS: u128 = 400;
 
+/// 0.24.0: in-memory sync-log ring capacity — `sync_log_lines` keeps only
+/// the newest this many timestamped lines (oldest are dropped).
+const SYNC_LOG_CAP: usize = 200;
+
 /// A reminder that is due now (FR-9): shown as an in-app notification with
 /// open / join / snooze / dismiss actions.
 #[derive(Debug, Clone)]
@@ -542,6 +546,11 @@ struct SyncOutcome {
     summary: String,
     /// Whether the store changed so the UI should reload its snapshot.
     pulled: bool,
+    /// 0.24.0: timestamped detailed lines for the log window (newest last);
+    /// empty for the error outcomes. [`GCalendarApp::poll_sync`] appends
+    /// them to the `sync_log_lines` ring on the main thread — the same
+    /// channel the summary rides, no new global.
+    log_lines: Vec<String>,
 }
 
 /// In-app OAuth client-credentials wizard (task B7): opened from the login
@@ -692,6 +701,20 @@ pub struct GCalendarApp {
     proxy_draft: String,
     /// Inline validation error key for the proxy field (`None` = valid).
     proxy_error: Option<&'static str>,
+
+    /// 0.24.0: log-window mode (`log_window` settings row; default off).
+    /// On shows the sync-log overlay panel (top-right of the main frame —
+    /// eframe's multi-window feature is not enabled). The drawer toggle and
+    /// the panel's close button both commit the row + this field.
+    log_window: bool,
+    /// In-memory sync log: timestamped per-tick summary lines, newest last,
+    /// capped at [`SYNC_LOG_CAP`]. Filled by [`GCalendarApp::poll_sync`]
+    /// from the sync thread's [`SyncOutcome::log_lines`]; not persisted.
+    sync_log_lines: Vec<String>,
+    /// True when `sync_log_lines` changed since the last render; `logic`
+    /// requests a repaint and clears it (the panel reads the lines every
+    /// frame — the flag is only the wake-up).
+    sync_log_dirty: bool,
 
     frame: u32,
     screenshot: Option<String>,
@@ -981,6 +1004,13 @@ impl GCalendarApp {
         if !proxy_url.trim().is_empty() {
             gcalendar_google::client::set_http_proxy(Some(proxy_url.clone()));
         }
+        // 0.24.0: log-window mode (`log_window` settings row; default off) —
+        // the same inline-row pattern as every setting above.
+        let log_window = db
+            .as_ref()
+            .and_then(|d| d.setting("log_window").ok().flatten())
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
         // 0.19.0: durable sync-failure records for the sidebar chip.
         let sync_issues = db
             .as_ref()
@@ -1053,6 +1083,10 @@ impl GCalendarApp {
             proxy_url: proxy_url.clone(),
             proxy_draft: proxy_url,
             proxy_error: None,
+            // 0.24.0: loaded from the `log_window` row at boot (above).
+            log_window,
+            sync_log_lines: Vec::new(),
+            sync_log_dirty: false,
             frame: 0,
             screenshot,
             data_dir,
@@ -1423,6 +1457,7 @@ impl GCalendarApp {
                         return SyncOutcome {
                             summary: tr("sync.db_error", &[&e.to_string()]),
                             pulled: false,
+                            log_lines: Vec::new(),
                         };
                     }
                 };
@@ -1432,6 +1467,7 @@ impl GCalendarApp {
                         return SyncOutcome {
                             summary: tr("sync.runtime_error", &[&e.to_string()]),
                             pulled: false,
+                            log_lines: Vec::new(),
                         };
                     }
                 };
@@ -1506,7 +1542,26 @@ impl GCalendarApp {
                 if let Some(p) = db.path() {
                     let _ = db.backup_to(&format!("{p}.bak"));
                 }
-                SyncOutcome { summary, pulled: done > 0 || !errs.is_empty() }
+                // 0.24.0: log-window lines — the same per-account done/partial
+                // texts that build `summary`, each prefixed with a short UTC
+                // time, plus the failed-summary line when any account errored.
+                // They ride the existing outcome channel to `poll_sync`, which
+                // appends them to the ring on the main thread (no new global).
+                let ts = Utc::now().format("%H:%M:%S").to_string();
+                let mut log_lines: Vec<String> =
+                    Vec::with_capacity(oks.len() + usize::from(!errs.is_empty()));
+                for line in &oks {
+                    log_lines.push(format!("{ts} {line}"));
+                }
+                if !errs.is_empty() {
+                    let failed = tr("sync.failed", &[&errs.join("; ")]);
+                    log_lines.push(format!("{ts} {failed}"));
+                }
+                SyncOutcome {
+                    summary,
+                    pulled: done > 0 || !errs.is_empty(),
+                    log_lines,
+                }
             })();
             let _ = tx.send(outcome);
         });
@@ -1528,6 +1583,9 @@ impl GCalendarApp {
         };
         self.sync_rx = None;
         self.sync_in_flight = false;
+        // 0.24.0: the log window's ring buffer — the thread already built the
+        // detailed lines; append them here (main thread).
+        self.push_sync_log_lines(outcome.log_lines);
         if outcome.pulled {
             self.reload_from_db();
         }
@@ -1536,6 +1594,21 @@ impl GCalendarApp {
         } else {
             self.status_line = outcome.summary;
         }
+    }
+
+    /// 0.24.0: append timestamped sync-log lines from the sync thread,
+    /// keeping only the newest [`SYNC_LOG_CAP`] (the oldest are dropped).
+    /// No-op on an empty batch (no dirty flag, no trim).
+    fn push_sync_log_lines(&mut self, lines: Vec<String>) {
+        if lines.is_empty() {
+            return;
+        }
+        self.sync_log_lines.extend(lines);
+        if self.sync_log_lines.len() > SYNC_LOG_CAP {
+            let excess = self.sync_log_lines.len() - SYNC_LOG_CAP;
+            self.sync_log_lines.drain(..excess);
+        }
+        self.sync_log_dirty = true;
     }
 
     // -------------------------------------------------- Obsidian Phase 1
@@ -2421,6 +2494,12 @@ impl GCalendarApp {
         } else {
             Some(proxy)
         });
+        // 0.24.0: the log-window row follows the store (the boolean-toggle
+        // pattern of `taskbar_enabled` / `reminders_enabled`: a missing row
+        // keeps the current value).
+        if let Ok(Some(v)) = db.setting("log_window") {
+            self.log_window = v == "1" || v.eq_ignore_ascii_case("true");
+        }
         // Obsidian Phase 1: the vault connector rows follow the store.
         if let Ok(Some(v)) = db.setting("obsidian_enabled") {
             self.obsidian_enabled = v == "1" || v.eq_ignore_ascii_case("true");
@@ -4381,6 +4460,13 @@ impl eframe::App for GCalendarApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_login();
         self.poll_sync();
+        // 0.24.0: new sync-log lines must repaint the log panel right away
+        // (the panel reads `sync_log_lines` every frame; dirty is only the
+        // wake-up for an otherwise idle UI).
+        if self.sync_log_dirty {
+            self.sync_log_dirty = false;
+            ctx.request_repaint();
+        }
         self.poll_oauth_test();
         self.poll_vault(ctx);
         self.tick_reminders();
@@ -4564,7 +4650,7 @@ mod tests {
     use super::{
         oauth_wizard_area_id, resolve_theme, DeleteCalendarOutcome, EscTarget, GCalendarApp,
         KeyAction, KeyGate, MotionMode, OAuthWizard, OverlaySnapshot, QuickAddMode, SearchFilter,
-        SystemClock, ThemeMode, ViewMode,
+        SystemClock, SYNC_LOG_CAP, ThemeMode, ViewMode,
         data::{demo_accounts, demo_calendars, demo_events, demo_task_lists, demo_tasks},
         demo_conflicts, draw_oauth_wizard, event_insert_op_payload, event_reminders_op_payload,
         event_update_op_payload,
@@ -5337,6 +5423,42 @@ mod tests {
         assert_eq!(app.proxy_draft, "");
     }
 
+    // ---- 0.24.0 sync log window ----
+
+    #[test]
+    fn log_window_setting_loads_from_store() {
+        // 0.24.0: the `log_window` row follows the boolean-toggle pattern
+        // (default off; "1" on; "0" off).
+        let mut app = wizard_test_app();
+        assert!(!app.log_window, "default must be off");
+        let db = app.db.as_ref().unwrap();
+        db.set_setting("log_window", "1").unwrap();
+        app.load_settings();
+        assert!(app.log_window);
+        let db = app.db.as_ref().unwrap();
+        db.set_setting("log_window", "0").unwrap();
+        app.load_settings();
+        assert!(!app.log_window);
+    }
+
+    #[test]
+    fn sync_log_ring_caps_at_200_dropping_oldest() {
+        // 0.24.0: the ring keeps only the newest SYNC_LOG_CAP lines —
+        // pushing 250 drops the oldest 50.
+        let mut app = wizard_test_app();
+        let batch: Vec<String> = (0..250).map(|i| format!("line {i}")).collect();
+        app.push_sync_log_lines(batch);
+        assert_eq!(app.sync_log_lines.len(), SYNC_LOG_CAP);
+        assert_eq!(app.sync_log_lines.first().unwrap(), "line 50");
+        assert_eq!(app.sync_log_lines.last().unwrap(), "line 249");
+        assert!(app.sync_log_dirty, "a real push marks the ring dirty");
+        // An empty batch is a no-op: no dirty flag, no trim.
+        app.sync_log_dirty = false;
+        app.push_sync_log_lines(Vec::new());
+        assert!(!app.sync_log_dirty);
+        assert_eq!(app.sync_log_lines.len(), SYNC_LOG_CAP);
+    }
+
     #[test]
     fn proxy_commit_gates_invalid_and_persists_valid() {
         let mut app = wizard_test_app();
@@ -5793,6 +5915,9 @@ END:VCALENDAR
             proxy_url: String::new(),
             proxy_draft: String::new(),
             proxy_error: None,
+            log_window: false,
+            sync_log_lines: Vec::new(),
+            sync_log_dirty: false,
             frame: 0,
             screenshot: None,
             data_dir: None,
