@@ -1008,7 +1008,19 @@ pub fn settings_update(state: State<'_, Mutex<AppState>>, key: String, value: St
     } else {
         value
     };
-    st.db.set_setting(&key, &value).map_err(err)
+    st.db.set_setting(&key, &value).map_err(err)?;
+    // 0.23.0: keep the process-wide proxy in sync when the shell writes the
+    // row. The row stores whatever the UI sent (the main binary's drawer
+    // gate commits validated values only); an unparseable value degrades
+    // safely — the client build logs and talks direct.
+    if key == "proxy_url" {
+        gcalendar_google::client::set_http_proxy(if value.trim().is_empty() {
+            None
+        } else {
+            Some(value)
+        });
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1930,8 +1942,10 @@ async fn exchange_code(
     verifier: &str,
     port: u16,
 ) -> Result<OAuthTokens, String> {
-    // shared implementation (gcalendar_google::auth) — one source of truth
-    let client = reqwest::Client::new();
+    // shared implementation (gcalendar_google::auth) — one source of truth.
+    // 0.23.0: the shared client builder, so sign-in honours the process-wide
+    // proxy setting like every other Google-bound request.
+    let client = gcalendar_google::client::http_client();
     gcalendar_google::auth::exchange_code(
         &client, client_id, client_secret, code, verifier, port,
     )
@@ -1946,7 +1960,8 @@ async fn fetch_userinfo(
     locale: &str,
     access: &str,
 ) -> Result<(String, Option<String>), String> {
-    let client = reqwest::Client::new();
+    // 0.23.0: shared client builder — honours the process-wide proxy setting.
+    let client = gcalendar_google::client::http_client();
     gcalendar_google::auth::fetch_userinfo(&client, access)
         .await
         .map_err(|e| {

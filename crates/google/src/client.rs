@@ -1,6 +1,8 @@
 //! Async clients over reqwest + a trait so `gcalendar-sync` can be tested
 //! against a fake Google (spec §7.4 integration layer).
 
+use std::sync::{OnceLock, RwLock};
+
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -11,6 +13,77 @@ pub const CALENDAR_BASE: &str = "https://www.googleapis.com/calendar/v3";
 pub const TASKS_BASE: &str = "https://tasks.googleapis.com/tasks/v1";
 pub const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const REVOKE_URL: &str = "https://oauth2.googleapis.com/revoke";
+
+// ------------------------------------------------------ 0.23.0 network proxy
+
+/// Process-wide HTTP proxy for every Google-bound client (0.23.0).
+///
+/// The app records it from the persisted `proxy_url` setting at startup and
+/// whenever the user edits it in the settings drawer. Client construction
+/// ([`http_client`]) reads it, so every `HttpGoogle` (sync, ACL, revoke) and
+/// every bare OAuth client picks the route up without plumbing a parameter
+/// through a dozen call sites. `None` (or empty/whitespace) = direct.
+///
+/// The value is stored raw; validation lives in [`proxy_url_valid`] (the
+/// settings UI) and at construction ([`http_client`], which logs and falls
+/// back to a direct connection on an unparseable URL) — a bad setting can
+/// never break a client build.
+static HTTP_PROXY: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+
+fn http_proxy_slot() -> &'static RwLock<Option<String>> {
+    HTTP_PROXY.get_or_init(|| RwLock::new(None))
+}
+
+/// Records the process-wide proxy; `None` clears it (direct connection).
+/// The value is stored raw — see the note above about validation.
+pub fn set_http_proxy(proxy: Option<String>) {
+    let slot = http_proxy_slot();
+    *slot.write().unwrap_or_else(|e| e.into_inner()) = proxy;
+}
+
+/// The currently recorded proxy, if any.
+pub fn http_proxy() -> Option<String> {
+    http_proxy_slot()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Whether `url` is a usable proxy setting: empty (meaning "clear", so a
+/// direct connection) or an `http://` / `https://` URL reqwest can parse.
+/// The `socks` feature is NOT enabled in this workspace, so `socks5://` is
+/// rejected here rather than failing at request time.
+pub fn proxy_url_valid(url: &str) -> bool {
+    let url = url.trim();
+    if url.is_empty() {
+        return true;
+    }
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return false;
+    }
+    reqwest::Proxy::all(url).is_ok()
+}
+
+/// Builds the shared reqwest client: rustls + the recorded proxy (when set
+/// and parseable). An invalid proxy URL logs and falls back to a direct
+/// connection — client construction must never fail on a setting.
+pub fn http_client() -> reqwest::Client {
+    let mut builder = reqwest::Client::builder().use_rustls_tls();
+    if let Some(p) = http_proxy()
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        match reqwest::Proxy::all(p) {
+            Ok(px) => builder = builder.proxy(px),
+            Err(e) => eprintln!(
+                "gcalendar: invalid proxy {p:?} ignored ({e}); using a direct connection"
+            ),
+        }
+    }
+    builder.build().expect("reqwest client")
+}
 
 /// Percent-encode a single URL path segment. Every byte outside
 /// `[A-Za-z0-9.~_-]` becomes `%XX` (uppercase hex), so API ids that carry
@@ -187,12 +260,13 @@ pub struct HttpGoogle {
 }
 
 impl HttpGoogle {
+    /// The production client: rustls + the process-wide proxy setting (see
+    /// [`http_client`]). Every production construction site (sync tick, ACL
+    /// jobs, revoke) goes through here, so the proxy applies everywhere
+    /// without a parameter.
     pub fn new() -> Self {
         Self {
-            http: reqwest::Client::builder()
-                .use_rustls_tls()
-                .build()
-                .expect("reqwest client"),
+            http: http_client(),
             calendar: CALENDAR_BASE.into(),
             tasks: TASKS_BASE.into(),
             token: TOKEN_URL.into(),
@@ -201,7 +275,9 @@ impl HttpGoogle {
     }
 
     /// Point at other bases (e.g. a local mock Google) — used by the HTTP E2E
-    /// tests; behaviour is identical, only the URLs change.
+    /// tests; behaviour is identical, only the URLs change. Deliberately
+    /// keeps a plain direct client: E2E tests talk to a local mock and must
+    /// never route through the user's proxy setting.
     pub fn with_bases(calendar: &str, tasks: &str, token: &str, revoke: &str) -> Self {
         Self {
             http: reqwest::Client::builder()
@@ -250,7 +326,7 @@ impl HttpGoogle {
                     trimmed.starts_with('<') || trimmed.to_ascii_lowercase().contains("<html");
                 if looks_like_html {
                     format!(
-                        "unparseable response ({} bytes): {} — non-JSON body: possibly a proxy or middlebox (check HTTPS_PROXY/ALL_PROXY)",
+                        "unparseable response ({} bytes): {} — non-JSON body: possibly a proxy or middlebox (set a proxy address in Settings → Network proxy)",
                         body.len(),
                         trimmed
                     )
@@ -589,5 +665,53 @@ mod tests {
         assert_eq!(encode_path_segment("a b"), "a%20b");
         assert_eq!(encode_path_segment("user:x"), "user%3Ax");
         assert_eq!(encode_path_segment("ev/1"), "ev%2F1");
+    }
+
+    // ---- 0.23.0 network proxy ----
+
+    #[test]
+    fn proxy_url_valid_accepts_empty_http_https_and_rejects_the_rest() {
+        // Empty (and whitespace-only) means "clear" → a direct connection.
+        assert!(proxy_url_valid(""));
+        assert!(proxy_url_valid("   "));
+        // HTTP(S) CONNECT proxies are the supported shape (the workspace
+        // builds reqwest without the `socks` feature).
+        assert!(proxy_url_valid("http://127.0.0.1:3128"));
+        assert!(proxy_url_valid("https://proxy.example:8443"));
+        assert!(proxy_url_valid("http://user:pass@127.0.0.1:3128"));
+        // The scheme check is case-insensitive (the URL crate lowercases it
+        // during parse, so `Proxy::all` accepts it too).
+        assert!(proxy_url_valid("HTTP://127.0.0.1:3128"));
+        // Everything else is rejected up front rather than failing at
+        // request time.
+        assert!(!proxy_url_valid("socks5://127.0.0.1:1080"));
+        // The prefix matches but there is no host — `Proxy::all` rejects
+        // it, so the gate does too (rather than accepting a value that
+        // would only fail at request time).
+        assert!(!proxy_url_valid("http://"));
+        assert!(!proxy_url_valid("ftp://127.0.0.1"));
+        assert!(!proxy_url_valid("127.0.0.1:3128")); // no scheme
+        assert!(!proxy_url_valid("not a url"));
+    }
+
+    #[test]
+    fn http_proxy_global_roundtrip_and_client_builds() {
+        // The setter stores raw values (validation is the UI's job)…
+        set_http_proxy(Some("not-a-valid-url".into()));
+        assert_eq!(http_proxy().as_deref(), Some("not-a-valid-url"));
+        // …and an invalid value degrades to a direct connection at build
+        // time instead of panicking. Deliberately using an INVALID value
+        // keeps this test harmless for the HTTP E2E tests running on
+        // sibling threads: a client built while it is set still talks
+        // direct, so no mock-server test can observe a routed request.
+        drop(http_client());
+        // A valid URL builds too — reqwest validates the proxy at build
+        // time only; no connection is made here.
+        set_http_proxy(Some("http://127.0.0.1:9".into()));
+        assert_eq!(http_proxy().as_deref(), Some("http://127.0.0.1:9"));
+        drop(http_client());
+        // Clearing returns to the direct default.
+        set_http_proxy(None);
+        assert_eq!(http_proxy(), None);
     }
 }

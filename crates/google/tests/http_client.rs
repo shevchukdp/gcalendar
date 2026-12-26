@@ -257,7 +257,7 @@ async fn non_json_error_body_still_maps_to_api_status() {
         api_status(&err),
         Some((
             502,
-            "unparseable response (24 bytes): <html>Bad Gateway</html> — non-JSON body: possibly a proxy or middlebox (check HTTPS_PROXY/ALL_PROXY)"
+            "unparseable response (24 bytes): <html>Bad Gateway</html> — non-JSON body: possibly a proxy or middlebox (set a proxy address in Settings → Network proxy)"
         ))
     );
 }
