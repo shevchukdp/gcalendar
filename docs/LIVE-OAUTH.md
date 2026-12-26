@@ -27,6 +27,28 @@ directly with **your** client — no shared client, no hosted server.
    `http://localhost:PORT` — the port changes on every login.
 6. Copy the client ID (and the client secret, if the client has one).
 
+### Corporate / Workspace accounts
+
+Corporate Google Workspace accounts (government, education or enterprise
+domains) can get Google's **"Access blocked"** page with `access_denied`: the
+OAuth consent screen is in *Testing* (unverified) and the account is not a
+registered test user, and on Workspace domains the organization admin may also
+block unverified apps. Fix it on the console side:
+
+1. **Add a test user** — APIs & Services → OAuth consent screen → Authorized
+   users: add the signed-in account while the publishing status is *Testing*.
+2. **Allow the app for the organization** — ask the organization admin to
+   allow the app (unverified apps setting), or set the consent screen to
+   *Internal* (Workspace users sign in without verification).
+3. **Complete Google verification** — for External apps used beyond your
+   organization.
+
+Which consent screen is in play: the `client_id` you entered in the wizard (or
+exported as `GOOGLE_CLIENT_ID`) belongs to its Google Cloud project, so that
+project's consent screen applies. With no client configured the app falls back
+to the built-in placeholder client (`GCAL_CLIENT_ID`) documented in the README.
+Retry sign-in after changing the console settings.
+
 ## Local runbook
 
 From the `app/` folder, in the same PowerShell session that launches the
@@ -91,7 +113,7 @@ skips, so normal PRs never hit Google.
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | `token exchange failed: invalid_client` (400/403) | Client ID/secret pair is not a valid **Desktop** client (typo, wrong project, or a web client) | Regenerate or copy the desktop client credentials; re-export both variables and **restart** the app |
-| `access_denied` on the consent page | Account missing from *Testing* test users, consent screen incomplete, or user clicked *Cancel* | Add the account as a test user (or publish the app), and sign in again |
+| `access_denied` on the consent page (incl. corporate / Workspace accounts) | Account missing from *Testing* test users, consent screen incomplete, or user clicked *Cancel*; corporate/Workspace accounts also hit the *Testing* / unverified-app block or an organization admin policy | Add the account as a test user (Google Cloud Console → APIs & Services → OAuth consent screen → Authorized users), ask the organization admin to allow the app (unverified apps), or set the consent screen to *Internal* / complete Google verification; then sign in again |
 | Status/account stuck in **reauth** after a refresh failure | `invalid_grant` — the refresh token was revoked or expired | Sign that account in again (**Add account** with the same Google address upserts the row); the other accounts keep syncing |
 | `sign-in timed out or was cancelled` / no redirect ever arrives | Firewall or security software blocking the app on `127.0.0.1`, or the consent tab left open past the window (5 min eframe / 120 s Tauri) | Allow the app's loopback inbound in the firewall, complete consent within the window, retry |
 | `state mismatch (expected …, got …)` | A stale browser tab redirected later, or a concurrent login raced the same port | Close extra tabs of the app, click **Add account** again (state is random per login) |
