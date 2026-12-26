@@ -429,8 +429,7 @@
           <button
             type="button"
             role="tab"
-            class="seg-tab"
-            class:active={mode === "event"}
+            class={{ "seg-tab": true, active: mode === "event" }}
             aria-selected={mode === "event"}
             tabindex={mode === "event" ? 0 : -1}
             onclick={() => selectMode("event")}
@@ -441,8 +440,7 @@
           <button
             type="button"
             role="tab"
-            class="seg-tab"
-            class:active={mode === "task"}
+            class={{ "seg-tab": true, active: mode === "task" }}
             aria-selected={mode === "task"}
             tabindex={mode === "task" ? 0 : -1}
             onclick={() => selectMode("task")}
