@@ -2,12 +2,11 @@
 
 > **TEMPORARY FILE FOR HANDOFF** — Delete after successful bootstrap on DGX Spark.
 >
-> **Status note (2026-12-20):** bootstrap is done. v0.2.0 is released (tag
-> `v0.2.0`, 2026-12-20) with win/linux/macos x64 assets + `SHA256SUMS`; main is
-> at `00f5d72` (or latest merged). The rebuild sprint is complete and merged;
-> see `AGENTS.md` → "Current State" and `docs/ROADMAP-0.3.md` for post-release
-> work (Obsidian Phase 1 vault connector and Calendar ACL/sharing in progress).
-> Instructions below are kept as bootstrap history; Linux/DGX parts still apply.
+> **Status note (2026-12-26):** bootstrap is done. v0.24.0 is released (tag
+> `v0.24.0`, 2026-12-26) with win/linux/macos x64 assets + `SHA256SUMS`; main is
+> at `293631a` (or latest merged). This file is self-described temporary
+> ("Delete after successful bootstrap") — kept as bootstrap history.
+> See `AGENTS.md` → "Current State" for the live project state.
 
 ---
 
@@ -160,10 +159,9 @@ The project is at C:/_AI/CraftAny/gCal/app on Windows, now at ~/gcalendar on DGX
 Key context:
 - Cross-compiling to Windows x64 via cargo-xwin (primary target)
 - Native Linux/macOS builds also needed
-- Current version: 0.2.0 RELEASED 2026-12-20 (tag v0.2.0; win/linux/macos x64 assets + SHA256SUMS)
-- Rebuild sprint complete and merged; post-release roadmap in docs/ROADMAP-0.3.md
-  (Obsidian Phase 1 vault connector, Calendar ACL/sharing in progress)
-- Workspace cargo tests ~960+ passed (grows per merged PR); vitest 105/105; svelte-check 0/0
+- Current version: 0.24.0 RELEASED 2026-12-26 (tag v0.24.0; win/linux/macos x64 assets + SHA256SUMS)
+- 0.25.0 (reference design system token absorption) in flight; see AGENTS.md
+- Workspace cargo tests 1181 passed / 0 failed / 1 ignored; vitest 105/105; svelte-check 0 errors / 27 inherited warnings
 - Architecture: eframe/egui 0.38 + Tauri 2, SQLite (rusqlite bundled), 7 crates
 - C deps: SQLite (bundled, compiles via cargo-xwin), keyring, tauri (WinRT on Windows)
 - Main branch protection strict; serial merges via PUT /pulls/<n>/merge; CI = 3 required checks

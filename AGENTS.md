@@ -112,13 +112,14 @@ cargo build --release --target aarch64-apple-darwin  # macOS ARM64
 
 ---
 
-## Current State (as of 2026-12-20)
+## Current State (as of 2026-12-26)
 
-- **Main branch**: `00f5d72` (or latest merged)
-- **Version**: **0.2.0 RELEASED 2026-12-20** (tag `v0.2.0`; GitHub Release has win/linux/macos x64 assets + `SHA256SUMS`; release workflow on tag builds all 3 platforms)
+- **Main branch**: `293631a` (post-0.24.0)
+- **Version**: **0.24.0 RELEASED 2026-12-26** (tag `v0.24.0`; GitHub Release has win/linux/macos x64 assets + `SHA256SUMS`; release workflow on tag push builds all 3 platforms)
+- **Recent releases**: 0.23.0 (Settings network-proxy section for 404/middlebox cases), 0.24.0 (sync log window on/off + corporate/Workspace OAuth `access_denied` guidance, PRs #111–#113)
+- **In flight**: 0.25.0 reference design system token absorption (density 60/44, on-accent, card radius/ring, modal radius/shadow, 24-color calendar palette, sync spin, scrollbar tokens); dependabot TS 7.1.2 fix (svelte-check `contentMappers`) pending CI
 - **Rebuild sprint**: complete and merged — D25 (#49), D13 (#50), docs (#51), D27 (#52), D11 tasks rail (#53), D33 calendar form modal (#54), D26 reveal-on-hover (#55), release (#56), roadmap-0.3 docs (#58), keyring (#59), quick-join (#60), D35 per-event reminders (#61)
-- **Post-release roadmap** (`docs/ROADMAP-0.3.md`): Obsidian Phase 1 vault connector (in progress), Calendar ACL/sharing (in progress). Done: D30 closed (delivered via C4 in 0.1.2), quick-join, keyring, D35
-- **Test baseline**: workspace cargo tests ~960+ passed (grows per merged PR); vitest 105/105; svelte-check 0/0
+- **Test baseline**: workspace cargo tests 1181 passed / 0 failed / 1 ignored; vitest 105/105; svelte-check 0 errors / 27 inherited warnings
 - **Open PRs**: none blocked; main branch protection strict, serial merges via `PUT /pulls/<n>/merge`; CI = 3 required checks (Rust workspace, Frontend mirror, Tauri shell)
 
 ---
