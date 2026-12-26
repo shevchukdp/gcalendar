@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.25.0] - 2026-12-26
+
+### Highlights
+
+- **The calendar UI was visually tightened to a reference design system.** Day/week views can now switch between a comfortable (60 px) and a compact (44 px) hour-row density — the topbar toggle now live-changes the grid and the choice persists. Event cards are rounder (8 px) and a selected card lifts with a soft shadow plus a 2 px accent ring; modals got a larger 16 px radius with a deeper shadow.
+- **Calendar colors: 24 colors.** The calendar form modal now offers the full 24-color calendar palette (event colors keep the 11-color palette, so existing events are unaffected).
+- **Sync status now animates.** While a sync is running the indicator spins; when it settles it turns to the success color.
+
+### Changed
+
+- Technical: `hour_px(density)` threading through `time_grid`, drag ghosts and the pure hit-test helpers (`grid_min_at`/`now_line_y`/`scroll_target_px`); new `on_accent` token applied to 8 accent-fill sites (contrast fixes in light and dark); 24-color `calendar_palette()` helper in `crates/core` (TS mirror already in sync); `TextShape.angle`-driven 0.9 s spin (egui 0.38). Scrollbar-token styling is documented as a deviation (egui 0.38 has no per-`ScrollArea` styling API; tokens reserved for the Tauri shell CSS). No new i18n keys, no new dependencies.
+
 ## [0.24.0] - 2026-12-26
 
 ### Added
