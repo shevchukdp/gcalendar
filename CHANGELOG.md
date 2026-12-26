@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-26
+
+### Highlights
+
+- **Settings gained a "Network proxy" section.** If Google is unreachable — e.g. a corporate or ISP proxy/middlebox answers with 404 errors — you can now enter an HTTP proxy address (`http://` or `https://`, host:port) in Settings, and every calendar sync, sharing call, and Google sign-in routes through it. Leave the field empty for a direct connection (the old behaviour).
+- **Bad addresses are caught as you type.** The field validates on every keystroke: an invalid address shows an inline error and keeps the last valid route, so a typo can never break your connection.
+
+### Changed
+
+- `crates/google`: a process-wide proxy setting (`set_http_proxy` / `http_proxy` / `proxy_url_valid` / `http_client`). `HttpGoogle::new()` (sync, ACL, revoke) now builds its client through the shared builder, so the proxy applies everywhere without plumbing a parameter through a dozen call sites; `HttpGoogle::with_bases()` deliberately keeps a plain direct client (the HTTP E2E tests talk to a local mock and must never route through the user's proxy). An unparseable URL degrades to a direct connection with a log line — client construction never panics on a setting. SOCKS5 is not offered: reqwest is built without the `socks` feature (no new dependencies), and `http://` / `https://` CONNECT proxies cover the middlebox case.
+- `src/main.rs`: `proxy_url` / `proxy_draft` / `proxy_error` app fields; the persisted row is read at boot (the startup row pattern every other setting uses) and re-read by `load_settings` on a store switch, so a switched-to store without the row resets the route — a stale proxy never survives; the two bare OAuth clients (code exchange, credentials dry-run) switched to the shared builder so sign-in honours the proxy too.
+- `src-tauri` (the optional shell): seeds the process-wide proxy from the persisted row at startup and keeps it in sync when the row is written; its two bare OAuth clients (code exchange, userinfo) use the shared builder — the shell honours the setting like the main binary.
+- The 0.18.0 HTML-404 diagnostic ("non-JSON body: possibly a proxy or middlebox") now points at the in-app setting (Settings → Network proxy) instead of the `HTTPS_PROXY`/`ALL_PROXY` environment variables, which this app never reads (reqwest is built without env-proxy support).
+- `src/ui.rs`: new "Network proxy" drawer section right after Google Account (the route TO Google), with a hint, a validated URL field, and an inline danger-coloured error; `proxy_commit` is the live-commit gate (trim + validate + persist + apply; invalid drafts only set the error).
+- i18n: 4 new keys (`settings.section_proxy`, `settings.proxy_label`, `settings.proxy_hint`, `settings.proxy_invalid`) in all four languages — Rust catalogs, TS records, smoke-test NEW_KEYS, and the drawer-keys catalog test.
+- Tests (+4, workspace 1175 → 1179 passed / 0 failed / 1 ignored): proxy URL validation table, process-wide setting round-trip (deliberately uses an invalid value so parallel E2E tests can never observe a routed request), the settings-row load pattern, and the commit-gate semantics.
+- Version 0.22.0 → 0.23.0 (workspace, Tauri, npm, installer, both lockfiles)
+- Docs: all documentation screenshots recaptured — the settings-drawer frame is 2500 px tall so every section (nine, including the new network-proxy one) fits without scrolling, the Share-modal capture now settles the fade-in so the still frame shows the opaque panel, and the standard 7-frame set was re-rendered from the release binary.
+
 ## [0.22.0] - 2026-12-25
 
 ### Highlights
