@@ -326,7 +326,7 @@ impl HttpGoogle {
                     trimmed.starts_with('<') || trimmed.to_ascii_lowercase().contains("<html");
                 if looks_like_html {
                     format!(
-                        "unparseable response ({} bytes): {} — non-JSON body: possibly a proxy or middlebox (check HTTPS_PROXY/ALL_PROXY)",
+                        "unparseable response ({} bytes): {} — non-JSON body: possibly a proxy or middlebox (set a proxy address in Settings → Network proxy)",
                         body.len(),
                         trimmed
                     )
