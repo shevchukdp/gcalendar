@@ -6151,6 +6151,29 @@ END:VCALENDAR
             ];
             write_shot("reminder", SHOT, &mut app, &|_| {});
         }
+
+        #[test]
+        fn shot_log_window() {
+            if shots_dir().is_none() {
+                return;
+            }
+            let mut app = wizard_test_app();
+            app.log_window = true;
+            app.sync_log_lines = vec![
+                "12:04:11 synced demo@localhost with warnings: tasks: status 404: unparseable response (1584 bytes): <!DOCTYPE html>".into(),
+                "12:04:11 synced demo@localhost: 2 events (0 conflicts)".into(),
+                "12:07:43 synced work@corp.example with warnings: calendars: status 403: access denied".into(),
+            ];
+            app.sync_issues = vec![gcalendar_db::SyncIssue {
+                account_id: "demo@localhost".into(),
+                scope: "tasks".into(),
+                target_id: "task-list-1".into(),
+                message: "status 404: unparseable response (1584 bytes)".into(),
+                first_seen: "2026-12-26T09:12:00Z".into(),
+                last_seen: "2026-12-26T12:04:11Z".into(),
+            }];
+            write_shot("logwindow", SHOT, &mut app, &|_| {});
+        }
     }
 
     fn wizard_raw_input(screen: [f32; 2]) -> egui::RawInput {

@@ -100,7 +100,7 @@ software capture path the binary uses (`snap::capture_with_setup` — no
 window, no GL, no X server) and writes the PNG into `$GCAL_SHOTS_DIR`.
 
 ```bash
-# The five feature frames (default outdir: docs/)
+# The six feature frames (default outdir: docs/)
 ./scripts/screenshot.sh features                # -> docs/screenshot-*.png
 ./scripts/screenshot.sh features /tmp/shots     # -> somewhere else
 
@@ -120,6 +120,7 @@ Windows).
 | `docs/screenshot-share.png` | Share modal | The ACL list (subject + role + "(you)" + Revoke) and the invite row, seeded with demo rules |
 | `docs/screenshot-detail-join.png` | event detail | The Join CTA (accent pill + copy-link) for a Google Meet event, plus its reminder row |
 | `docs/screenshot-reminder.png` | reminder toasts | The "Up next" card with open / join / snooze / dismiss actions |
+| `docs/screenshot-logwindow.png` | sync log window (0.24.0) | The docked top-right "Sync log" panel: Recent (timestamped sync lines, 200-line ring) + Issues (durable pull-failure rows) |
 
 Frame notes: the four standard-size frames are 1180×720 like the set above;
 `screenshot-obsidian-settings.png` is a deliberately tall 1180×2500 frame so
