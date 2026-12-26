@@ -235,9 +235,16 @@ chooser (`GCAL_DATA_DIR` does the same from the environment). An invalid
   browser within 5 minutes, or click Add account to retry.
 - **`Google rejected the sign-in (access_denied)`** — the OAuth client is
   most likely still in *Testing* status and the Google account you signed in
-  with is not one of its *Test users*. In the Google Cloud Console, add the
-  account to the OAuth consent screen's *Test users* (or switch the project
-  to *Personal* mode / *Published*), then sign in again.
+  with is not one of its *Test users*. In the Google Cloud Console (APIs &
+  Services → OAuth consent screen → Authorized users), add the account as a
+  test user while the app is in *Testing*. Corporate/Workspace accounts can
+  also be blocked by the organization admin's unverified-apps policy — ask the
+  admin to allow the app, or set the consent screen to *Internal* (Workspace)
+  / complete Google verification (External). The consent screen in play
+  belongs to the Google Cloud project of the `client_id` you entered in the
+  wizard (or `GOOGLE_CLIENT_ID`); with no client configured the app uses its
+  built-in placeholder client `GCAL_CLIENT_ID` documented in the README. Then
+  sign in again.
 - **`Google rejected the sign-in request (…)`** — another OAuth rejection
   code; check the client's registered redirect URIs (desktop app,
   `http://localhost`) in the Google Cloud Console, then sign in again.

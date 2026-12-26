@@ -172,8 +172,35 @@ OAuth client — no shared client, no middleman server.
 
 Requested scopes: Calendar (read/write events and calendars), Tasks (read/write
 task lists and tasks), and basic profile (`userinfo.email`,
-`userinfo.profile`). Without stored or environment credentials the app keeps running on the demo
-snapshot and sign-in opens the **Google API credentials** dialog.
+`userinfo.profile`). Without stored or environment credentials the app keeps
+running on the demo snapshot, falls back to the built-in placeholder client id
+`GCAL_CLIENT_ID`, and sign-in opens the **Google API credentials** dialog.
+
+### Corporate / Workspace accounts
+
+Signing in with a corporate Google Workspace account (government, university or
+company domain, e.g. `d.p.shevchuk@dasu.gov.ua`) can end on Google's **"Access
+blocked"** page with `access_denied`. That happens when the OAuth consent screen
+is still in **Testing** (unverified) and the signed-in account is not a
+registered test user; on Workspace domains the organization admin may also
+block unverified apps. Fix it on the console side:
+
+1. **Add a test user** — Google Cloud Console → APIs & Services → OAuth consent
+   screen → Authorized users: add the signed-in account while the publishing
+   status is *Testing*.
+2. **Allow the app for the organization** — for Workspace accounts ask the
+   organization admin to allow the app (unverified apps setting), or set the
+   consent screen to *Internal* (Workspace users sign in without verification).
+3. **Complete Google verification** — for External apps used beyond your
+   organization, complete Google's verification process.
+
+Which consent screen is in play: the `client_id` you entered in the wizard (or
+`GOOGLE_CLIENT_ID` in the environment) belongs to its Google Cloud project, so
+that project's consent screen applies. With no client configured the app falls
+back to its built-in placeholder client (`GCAL_CLIENT_ID`) described in
+[Connect your Google account](#connect-your-google-account); enter your own
+Desktop client in the wizard to control the consent screen. Retry **Add
+account** afterwards.
 
 ## How sync works
 
