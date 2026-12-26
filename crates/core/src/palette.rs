@@ -97,8 +97,9 @@ pub const EVENT_HEXES: [&str; 11] = [
 ];
 
 /// The 24 Google `calendarList` colours in Tempora `colorId` "1".."24" order
-/// (`colors.ts:473-498`). Not yet consumed by the UI (0.2 candidate); kept
-/// here as the canonical list + test surface for the generator.
+/// (`colors.ts:473-498`). Consumed by the calendar form picker and the
+/// calendar swatch painting (0.25.0 P9) via [`calendar_palette`]; the event
+/// palette stays at the 11 [`EVENT_HEXES`] slots.
 pub const CALENDAR_HEXES: [&str; 24] = [
     "#AC725E", "#D06B64", "#F83A22", "#FA573C", "#FF7537", "#FFAD46", "#42D692", "#16A765",
     "#7BD148", "#B3DC6C", "#FBE983", "#FAD165", "#92E1C0", "#9FE1E7", "#9FC6E7", "#4986E7",
@@ -191,6 +192,19 @@ pub fn effective_palette(preset: &str, custom: &[String]) -> Vec<(u8, String)> {
         out.push((id, hex));
     }
     out
+}
+
+/// 0.25.0 (P9): the effective calendar palette — the 24 calendarList colours
+/// as `(id, hex)` pairs with ids 1..24, the same shape [`effective_palette`]
+/// uses for events. Calendars resolve their `color_id` against this table
+/// (the Google calendarList semantics); the event palette stays at 11 slots
+/// plus customs.
+pub fn calendar_palette() -> Vec<(u8, String)> {
+    CALENDAR_HEXES
+        .iter()
+        .enumerate()
+        .map(|(i, hex)| ((i + 1) as u8, (*hex).to_string()))
+        .collect()
 }
 
 /// A derived WCAG-checked colour pair for one base colour, display mode and
@@ -809,6 +823,35 @@ mod tests {
             let light = relative_luminance(r, g, b) >= CALENDAR_FG_LUMINANCE_THRESHOLD;
             assert_eq!(fg, if light { CALENDAR_FG_DARK } else { CALENDAR_FG_LIGHT }, "{hex}");
         }
+    }
+
+    // ---- 0.25.0 (P9): the calendar palette selection --------------------
+
+    #[test]
+    fn calendar_palette_is_24_ids_over_the_canonical_table() {
+        let pal = calendar_palette();
+        assert_eq!(pal.len(), 24);
+        for (i, (id, hex)) in pal.iter().enumerate() {
+            // Ids are 1..24 in table order — the calendarList colorIds.
+            assert_eq!(*id, (i + 1) as u8, "slot {}", i + 1);
+            assert_eq!(hex, CALENDAR_HEXES[i], "slot {}", i + 1);
+            assert_valid_hex(hex);
+        }
+        // The helper's output feeds the same AA generator as the events:
+        // every calendar colour derives a valid pair in both modes (the
+        // threshold sweep above already pins the ratios for CALENDAR_HEXES;
+        // this pins that the palette selection stays generator-compatible).
+        for (_, hex) in &pal {
+            for ctx in ["soft-light", "soft-dark"] {
+                let p = derive_pair(hex, ctx);
+                assert!(parse_hex(&p.bg).is_some(), "{hex} {ctx}");
+                assert!(parse_hex(&p.text).is_some(), "{hex} {ctx}");
+            }
+        }
+        // Calendar ids stay disjoint from the event customs space only in
+        // semantics: a calendar id is never routed through the event palette
+        // (the UI resolves 1..24 against this table alone).
+        assert!(pal.iter().all(|(id, _)| (1..=24).contains(id)));
     }
 
     // ---- 0.11.0: user-defined custom event colours ----------------------

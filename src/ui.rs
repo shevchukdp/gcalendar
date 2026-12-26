@@ -35,6 +35,7 @@ const L_TEXT2: Color32 = Color32::from_rgb(0x44, 0x47, 0x46);
 const L_MUTED: Color32 = Color32::from_rgb(0x5F, 0x63, 0x68);
 const L_ACCENT: Color32 = Color32::from_rgb(0x1A, 0x73, 0xE8);
 const L_ACCENT_C: Color32 = Color32::from_rgb(0xD3, 0xE3, 0xFD);
+const L_ON_ACCENT: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
 const L_ON_ACCENT_C: Color32 = Color32::from_rgb(0x04, 0x1E, 0x49);
 const L_NOW: Color32 = Color32::from_rgb(0xEA, 0x43, 0x35);
 
@@ -49,6 +50,7 @@ const D_TEXT2: Color32 = Color32::from_rgb(0xC4, 0xC7, 0xC5);
 const D_MUTED: Color32 = Color32::from_rgb(0x9A, 0xA0, 0xA6);
 const D_ACCENT: Color32 = Color32::from_rgb(0x8A, 0xB4, 0xF8);
 const D_ACCENT_C: Color32 = Color32::from_rgb(0x00, 0x4A, 0x77);
+const D_ON_ACCENT: Color32 = Color32::from_rgb(0x04, 0x1E, 0x49);
 const D_ON_ACCENT_C: Color32 = Color32::from_rgb(0xD3, 0xE3, 0xFD);
 const D_NOW: Color32 = Color32::from_rgb(0xF2, 0x8B, 0x82);
 
@@ -143,11 +145,19 @@ pub const GOOGLE_PALETTE: [Color32; 11] = [
 ];
 
 /// The week/day time grid spans the full day (task D6/N29: 00:00–24:00, was
-/// 06:00–22:00). The hour height stays the existing 42 px token — the design
-/// copy's 60/44 pair belongs to the density system (D12), which is not landed.
+/// 06:00–22:00). Hour height is density-driven (task D12): 60 px comfortable,
+/// 44 px compact (ref DayWeekGrid.svelte:53 `density === 'compact' ? 44 : 60`).
+/// Keep FIRST_HOUR/LAST_HOUR 0-23; the grid total height adapts automatically.
 const FIRST_HOUR: u32 = 0;
 const LAST_HOUR: u32 = 23;
-const HOUR_PX: f32 = 42.0;
+/// Hour height in pixels, driven by the density setting.
+/// Comfortable = 60 px, compact = 44 px (ref DayWeekGrid.svelte:53).
+fn hour_px(density_compact: bool) -> f32 {
+    if density_compact { 44.0 } else { HOUR_PX }
+}
+/// Comfortable-mode hour height — the default the tests and the pure grid
+/// helpers pin against (`hour_px(false)`).
+pub const HOUR_PX: f32 = 60.0;
 /// Day-header row, all-day strip row and bottom padding of the grid
 /// allocation — shared by `time_grid` and the scroll-target estimate
 /// (`scroll_target_px`) so the two can never drift apart (task D6/N29).
@@ -206,6 +216,7 @@ pub struct Tokens {
     pub muted: Color32,
     pub accent: Color32,
     pub accent_container: Color32,
+    pub on_accent: Color32,
     pub on_accent_container: Color32,
     pub now: Color32,
     // ----- D1 semantic status triads (Tempora app.css:36-44 light / 95-103 dark)
@@ -231,6 +242,16 @@ pub struct Tokens {
     pub shadow_md: Color32,
     pub shadow_lg: Color32,
     /// Scrollbar thumb colours (`--scrollbar-thumb(-hover)`).
+    ///
+    /// 0.25.0 (P15) deviation note: egui 0.38 offers no per-`ScrollArea`
+    /// scrollbar styling — verified against the egui-0.38.1 source: the
+    /// handle colour comes from the global `WidgetVisuals`
+    /// (`widgets.inactive/hovered/active.bg_fill`, shared with every other
+    /// widget), the track from `visuals.extreme_bg_color`, and the geometry
+    /// from the global `Spacing::scroll` (`ScrollStyle`). Restyling any of
+    /// those globally would recolour unrelated widgets, so the egui side
+    /// keeps its default scrollbars and these tokens stay reserved for the
+    /// Tauri shell CSS (`src/app.css`), where the 7 px thin scrollbar lives.
     pub scrollbar_thumb: Color32,
     pub scrollbar_thumb_hover: Color32,
     // ----- 6-duration motion set, full tier, ms (`--dur-*`, app.css:61-66)
@@ -255,6 +276,7 @@ pub fn tokens(dark: bool) -> Tokens {
             muted: D_MUTED,
             accent: D_ACCENT,
             accent_container: D_ACCENT_C,
+            on_accent: D_ON_ACCENT,
             on_accent_container: D_ON_ACCENT_C,
             now: D_NOW,
             danger: D_DANGER,
@@ -294,6 +316,7 @@ pub fn tokens(dark: bool) -> Tokens {
             muted: L_MUTED,
             accent: L_ACCENT,
             accent_container: L_ACCENT_C,
+            on_accent: L_ON_ACCENT,
             on_accent_container: L_ON_ACCENT_C,
             now: L_NOW,
             danger: L_DANGER,
@@ -2484,8 +2507,10 @@ fn make_recurring_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens)
             ui.add_space(6.0);
             // Pills, right-aligned: confirm (accent) rightmost, Cancel left.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // 0.25.0 (P2): accent-filled surface → the dedicated
+                // on-accent foreground token.
                 let confirm_pill = egui::Button::new(
-                    txt(tr("rec.make_recurring.confirm"), 12.0, t.canvas),
+                    txt(tr("rec.make_recurring.confirm"), 12.0, t.on_accent),
                 )
                 .fill(t.accent)
                 .corner_radius(14.0)
@@ -3072,25 +3097,24 @@ fn open_calendar_form_modal(ctx: &egui::Context, calendar: Option<&Calendar>) {
 /// palette hex, foreground = the 0.35-luminance WCAG pick
 /// ([`palette::calendar_foreground`]). No-op without a store or without a
 /// color (the bg/fg columns keep their values/defaults).
+///
+/// 0.25.0 (P9): calendar colorIds resolve against the 24-color calendarList
+/// palette (`palette::CALENDAR_HEXES`, ids 1..24) — the event palette (and
+/// its custom ids >= 12) no longer feeds calendar swatches.
 fn write_calendar_swatch_colors(app: &GCalendarApp, calendar_id: &str, color_id: Option<u8>) {
     let Some(db) = app.db.as_ref() else { return };
     let Some(slot) = color_id.filter(|n| gcalendar_core::models::is_valid_color_id(*n)) else {
         return;
     };
-    // 0.11.0: resolve through the effective palette so preset slots and
-    // custom ids (>= 12) both write their hex.
-    let Some((_, bg)) = effective_event_palette(app)
-        .into_iter()
-        .find(|(id, _)| *id == slot)
-    else {
+    let Some(hex) = palette::CALENDAR_HEXES.get(slot as usize - 1) else {
         return;
     };
-    let fg = palette::calendar_foreground(&bg);
-    let _ = db.set_calendar_colors(calendar_id, &bg, fg);
+    let fg = palette::calendar_foreground(hex);
+    let _ = db.set_calendar_colors(calendar_id, hex, fg);
 }
 
 /// D33: the calendar form modal (create/edit): name + description +
-/// 11-color swatch grid + timezone, with a Local/Google source badge, the
+/// 24-color calendar swatch grid + timezone, with a Local/Google source badge, the
 /// name-required inline validation and Save/Cancel pills. Mirrors the D34
 /// delete-dialog pattern (egui-persisted state, live snapshot, success on
 /// the status line). Saving writes through the store like
@@ -3154,29 +3178,27 @@ fn calendar_form_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) 
                     .desired_width(f32::INFINITY),
             );
             ui.add_space(6.0);
-            // Color: the 11-swatch grid (slots 1..=11, same palette as the
-            // event dots). No ring = no explicit color (the model's None).
+            // Color: the 24-color calendar palette (0.25.0 P9) — Google's
+            // calendarList colorIds 1..24 (`palette::CALENDAR_HEXES`), 12
+            // columns × 2 rows. Events keep the 11-color event palette.
+            // No ring = no explicit color (the model's None).
             ui.label(txt(tr("calendars.form_color"), 12.0, t.muted));
             ui.add_space(2.0);
             let grid_id = egui::Id::unique("calendar-form-swatches");
             let mut picked: Option<u8> = None;
-            // 0.11.0: the grid shows the effective palette — the 11 working
-            // slots plus any user-defined custom colours (ids 12+).
-            let palette_now = effective_event_palette(app);
             egui::Grid::new(grid_id)
-                .num_columns(palette_now.len().max(1))
+                .num_columns(12)
                 .spacing([6.0, 6.0])
                 .show(ui, |ui| {
-                    for (slot, hex) in palette_now.iter() {
-                        let slot = *slot;
+                    for (i, hex) in palette::CALENDAR_HEXES.iter().enumerate() {
+                        let slot = (i + 1) as u8;
                         let swatch = hex_color(hex, t.accent);
                         let (rect, resp) = ui.allocate_exact_size(Vec2::new(20.0, 20.0), Sense::click());
-                        let label = if slot >= palette::FIRST_CUSTOM_ID {
-                            hex.clone()
-                        } else {
-                            color_name(&locale, slot)
-                        };
-                        let resp = resp.on_hover_text(label);
+                        // Hover label = the hex string: the `color.N` i18n
+                        // keys name the *event* colours, and reusing them
+                        // here would mislabel the calendar palette (the hex
+                        // needs no new keys).
+                        let resp = resp.on_hover_text((*hex).to_string());
                         ui.painter().rect_filled(rect, 5.0, swatch);
                         if color_id == Some(slot) {
                             // Selection ring in the text color (theme-aware).
@@ -3195,11 +3217,10 @@ fn calendar_form_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) 
             if picked.is_some() {
                 color_id = picked;
             }
-            // 0.4.2: presets row — clicking fills the control with the
-            // preset's primary colour (slot 0 → swatch slot 1).
-            if presets_row(ui, app, t).is_some() {
-                color_id = Some(1);
-            }
+            // The 0.4.2 presets row is gone from this form: the named
+            // presets are *event* palettes (Sunset/Ocean/Forest/Berry), and
+            // the calendar picker is the 24-color calendarList palette,
+            // which has no presets of its own.
             ui.add_space(6.0);
             // Timezone: free-text IANA name (same input as Quick Add).
             ui.label(txt(tr("calendars.form_timezone"), 12.0, t.muted));
@@ -3219,7 +3240,9 @@ fn calendar_form_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) 
             ui.add_space(6.0);
             // Pills, right-aligned: Save rightmost, Cancel to its left.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let save_pill = egui::Button::new(txt(tr("calendars.form_save"), 12.0, t.on_accent_container))
+                // 0.25.0 (P2): accent-filled surface → on-accent token
+                // (the container token was dark-on-blue in light mode).
+                let save_pill = egui::Button::new(txt(tr("calendars.form_save"), 12.0, t.on_accent))
                     .fill(t.accent)
                     .corner_radius(14.0)
                     .min_size(Vec2::new(76.0, 28.0));
@@ -3920,8 +3943,9 @@ fn calendar_share_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens)
             ui.add_space(8.0);
             // Pills, right-aligned: Share rightmost, Cancel to its left.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // 0.25.0 (P2): accent-filled surface → on-accent token.
                 let share_pill =
-                    egui::Button::new(txt(tr("calendar.share.add"), 12.0, t.on_accent_container))
+                    egui::Button::new(txt(tr("calendar.share.add"), 12.0, t.on_accent))
                         .fill(t.accent)
                         .corner_radius(14.0)
                         .min_size(Vec2::new(76.0, 28.0));
@@ -4051,14 +4075,40 @@ fn sync_button_label(in_flight: bool, pending: i64) -> String {
     }
 }
 
-/// Task D4: sync button colour per state (no dedicated warning token yet, so
-/// pending borrows the existing `now` warm tone until D1 lands).
+/// Task D4: sync button colour per state (idle = success, busy = accent,
+/// pending = now/warm tone).
 fn sync_button_color(state: SyncVisual, t: &Tokens) -> Color32 {
     match state {
         SyncVisual::Busy => t.accent,
         SyncVisual::Pending => t.now,
-        SyncVisual::Idle => t.muted,
+        SyncVisual::Idle => t.success,
     }
+}
+
+/// 0.25.0 (P11): the spin angle (radians, clockwise) for the busy sync
+/// glyph, or 0.0 when not spinning. The loop is a 0.9 s linear rotation —
+/// the reference design system's `gm3-spin` (0.9s linear infinite). egui has
+/// no CSS animation, but `epaint::TextShape` carries a native `angle`
+/// (rotation about the shape's `pos`), so the ⟳ glyph rotates per frame;
+/// the start instant lives in ctx temp data (set on the first busy frame,
+/// cleared when idle) and a 16 ms repaint keeps the rotation moving.
+/// `MotionMode::Off` resolves to `spinning = false` at the call site —
+/// static glyph, no repaint loop.
+fn sync_spin_angle(ctx: &egui::Context, spinning: bool) -> f32 {
+    const LOOP_MS: f32 = 900.0;
+    let id = egui::Id::unique("sync_spin_start");
+    if !spinning {
+        ctx.data_mut(|d| d.insert_temp(id, None::<std::time::Instant>));
+        return 0.0;
+    }
+    let start: Option<std::time::Instant> = ctx.data(|d| d.get_temp(id)).flatten();
+    let start = start.unwrap_or_else(|| {
+        let now = std::time::Instant::now();
+        ctx.data_mut(|d| d.insert_temp(id, Some(now)));
+        now
+    });
+    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    (start.elapsed().as_millis() as f32 / LOOP_MS).fract() * std::f32::consts::TAU
 }
 
 /// Task D4: 68 px topbar. Three clusters: left (brand chip, click-to-edit app
@@ -4071,9 +4121,8 @@ fn sync_button_color(state: SyncVisual, t: &Tokens) -> Color32 {
 /// only when a real store is open (`app.db` is `Some` and not screenshot mode);
 /// the count is a tiny indexed `COUNT(*)` so it is read per frame.
 ///
-/// Density: the toggle + persisted `density` setting land here; threading an
-/// hour height through the grid's pure helpers is deferred to the density
-/// system item, so the grid stays at the existing 42 px hour row for now.
+/// Density: the toggle + persisted `density` setting land here; hour height
+/// is density-driven (task D12): 60 px comfortable (default), 44 px compact.
 fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
     let ctx = ui.ctx().clone();
     let locale = app.locale.clone();
@@ -4385,15 +4434,40 @@ fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
             .on_hover_text(gcalendar_i18n::tr(&locale, "topbar.views").unwrap_or_default());
 
             // State-colored sync button: busy / pending count / idle.
-            if ui
+            // 0.25.0 (P11): while a sync is in flight (and motion isn't
+            // Off), the ⟳ glyph spins — the button label goes transparent
+            // (keeping the button's exact geometry) and a rotated copy of
+            // the glyph paints on top, once per 16 ms frame over the 0.9 s
+            // linear loop.
+            let spinning = app.sync_in_flight && app.animation != crate::MotionMode::Off;
+            let spin_angle = sync_spin_angle(&ctx, spinning);
+            let sync_btn_fg = if spinning { Color32::TRANSPARENT } else { sync_color };
+            let sync_resp = ui
                 .add(
-                    egui::Button::new(txt(sync_label.clone(), 12.0, sync_color))
+                    egui::Button::new(txt(sync_label.clone(), 12.0, sync_btn_fg))
                         .corner_radius(14.0),
                 )
-                .on_hover_text(gcalendar_i18n::tr(&locale, "sync_now").unwrap_or_default())
-                .clicked()
-            {
+                .on_hover_text(gcalendar_i18n::tr(&locale, "sync_now").unwrap_or_default());
+            if sync_resp.clicked() {
                 app.start_sync();
+            }
+            if spinning {
+                let galley = ui
+                    .painter()
+                    .layout_no_wrap("⟳".to_string(), FontId::proportional(12.0), sync_color);
+                // Rotate about the glyph's centre: the tessellator rotates
+                // the whole galley about `TextShape::pos`, so place the
+                // galley top-left such that `pos + R(angle)·(size/2)` lands
+                // on the button centre (Rot2::from_angle = the tessellator's
+                // own rotation, clockwise on screen).
+                let (s, c) = spin_angle.sin_cos();
+                let half = galley.size() / 2.0;
+                let center = sync_resp.rect.center();
+                let pos =
+                    center - egui::vec2(c * half.x - s * half.y, s * half.x + c * half.y);
+                let mut glyph = egui::epaint::TextShape::new(pos, galley, sync_color);
+                glyph.angle = spin_angle;
+                ui.painter().add(glyph);
             }
 
             // Conflicts badge (0.4.1): opens the conflicts modal — each row
@@ -5116,7 +5190,11 @@ fn draw_mini_month(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, now: D
                     ui.painter().circle_filled(rect.center(), MINI_CELL / 2.0, fill);
                 }
 
-                let mut color = if is_today || is_selected {
+                // 0.25.0 (P2): today = accent fill → the on-accent token;
+                // selected = accent-container fill → its paired token.
+                let mut color = if is_today {
+                    t.on_accent
+                } else if is_selected {
                     t.on_accent_container
                 } else if in_month {
                     t.text
@@ -5613,13 +5691,19 @@ fn calendar_row_color(index: usize, color_id: Option<u8>, t: &Tokens) -> Color32
     palette_color(Some(((index % 11) + 1) as u8), t)
 }
 
-/// 0.11.0: [`calendar_row_color`] with the effective palette, so a calendar
-/// whose `color_id` is a user-defined custom colour (>= 12) shows its real
-/// swatch instead of the index-cycled fallback.
+/// 0.25.0 (P9): calendar `color_id`s resolve against the 24-color
+/// calendarList palette (`palette::CALENDAR_HEXES`, ids 1..24 — the
+/// semantics the Google calendarList API and the calendar form use), not
+/// the 11-color event palette. Ids outside 1..24 (legacy anomalies from the
+/// pre-P9 event-palette picker, e.g. custom ids >= 12 that fall past the
+/// table) fall back to the index-cycled palette.
 fn calendar_row_color_for(app: &GCalendarApp, index: usize, t: &Tokens) -> Color32 {
+    let n = palette::CALENDAR_HEXES.len() as u8;
     match app.calendars.get(index).and_then(|c| c.color_id) {
-        Some(cid) if cid >= palette::FIRST_CUSTOM_ID => palette_color_for(app, Some(cid), t),
-        _ => calendar_row_color(index, app.calendars.get(index).and_then(|c| c.color_id), t),
+        Some(cid) if (1..=n).contains(&cid) => {
+            hex_color(palette::CALENDAR_HEXES[(cid - 1) as usize], t.accent)
+        }
+        _ => calendar_row_color(index, None, t),
     }
 }
 
@@ -6551,9 +6635,10 @@ struct CardGeom {
 
 /// Screen y → minutes from local midnight inside the visible grid window
 /// (clamped to `[start_min, 24:00]` with the full-day window — task D6/N29);
-/// the inverse of the card y-mapping.
-fn grid_min_at(top: f32, start_min: f32, y: f32) -> f32 {
-    let m = start_min + (y - top) / HOUR_PX * 60.0;
+/// the inverse of the card y-mapping. `hour_px` is the density-driven hour
+/// height (`hour_px(density_compact)` — 0.25.0 P1).
+fn grid_min_at(top: f32, start_min: f32, y: f32, hour_px: f32) -> f32 {
+    let m = start_min + (y - top) / hour_px * 60.0;
     m.clamp(start_min, (LAST_HOUR + 1) as f32 * 60.0)
 }
 
@@ -6571,27 +6656,28 @@ fn grid_day_at(rect_left: f32, gutter: f32, col_w: f32, n: usize, x: f32) -> usi
 /// Grid-relative y (px from the grid top) of the now-line for `now_min`
 /// minutes past local midnight, inside the `FIRST_HOUR..=LAST_HOUR` window
 /// and clamped to it (task D6/N29).
-fn now_line_y(now_min: f32) -> f32 {
+fn now_line_y(now_min: f32, hour_px: f32) -> f32 {
     let start = FIRST_HOUR as f32 * 60.0;
     let span = (LAST_HOUR + 1 - FIRST_HOUR) as f32; // hours
-    ((now_min - start) / 60.0 * HOUR_PX).clamp(0.0, span * HOUR_PX)
+    ((now_min - start) / 60.0 * hour_px).clamp(0.0, span * hour_px)
 }
 
 /// Screen y of the now-line: the grid's painted top (which already carries
 /// the scroll offset — `top` is derived from the allocated rect) plus the
 /// now position inside the window.
-fn now_line_screen_y(grid_top: f32, now_min: f32) -> f32 {
-    grid_top + now_line_y(now_min)
+fn now_line_screen_y(grid_top: f32, now_min: f32, hour_px: f32) -> f32 {
+    grid_top + now_line_y(now_min, hour_px)
 }
 
 /// One-shot scroll offset (px) for the week/day grid: puts `now − 2 h` at the
 /// top edge, clamped to `[0, content_h − viewport_h]` (task D6/N29 — Tempora's
-/// `clamp(hours − 2, 0, 16) * hourHeight`, generalised to the 42 px hour and
-/// the real viewport). `content_h` mirrors `time_grid`'s allocation exactly.
-fn scroll_target_px(now_min: f32, strip_h: f32, viewport_h: f32) -> f32 {
+/// `clamp(hours − 2, 0, 16) * hourHeight`, generalised to the density-driven
+/// hour height (0.25.0 P1) and the real viewport). `content_h` mirrors
+/// `time_grid`'s allocation exactly.
+fn scroll_target_px(now_min: f32, strip_h: f32, viewport_h: f32, hour_px: f32) -> f32 {
     let content_h =
-        GRID_HEADER_H + strip_h + (LAST_HOUR + 1 - FIRST_HOUR) as f32 * HOUR_PX + GRID_PAD_H;
-    let desired = GRID_HEADER_H + strip_h + (now_min - 120.0) / 60.0 * HOUR_PX;
+        GRID_HEADER_H + strip_h + (LAST_HOUR + 1 - FIRST_HOUR) as f32 * hour_px + GRID_PAD_H;
+    let desired = GRID_HEADER_H + strip_h + (now_min - 120.0) / 60.0 * hour_px;
     desired.clamp(0.0, (content_h - viewport_h).max(0.0))
 }
 
@@ -6731,7 +6817,12 @@ fn week_day_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[
         } else {
             0.0
         };
-        let target = scroll_target_px(now_min, strip_h, ui.available_size().y);
+        let target = scroll_target_px(
+            now_min,
+            strip_h,
+            ui.available_size().y,
+            hour_px(app.density_compact),
+        );
         sa = sa.vertical_scroll_offset(target);
     }
     sa.show(ui, |ui| time_grid(ui, app, t, days));
@@ -6817,7 +6908,12 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
     let header_h = GRID_HEADER_H;
     let start_min = FIRST_HOUR * 60;
     let end_min = (LAST_HOUR + 1) * 60;
-    let grid_h = (end_min - start_min) as f32 / 60.0 * HOUR_PX;
+    // 0.25.0 (P1): the density-driven hour height (60 px comfortable /
+    // 44 px compact) — every y-mapping below multiplies by `hp`, and the
+    // pure helpers (`grid_min_at`, `now_line_y`, `scroll_target_px`) take it
+    // as a parameter so paint and hit-test can never drift apart.
+    let hp = hour_px(app.density_compact);
+    let grid_h = (end_min - start_min) as f32 / 60.0 * hp;
 
     // All-day strip: pack multi-day spans into rows using first-free-row algorithm
     // (design-copy D19). Includes all-day events and timed events ≥ 24h (Google rule).
@@ -6957,7 +7053,7 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
     p.rect_filled(grid, 0.0, t.canvas);
 
     for h in 0..=(LAST_HOUR - FIRST_HOUR) {
-        let y = top + h as f32 * HOUR_PX;
+        let y = top + h as f32 * hp;
         p.line(vec![Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], Stroke::new(1.0_f32, t.grid));
         p.text(
             Pos2::new(rect.left() + gutter - 5.0, y + 2.0),
@@ -7049,16 +7145,16 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
         // Convert packed layout to card geometries.
         // left_pct/width_pct are percentages of the column width (minus 4px padding).
         // Paint order: sort by z_index ascending so higher z paints on top.
-        // Min display height: 22 minutes = 22 * HOUR_PX / 60 pixels.
-        let min_display_h = 22.0 / 60.0 * HOUR_PX;
+        // Min display height: 22 minutes = 22 * hour_px / 60 pixels.
+        let min_display_h = 22.0 / 60.0 * hp;
         let col_content_w = (col_w - 4.0).max(24.0);
 
         // Build CardGeom entries with packed layout geometry
         for (vis_idx, (ev, st, sm, en)) in visible.into_iter().enumerate() {
             // Find the packed result for this event (by index)
             let packed_ev = packed.iter().find(|p| p.id == vis_idx).unwrap();
-            let y0 = top + (sm - start_min as f32) / 60.0 * HOUR_PX;
-            let y1 = top + (en - start_min as f32) / 60.0 * HOUR_PX;
+            let y0 = top + (sm - start_min as f32) / 60.0 * hp;
+            let y1 = top + (en - start_min as f32) / 60.0 * hp;
             let card_h = (y1 - y0).max(min_display_h).min(grid.bottom() - y0);
             let left = x0 + packed_ev.left_pct / 100.0 * col_content_w;
             let width = (packed_ev.width_pct / 100.0 * col_content_w).max(24.0);
@@ -7098,6 +7194,7 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
         rect_left: rect.left(),
         gutter,
         col_w,
+        hour_px: hp,
     };
     // The strip's chip rects (same geometry the strip paints): a press on a
     // chip reschedules that all-day event instead of drag-creating (B11).
@@ -7269,15 +7366,15 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
             && d.dragging
             && !escaped
         {
-            let press_min = grid_min_at(top, start_min as f32, d.press_pos.y);
-            let cur_min = grid_min_at(top, start_min as f32, d.cur_pos.y);
+            let press_min = grid_min_at(top, start_min as f32, d.press_pos.y, hp);
+            let cur_min = grid_min_at(top, start_min as f32, d.cur_pos.y, hp);
             open_quickadd_from_grid(app, d.day, press_min, cur_min, true, d.all_day);
         }
     } else if resp.clicked() {
         if let Some(d) = app.grid_drag.take()
             && !d.dragging
         {
-            let press_min = grid_min_at(top, start_min as f32, d.press_pos.y);
+            let press_min = grid_min_at(top, start_min as f32, d.press_pos.y, hp);
             open_quickadd_from_grid(app, d.day, press_min, press_min, false, d.all_day);
         }
     }
@@ -7352,12 +7449,20 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
     }
 
     // Paint order: sort by z_index ascending so higher z-index paints on top
-    // (matching the packed layout's zIndex semantics).
+    // (matching the packed layout's zIndex semantics). The selected card
+    // sorts last of all (0.25.0 P3b): its accent ring + shadow paint above
+    // every neighbour — the egui stand-in for the design copy's z-index bump.
     let mut sorted_cards = cards.clone();
-    sorted_cards.sort_by_key(|c| c.z_index);
+    sorted_cards.sort_by_key(|c| {
+        (
+            app.selected.as_ref().is_some_and(|s| s == &c.ev.id),
+            c.z_index,
+        )
+    });
     for c in &sorted_cards {
+        let selected = app.selected.as_ref().is_some_and(|s| s == &c.ev.id);
         let id = ui.scope_id().with(("card", c.day_idx, c.idx, c.ev.id.as_str()));
-        draw_card(ui, app, t, c.rect, &c.ev, &c.start, id);
+        draw_card(ui, app, t, c.rect, &c.ev, &c.start, selected, id);
     }
 
     // "Now" line (task D6/N29): a 2 px line in the now token across the
@@ -7371,7 +7476,7 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
         let mins = now_local.hour() as f32 * 60.0
             + now_local.minute() as f32
             + now_local.second() as f32 / 60.0;
-        let y = now_line_screen_y(top, mins);
+        let y = now_line_screen_y(top, mins, hp);
         p.line(
             vec![Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
             Stroke::new(2.0_f32, t.now),
@@ -7413,20 +7518,22 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
             );
             p.rect_filled(cell, 0.0, fill);
         } else {
-            let press_min = grid_min_at(top, start_min as f32, d.press_pos.y);
-            let cur_min = grid_min_at(top, start_min as f32, d.cur_pos.y);
+            let press_min = grid_min_at(top, start_min as f32, d.press_pos.y, hp);
+            let cur_min = grid_min_at(top, start_min as f32, d.cur_pos.y, hp);
             let (s, e) = gcalendar_core::grid::snap_drag_minutes(press_min, cur_min, true);
-            let y0 = top + (s as f32 - start_min as f32) / 60.0 * HOUR_PX;
-            let y1 = top + (e as f32 - start_min as f32) / 60.0 * HOUR_PX;
+            let y0 = top + (s as f32 - start_min as f32) / 60.0 * hp;
+            let y1 = top + (e as f32 - start_min as f32) / 60.0 * hp;
             let x0 = rect.left() + gutter + col as f32 * col_w + 2.0;
             let block = Rect::from_min_size(
                 Pos2::new(x0, y0),
                 Vec2::new((col_w - 4.0).max(24.0), (y1 - y0).max(14.0)),
             );
-            p.rect_filled(block, 4.0, fill);
+            // P3a: the draft slot rides the card radius (8 px, ref
+            // DayWeekGrid.svelte:720 draft slot rounded-[8px]).
+            p.rect_filled(block, 8.0, fill);
             p.rect_stroke(
                 block,
-                4.0,
+                8.0,
                 Stroke::new(1.5_f32, t.accent),
                 egui::StrokeKind::Inside,
             );
@@ -7490,16 +7597,17 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
         {
             let drag = timed_drag(ev, d, &frame);
             let (s, e) = drag.mins;
-            let y0 = top + (s as f32 - start_min as f32) / 60.0 * HOUR_PX;
-            let y1 = top + (e as f32 - start_min as f32) / 60.0 * HOUR_PX;
+            let y0 = top + (s as f32 - start_min as f32) / 60.0 * hp;
+            let y1 = top + (e as f32 - start_min as f32) / 60.0 * hp;
             let ghost = Rect::from_min_size(
                 Pos2::new(card.rect.left(), y0),
                 Vec2::new(card.rect.width(), (y1 - y0).max(14.0)),
             );
-            p.rect_filled(ghost, 4.0, fill);
+            // P3a: the reschedule ghost mirrors the card radius (8 px).
+            p.rect_filled(ghost, 8.0, fill);
             p.rect_stroke(
                 ghost,
-                4.0,
+                8.0,
                 Stroke::new(1.5_f32, t.accent),
                 egui::StrokeKind::Inside,
             );
@@ -7570,6 +7678,9 @@ struct CardDragFrame<'a> {
     gutter: f32,
     /// Width of one day column.
     col_w: f32,
+    /// Density-driven hour height (0.25.0 P1) — the same `hp` the grid
+    /// paints with, so the drag math and the pixels never drift apart.
+    hour_px: f32,
 }
 
 /// Which part of the card the press grabbed (task B11): the bottom
@@ -7598,8 +7709,8 @@ struct TimedDrag {
 /// compares against the window-fitting anchor (`grid::snap_move`'s zero
 /// delta), so it is always a no-op.
 fn timed_drag(ev: &Event, d: &GridCardDragState, f: &CardDragFrame<'_>) -> TimedDrag {
-    let press_min = grid_min_at(f.top, f.start_min, d.press_pos.y);
-    let cur_min = grid_min_at(f.top, f.start_min, d.cur_pos.y);
+    let press_min = grid_min_at(f.top, f.start_min, d.press_pos.y, f.hour_px);
+    let cur_min = grid_min_at(f.top, f.start_min, d.cur_pos.y, f.hour_px);
     match d.kind {
         DragKind::Body => {
             let delta = (cur_min - press_min).round() as i64;
@@ -8024,6 +8135,10 @@ fn draw_card(
     card: Rect,
     ev: &Event,
     st: &DateTime<Utc>,
+    // `app.selected == ev.id` — the selected card gets the accent ring +
+    // elevation (0.25.0 P3b); the caller paints it last (see the card sort
+    // in `time_grid`), the egui stand-in for the design copy's z-index bump.
+    selected: bool,
     id: egui::Id,
 ) -> () {
     let now = app.clock.now();
@@ -8069,17 +8184,46 @@ fn draw_card(
     let title_font = FontId::monospace(10.0);
 
     let p = ui.painter();
-    p.rect_filled(card, 4.0, bg);
+    // P3b: the selected card gets the `shadow_md` elevation layer first
+    // (gm3_frame's layer: offset [0,4], blur 12) so it reads as lifted off
+    // the grid; the card itself paints last in the loop, ring and shadow
+    // included, above every neighbour.
+    if selected {
+        p.add(
+            egui::epaint::Shadow {
+                color: t.shadow_md,
+                offset: [0, 4],
+                blur: 12,
+                spread: 0,
+            }
+            .as_shape(card, 8.0),
+        );
+    }
+    // P3a: 8 px corner radius (ref DayWeekGrid.svelte:778 rounded-[8px];
+    // the draft-slot ghosts in `time_grid` use the same radius).
+    p.rect_filled(card, 8.0, bg);
     if tentative {
         // Inset by half the stroke so the dashed outline stays inside `card`
         // (same footprint as the solid `StrokeKind::Inside` stroke).
-        paint_dashed_rect(p, card.shrink(0.5), 1.0, border_c, 4.0, 2.5);
+        paint_dashed_rect(p, card.shrink(0.5), 1.0, border_c, 8.0, 2.5);
     } else {
         p.rect_stroke(
             card,
-            4.0,
+            8.0,
             Stroke::new(1.0_f32, border_c),
             egui::StrokeKind::Inside,
+        );
+    }
+    // P3b: selected card = 2 px accent ring hugging the card edge (the
+    // reference design system's `box-shadow: 0 0 0 2px accent` on the active
+    // card). `StrokeKind::Outside` keeps the ring outside the card rect, so
+    // the fill and border stay untouched.
+    if selected {
+        p.rect_stroke(
+            card,
+            8.0,
+            Stroke::new(2.0_f32, t.accent),
+            egui::StrokeKind::Outside,
         );
     }
 
@@ -8320,7 +8464,7 @@ fn month_view(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                         let is_today_circle = is_today && in_month;
 
                         let btn_fill = if is_today_circle { t.accent } else { Color32::TRANSPARENT };
-                        let btn_text_color = if is_today_circle { t.on_accent_container } else if in_month { t.text } else { t.muted };
+                        let btn_text_color = if is_today_circle { t.on_accent } else if in_month { t.text } else { t.muted };
 
                         // 1st of month shows "1 Mon" style, otherwise just day number
                         let day_label = if is_first_of_month {
@@ -10015,10 +10159,11 @@ fn detail(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut GCalendarApp, t: &To
                 // copy-link border pill keeps a fixed slot.
                 let copy_w = 92.0;
                 let join_w = (ui.available_width() - copy_w - 8.0).max(120.0);
-                // Accent-pill foreground: `canvas` is white on light and
-                // near-black on dark, i.e. the readable ink on `accent` in
-                // both themes (Tokens carries no dedicated on-accent).
-                let on_accent = t.canvas;
+                // Accent-pill foreground: 0.25.0 (P2) — the dedicated
+                // on-accent token (#fff light / #041e49 dark); Tokens
+                // carries it now, so the old local canvas approximation
+                // ("readable ink on accent in both themes") is gone.
+                let on_accent = t.on_accent;
                 let join_btn = ui
                     .add_sized(
                         Vec2::new(join_w, 30.0),
@@ -10088,10 +10233,11 @@ fn detail(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut GCalendarApp, t: &To
                 // copy-link border pill keeps a fixed slot.
                 let copy_w = 92.0;
                 let join_w = (ui.available_width() - copy_w - 8.0).max(120.0);
-                // Accent-pill foreground: `canvas` is white on light and
-                // near-black on dark, i.e. the readable ink on `accent` in
-                // both themes (Tokens carries no dedicated on-accent).
-                let on_accent = t.canvas;
+                // Accent-pill foreground: 0.25.0 (P2) — the dedicated
+                // on-accent token (#fff light / #041e49 dark); Tokens
+                // carries it now, so the old local canvas approximation
+                // ("readable ink on accent in both themes") is gone.
+                let on_accent = t.on_accent;
                 let join_btn = ui
                     .add_sized(
                         Vec2::new(join_w, 30.0),
@@ -12985,8 +13131,9 @@ fn quick_add(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                             // Always enabled: an empty title saves with a localized
                             // default title (see submit_quick_add_popover), so a
                             // dragged grid span is never lost behind a dead button.
+                            // 0.25.0 (P2): accent-filled surface → on-accent token.
                             let save_resp = ui.add(
-                                egui::Button::new(txt(save_label, 13.0, t.on_accent_container))
+                                egui::Button::new(txt(save_label, 13.0, t.on_accent))
                                     .fill(t.accent)
                                     .corner_radius(egui::CornerRadius::same(20))
                                     .min_size(egui::vec2(80.0, 36.0)),
@@ -14128,16 +14275,22 @@ fn anim_progress(elapsed_ms: f32, duration_ms: u32) -> f32 {
 }
 
 /// 0.21.0: GM3 modal panel chrome frame — rounded surface panel with the
-/// subtle border stroke, 12 px radius, 8 px inner margin and the `shadow_md`
-/// layer (mirrors the existing month-overflow popup chrome).
+/// subtle border stroke, 8 px inner margin.
+///
+/// 0.25.0 (P8): 16 px radius + the `shadow_lg` layer — the reference design
+/// system's `rounded-2xl` elevated card (its `--shadow-lg` is the stronger
+/// two-layer elevation; egui paints the flat layer-1 colour, as everywhere
+/// else in `Tokens`). The month-overflow popup keeps its own 12 px chrome —
+/// it is not a modal. (P8c scale-in enter stays an accepted deviation: egui
+/// 0.38 has no widget transform-scale API; the fade-in is unchanged.)
 fn gm3_frame(t: &Tokens) -> egui::Frame {
     egui::Frame::default()
         .fill(t.surface)
         .stroke(Stroke::new(1.0, t.border))
-        .corner_radius(12.0)
+        .corner_radius(16.0)
         .inner_margin(egui::Margin::same(8))
         .shadow(egui::epaint::Shadow {
-            color: t.shadow_md,
+            color: t.shadow_lg,
             offset: [0, 4],
             blur: 12,
             spread: 0,
@@ -14505,16 +14658,12 @@ fn settings_warning_card(ui: &mut egui::Ui, t: &Tokens, add: impl FnOnce(&mut eg
 }
 
 /// Task D8: an accent-filled pill button (Tempora primary action). The label
-/// colour is Tempora's `--on-accent` (#fff light / #041e49 dark) — gcal's
-/// [`Tokens`] carries `on_accent_container` only, so the pair is local.
-fn settings_primary(ui: &mut egui::Ui, t: &Tokens, dark: bool, label: &str) -> bool {
-    let fg = if dark {
-        Color32::from_rgb(0x04, 0x1E, 0x49)
-    } else {
-        Color32::WHITE
-    };
+/// colour is the dedicated `--on-accent` token (0.25.0 P2: #fff light /
+/// #041e49 dark — the pair used to live here locally, because `Tokens`
+/// carried `on_accent_container` only; the `dark` argument went with it).
+fn settings_primary(ui: &mut egui::Ui, t: &Tokens, label: &str) -> bool {
     ui.add(
-        egui::Button::new(txt(label, 12.0, fg))
+        egui::Button::new(txt(label, 12.0, t.on_accent))
             .fill(t.accent)
             .corner_radius(14.0),
     )
@@ -14568,7 +14717,7 @@ fn section_google(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                 ui.horizontal(|ui| {
                     ui.label(txt(set_tr(app, "settings.expired_session"), 12.0, t.warning));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if settings_primary(ui, t, app.dark, &set_tr(app, "settings.reconnect")) {
+                        if settings_primary(ui, t, &set_tr(app, "settings.reconnect")) {
                             app.start_login(ui.ctx());
                         }
                     });
@@ -14634,7 +14783,7 @@ fn section_google(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                 ui.horizontal(|ui| {
                     ui.label(txt(set_tr(app, "settings.not_connected"), 12.0, t.text2));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if settings_primary(ui, t, app.dark, &set_tr(app, "settings.connect")) {
+                        if settings_primary(ui, t, &set_tr(app, "settings.connect")) {
                             app.start_login(ui.ctx());
                         }
                     });
@@ -15356,7 +15505,7 @@ fn section_conflicts(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if settings_primary(ui, t, app.dark, &format!("↺ {}", set_tr(app, "conflict.restore")))
+                    if settings_primary(ui, t, &format!("↺ {}", set_tr(app, "conflict.restore")))
                     {
                         app.resolve_conflict(&rec.id, true);
                     }
@@ -15513,7 +15662,6 @@ fn conflicts_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                                     if settings_primary(
                                         ui,
                                         t,
-                                        app.dark,
                                         &format!("↺ {}", tr("conflict.restore_local")),
                                     ) {
                                         resolve_one = Some((rec.id.clone(), true));
@@ -16123,9 +16271,10 @@ mod tests {
             assert_eq!(frame.fill, t.surface);
             assert_eq!(frame.stroke.color, t.border);
             assert_eq!(frame.stroke.width, 1.0);
-            assert_eq!(frame.corner_radius, egui::CornerRadius::same(12));
+            // 0.25.0 (P8): 16 px radius + the shadow_lg layer.
+            assert_eq!(frame.corner_radius, egui::CornerRadius::same(16));
             assert_eq!(frame.inner_margin, egui::Margin::same(8));
-            assert_eq!(frame.shadow.color, t.shadow_md);
+            assert_eq!(frame.shadow.color, t.shadow_lg);
             assert_eq!(frame.shadow.offset, [0, 4]);
             assert_eq!(frame.shadow.blur, 12);
             assert_eq!(frame.shadow.spread, 0);
@@ -16153,7 +16302,8 @@ mod tests {
             let half_frame = modal_frame(&t, 0.5);
             assert_eq!(half_frame.fill, t.surface.gamma_multiply(0.5));
             assert_eq!(half_frame.stroke.color, t.border.gamma_multiply(0.5));
-            assert_eq!(half_frame.shadow.color, t.shadow_md.gamma_multiply(0.5));
+            // 0.25.0 (P8): the frame's shadow layer is now shadow_lg.
+            assert_eq!(half_frame.shadow.color, t.shadow_lg.gamma_multiply(0.5));
 
             // Premultiplied sanity: scrim alpha values match Tokens::scrim.
             assert_eq!(modal_scrim(&t, 1.0).a(), if dark { 148 } else { 92 });
@@ -16397,14 +16547,17 @@ mod tests {
     #[test]
     fn grid_min_at_maps_the_window_edges() {
         // y == grid top → `start_min`; one hour down (HOUR_PX) → +60 min
-        assert_eq!(grid_min_at(100.0, 360.0, 100.0), 360.0);
-        assert_eq!(grid_min_at(100.0, 360.0, 100.0 + HOUR_PX), 420.0);
+        assert_eq!(grid_min_at(100.0, 360.0, 100.0, HOUR_PX), 360.0);
+        assert_eq!(grid_min_at(100.0, 360.0, 100.0 + HOUR_PX, HOUR_PX), 420.0);
         // clamped both ways: above the grid and far below it. The upper clamp
         // moved with the full-day window (task D6/N29): 23:00 → 24:00.
-        assert_eq!(grid_min_at(100.0, 360.0, -50.0), 360.0);
-        assert_eq!(grid_min_at(100.0, 360.0, 10_000.0), 1440.0);
+        assert_eq!(grid_min_at(100.0, 360.0, -50.0, HOUR_PX), 360.0);
+        assert_eq!(grid_min_at(100.0, 360.0, 10_000.0, HOUR_PX), 1440.0);
         // a 15-minute slot is a quarter of an hour row
-        assert_eq!(grid_min_at(100.0, 360.0, 100.0 + HOUR_PX / 4.0), 375.0);
+        assert_eq!(
+            grid_min_at(100.0, 360.0, 100.0 + HOUR_PX / 4.0, HOUR_PX),
+            375.0
+        );
     }
 
     // ---- full 24 h grid geometry (task D6/N29): the pure helpers behind
@@ -16413,51 +16566,69 @@ mod tests {
     #[test]
     fn grid_min_at_covers_the_full_day_window() {
         // hour-row index math at the new 00:00–24:00 window edges
-        assert_eq!(grid_min_at(0.0, 0.0, -10.0), 0.0); // above 00:00 → midnight
-        assert_eq!(grid_min_at(0.0, 0.0, 0.0), 0.0);
-        assert_eq!(grid_min_at(0.0, 0.0, HOUR_PX), 60.0); // one hour row down
-        assert_eq!(grid_min_at(0.0, 0.0, 10_000.0), 1440.0); // below 24:00
-        assert_eq!(grid_min_at(0.0, 0.0, 23.0 * HOUR_PX), 1380.0); // 23:00 row
+        assert_eq!(grid_min_at(0.0, 0.0, -10.0, HOUR_PX), 0.0); // above 00:00 → midnight
+        assert_eq!(grid_min_at(0.0, 0.0, 0.0, HOUR_PX), 0.0);
+        assert_eq!(grid_min_at(0.0, 0.0, HOUR_PX, HOUR_PX), 60.0); // one hour row down
+        assert_eq!(grid_min_at(0.0, 0.0, 10_000.0, HOUR_PX), 1440.0); // below 24:00
+        assert_eq!(grid_min_at(0.0, 0.0, 23.0 * HOUR_PX, HOUR_PX), 1380.0); // 23:00 row
+    }
+
+    /// 0.25.0 (P1): the density-driven hour height — 60 px comfortable /
+    /// 44 px compact — and the minute math is density-independent (one hour
+    /// row down is +60 min at either height).
+    #[test]
+    fn hour_px_is_density_driven() {
+        assert_eq!(hour_px(false), HOUR_PX);
+        assert_eq!(hour_px(true), 44.0);
+        assert_eq!(grid_min_at(0.0, 0.0, hour_px(true), hour_px(true)), 60.0);
+        assert_eq!(grid_min_at(0.0, 0.0, 23.0 * hour_px(true), hour_px(true)), 1380.0);
     }
 
     #[test]
     fn now_line_y_spans_the_24h_window() {
-        assert_eq!(now_line_y(0.0), 0.0);
-        assert_eq!(now_line_y(720.0), 12.0 * HOUR_PX); // noon = mid-grid
-        assert_eq!(now_line_y(1440.0), 24.0 * HOUR_PX); // 24:00 = grid bottom
+        assert_eq!(now_line_y(0.0, HOUR_PX), 0.0);
+        assert_eq!(now_line_y(720.0, HOUR_PX), 12.0 * HOUR_PX); // noon = mid-grid
+        assert_eq!(now_line_y(1440.0, HOUR_PX), 24.0 * HOUR_PX); // 24:00 = grid bottom
         // clamped both ways
-        assert_eq!(now_line_y(-30.0), 0.0);
-        assert_eq!(now_line_y(1500.0), 24.0 * HOUR_PX);
+        assert_eq!(now_line_y(-30.0, HOUR_PX), 0.0);
+        assert_eq!(now_line_y(1500.0, HOUR_PX), 24.0 * HOUR_PX);
         // 14:37 → 14 h 37 m down the grid
-        let y = now_line_y(14.0 * 60.0 + 37.0);
+        let y = now_line_y(14.0 * 60.0 + 37.0, HOUR_PX);
         assert!((y - (14.0 + 37.0 / 60.0) * HOUR_PX).abs() < 1e-3);
     }
 
     #[test]
     fn now_line_screen_y_adds_the_grid_top() {
         // the grid top already carries the scroll offset (allocated rect)
-        assert_eq!(now_line_screen_y(100.0, 735.0), 100.0 + now_line_y(735.0));
+        assert_eq!(
+            now_line_screen_y(100.0, 735.0, HOUR_PX),
+            100.0 + now_line_y(735.0, HOUR_PX)
+        );
         // a scrolled-past grid top can be negative; the line follows it
-        assert_eq!(now_line_screen_y(-40.0, 60.0), -40.0 + HOUR_PX);
+        assert_eq!(now_line_screen_y(-40.0, 60.0, HOUR_PX), -40.0 + HOUR_PX);
     }
 
     #[test]
     fn scroll_target_px_puts_now_minus_2h_at_the_top() {
-        // viewport 500 px → content = 20 + 0 + 24×42 + 6 = 1034, max 534
+        // viewport 500 px → content = 20 + 0 + 24×60 + 6 = 1466, max 966
         let vp = 500.0;
-        // 12:00 → 10:00 at the top: header 20 + 10 h × 42 = 440 (≤ max)
-        assert_eq!(scroll_target_px(12.0 * 60.0, 0.0, vp), 440.0);
+        // 12:00 → 10:00 at the top: header 20 + 10 h × 60 = 620 (≤ max)
+        assert_eq!(scroll_target_px(12.0 * 60.0, 0.0, vp, HOUR_PX), 620.0);
         // the all-day strip shifts the target by its row height (now 24px)
-        assert_eq!(scroll_target_px(12.0 * 60.0, ALL_DAY_H, vp), 464.0);
-        // 14:37 → desired 20 + 757/60 × 42 ≈ 549.9 > max → clamped to 534
-        let want = (20.0 + 757.0 / 60.0 * HOUR_PX).min(534.0);
-        assert!((scroll_target_px(14.0 * 60.0 + 37.0, 0.0, vp) - want).abs() < 1e-3);
+        assert_eq!(scroll_target_px(12.0 * 60.0, ALL_DAY_H, vp, HOUR_PX), 644.0);
+        // 14:37 → desired 20 + 757 = 777 ≤ max 966 → unclamped
+        let want = (20.0 + 757.0 / 60.0 * HOUR_PX).min(966.0);
+        assert!((scroll_target_px(14.0 * 60.0 + 37.0, 0.0, vp, HOUR_PX) - want).abs() < 1e-3);
         // before 02:00 → now − 2 h is above midnight → top of the grid
-        assert_eq!(scroll_target_px(60.0, 0.0, vp), 0.0);
+        assert_eq!(scroll_target_px(60.0, 0.0, vp, HOUR_PX), 0.0);
         // late at night the target sits at the bottom clamp
-        assert_eq!(scroll_target_px(23.0 * 60.0 + 59.0, 0.0, vp), 534.0);
+        assert_eq!(scroll_target_px(23.0 * 60.0 + 59.0, 0.0, vp, HOUR_PX), 966.0);
         // a viewport taller than the content never scrolls
-        assert_eq!(scroll_target_px(14.0 * 60.0 + 37.0, 0.0, 1200.0), 0.0);
+        assert_eq!(scroll_target_px(14.0 * 60.0 + 37.0, 0.0, 1600.0, HOUR_PX), 0.0);
+        // 0.25.0 (P1): compact density shrinks the content — 20 + 24×44 + 6
+        // = 1082, max 582 at the same viewport; 12:00 → 20 + 10 h × 44 = 460
+        // (≤ max → unclamped; the row height really did shrink).
+        assert_eq!(scroll_target_px(12.0 * 60.0, 0.0, vp, hour_px(true)), 460.0);
     }
 
     #[test]
@@ -16958,13 +17129,13 @@ mod card_tests {
     #[test]
     fn card_rows_thresholds_at_35_and_75_px_of_card_height() {
         assert_eq!(card_rows(14.0), (false, false)); // 15-min min card
-        assert_eq!(card_rows(21.0), (false, false)); // 30 min at HOUR_PX 42
+        assert_eq!(card_rows(21.0), (false, false)); // well under 35 px
         assert_eq!(card_rows(34.99), (false, false));
         assert_eq!(card_rows(35.0), (true, false)); // 50 min == 35 px
         assert_eq!(card_rows(42.0), (true, false)); // 1 h
         assert_eq!(card_rows(74.99), (true, false));
         assert_eq!(card_rows(75.0), (true, true)); // threshold inclusive
-        assert_eq!(card_rows(2.0 * HOUR_PX), (true, true)); // 2 h = 84 px
+        assert_eq!(card_rows(2.0 * HOUR_PX), (true, true)); // 2 h
         // 2-line clamp rides the tall (location-row) threshold
         assert_eq!(card_title_lines(42.0), 1);
         assert_eq!(card_title_lines(74.99), 1);

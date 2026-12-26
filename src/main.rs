@@ -778,8 +778,8 @@ pub struct GCalendarApp {
     /// Esc reverts and discards).
     header_title_draft: String,
     /// Topbar (task D4): compact density toggle, persisted as db setting
-    /// `density` = "compact" | "comfortable". Visual grid wiring (hour height)
-    /// is deferred to the density-system item.
+    /// `density` = "compact" | "comfortable". Wired into the time grid
+    /// (0.25.0 P1): `ui::hour_px` resolves 60 px comfortable / 44 px compact.
     density_compact: bool,
     /// Month view overflow popover state (task D17): the date whose "+N more"
     /// popover is currently open. `None` = no popover open. Clicking another
