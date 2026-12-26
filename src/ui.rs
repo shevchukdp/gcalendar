@@ -15988,6 +15988,7 @@ pub fn sync_log_panel(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                         );
                     } else {
                         egui::ScrollArea::vertical()
+                            .id_salt("sync_log_recent_scroll")
                             .max_height(220.0)
                             .stick_to_bottom(true)
                             .show(ui, |ui| {
@@ -16008,6 +16009,7 @@ pub fn sync_log_panel(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                         );
                     } else {
                         egui::ScrollArea::vertical()
+                            .id_salt("sync_log_issues_scroll")
                             .max_height(160.0)
                             .show(ui, |ui| {
                                 for issue in &app.sync_issues {
