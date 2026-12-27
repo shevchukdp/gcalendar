@@ -3298,7 +3298,7 @@ impl GCalendarApp {
             .accounts
             .iter()
             .find(|a| a.id == ev.account_id)
-            .is_none_or(|a| a.provider.eq_ignore_ascii_case("google"));
+            .is_some_and(|a| a.provider.eq_ignore_ascii_case("google"));
         if !is_google {
             return;
         }
