@@ -553,6 +553,21 @@ pub struct GridCardDragState {
     pub cur_pos: Pos2,
 }
 
+/// 0.28.0 (P17): the event hover-preview dwell state. The card the pointer
+/// is resting on, when the hover started (`since`) and — once the dwell
+/// threshold is crossed — when the preview became visible (`visible_since`,
+/// the opacity enter resolves against it). `anchor_rect` is the painted
+/// card rect the preview Area attaches to. Cleared when the pointer leaves
+/// the anchor, a drag starts, or the view/anchor changes, so a stale hover
+/// can never leak into another view.
+#[derive(Debug, Clone)]
+pub struct HoverPreview {
+    pub event_id: String,
+    pub anchor_rect: egui::Rect,
+    pub since: std::time::Instant,
+    pub visible_since: Option<std::time::Instant>,
+}
+
 /// Draft event data for the D9 anchored quick-create popover.
 /// Mirrors the six collapsible sections and is live-synced to the grid preview.
 #[derive(Debug, Clone, Default)]
@@ -746,6 +761,19 @@ pub struct GCalendarApp {
     /// Cached FTS results for the current `palette_query` + account scope, so
     /// the window doesn't re-query the store every frame while open.
     palette_hits: Option<(String, Option<String>, Vec<gcalendar_db::SearchHit>)>,
+    /// 0.28.0 (P16): the topbar search pill's painted rect, captured each
+    /// frame in `header`. The anchored search dropdown (P16) attaches to it;
+    /// `None` on the very first frame before the pill has laid out.
+    search_pill_rect: Option<egui::Rect>,
+    /// 0.28.0 (P16): the keyboard-highlighted row of the search dropdown
+    /// (Up/Down move it, Enter activates, the scroll area tracks it).
+    palette_highlight: usize,
+    /// 0.28.0 (P16): when the dropdown last opened — the entry animation's
+    /// clock (the 180 ms opacity/ramp resolves against this, tier-aware).
+    palette_open_at: std::time::Instant,
+    /// 0.28.0 (P17): the event hover-preview dwell state (see
+    /// [`HoverPreview`]); `None` while no card/chip is hovered.
+    hover_preview: Option<HoverPreview>,
     /// 0.4.0: the palette's post-filter (calendar scope / date window /
     /// colour). Not persisted — saved searches (query + filter snapshots)
     /// are the persistence path.
@@ -1205,6 +1233,10 @@ impl GCalendarApp {
             palette_open: false,
             palette_query: String::new(),
             palette_hits: None,
+            search_pill_rect: None,
+            palette_highlight: 0,
+            palette_open_at: std::time::Instant::now(),
+            hover_preview: None,
             search_filter: SearchFilter::default(),
             saved_searches: vec![],
             event_templates: vec![],
@@ -2372,6 +2404,17 @@ impl GCalendarApp {
             return;
         };
         self.saved_searches = db.list_saved_searches().unwrap_or_default();
+    }
+
+    /// 0.28.0 (P16): open the search dropdown, stamping the entry-animation
+    /// clock (`palette_open_at`) on the closed→open transition. The reload
+    /// keeps the saved-search list in sync with the store.
+    pub fn open_palette(&mut self) {
+        if !self.palette_open {
+            self.palette_open_at = std::time::Instant::now();
+        }
+        self.palette_open = true;
+        self.reload_saved_searches();
     }
 
     /// 0.4.0: persist the current (query, filter) as a saved search named
@@ -3710,9 +3753,10 @@ impl GCalendarApp {
     fn apply_key_action(&mut self, action: KeyAction) {
         match action {
             KeyAction::Palette => {
-                self.palette_open = !self.palette_open;
                 if self.palette_open {
-                    self.reload_saved_searches();
+                    self.palette_open = false;
+                } else {
+                    self.open_palette();
                 }
             }
             KeyAction::QuickAddToggle => {
@@ -6150,6 +6194,10 @@ END:VCALENDAR
             palette_open: false,
             palette_query: String::new(),
             palette_hits: None,
+            search_pill_rect: None,
+            palette_highlight: 0,
+            palette_open_at: std::time::Instant::now(),
+            hover_preview: None,
             search_filter: SearchFilter::default(),
             saved_searches: vec![],
             event_templates: vec![],
