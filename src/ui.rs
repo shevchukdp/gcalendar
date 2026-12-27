@@ -491,6 +491,9 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
     let t = tokens(app.dark);
     // The windows (palette, dialogs, toasts) are ctx-shown, as before.
     let ctx = ui.ctx().clone();
+    // 0.36.0 (P36): the sidebar calendar rows repaint below in this frame;
+    // start clean so a hidden sidebar never leaves stale drop targets.
+    app.calendar_row_rects.clear();
 
     // Task D32: viewport-width-driven sidebar auto-collapse.
     // When the viewport is narrower than 720 px, the sidebar is visually
@@ -832,6 +835,24 @@ fn restore_event_range_in(events: &mut Vec<Event>, prev: &Event) -> Option<Event
 fn restore_event_range(app: &mut GCalendarApp, prev: &Event) {
     if let Some(updated) = restore_event_range_in(&mut app.events, prev) {
         app.persist_event_update(&updated);
+    }
+}
+
+/// 0.36.0 (P36): put a calendar-moved event's pre-drag calendar back into the
+/// in-memory snapshot. Returns the restored row for the persistence path;
+/// `None` when the event vanished from the snapshot.
+fn restore_event_calendar_in(events: &mut Vec<Event>, prev: &Event) -> Option<Event> {
+    let idx = events.iter().position(|e| e.id == prev.id)?;
+    events[idx].calendar_id = prev.calendar_id.clone();
+    Some(events[idx].clone())
+}
+
+/// Restores an event's pre-drag calendar and re-persists it. The revert's
+/// move op queues *behind* the original move (same `op-{id}-move` shape), so
+/// the outbox replays both and Google ends on the pre-drag calendar.
+fn restore_event_calendar(app: &mut GCalendarApp, prev: &Event, moved_to: &str) {
+    if let Some(updated) = restore_event_calendar_in(&mut app.events, prev) {
+        app.persist_event_move_calendar(moved_to, &updated);
     }
 }
 
@@ -6168,7 +6189,14 @@ fn draw_calendar_rows(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) -> 
         let row_w = ui.available_width();
         let (row_rect, resp) =
             ui.allocate_exact_size(Vec2::new(row_w, CAL_ROW_H), Sense::click());
-        let hovered = resp.hovered();
+        // 0.36.0 (P36): capture the row rect for the grid card drop-target
+        // check, and highlight the row while a card drag hovers over it.
+        app.calendar_row_rects.push((cal_id.clone(), row_rect));
+        let drag_hover = app
+            .grid_card_drag
+            .as_ref()
+            .is_some_and(|d| d.dragging && row_rect.contains(d.cur_pos));
+        let hovered = resp.hovered() || drag_hover;
         if hovered {
             ui.painter().rect_filled(row_rect, 6.0, t.hover);
         }
@@ -8018,7 +8046,15 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
         if let Some(d) = app.grid_card_drag.take() {
             if d.dragging {
                 if !escaped {
-                    commit_card_drag(app, &d, &frame);
+                    // 0.36.0 (P36): a card released over a sidebar calendar row
+                    // moves the event to that calendar instead of rescheduling.
+                    if let Some(target) =
+                        calendar_drop_target(d.cur_pos, &app.calendar_row_rects)
+                    {
+                        commit_card_calendar_move(app, &d, &target);
+                    } else {
+                        commit_card_drag(app, &d, &frame);
+                    }
                 }
             } else {
                 let clicked = resp.clicked();
@@ -8253,12 +8289,44 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
         && d.dragging
     {
         let fill = Color32::from_rgba_unmultiplied(t.accent.r(), t.accent.g(), t.accent.b(), 70);
+        let drop_target = calendar_drop_target(d.cur_pos, &app.calendar_row_rects);
         if d.all_day {
             if let Some(ev) = app.events.iter().find(|e| e.id == d.event_id) {
                 // Ghost cell at the column under the pointer; a no-op drag
-                // keeps it on the chip's own column.
-                let col = grid_day_at(rect.left(), gutter, col_w, n, d.cur_pos.x);
-                let moved = all_day_drag_range(ev, d, &frame, tz_ref);
+                // keeps it on the chip's own column. 0.36.0 (P36): hovering a
+                // sidebar calendar row pins the ghost to the chip's own column
+                // and labels the destination calendar.
+                let (col, label) = if let Some(target) = drop_target.clone() {
+                    let col = days.iter().position(|x| *x == d.day).unwrap_or(0);
+                    let label = app
+                        .calendars
+                        .iter()
+                        .find(|c| c.id == target)
+                        .map(|c| c.summary.clone())
+                        .unwrap_or_default();
+                    (col, label)
+                } else {
+                    let col = grid_day_at(rect.left(), gutter, col_w, n, d.cur_pos.x);
+                    let moved = all_day_drag_range(ev, d, &frame, tz_ref);
+                    // Live label: the new day range (the current day on a no-op).
+                    let (sd, ed) = match &moved {
+                        Some((sd, ed, _, _)) => (*sd, *ed),
+                        None => {
+                            let sd = gcalendar_core::policy::local_date(tz_ref, &ev.start);
+                            (sd, sd)
+                        }
+                    };
+                    let label = if ed > sd {
+                        format!(
+                            "{} – {}",
+                            fmt_day(&app.locale, sd),
+                            fmt_day(&app.locale, ed)
+                        )
+                    } else {
+                        fmt_day(&app.locale, sd)
+                    };
+                    (col, label)
+                };
                 let x0 = rect.left() + gutter + col as f32 * col_w;
                 let cell = Rect::from_min_size(
                     Pos2::new(x0, rect.top() + header_h),
@@ -8271,23 +8339,6 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
                     Stroke::new(1.5_f32, t.accent),
                     egui::StrokeKind::Inside,
                 );
-                // Live label: the new day range (the current day on a no-op).
-                let (sd, ed) = match &moved {
-                    Some((sd, ed, _, _)) => (*sd, *ed),
-                    None => {
-                        let sd = gcalendar_core::policy::local_date(tz_ref, &ev.start);
-                        (sd, sd)
-                    }
-                };
-                let label = if ed > sd {
-                    format!(
-                        "{} – {}",
-                        fmt_day(&app.locale, sd),
-                        fmt_day(&app.locale, ed)
-                    )
-                } else {
-                    fmt_day(&app.locale, sd)
-                };
                 let max_chars = ((cell.width() - 6.0) / 5.4).max(3.0) as usize;
                 p.text(
                     Pos2::new(cell.left() + 3.0, cell.center().y),
@@ -8300,14 +8351,34 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
         } else if let Some(ev) = app.events.iter().find(|e| e.id == d.event_id)
             && let Some(card) = cards.iter().find(|c| c.ev.id == d.event_id)
         {
-            let drag = timed_drag(ev, d, &frame);
-            let (s, e) = drag.mins;
-            let y0 = top + (s as f32 - start_min as f32) / 60.0 * hp;
-            let y1 = top + (e as f32 - start_min as f32) / 60.0 * hp;
-            let ghost = Rect::from_min_size(
-                Pos2::new(card.rect.left(), y0),
-                Vec2::new(card.rect.width(), (y1 - y0).max(14.0)),
-            );
+            let (ghost, label) = if let Some(target) = drop_target.clone() {
+                // P36: hovering a sidebar calendar row pins the ghost to the
+                // card's own rect and labels the destination calendar.
+                let label = app
+                    .calendars
+                    .iter()
+                    .find(|c| c.id == target)
+                    .map(|c| c.summary.clone())
+                    .unwrap_or_default();
+                (card.rect, label)
+            } else {
+                let drag = timed_drag(ev, d, &frame);
+                let (s, e) = drag.mins;
+                let y0 = top + (s as f32 - start_min as f32) / 60.0 * hp;
+                let y1 = top + (e as f32 - start_min as f32) / 60.0 * hp;
+                let ghost = Rect::from_min_size(
+                    Pos2::new(card.rect.left(), y0),
+                    Vec2::new(card.rect.width(), (y1 - y0).max(14.0)),
+                );
+                // Live label: the new range in the grid's own time format
+                // (12/24 h per the locale settings — the same `app.hm` the card
+                // labels use); a no-op drag shows the current range.
+                let label = match &drag.range {
+                    Some((ns, ne)) => format!("{} – {}", app.hm(ns), app.hm(ne)),
+                    None => format!("{} – {}", app.hm(&card.start), app.hm(&card.ev.end)),
+                };
+                (ghost, label)
+            };
             // P3a: the reschedule ghost mirrors the card radius (8 px).
             p.rect_filled(ghost, 8.0, fill);
             p.rect_stroke(
@@ -8316,13 +8387,6 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
                 Stroke::new(1.5_f32, t.accent),
                 egui::StrokeKind::Inside,
             );
-            // Live label: the new range in the grid's own time format
-            // (12/24 h per the locale settings — the same `app.hm` the card
-            // labels use); a no-op drag shows the current range.
-            let label = match &drag.range {
-                Some((ns, ne)) => format!("{} – {}", app.hm(ns), app.hm(ne)),
-                None => format!("{} – {}", app.hm(&card.start), app.hm(&card.ev.end)),
-            };
             p.text(
                 Pos2::new(ghost.left() + 4.0, ghost.top() - 13.0),
                 egui::Align2::LEFT_TOP,
@@ -8543,6 +8607,49 @@ fn all_day_drag_range(
 /// range (the UTC instants are recomputed in the stored zone); all-day events
 /// only move their date. Recurring cards never reach here — the drag is
 /// refused at latch time (see `GridCardDragState`'s doc).
+/// 0.36.0 (P36): pure drop-target hit-test over the sidebar calendar rows
+/// painted this frame. Returns the calendar id whose row contains `pos`
+/// (first match; rows never overlap vertically).
+fn calendar_drop_target(pos: Pos2, rects: &[(String, Rect)]) -> Option<String> {
+    rects
+        .iter()
+        .find(|(_, r)| r.contains(pos))
+        .map(|(id, _)| id.clone())
+}
+
+/// 0.36.0 (P36): cross-calendar card drop. Reassigns the dragged event to the
+/// calendar row under the pointer and persists through
+/// [`GCalendarApp::persist_event_move_calendar`] (local row + Google `move`
+/// op when applicable). Same-calendar drops and rows from another account
+/// are no-ops; a vanished event is ignored. Queues the D24 undo toast whose
+/// revert moves the event back into its previous calendar.
+fn commit_card_calendar_move(app: &mut GCalendarApp, d: &GridCardDragState, target_calendar_id: &str) {
+    let Some(idx) = app.events.iter().position(|e| e.id == d.event_id) else {
+        return;
+    };
+    let Some((target_id, target_account, target_name)) = app
+        .calendars
+        .iter()
+        .find(|c| c.id == target_calendar_id && c.account_id == app.events[idx].account_id)
+        .map(|c| (c.id.clone(), c.account_id.clone(), c.summary.clone()))
+    else {
+        return;
+    };
+    if target_account != app.events[idx].account_id || app.events[idx].calendar_id == target_id {
+        return;
+    }
+    let prev = app.events[idx].clone();
+    app.events[idx].calendar_id = target_id.clone();
+    let updated = app.events[idx].clone();
+    app.persist_event_move_calendar(&prev.calendar_id, &updated);
+    push_undo_toast(app, "detail.event_moved", move |app| {
+        restore_event_calendar(app, &prev, &target_id);
+    });
+    if let Some(tpl) = gcalendar_i18n::tr(&app.locale, "grid.moved_calendar") {
+        app.status_line = gcalendar_i18n::fmt_msg(&tpl, &[&target_name]);
+    }
+}
+
 fn commit_card_drag(app: &mut GCalendarApp, d: &GridCardDragState, f: &CardDragFrame<'_>) {
     let Some(idx) = app.events.iter().position(|e| e.id == d.event_id) else {
         return; // the event vanished mid-drag (sync): nothing to commit
@@ -20401,4 +20508,46 @@ let (_, _, _, _, share_open, _, _, _, _) = persisted_modals_open(&ctx);
             Some((1380.0, 1440.0))
         );
     }
+    #[test]
+    fn calendar_drop_target_hits_rows_and_ignores_outside() {
+        let rects = vec![
+            (
+                "cal-a".to_string(),
+                Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(200.0, 30.0)),
+            ),
+            (
+                "cal-b".to_string(),
+                Rect::from_min_size(Pos2::new(0.0, 30.0), Vec2::new(200.0, 30.0)),
+            ),
+        ];
+        assert_eq!(
+            calendar_drop_target(Pos2::new(10.0, 10.0), &rects).as_deref(),
+            Some("cal-a")
+        );
+        assert_eq!(
+            calendar_drop_target(Pos2::new(10.0, 45.0), &rects).as_deref(),
+            Some("cal-b")
+        );
+        assert_eq!(calendar_drop_target(Pos2::new(-1.0, 10.0), &rects), None);
+        assert_eq!(calendar_drop_target(Pos2::new(10.0, 70.0), &rects), None);
+        assert_eq!(calendar_drop_target(Pos2::new(10.0, 10.0), &[]), None);
+    }
+
+    #[test]
+    fn restore_event_calendar_only_restores_calendar_id() {
+        let mut events = crate::data::demo_events();
+        let idx = 0;
+        let prev = events[idx].clone();
+        events[idx].calendar_id = "cal-target".into();
+        events[idx].summary = prev.summary.clone();
+        let restored = restore_event_calendar_in(&mut events, &prev).unwrap();
+        assert_eq!(restored.calendar_id, prev.calendar_id);
+        assert_eq!(restored.id, prev.id);
+        assert_eq!(restored.start, prev.start);
+        assert_eq!(restored.end, prev.end);
+        // vanished event → None, snapshot untouched
+        let mut missing = Vec::new();
+        assert!(restore_event_calendar_in(&mut missing, &prev).is_none());
+    }
+
 }

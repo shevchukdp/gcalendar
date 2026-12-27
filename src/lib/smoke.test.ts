@@ -117,7 +117,7 @@ describe("i18n", () => {
     "validation.reminder_amount", "validation.color",
     // Tauri command errors and the Svelte mirror labels
     "conflict.keep_remote", "login.keyring_failed",
-    "create.drag_hint", "create.created", "quickadd.default_title", "quickadd.default_task_title",
+    "create.drag_hint", "create.created", "grid.moved_calendar", "quickadd.default_title", "quickadd.default_task_title",
     "err.no_port", "err.userinfo_failed", "err.id_required", "err.no_conflict",
     "err.no_account", "err.not_directory", "err.event_not_found", "err.network",
     // Obsidian Phase 1 (ROADMAP-0.3): read-only vault connector
@@ -234,6 +234,10 @@ describe("i18n", () => {
     expect(tr("de", "conflict.keep_remote")).toBe("Remote-Version behalten");
     expect(tr("en", "shortcut.search_hint")).toBe("Search (Ctrl+K)");
     expect(tr("de", "shortcut.search_hint")).toBe("Suchen (Ctrl+K)");
+    expect(tr("en", "grid.moved_calendar")).toBe("Event moved to calendar “{}”");
+    expect(tr("ru", "grid.moved_calendar")).toBe("Событие перемещено в календарь «{}»");
+    expect(tr("uk", "grid.moved_calendar")).toBe("Подію переміщено в календар «{}»");
+    expect(tr("de", "grid.moved_calendar")).toBe("Termin verschoben nach Kalender „{}“");
     expect(tr("en", "err.not_directory")).toBe("not a directory: {}");
     expect(tr("ru", "err.network")).toBe("ошибка сети: {}");
     expect(tr("uk", "err.id_required")).toBe("потрібен ідентифікатор");
@@ -269,6 +273,7 @@ describe("i18n", () => {
       ["login.keyring_failed", 1],
       ["err.not_directory", 1],
       ["err.network", 1],
+    ["grid.moved_calendar", 1],
     ];
     for (const [k, n] of multi) {
       for (const loc of SUPPORTED) {

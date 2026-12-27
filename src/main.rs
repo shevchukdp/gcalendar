@@ -825,6 +825,10 @@ pub struct GCalendarApp {
     /// with the view + anchor, dropped on mismatch and never surviving a
     /// frame without the pointer.
     grid_card_drag: Option<GridCardDragState>,
+    /// 0.36.0 (P36): sidebar calendar rows painted this frame (id, rect) —
+    /// captured by draw_calendar_rows so a card drag can drop onto a
+    /// calendar row (cross-calendar move).
+    calendar_row_rects: Vec<(String, egui::Rect)>,
     editor_open: bool,
     status_line: String,
 
@@ -1272,6 +1276,7 @@ impl GCalendarApp {
             quickadd_prefill: None,
             grid_drag: None,
             grid_card_drag: None,
+            calendar_row_rects: Vec::new(),
             editor_open: false,
             status_line: String::new(),
             snap_minutes: 15,
@@ -3263,6 +3268,66 @@ impl GCalendarApp {
             "event",
             &e.id,
             "update",
+            &key,
+            Some(&payload.to_string()),
+            None,
+            0,
+        );
+    }
+
+    /// 0.36.0 (P36): cross-calendar drag — reassign the event's calendar row
+    /// locally then queue the Google `move` op in the sync engine's shape
+    /// (entity_id = Google event id; payload calendarId = source calendar
+    /// external id, destination = target external id — exactly what the
+    /// ("event","move") exec arm reads). Local-only accounts, events without
+    /// a Google id and targets without a Google id reassign locally without an
+    /// op.
+    pub fn persist_event_move_calendar(&mut self, prev_calendar_id: &str, ev: &Event) {
+        // 0.36.0 (P36): cross-calendar drag — reassign the event's calendar
+        // row locally then queue the Google `move` op in the sync engine's
+        // shape (entity_id = Google event id; payload calendarId = source
+        // calendar external id, destination = target external id — exactly
+        // what the ("event","move") exec arm reads). Local-only accounts,
+        // events without a Google id and targets without a Google id
+        // reassign locally without an op.
+        let Some(db) = self.db.as_ref() else { return };
+        if db.upsert_event(ev).is_err() {
+            return;
+        }
+        let is_google = self
+            .accounts
+            .iter()
+            .find(|a| a.id == ev.account_id)
+            .is_none_or(|a| a.provider.eq_ignore_ascii_case("google"));
+        if !is_google {
+            return;
+        }
+        let Some(event_ext) = ev.external_id.as_deref() else {
+            return;
+        };
+        let src_ext = self
+            .calendars
+            .iter()
+            .find(|c| c.id == prev_calendar_id)
+            .and_then(|c| c.external_id.clone());
+        let dst_ext = self
+            .calendars
+            .iter()
+            .find(|c| c.id == ev.calendar_id)
+            .and_then(|c| c.external_id.clone());
+        let (Some(src_ext), Some(dst_ext)) = (src_ext, dst_ext) else {
+            return;
+        };
+        let payload = serde_json::json!({
+            "calendarId": src_ext,
+            "destination": dst_ext,
+        });
+        let key = format!("op-{}-move", ev.id);
+        let _ = db.enqueue(
+            &ev.account_id,
+            "event",
+            event_ext,
+            "move",
             &key,
             Some(&payload.to_string()),
             None,
@@ -6515,6 +6580,7 @@ END:VCALENDAR
             quickadd_prefill: None,
             grid_drag: None,
             grid_card_drag: None,
+            calendar_row_rects: Vec::new(),
             editor_open: false,
             status_line: String::new(),
             snap_minutes: 15,
@@ -7660,4 +7726,106 @@ END:VCALENDAR
         let out2 = GCalendarApp::load_busy_ranges(&db, &[cal2]);
         assert!(out2.is_empty());
     }
+    fn move_cal() -> gcalendar_core::models::Calendar {
+        gcalendar_core::models::Calendar {
+            id: "cal-a".into(),
+            account_id: "acc".into(),
+            external_id: Some("ext-a".into()),
+            summary: "Alpha".into(),
+            description: None,
+            time_zone: None,
+            color_id: None,
+            is_primary: true,
+            is_selected: true,
+            provenance: gcalendar_core::models::Provenance::Google,
+            sync_token: None,
+            etag: None,
+            deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn persist_event_move_calendar_queues_google_move_op() {
+        let mut app = ics_app("google");
+        let account_id = app.accounts[0].id.clone();
+        app.calendars = vec![
+            gcalendar_core::models::Calendar { account_id: account_id.clone(), ..move_cal() },
+            gcalendar_core::models::Calendar {
+                id: "cal-b".into(),
+                external_id: Some("ext-b".into()),
+                summary: "Beta".into(),
+                is_primary: false,
+                account_id: account_id.clone(),
+                ..move_cal()
+            },
+        ];
+        app.events.clear();
+        let mut ev = crate::data::demo_events()[0].clone();
+        ev.account_id = account_id.clone();
+        ev.calendar_id = "cal-a".into();
+        ev.external_id = Some("g-ev".into());
+        ev.deleted_at = None;
+        app.events.push(ev.clone());
+        {
+            let db = app.db.as_ref().unwrap();
+            for c in &app.calendars {
+                db.upsert_calendar(c).unwrap();
+            }
+            db.upsert_event(&ev).unwrap();
+        }
+        let mut moved = ev.clone();
+        moved.calendar_id = "cal-b".into();
+        app.persist_event_move_calendar("cal-a", &moved);
+        let db = app.db.as_ref().unwrap();
+        // local row reassigned
+        let rows = db
+            .list_events(
+                None,
+                chrono::DateTime::<chrono::Utc>::MIN_UTC,
+                chrono::DateTime::<chrono::Utc>::MAX_UTC,
+            )
+            .unwrap();
+        let row = rows.iter().find(|e| e.id == ev.id).unwrap();
+        assert_eq!(row.calendar_id, "cal-b");
+        // exact Google move op shape read by ("event","move")
+        let ops = db.pending_ops(&account_id).unwrap();
+        let move_ops: Vec<_> = ops
+            .iter()
+            .filter(|o| o.1 == "event" && o.3 == "move")
+            .collect();
+        assert_eq!(move_ops.len(), 1);
+        assert_eq!(move_ops[0].2, "g-ev");
+        let payload: serde_json::Value =
+            serde_json::from_str(move_ops[0].4.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["calendarId"], "ext-a");
+        assert_eq!(payload["destination"], "ext-b");
+    }
+
+    #[test]
+    fn persist_event_move_calendar_local_only_reassigns_without_op() {
+        let mut app = ics_app("local");
+        let account_id = app.accounts[0].id.clone();
+        app.events.clear();
+        let mut ev = crate::data::demo_events()[0].clone();
+        ev.account_id = account_id.clone();
+        ev.calendar_id = "cal-a".into();
+        ev.external_id = None;
+        ev.deleted_at = None;
+        app.events.push(ev.clone());
+        app.db.as_ref().unwrap().upsert_event(&ev).unwrap();
+        let mut moved = ev.clone();
+        moved.calendar_id = "cal-b".into();
+        app.persist_event_move_calendar("cal-a", &moved);
+        let db = app.db.as_ref().unwrap();
+        let rows = db
+            .list_events(
+                None,
+                chrono::DateTime::<chrono::Utc>::MIN_UTC,
+                chrono::DateTime::<chrono::Utc>::MAX_UTC,
+            )
+            .unwrap();
+        assert_eq!(rows.iter().find(|e| e.id == ev.id).unwrap().calendar_id, "cal-b");
+        assert!(db.pending_ops(&account_id).unwrap().is_empty());
+    }
+
 }
