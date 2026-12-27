@@ -43,6 +43,18 @@ pub fn capture_with_setup(
         .or_default()
         .monitor_size = Some(egui::Vec2::new(size[0], size[1]));
 
+    // 0.26.0: the panel-motion family animates from wall-clock `Instant`s; a
+    // one-shot capture must never land mid-slide (a shot that seeds
+    // `tasks_rail_open = false` / a selection would otherwise catch the rail
+    // mid-collapse and the detail panel mid-slide). Settle every surface at
+    // its current state — the shots document resting UI, not transitions.
+    // (The eframe `--screenshot` path renders SCREENSHOT_FRAMES frames, so its
+    // animations settle on their own and needs no such step.)
+    app.sidebar_anim.settle(app.sidebar_open);
+    app.rail_anim.settle(app.tasks_rail_open);
+    app.detail_anim.settle(app.selected.is_some());
+    app.view_anim.settle(true);
+
     let mut out = ctx.run_ui(raw, |ui| ui::draw(ui, app));
     let ppp = out.pixels_per_point.max(0.1);
     let w = (size[0] * ppp).round() as usize;

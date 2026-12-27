@@ -170,9 +170,25 @@ const ALL_DAY_H: f32 = ALL_DAY_ROW_H;
 const GRID_PAD_H: f32 = 6.0;
 /// Task D10: the detail drawer is Tempora's 392 px right slide-over
 /// (`max-w-[392px]`, EventDetailDrawer.svelte:87); the egui panel was 268 px.
-/// egui panels carry no slide animation — the static panel is the accepted
-/// egui-side deviation for D10.
+/// 0.26.0 (P6): the panel now slides in from the right edge over the tier's
+/// drawer duration with the ease-drawer approximation + a 0.4→1 fade (ref
+/// gm3-drawer-right) and carries the `shadow_lg` elevation. The close stays
+/// instant — the accepted egui-side deviation the settings drawer carries too.
 const DETAIL_PANEL_WIDTH: f32 = 392.0;
+/// 0.26.0 (P4/P5): the content drift while a side panel collapses — the
+/// reference's inner `translateX(∓20px)` on the collapsing sidebar/rail
+/// (app.css:443, 483). Full tier only; Minimal degrades to opacity-only.
+const PANEL_CONTENT_DRIFT_PX: f32 = 20.0;
+/// 0.26.0 (P6): the detail panel's resting elevation — `shadow_lg` reaches
+/// ~44 px past the panel edge (blur 32 + offset [0,12]); the panel's clip is
+/// widened this far left so the shadow survives the panel boundary.
+const DETAIL_SHADOW_REACH_PX: f32 = 48.0;
+/// 0.26.0 (P7): the date-navigation slide distance — the reference's
+/// `gm3-slide-next/prev` translateX(±22px) (app.css:495-517).
+const VIEW_SLIDE_PX: f32 = 22.0;
+/// 0.26.0: a panel narrower than this is treated as closed — avoids painting
+/// a sliver of squeezed widgets at the tail of a collapse animation.
+const MOTION_EPS_PX: f32 = 0.5;
 /// D11: the tasks right rail is a 264 px panel (design copy) — tasks migrated
 /// out of the 224 px left sidebar into this dedicated right-side home.
 const TASKS_RAIL_WIDTH: f32 = 264.0;
@@ -430,19 +446,88 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
     let viewport_width = ctx.viewport_rect().size().x;
     let sidebar_visibly_open = app.sidebar_open && !crate::sidebar_auto_collapsed(viewport_width);
 
+    // 0.26.0 (P4–P7): the panel-motion family resolves its shared state once
+    // per frame — one eased value per surface over the tier's drawer/view
+    // duration. [`PanelAnim::frame_value`] owns the settle and the 16 ms
+    // repaint loop (the settings-drawer pattern), so no panel grows a bespoke
+    // timer; Off (0 ms) resolves to the target instantly — zero animation,
+    // no repaint loop.
+    let durations = motion_durations(&t, app.animation);
+    let drawer_ms = durations[MOTION_IDX_DRAWER];
+    let view_ms = durations[MOTION_IDX_VIEW];
+
+    // P4: the sidebar edge-detects the STORED `sidebar_open` flag — the D32
+    // auto-collapse (viewport resize) stays a hard cut and never animates, so
+    // the floor logic at `sidebar_auto_collapsed` is untouched.
+    app.sidebar_anim.retarget(app.sidebar_open);
+    let sidebar_v = app.sidebar_anim.frame_value(&ctx, drawer_ms);
+    let sidebar_w = if crate::sidebar_auto_collapsed(viewport_width) {
+        0.0
+    } else {
+        SIDEBAR_WIDTH * sidebar_v
+    };
+
+    // P5: the tasks rail edge-detects its stored flag the same way.
+    app.rail_anim.retarget(app.tasks_rail_open);
+    let rail_v = app.rail_anim.frame_value(&ctx, drawer_ms);
+    let rail_w = TASKS_RAIL_WIDTH * rail_v;
+
     // Task D4: 68 px topbar (brand chip, editable title, search pill, state cluster).
     egui::Panel::top("header").exact_size(68.0).show(ui, |ui| header(ui, app, &t));
-    if sidebar_visibly_open {
+
+    // P4: the sidebar slides/collapses over its width — the central panel
+    // reflows every animation frame (the accepted SidePanel pattern). The D32
+    // floor keeps the centre ≥ 496 px whenever the sidebar is visibly open
+    // (720 − 224), so the expansion never squeezes it below
+    // `CENTRAL_MIN_WIDTH_PX`.
+    if sidebar_w > MOTION_EPS_PX {
         egui::Panel::left("sidebar")
-            .exact_size(SIDEBAR_WIDTH)
-            .show(ui, |ui| sidebar(ui, app, &t));
+            .exact_size(sidebar_w)
+            .show(ui, |ui| {
+                // Full tier: the content drifts −20 px while collapsing (ref
+                // translateX(-20px), clipped by the panel edge); Minimal
+                // degrades to opacity-only (ref minimal block: transform
+                // none). Off never gets here with v < 1.
+                let (drift, opacity) = match app.animation {
+                    crate::MotionMode::Full => (-PANEL_CONTENT_DRIFT_PX * (1.0 - sidebar_v), 1.0),
+                    crate::MotionMode::Minimal => (0.0, sidebar_v),
+                    crate::MotionMode::Off => (0.0, 1.0),
+                };
+                let stage = ui.available_rect_before_wrap();
+                motion_stage(ui, "sidebar_stage", stage, drift, opacity, |ui| {
+                    sidebar(ui, app, &t)
+                });
+            });
     }
     let detail_id = app.selected.clone();
     // D11: when the tasks rail is open and the edge panels would squeeze the
     // central grid below the floor, the detail panel yields (selection-
     // transient) so the persistent rail + grid keep their space.
-    let detail_yields =
-        detail_yields_to_tasks_rail(app.tasks_rail_open, sidebar_visibly_open, viewport_width);
+    // 0.26.0 (P5): the rule is respected DURING the rail animation — a
+    // collapsing rail keeps claiming its animated width until it is fully
+    // gone, so the detail panel does not pop back in mid-slide.
+    let detail_yields = detail_yields_to_tasks_rail(
+        app.tasks_rail_open || rail_w > MOTION_EPS_PX,
+        sidebar_visibly_open,
+        viewport_width,
+    );
+
+    // P6: the detail panel slides in from the right edge (ref
+    // gm3-drawer-right: translateX(100%)→0 + opacity 0.4→1 over drawer_ms).
+    // Slide-in only — the close stays instant, the same accepted egui-side
+    // deviation the settings drawer carries. The panel stays fully
+    // interactable while it slides, and its layout space is reserved from the
+    // first frame, so nothing is delayed.
+    let detail_ev = detail_id
+        .as_ref()
+        .and_then(|id| app.events.iter().find(|e| &e.id == id).cloned());
+    if detail_ev.is_none() {
+        app.detail_anim.settle(false);
+    } else if app.detail_anim.is_settled_closed() {
+        app.detail_anim.retarget(true);
+    }
+    let detail_v = app.detail_anim.frame_value(&ctx, drawer_ms);
+
     egui::Panel::bottom("status").exact_size(20.0).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -459,47 +544,118 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
         });
     });
 
-    if let Some(id) = detail_id
-        && let Some(ev) = app.events.iter().find(|e| e.id == id).cloned()
+    if let Some(ev) = detail_ev
         && !detail_yields
     {
         // The panel can outgrow the window (5 reminders + attendees + conference
         // + editor), so it scrolls instead of clipping its bottom.
         egui::Panel::right("detail")
             .exact_size(DETAIL_PANEL_WIDTH)
+            // 0.26.0 (P6): the panel's own frame becomes a transparent track —
+            // the elevated surface (fill + border + shadow_lg) is the sliding
+            // card below, so the whole drawer arrives from the screen edge.
+            .frame(
+                egui::Frame::default()
+                    .fill(t.canvas)
+                    .inner_margin(egui::Margin::same(0)),
+            )
             .show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let ctx = ui.ctx().clone();
-                    detail(&ctx, ui, app, &t, &ev);
+                // The shadow reaches ~44 px past the panel edge (blur 32 +
+                // offset 12); widen the clip that far left so the resting
+                // elevation paints over the central area instead of being cut
+                // off at the panel boundary. The bottom stays clipped — the
+                // status bar keeps its own chrome.
+                let clip = ui.clip_rect();
+                ui.set_clip_rect(egui::Rect::from_min_size(
+                    clip.min + egui::vec2(-DETAIL_SHADOW_REACH_PX, 0.0),
+                    egui::vec2(clip.width() + DETAIL_SHADOW_REACH_PX, clip.height()),
+                ));
+                // Full: slide from the right + fade 0.4→1; Minimal: fade only
+                // (ref minimal block: opacity 0→1, transform none); Off: v = 1.
+                let (dx, opacity) = match app.animation {
+                    crate::MotionMode::Full => (
+                        DETAIL_PANEL_WIDTH * (1.0 - detail_v),
+                        0.4 + 0.6 * detail_v,
+                    ),
+                    crate::MotionMode::Minimal => (0.0, detail_v),
+                    crate::MotionMode::Off => (0.0, 1.0),
+                };
+                let stage = ui.available_rect_before_wrap();
+                motion_stage(ui, "detail_stage", stage, dx, opacity, |ui| {
+                    // shadow_lg on the panel frame — the undo-toast values
+                    // (offset [0,12], blur 32). `surface` + border stand in for
+                    // the reference's elevated bg (gcal has no elevated token,
+                    // same note as the settings drawer); the 8/2 inner margin
+                    // keeps the content inset the static panel used to give.
+                    egui::Frame::default()
+                        .fill(t.surface)
+                        .stroke(Stroke::new(1.0, t.border))
+                        .inner_margin(egui::Margin::symmetric(8, 2))
+                        .shadow(egui::epaint::Shadow {
+                            color: t.shadow_lg,
+                            offset: [0, 12],
+                            blur: 32,
+                            spread: 0,
+                        })
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    detail(&ctx, ui, app, &t, &ev);
+                                });
+                        });
                 });
-        });
+            });
     }
 
     // D11: the tasks right rail (264 px). Added after the detail panel so the
     // detail stays outermost (screen edge) and the rail sits between the detail
     // and the central grid; the CentralPanel stays last (see the module note).
-    if app.tasks_rail_open {
+    // 0.26.0 (P5): the rail slides/collapses over its width with the same
+    // grammar as the sidebar.
+    if rail_w > MOTION_EPS_PX {
         egui::Panel::right("tasks_rail")
-            .exact_size(TASKS_RAIL_WIDTH)
-            .show(ui, |ui| tasks_rail(ui, app, &t));
+            .exact_size(rail_w)
+            .show(ui, |ui| {
+                // Full: the content drifts +20 px while collapsing (ref
+                // translateX(+20px)); Minimal degrades to opacity-only.
+                let (drift, opacity) = match app.animation {
+                    crate::MotionMode::Full => (PANEL_CONTENT_DRIFT_PX * (1.0 - rail_v), 1.0),
+                    crate::MotionMode::Minimal => (0.0, rail_v),
+                    crate::MotionMode::Off => (0.0, 1.0),
+                };
+                let stage = ui.available_rect_before_wrap();
+                motion_stage(ui, "tasks_rail_stage", stage, drift, opacity, |ui| {
+                    tasks_rail(ui, app, &t)
+                });
+            });
     }
-    egui::CentralPanel::default().show(ui, |ui| match app.view {
-        ViewMode::Day => {
-            let days = [app.anchor];
-            week_day_grid(ui, app, &t, &days);
-        }
-        ViewMode::Week => {
-            let days = week_days(app.anchor);
-            week_day_grid(ui, app, &t, &days);
-        }
-        ViewMode::Month => {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| month_view(ui, app, &t));
-        }
-        ViewMode::Agenda => agenda_view(ui, app, &t),
+    egui::CentralPanel::default().show(ui, |ui| {
+        // 0.26.0 (P7): view-stage motion. A date navigation slides the stage
+        // ±22 px with the 0.65→1 fade (`nav_dir` picks the direction); a view
+        // switch fades 0.72→1. Minimal degrades both to the fade-soft; the
+        // palette / quick-add / day-jump surfaces never pulse, so they stay
+        // instant. The child stage is clipped by the central panel — the
+        // shifted content never bleeds into the edge panels.
+        let view_v = app.view_anim.frame_value(&ctx, view_ms);
+        let (dx, opacity) = view_stage_motion(app.animation, app.nav_dir, view_v);
+        let stage = ui.available_rect_before_wrap();
+        motion_stage(ui, "view_stage", stage, dx, opacity, |ui| match app.view {
+            ViewMode::Day => {
+                let days = [app.anchor];
+                week_day_grid(ui, app, &t, &days);
+            }
+            ViewMode::Week => {
+                let days = week_days(app.anchor);
+                week_day_grid(ui, app, &t, &days);
+            }
+            ViewMode::Month => {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| month_view(ui, app, &t));
+            }
+            ViewMode::Agenda => agenda_view(ui, app, &t),
+        });
     });
     if app.palette_open {
         palette(&ctx, app, &t);
@@ -4221,8 +4377,10 @@ fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
             .clicked()
         {
             // Today in the display timezone, same rule as the `T` shortcut.
-            app.anchor =
-                gcalendar_core::policy::local_date(app.display_tz.as_deref(), &Utc::now());
+            // 0.26.0 (P7): the anchor jump slides the view stage in the
+            // travel direction (a no-op when already on today).
+            let to = gcalendar_core::policy::local_date(app.display_tz.as_deref(), &Utc::now());
+            app.jump_anchor(to);
         }
         if ui
             .button("‹")
@@ -4426,7 +4584,9 @@ fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                         .add(egui::Button::selectable(app.view == mode, label))
                         .clicked()
                     {
-                        app.view = mode;
+                        // 0.26.0 (P7): the view switch fades the stage in
+                        // (`switch_view`); a repeat switch is a no-op.
+                        app.switch_view(mode);
                     }
                 }
             })
@@ -9137,8 +9297,10 @@ fn agenda_view(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                 )
                 .clicked()
             {
-                app.anchor =
+                // 0.26.0 (P7): the same slide rule as the `T` key.
+                let to =
                     gcalendar_core::policy::local_date(app.display_tz.as_deref(), &app.clock.now());
+                app.jump_anchor(to);
             }
         });
         ui.add_space(6.0);
@@ -14272,6 +14434,258 @@ fn anim_progress(elapsed_ms: f32, duration_ms: u32) -> f32 {
         return 1.0;
     }
     (elapsed_ms / duration_ms as f32).clamp(0.0, 1.0)
+}
+
+// ------------------------------------------------- 0.26.0: panel-motion family (P4–P7)
+//
+// The reference design system moves every panel and view transition with one
+// grammar: a width/offset eases over the tier's duration with the
+// ease-drawer approximation, the content drifts or fades a few px, and the
+// Minimal/Off tiers degrade it (opacity-only / instant). Rather than a bespoke
+// timer per panel, the four consumers — the left sidebar (P4), the tasks rail
+// (P5), the detail panel (P6) and the view stage (P7) — share this ONE helper:
+// an optional start instant + the open target it heads toward.
+// [`PanelAnim::frame_value`] owns the settle and the 16 ms repaint loop (the
+// settings-drawer pattern), so no panel grows its own clock, and Off (0 ms)
+// resolves to the target instantly — zero animation, no repaint loop.
+
+/// 0.26.0: the shared panel-motion state (P4–P7). See the section note above.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanelAnim {
+    /// Animation start instant; `None` = settled (nothing animating).
+    at: Option<std::time::Instant>,
+    /// The open state the animation heads toward; the sidebar/rail
+    /// edge-detect their stored flags against it via [`PanelAnim::retarget`].
+    target: bool,
+    /// Normalised start (0 = closed / entering, 1 = open) captured at
+    /// (re)target time — a mid-flight toggle eases from where the panel
+    /// actually is instead of jumping.
+    from: f32,
+    /// The last resolved visual value — the anchor a mid-flight retarget
+    /// eases from.
+    last: f32,
+}
+
+impl PanelAnim {
+    /// Settled state for a surface whose open state is `open` — the
+    /// first-frame initialiser (P7: never animate on the first frame).
+    pub fn settled(open: bool) -> Self {
+        let v = if open { 1.0 } else { 0.0 };
+        Self {
+            at: None,
+            target: open,
+            from: v,
+            last: v,
+        }
+    }
+
+    /// P4/P5: edge-detect an open/close panel — when `open` differs from the
+    /// current target, (re)start the ease toward it from the last resolved
+    /// value (a mid-flight toggle never jumps). Returns whether a retarget
+    /// happened.
+    pub fn retarget(&mut self, open: bool) -> bool {
+        if open == self.target {
+            return false;
+        }
+        self.at = Some(std::time::Instant::now());
+        self.from = self.last;
+        self.target = open;
+        true
+    }
+
+    /// P7: one-shot enter pulse — the view stage has no closed state, so
+    /// every date navigation / view switch restarts the ease from the
+    /// entering end (0). The direction rides along in `GCalendarApp::nav_dir`.
+    pub fn pulse(&mut self) {
+        self.at = Some(std::time::Instant::now());
+        self.from = 0.0;
+        self.target = true;
+        self.last = 0.0;
+    }
+
+    /// Hard-settle at `open` with no animation — the detail panel's instant
+    /// close path (P6: slide-in only, per spec) and the capture harness.
+    pub fn settle(&mut self, open: bool) {
+        *self = Self::settled(open);
+    }
+
+    /// True when no animation is running.
+    pub fn is_settled(&self) -> bool {
+        self.at.is_none()
+    }
+
+    /// True when settled at the closed end — the detail slide-in trigger
+    /// (P6): a selection while settled-closed starts the slide; a selection
+    /// while the panel is already open (or animating in) does not restart it.
+    pub fn is_settled_closed(&self) -> bool {
+        self.at.is_none() && !self.target
+    }
+
+    /// Resolve this frame's visual value (0 = closed / entering, 1 = open):
+    /// eases [`settings_ease`] over the tier-resolved `duration_ms`, settles
+    /// when the progress reaches 1.0, and requests a 16 ms repaint while
+    /// animating (the settings-drawer pattern). `duration_ms == 0` (Off)
+    /// resolves to the target instantly — zero animation, no repaint loop.
+    pub fn frame_value(&mut self, ctx: &egui::Context, duration_ms: u32) -> f32 {
+        let v = match self.at {
+            None => {
+                if self.target {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Some(at) => {
+                let p = anim_progress(at.elapsed().as_millis() as f32, duration_ms);
+                if p >= 1.0 {
+                    self.at = None; // settled on the target
+                    self.to_value()
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                    self.from + (self.to_value() - self.from) * settings_ease(p)
+                }
+            }
+        };
+        self.last = v;
+        v
+    }
+
+    /// The settled value for the current target (1 = open, 0 = closed).
+    fn to_value(&self) -> f32 {
+        if self.target {
+            1.0
+        } else {
+            0.0
+        }
+    }
+}
+
+/// 0.26.0: draw `content` inside an animating stage — a child ui laid out at
+/// `rect` shifted horizontally by `dx` px (the reference's translateX, clipped
+/// by the inherited panel clip so shifted content never bleeds into the
+/// neighbouring panels), at painter opacity `opacity`. The child's id scope is
+/// explicit, so scroll/memory ids stay stable across frames whether or not the
+/// stage is mid-animation.
+fn motion_stage<R>(
+    ui: &mut egui::Ui,
+    id: &str,
+    rect: egui::Rect,
+    dx: f32,
+    opacity: f32,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let shifted = egui::Rect::from_min_size(rect.min + egui::vec2(dx, 0.0), rect.size());
+    let mut child = ui.new_child(egui::UiBuilder::new().id(egui::Id::new(id)).max_rect(shifted));
+    if opacity < 1.0 {
+        child.multiply_opacity(opacity);
+    }
+    content(&mut child)
+}
+
+/// 0.26.0 (P7): the view-stage motion for the current tier / direction /
+/// progress — returns `(offset_x, opacity)`. Full + a date-navigation
+/// direction slides ±22 px with the 0.65→1 fade (ref gm3-slide-next/prev); a
+/// view switch (dir 0) fades 0.72→1 (ref gm3-view-stage); Minimal degrades the
+/// date slide to the fade-soft (ref app.css:535-538). Off resolves to the
+/// resting state (v = 1). Pure.
+fn view_stage_motion(mode: crate::MotionMode, nav_dir: i8, v: f32) -> (f32, f32) {
+    match mode {
+        crate::MotionMode::Full if nav_dir != 0 => {
+            (VIEW_SLIDE_PX * (1.0 - v) * nav_dir as f32, 0.65 + 0.35 * v)
+        }
+        // View switch (Full) and every Minimal date slide: fade-soft only.
+        _ => (0.0, 0.72 + 0.28 * v),
+    }
+}
+
+#[cfg(test)]
+mod panel_motion_tests {
+    use super::*;
+
+    fn ctx() -> egui::Context {
+        egui::Context::default()
+    }
+
+    #[test]
+    fn settled_panels_resolve_to_their_state() {
+        let mut open = PanelAnim::settled(true);
+        let mut closed = PanelAnim::settled(false);
+        assert_eq!(open.frame_value(&ctx(), 240), 1.0);
+        assert_eq!(closed.frame_value(&ctx(), 240), 0.0);
+        assert!(open.is_settled() && closed.is_settled());
+        assert!(closed.is_settled_closed());
+        assert!(!open.is_settled_closed());
+    }
+
+    #[test]
+    fn off_tier_resolves_instantly_without_repainting() {
+        // duration 0 (MotionMode::Off) → the value snaps to the target and the
+        // animation settles on the same frame: no repaint loop.
+        let mut a = PanelAnim::settled(false);
+        assert!(a.retarget(true));
+        assert_eq!(a.frame_value(&ctx(), 0), 1.0);
+        assert!(a.is_settled());
+    }
+
+    #[test]
+    fn retarget_eases_from_the_current_value_midflight() {
+        // A collapse started mid-expansion eases from where the panel is, it
+        // does not jump back to the open end.
+        let mut a = PanelAnim::settled(false);
+        a.retarget(true); // start expanding
+        let _ = a.frame_value(&ctx(), 240); // p ≈ 0 → still ~0
+        assert!(a.retarget(false)); // user toggles back mid-flight
+        // from = last (≈0), target = closed → the value keeps easing toward 0
+        let v = a.frame_value(&ctx(), 240);
+        assert!(v <= 0.1, "mid-flight retarget must not jump: {v}");
+    }
+
+    #[test]
+    fn pulse_restarts_the_enter_from_the_entering_end() {
+        let mut a = PanelAnim::settled(true);
+        assert_eq!(a.frame_value(&ctx(), 240), 1.0); // settled open
+        a.pulse();
+        assert!(!a.is_settled());
+        // A huge duration keeps p ≈ 0: the stage re-enters from 0, not from
+        // the resting 1 — the pulse restarts the whole enter.
+        assert!(a.frame_value(&ctx(), 160_000) < 0.1);
+    }
+
+    #[test]
+    fn settle_hard_resets_without_animating() {
+        let mut a = PanelAnim::settled(false);
+        a.retarget(true);
+        a.settle(false);
+        assert!(a.is_settled());
+        assert_eq!(a.frame_value(&ctx(), 240), 0.0);
+    }
+
+    #[test]
+    fn view_stage_motion_full_slide() {
+        // Date navigation: ±22 px + 0.65→1, per the travel direction.
+        let (dx, op) = view_stage_motion(crate::MotionMode::Full, 1, 0.0);
+        assert!((dx - 22.0).abs() < 1e-4 && (op - 0.65).abs() < 1e-4);
+        let (dx, _) = view_stage_motion(crate::MotionMode::Full, -1, 0.5);
+        assert!((dx + 11.0).abs() < 1e-4);
+        let (dx, op) = view_stage_motion(crate::MotionMode::Full, 1, 1.0);
+        assert_eq!(dx, 0.0);
+        assert_eq!(op, 1.0);
+    }
+
+    #[test]
+    fn view_stage_motion_fade_paths() {
+        // View switch (dir 0): fade 0.72→1. Minimal: the date slide degrades
+        // to the same fade-soft.
+        let (dx, op) = view_stage_motion(crate::MotionMode::Full, 0, 0.0);
+        assert_eq!(dx, 0.0);
+        assert!((op - 0.72).abs() < 1e-4);
+        let (dx, op) = view_stage_motion(crate::MotionMode::Minimal, 1, 0.0);
+        assert_eq!(dx, 0.0);
+        assert!((op - 0.72).abs() < 1e-4);
+        let (dx, op) = view_stage_motion(crate::MotionMode::Minimal, -1, 1.0);
+        assert_eq!(dx, 0.0);
+        assert_eq!(op, 1.0);
+    }
 }
 
 /// 0.21.0: GM3 modal panel chrome frame — rounded surface panel with the
