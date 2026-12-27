@@ -592,6 +592,28 @@ pub struct GCalendarApp {
     /// old left-sidebar `tasks_open` section, which migrated into `tasks_rail`.
     tasks_rail_open: bool,
 
+    // ----- 0.26.0: panel-motion family (P4–P7, the shared `ui::PanelAnim`) -----
+    /// P4: left sidebar slide/collapse state. `ui::draw` edge-detects the
+    /// stored [`Self::sidebar_open`] flag against it every frame; the D32
+    /// auto-collapse (viewport resize) stays a hard cut and never animates.
+    sidebar_anim: ui::PanelAnim,
+    /// P5: tasks-rail slide/collapse state — same plumbing as
+    /// [`Self::sidebar_anim`], edge-detected against [`Self::tasks_rail_open`].
+    rail_anim: ui::PanelAnim,
+    /// P6: detail-panel slide-in state. Slide-in only (the close stays
+    /// instant — the accepted egui-side deviation the settings drawer carries
+    /// too); driven from `ui::draw`'s selection edge-detect.
+    detail_anim: ui::PanelAnim,
+    /// P7: view-stage transition state — one-shot enter pulses for the date
+    /// slide (±22 px, direction from [`Self::nav_dir`]) and the view-switch
+    /// fade. Never pulses on the first frame (settled initialiser).
+    view_anim: ui::PanelAnim,
+    /// P7: direction of the last date navigation (−1 previous period, +1 next,
+    /// 0 = fade-only). Written by the prev/next/today handlers and
+    /// [`GCalendarApp::switch_view`]; read by `ui::draw` to pick the slide
+    /// direction. Pure UI state — never persisted.
+    nav_dir: i8,
+
     accounts: Vec<Account>,
     selected_account: Option<String>,
     calendars: Vec<Calendar>,
@@ -848,6 +870,19 @@ pub struct GCalendarApp {
     vault_dirty_at: Option<std::time::Instant>,
 }
 
+/// 0.26.0 (P7): travel direction for a date jump — −1 when moving back in
+/// time (the reference's gm3-slide-prev), +1 forward, 0 when the anchor does
+/// not move (no motion). Pure — unit-tested without an egui context.
+fn nav_dir_between(from: NaiveDate, to: NaiveDate) -> i8 {
+    if to < from {
+        -1
+    } else if to > from {
+        1
+    } else {
+        0
+    }
+}
+
 impl GCalendarApp {
     /// `view_override` / `locale_override` come from the CLI (`--view`, `--locale`)
     /// and are mainly used to capture documentation screenshots of every view.
@@ -1032,6 +1067,14 @@ impl GCalendarApp {
             anchor: initial_anchor,
             sidebar_open: true,
             tasks_rail_open,
+            // 0.26.0: the panel-motion family starts settled — no animation on
+            // the first frame (the P7 rule); each surface initialises at its
+            // current open state.
+            sidebar_anim: ui::PanelAnim::settled(true),
+            rail_anim: ui::PanelAnim::settled(tasks_rail_open),
+            detail_anim: ui::PanelAnim::settled(false),
+            view_anim: ui::PanelAnim::settled(true),
+            nav_dir: 0,
             accounts: accounts.clone(),
             selected_account: None,
             calendars,
@@ -1378,6 +1421,9 @@ impl GCalendarApp {
     fn shift(&mut self, dir: i64) {
         let n = dir.unsigned_abs();
         let fwd = dir >= 0;
+        // 0.26.0 (P7): remember the pre-shift anchor so a shift that cannot
+        // move it (the date-overflow fallback below) never pulses.
+        let from = self.anchor;
         self.anchor = match self.view {
             ViewMode::Day | ViewMode::Agenda => {
                 let d = chrono::Days::new(n);
@@ -1404,6 +1450,42 @@ impl GCalendarApp {
                 }
             }
         };
+        // 0.26.0 (P7): date navigation slides the view stage ±22 px in the
+        // travel direction (the reference design system's gm3-slide-next/prev).
+        // The shared motion helper owns the timing; the Minimal/Off tiers gate
+        // it (fade-soft / instant).
+        if self.anchor != from {
+            self.nav_dir = dir.signum() as i8;
+            self.view_anim.pulse();
+        }
+    }
+
+    /// 0.26.0 (P7): move the anchor to `to`, sliding the view stage in the
+    /// travel direction (the reference's gm3-slide-next/prev, chosen per
+    /// direction). Shared by the `T` key, the topbar Today pill and the
+    /// agenda's Today-jump; a jump that lands on the current anchor never
+    /// pulses — nothing moves, so nothing animates.
+    fn jump_anchor(&mut self, to: NaiveDate) {
+        if to == self.anchor {
+            return;
+        }
+        self.nav_dir = nav_dir_between(self.anchor, to);
+        self.view_anim.pulse();
+        self.anchor = to;
+    }
+
+    /// 0.26.0 (P7): switch the calendar view with the reference's stage fade
+    /// (opacity 0.72→1 over `view_ms`). A no-op when the view is already
+    /// active — a repeat switch must never animate. The palette's own view
+    /// switch stays instant (instant-surface rule) and does not route here.
+    fn switch_view(&mut self, v: ViewMode) {
+        if self.view == v {
+            return;
+        }
+        self.view = v;
+        // Fade-only: nav_dir 0 selects the fade path in `view_stage_motion`.
+        self.nav_dir = 0;
+        self.view_anim.pulse();
     }
 
     /// One offline-first cycle per account: flush the durable outbox, then
@@ -3526,15 +3608,20 @@ impl GCalendarApp {
             // (gcalendar_native::default_shortcuts).
             KeyAction::Sync => self.start_sync(),
             KeyAction::Today => {
-                self.anchor = gcalendar_core::policy::local_date(
+                // 0.26.0 (P7): the anchor jump slides the view stage in the
+                // travel direction (see `jump_anchor`).
+                let to = gcalendar_core::policy::local_date(
                     self.display_tz.as_deref(),
                     &self.clock.now(),
                 );
+                self.jump_anchor(to);
             }
-            KeyAction::Day => self.view = ViewMode::Day,
-            KeyAction::Week => self.view = ViewMode::Week,
-            KeyAction::Month => self.view = ViewMode::Month,
-            KeyAction::Agenda => self.view = ViewMode::Agenda,
+            // 0.26.0 (P7): keyboard view switches fade the stage in
+            // (`switch_view`); a repeat switch to the active view is a no-op.
+            KeyAction::Day => self.switch_view(ViewMode::Day),
+            KeyAction::Week => self.switch_view(ViewMode::Week),
+            KeyAction::Month => self.switch_view(ViewMode::Month),
+            KeyAction::Agenda => self.switch_view(ViewMode::Agenda),
             // `S` toggles the left sidebar — NOT settings (design copy D21).
             KeyAction::Sidebar => self.sidebar_open = !self.sidebar_open,
             KeyAction::Create => self.quickadd_open = true,
@@ -4654,7 +4741,7 @@ mod tests {
         data::{demo_accounts, demo_calendars, demo_events, demo_task_lists, demo_tasks},
         demo_conflicts, draw_oauth_wizard, event_insert_op_payload, event_reminders_op_payload,
         event_update_op_payload,
-        key_action, mask_secret,
+        key_action, mask_secret, nav_dir_between,
         next_esc_target, oauth_first_incomplete_step, oauth_step_complete,
         pending_events_for_calendar, plan_calendar_delete, sidebar_auto_collapsed, ui,
         SIDEBAR_AUTO_COLLAPSE_FLOOR_PX, REMINDER_TICK_SECS,
@@ -5698,6 +5785,56 @@ mod tests {
         assert!(sidebar_auto_collapsed(SIDEBAR_AUTO_COLLAPSE_FLOOR_PX - 0.1));
     }
 
+    // ---- 0.26.0 (P7): view-transition motion state ----
+
+    #[test]
+    fn nav_dir_between_marks_the_travel_direction() {
+        let d = |y, m, day| chrono::NaiveDate::from_ymd_opt(y, m, day).unwrap();
+        assert_eq!(nav_dir_between(d(2026, 12, 10), d(2026, 12, 1)), -1);
+        assert_eq!(nav_dir_between(d(2026, 12, 1), d(2026, 12, 10)), 1);
+        assert_eq!(nav_dir_between(d(2026, 12, 10), d(2026, 12, 10)), 0);
+    }
+
+    #[test]
+    fn shift_pulses_the_view_stage_in_the_travel_direction() {
+        let mut app = wizard_test_app();
+        let before = app.anchor;
+        app.shift(-1);
+        assert!(app.anchor < before);
+        assert_eq!(app.nav_dir, -1);
+        assert!(!app.view_anim.is_settled(), "a real shift must slide");
+        app.shift(1);
+        assert_eq!(app.nav_dir, 1);
+        assert!(!app.view_anim.is_settled());
+    }
+
+    #[test]
+    fn jump_anchor_skips_the_pulse_when_nothing_moves() {
+        let mut app = wizard_test_app();
+        let here = app.anchor;
+        // Landing on the current anchor: no motion, no pulse.
+        app.jump_anchor(here);
+        assert!(app.view_anim.is_settled());
+        let yesterday = here - chrono::Duration::days(1);
+        app.jump_anchor(yesterday);
+        assert_eq!(app.anchor, yesterday);
+        assert_eq!(app.nav_dir, -1);
+        assert!(!app.view_anim.is_settled());
+    }
+
+    #[test]
+    fn switch_view_fades_and_ignores_a_noop_switch() {
+        let mut app = wizard_test_app();
+        app.switch_view(ViewMode::Day);
+        assert_eq!(app.view, ViewMode::Day);
+        assert_eq!(app.nav_dir, 0, "a view switch fades — no slide direction");
+        assert!(!app.view_anim.is_settled());
+        // A switch to the already-active view never pulses.
+        app.view_anim.settle(true);
+        app.switch_view(ViewMode::Day);
+        assert!(app.view_anim.is_settled(), "a noop switch must not animate");
+    }
+
     #[test]
     fn agenda_scope_key_round_trips_through_from_stored() {
         // N27: each scope's stored key resolves back to itself.
@@ -5863,6 +6000,11 @@ END:VCALENDAR
             anchor: gcalendar_core::policy::local_date(None, &now),
             sidebar_open: true,
             tasks_rail_open: true,
+            sidebar_anim: ui::PanelAnim::settled(true),
+            rail_anim: ui::PanelAnim::settled(true),
+            detail_anim: ui::PanelAnim::settled(false),
+            view_anim: ui::PanelAnim::settled(true),
+            nav_dir: 0,
             accounts: demo_accounts(),
             selected_account: None,
             calendars: demo_calendars(),
