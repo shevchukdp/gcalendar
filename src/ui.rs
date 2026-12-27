@@ -8070,6 +8070,42 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
         resp.on_hover_text(hint);
     }
 
+    // 0.35.0 (P35): free-busy blocks — muted translucent rects for the busy
+    // intervals of freeBusyReader calendars (selected calendars only), clipped
+    // to each column's day window and the visible grid. Painted before the
+    // cards so the cards stay above in z-order.
+    if !app.busy_ranges.is_empty() {
+        let min_display_h = 22.0 / 60.0 * hp;
+        let col_content_w = (col_w - 4.0).max(24.0);
+        for (i, d) in days.iter().enumerate() {
+            let x0 = rect.left() + gutter + i as f32 * col_w + 2.0;
+            let (day_start, day_end) = gcalendar_core::policy::day_bounds(tz_ref, *d);
+            for (cal_id, s, e) in &app.busy_ranges {
+                if !app.calendars.iter().any(|c| c.id == *cal_id && c.is_selected) {
+                    continue;
+                }
+                let Some((sm, em)) = busy_block_minutes(
+                    *s,
+                    *e,
+                    day_start,
+                    day_end,
+                    start_min as i64,
+                    end_min as i64,
+                ) else {
+                    continue;
+                };
+                let y0 = top + (sm - start_min as f32) / 60.0 * hp;
+                let y1 = top + (em - start_min as f32) / 60.0 * hp;
+                let y1 = y1.max(y0 + min_display_h).min(grid.bottom());
+                if y0 >= grid.bottom() {
+                    continue;
+                }
+                let r = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x0 + col_content_w, y1));
+                ui.painter().rect_filled(r, 0.0, apply_opacity(t.muted, 0.30));
+            }
+        }
+    }
+
     // Paint order: sort by z_index ascending so higher z-index paints on top
     // (matching the packed layout's zIndex semantics). The selected card
     // sorts last of all (0.25.0 P3b): its accent ring + shadow paint above
@@ -8739,6 +8775,36 @@ fn apply_opacity(c: Color32, opacity: f32) -> Color32 {
     let factor = opacity.clamp(0.0, 1.0);
     let a = ((c.a() as f32) * factor).round() as u8;
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+/// 0.35.0 (P35): clip one busy interval to a day column's window — returns
+/// the (start_min, end_min) minutes-from-midnight bounds clipped to the
+/// visible grid window, or None when the interval misses the column/window.
+/// Pure: the paint path and the tests share this math.
+fn busy_block_minutes(
+    busy_start: DateTime<Utc>,
+    busy_end: DateTime<Utc>,
+    day_start: DateTime<Utc>,
+    day_end: DateTime<Utc>,
+    start_min: i64,
+    end_min: i64,
+) -> Option<(f32, f32)> {
+    let st = busy_start.max(day_start);
+    let en = busy_end.min(day_end);
+    if en <= st {
+        return None;
+    }
+    // Minutes since the column's local midnight boundary (day_bounds returns
+    // the tz-aware midnight instants, so the elapsed span is exact even on
+    // DST-shifted days).
+    let sm = (st - day_start).num_seconds() as f32 / 60.0;
+    let em = (en - day_start).num_seconds() as f32 / 60.0;
+    let smc = sm.max(start_min as f32);
+    let emc = em.min(end_min as f32);
+    if emc <= smc {
+        return None;
+    }
+    Some((smc, emc))
 }
 
 /// Badge labels render uppercase like Tempora's `uppercase` class.
@@ -20261,5 +20327,78 @@ let (_, _, _, _, share_open, _, _, _, _) = persisted_modals_open(&ctx);
         for loc in ["en", "ru", "uk"] {
             assert!(!default_quickadd_title(&QuickAddMode::TimeRange, loc).is_empty());
         }
+    }
+
+    // ---- 0.35.0 (P35): free-busy clip helper ----
+
+    fn kyiv_day(y: i32, mo: u32, d: u32) -> (DateTime<Utc>, DateTime<Utc>) {
+        // Kyiv is UTC+2 in winter: local midnight is 22:00Z the prior day.
+        let start = Utc.with_ymd_and_hms(y, mo, d, 0, 0, 0).unwrap() - chrono::Duration::hours(2);
+        let end = Utc.with_ymd_and_hms(y, mo, d + 1, 0, 0, 0).unwrap() - chrono::Duration::hours(2);
+        (start, end)
+    }
+
+    #[test]
+    fn busy_block_minutes_clips_to_day_and_window() {
+        let (day_start, day_end) = kyiv_day(2026, 12, 16);
+        // 09:30–11:00 local = minutes 570..660 from midnight.
+        let s = Utc.with_ymd_and_hms(2026, 12, 16, 7, 30, 0).unwrap();
+        let e = Utc.with_ymd_and_hms(2026, 12, 16, 9, 0, 0).unwrap();
+        assert_eq!(
+            busy_block_minutes(s, e, day_start, day_end, 540, 1140),
+            Some((570.0, 660.0))
+        );
+        // window clip: 07:30–15:00 in a 09:00–19:00 visible window → 570..900
+        let e2 = Utc.with_ymd_and_hms(2026, 12, 16, 13, 0, 0).unwrap();
+        assert_eq!(
+            busy_block_minutes(s, e2, day_start, day_end, 540, 1140),
+            Some((570.0, 900.0))
+        );
+        // outside the visible window → None: 22:00–23:00 local (1320..1380 min)
+        // against the 540..1140 window
+        let outside = Utc.with_ymd_and_hms(2026, 12, 16, 20, 0, 0).unwrap();
+        let outside_e = Utc.with_ymd_and_hms(2026, 12, 16, 21, 0, 0).unwrap();
+        assert_eq!(
+            busy_block_minutes(outside, outside_e, day_start, day_end, 540, 1140),
+            None
+        );
+    }
+
+    #[test]
+    fn busy_block_minutes_clips_midnight_crossing_and_edges() {
+        let (day_start, day_end) = kyiv_day(2026, 12, 16);
+        // busy spans from the prior evening into this morning: Dec 15 20:00Z (22:00 local
+        // Dec 15) → Dec 16 05:00Z (07:00 local Dec 16) → clipped to 0..420.
+        let s = Utc.with_ymd_and_hms(2026, 12, 15, 20, 0, 0).unwrap();
+        let e = Utc.with_ymd_and_hms(2026, 12, 16, 5, 0, 0).unwrap();
+        assert_eq!(
+            busy_block_minutes(s, e, day_start, day_end, 0, 1440),
+            Some((0.0, 420.0))
+        );
+        // full-day busy covers the visible window
+        assert_eq!(
+            busy_block_minutes(day_start, day_end, day_start, day_end, 540, 1140),
+            Some((540.0, 1140.0))
+        );
+        // zero-length range → None
+        assert_eq!(
+            busy_block_minutes(s, s, day_start, day_end, 0, 1440),
+            None
+        );
+        // busy entirely before the column → None
+        let past = Utc.with_ymd_and_hms(2026, 12, 15, 20, 0, 0).unwrap();
+        let past_e = Utc.with_ymd_and_hms(2026, 12, 15, 21, 0, 0).unwrap();
+        assert_eq!(
+            busy_block_minutes(past, past_e, day_start, day_end, 0, 1440),
+            None
+        );
+        // end clipped at day boundary: Dec 16 21:00Z (= 23:00 local) → Dec 16 23:30Z
+        // (= next day 01:30) → clips to 1380..1440.
+        let tail = Utc.with_ymd_and_hms(2026, 12, 16, 21, 0, 0).unwrap();
+        let tail_e = Utc.with_ymd_and_hms(2026, 12, 16, 23, 30, 0).unwrap();
+        assert_eq!(
+            busy_block_minutes(tail, tail_e, day_start, day_end, 0, 1440),
+            Some((1380.0, 1440.0))
+        );
     }
 }

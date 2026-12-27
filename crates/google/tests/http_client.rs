@@ -782,3 +782,84 @@ async fn revoke_error_maps_to_api_error() {
     let err = client.revoke("tok").await.unwrap_err();
     assert_eq!(api_status(&err), Some((400, "invalid_token")));
 }
+
+// ---------- freeBusy (0.35.0 P35) ----------
+
+#[tokio::test]
+async fn free_busy_parses_busy_ranges_and_sends_the_body() {
+    let server = MockServer::start(vec![Reply::json(
+        200,
+        r#"{"kind":"calendar#freeBusy",
+            "calendars":{"work@group":{"busy":[
+              {"start":"2026-12-16T07:30:00Z","end":"2026-12-16T09:00:00Z"},
+              {"start":"2026-12-17T10:00:00+02:00","end":"2026-12-17T11:00:00+02:00"}]}}}"#,
+    )])
+    .await;
+    let client = client_for(&server);
+    let min = chrono::DateTime::parse_from_rfc3339("2026-12-16T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let max = chrono::DateTime::parse_from_rfc3339("2026-12-23T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let busy = client.free_busy(&tokens(), "work@group", min, max).await.unwrap();
+    assert_eq!(busy.len(), 2);
+    assert_eq!(
+        busy[0].0,
+        chrono::DateTime::parse_from_rfc3339("2026-12-16T07:30:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    );
+    assert_eq!(
+        busy[0].1,
+        chrono::DateTime::parse_from_rfc3339("2026-12-16T09:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    );
+    // +02:00 offset normalised to UTC
+    assert_eq!(
+        busy[1].0,
+        chrono::DateTime::parse_from_rfc3339("2026-12-17T08:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    );
+    assert_eq!(
+        busy[1].1,
+        chrono::DateTime::parse_from_rfc3339("2026-12-17T09:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    );
+    let reqs = server.records();
+    assert_eq!(reqs[0].method, "POST");
+    assert_eq!(reqs[0].path, "/calendar/freeBusy");
+    let body = reqs[0].json_body();
+    assert_eq!(body["items"][0]["id"], "work@group");
+    assert_eq!(body["timeMin"], "2026-12-16T00:00:00+00:00");
+    assert_eq!(body["timeMax"], "2026-12-23T00:00:00+00:00");
+}
+
+#[tokio::test]
+async fn free_busy_missing_calendar_or_busy_yields_empty() {
+    let server = MockServer::start(vec![Reply::json(200, r#"{"calendars":{"other":{}}}"#)]).await;
+    let client = client_for(&server);
+    let min = chrono::DateTime::parse_from_rfc3339("2026-12-16T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let busy = client.free_busy(&tokens(), "work@group", min, min).await.unwrap();
+    assert!(busy.is_empty());
+}
+
+#[tokio::test]
+async fn free_busy_error_maps_to_api_error() {
+    let server = MockServer::start(vec![Reply::json(
+        403,
+        r#"{"error":{"code":403,"message":"Forbidden","errors":[{"reason":"forbidden"}]}}"#,
+    )])
+    .await;
+    let client = client_for(&server);
+    let min = chrono::DateTime::parse_from_rfc3339("2026-12-16T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let err = client.free_busy(&tokens(), "work@group", min, min).await.unwrap_err();
+    assert_eq!(api_status(&err), Some((403, "Forbidden")));
+}

@@ -161,6 +161,27 @@ pub trait GoogleApi: Send + Sync {
         sync_token: Option<&str>,
     ) -> impl std::future::Future<Output = Result<PullOutcome, GoogleError>> + Send;
 
+    /// 0.35.0 (P35): calendar free/busy lookup — Google Calendar v3
+    /// `POST /freeBusy` for one calendar over a window. Returns the busy
+    /// intervals (start, end) parsed as UTC pairs; a calendar without a busy
+    /// entry → empty vec. The default body keeps every existing test fake
+    /// compiling unchanged (empty result).
+    #[allow(clippy::type_complexity)]
+    fn free_busy(
+        &self,
+        _tokens: &OAuthTokens,
+        _calendar_id: &str,
+        _time_min: chrono::DateTime<chrono::Utc>,
+        _time_max: chrono::DateTime<chrono::Utc>,
+    ) -> impl std::future::Future<
+        Output = Result<
+            Vec<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>,
+            GoogleError,
+        >,
+    > + Send {
+        async { Ok(Vec::new()) }
+    }
+
     /// `PATCH`/`POST …/events` — create (`event_id = None`) or update
     /// (`event_id = Some`). `send_updates` carries the Google `sendUpdates`
     /// query param (B9); `None` omits it entirely (Google's own default
@@ -425,6 +446,56 @@ impl GoogleApi for HttpGoogle {
         } else {
             PullOutcome::Full { items, next_sync_token: next }
         })
+    }
+
+    /// 0.35.0 (P35): `POST /freeBusy` — the body carries the calendar id (so
+    /// no path encoding needed); the response's `calendars[<id>].busy`
+    /// entries are RFC3339 start/end pairs parsed as UTC. Missing entries /
+    /// unparseable rows are skipped silently (empty vec); HTTP/auth errors
+    /// flow through `Self::check` exactly like the other calls.
+    async fn free_busy(
+        &self,
+        tokens: &OAuthTokens,
+        calendar_id: &str,
+        time_min: chrono::DateTime<chrono::Utc>,
+        time_max: chrono::DateTime<chrono::Utc>,
+    ) -> Result<
+        Vec<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>,
+        GoogleError,
+    > {
+        let req = self.http.post(format!("{}/freeBusy", self.calendar)).json(
+            &serde_json::json!({
+                "timeMin": time_min.to_rfc3339(),
+                "timeMax": time_max.to_rfc3339(),
+                "items": [{ "id": calendar_id }],
+            }),
+        );
+        let resp = Self::check(self.bearer(req, tokens).send().await?).await?;
+        let body: serde_json::Value = resp.json().await?;
+        let mut out = Vec::new();
+        if let Some(busy) = body
+            .get("calendars")
+            .and_then(|c| c.get(calendar_id))
+            .and_then(|c| c.get("busy"))
+            .and_then(|b| b.as_array())
+        {
+            for b in busy {
+                let s = b
+                    .get("start")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|d| d.with_timezone(&chrono::Utc));
+                let e = b
+                    .get("end")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|d| d.with_timezone(&chrono::Utc));
+                if let (Some(s), Some(e)) = (s, e) {
+                    out.push((s, e));
+                }
+            }
+        }
+        Ok(out)
     }
 
     async fn event_upsert(
