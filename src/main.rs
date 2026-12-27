@@ -420,27 +420,30 @@ fn detect_os_reduced_motion() -> bool {
     }
 }
 
-/// Detect OS reduced-motion preference on Windows via SystemParametersInfo.
-/// Returns true if the OS prefers reduced motion animations.
+/// Detect OS reduced-motion preference on Windows via SystemParametersInfoW.
+/// Returns true if the OS prefers reduced motion (client-area animation off).
 #[cfg(target_os = "windows")]
 fn detect_windows_reduced_motion() -> bool {
     use std::mem::MaybeUninit;
-    // SPI_GETCLIENTAREAANIMATION = 2367 (WINVER >= 0x0601)
-    const SPI_GETCLIENTAREAANIMATION: u32 = 2367;
-    let mut disabled: MaybeUninit<i32> = MaybeUninit::uninit();
-    // SAFETY: SystemParametersInfoW returns BOOL and writes to the output parameter
-    let result = unsafe {
-        windows::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+    let mut enabled: MaybeUninit<i32> = MaybeUninit::uninit();
+    // SAFETY: SystemParametersInfoW writes an i32 (Win32 BOOL) out-parameter
+    // for SPI_GETCLIENTAREAANIMATION: non-zero = window animation enabled.
+    // Reading succeeded; reduced motion = client-area animation disabled (0).
+    let ok = unsafe {
+        SystemParametersInfoW(
             SPI_GETCLIENTAREAANIMATION,
             0,
-            disabled.as_mut_ptr(),
-            0,
+            Some(enabled.as_mut_ptr() as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         )
+        .is_ok()
     };
-    if result.as_bool() {
-        // Reading succeeded, check if animation is disabled (0 = disabled, non-zero = enabled)
-        let disabled_val = unsafe { disabled.assume_init() };
-        disabled_val == 0
+    if ok {
+        let enabled_val = unsafe { enabled.assume_init() };
+        enabled_val == 0
     } else {
         false
     }
