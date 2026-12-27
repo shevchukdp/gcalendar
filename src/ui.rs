@@ -410,6 +410,10 @@ fn gm3_style(dark: bool) -> egui::Style {
     v.widgets.active.bg_stroke = Stroke::new(1.0_f32, t.accent);
     v.selection.bg_fill = t.accent_container;
     v.selection.stroke = Stroke::new(1.0_f32, t.accent);
+    // 0.29.0 (P21): the text cursor renders in the accent colour of the
+    // current theme (the reference caret treatment); blink/preview defaults
+    // are kept.
+    v.text_cursor.stroke.color = t.accent;
     style.spacing.item_spacing = Vec2::new(8.0, 5.0);
     style
 }
@@ -4695,8 +4699,30 @@ fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
             // Conflicts badge (0.4.1): opens the conflicts modal — each row
             // offers Restore local / Keep remote plus a bulk resolve.
             if conflicts > 0 {
-                let responded = ui
-                    .add(egui::Label::new(txt(format!("⚠ {conflicts}"), 12.0, t.now)))
+                // 0.29.0 (P19): the conflicts indicator is now a warning-triad
+                // pill (soft warning fill + 1 px warning border, rounded-full,
+                // ref TopBar conflict pill) instead of a bare glyph. The
+                // tooltip and click-to-open are unchanged.
+                let responded = egui::Frame::NONE
+                    .fill(t.warning_bg)
+                    .stroke(Stroke::new(1.0, t.warning))
+                    .corner_radius(12.0)
+                    .inner_margin(egui::Margin::symmetric(8, 2))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            ui.add(egui::Label::new(txt("⚠", 12.0, t.warning)));
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(conflicts.to_string())
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(t.warning),
+                                ),
+                            );
+                        });
+                    })
+                    .response
                     .on_hover_text(
                         gcalendar_i18n::tr(&locale, "topbar.conflicts").unwrap_or_default(),
                     )
@@ -7287,13 +7313,26 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
     for h in 0..=(LAST_HOUR - FIRST_HOUR) {
         let y = top + h as f32 * hp;
         p.line(vec![Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], Stroke::new(1.0_f32, t.grid));
-        p.text(
-            Pos2::new(rect.left() + gutter - 5.0, y + 2.0),
-            egui::Align2::RIGHT_TOP,
-            hour_label(app, FIRST_HOUR + h),
-            FontId::monospace(10.0),
-            t.muted,
-        );
+        // 0.29.0 (P18): dashed half-hour line between the solid hour lines
+        // (ref grid ruling — paint-only, no geometry change).
+        let half_y = y + hp / 2.0;
+        p.extend(egui::Shape::dashed_line(
+            &[Pos2::new(rect.left(), half_y), Pos2::new(rect.right(), half_y)],
+            Stroke::new(1.0_f32, apply_opacity(t.grid, 0.5)),
+            2.5,
+            2.5,
+        ));
+        // 0.29.0 (P18): the 0-hour row keeps its line but loses the gutter
+        // label (ref hides it: `if (hour === 0) return ''`).
+        if FIRST_HOUR + h != 0 {
+            p.text(
+                Pos2::new(rect.left() + gutter - 5.0, y + 2.0),
+                egui::Align2::RIGHT_TOP,
+                hour_label(app, FIRST_HOUR + h),
+                FontId::monospace(10.0),
+                t.muted,
+            );
+        }
     }
     for i in 0..=n {
         let x = rect.left() + gutter + i as f32 * col_w;
@@ -10789,9 +10828,23 @@ fn detail(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut GCalendarApp, t: &To
     ui.separator();
     if let Some(i) = app.events.iter().position(|e| e.id == ev.id) {
         let mut summary = app.events[i].summary.clone();
+        // 0.29.0 (P20): the panel's primary input — frameless, larger text,
+        // and a 2 px accent underline across the widget's bottom edge (ref
+        // underlined-title editor header). Hint text + persist-on-change are
+        // unchanged.
         let summary_resp = ui.add(
             egui::TextEdit::singleline(&mut summary)
+                .frame(egui::Frame::NONE)
+                .desired_width(f32::INFINITY)
+                .font(FontId::proportional(15.0))
                 .hint_text(gcalendar_i18n::tr(&app.locale, "editor.summary").unwrap_or_default()),
+        );
+        ui.painter().line(
+            vec![
+                summary_resp.rect.left_bottom(),
+                summary_resp.rect.right_bottom(),
+            ],
+            Stroke::new(2.0, t.accent),
         );
         // P13: 0.27.0 — focus-visible ring on the modal dialog's primary input.
         draw_focus_ring(ui, summary_resp.rect, summary_resp.has_focus(), t);

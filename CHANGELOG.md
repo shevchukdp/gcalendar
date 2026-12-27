@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.29.0] - 2026-12-27
+
+### Highlights
+
+- **The time grid gained the reference ruling.** Dashed half-hour lines (50 % grid colour, 2.5/2.5 dash) now sit between the solid hour lines, and the 00:00 row keeps its line but loses its gutter label.
+- **The conflicts indicator is a badge.** The top-bar ⚠ counter is now a warning-triad pill (soft warning fill + warning border, tabular count) matching the reference design system's conflict badge; tooltip and click-to-open are unchanged.
+- **The detail panel's title reads as the primary input.** The inline title field is larger (15 px, frameless) over a 2 px accent underline, echoing the reference's underlined editor header.
+- **The text cursor takes the accent colour.** In both themes the caret in every text field now renders in the theme accent (light #1A73E8 / dark #8AB4F8), matching the reference caret treatment.
+
+### Changed
+
+- Technical (P18–P21, paint-only, zero plumbing): dashed half-hour lines in the day/week grid via `Shape::dashed_line` (50 % alpha grid colour); the 0-hour gutter label is skipped (`hour_label` formatting untouched); the topbar conflicts badge became a `warning_bg`/`warning` pill (12 px radius, 1 px border, monospace count); the detail panel's inline title field is frameless + 15 px + a 2 px `accent` underline across the widget rect; `gm3_style` sets `visuals.text_cursor.stroke.color = t.accent` for both themes. No new i18n strings, no state changes.
+
 ## [0.28.0] - 2026-12-27
 
 ### Highlights
