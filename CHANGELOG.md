@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.28.0] - 2026-12-27
+
+### Highlights
+
+- **Search results now open right under the search pill.** Instead of a floating window at a fixed position, results appear in a dropdown anchored to the top-bar search field, with a quick fade-in and full keyboard navigation (up/down, Home/End, Enter — the highlighted row scrolls into view).
+- **Hover an event for a preview card.** Rest the pointer on an event card for a moment and a preview card appears: the title, the time range (plus the date when it is not today), the calendar, the location and attendees when present, and Join / Remind buttons. It is suppressed while you drag a card, so reordering stays clean.
+
+### Changed
+
+- Technical (P16): the palette's results surface is now an `egui::Area` anchored below the search pill (legacy floating Window kept as a one-frame fallback until the pill lays out); rows gained the keyboard-highlight affordance (`search_hit_row`); entry = 180 ms opacity-only (panel grammar, tier-aware via `motion_durations`); small-window overflow is clamped to the monitor; the hit-list logic (events / tasks / calendars partition, filter chips, saved searches) is unchanged.
+- Technical (P17): `HoverPreview` dwell state (450 ms) + `event_hover_preview` — a 348 px, 16 px-radius elevated Area (shadow, opacity enter) below the card (flipped above near the screen bottom); Join opens the first conference entry point in the system browser, Remind opens the per-calendar reminder editor; suppressed while a press or grid drag is active and cleared when the pointer leaves the painted anchor rect.
+- New i18n key `preview.remind` (en/ru/uk/de + TS mirror + smoke list).
+
 ## [0.27.0] - 2026-12-27
 
 ### Highlights
