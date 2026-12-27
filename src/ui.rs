@@ -168,7 +168,7 @@ pub const HOUR_PX: f32 = 60.0;
 /// Day-header row, all-day strip row and bottom padding of the grid
 /// allocation — shared by `time_grid` and the scroll-target estimate
 /// (`scroll_target_px`) so the two can never drift apart (task D6/N29).
-const GRID_HEADER_H: f32 = 20.0;
+const GRID_HEADER_H: f32 = 36.0;
 /// Height of one all-day row (design-copy D19: strip height = rows × 24px;
 /// chips 21px rounded-md).
 const ALL_DAY_ROW_H: f32 = 24.0;
@@ -6939,6 +6939,36 @@ fn scroll_target_px(now_min: f32, strip_h: f32, viewport_h: f32, hour_px: f32) -
     desired.clamp(0.0, (content_h - viewport_h).max(0.0))
 }
 
+/// 0.30.0 (P24): the tasks whose due date falls on a visible day, in
+/// (day, original) order — one extra all-day-strip row per task, the chip
+/// painted into the due day's column. Gated by the persisted
+/// `show_tasks_in_allday` switch (default ON — the settings-row pattern);
+/// shared by the strip paint in `time_grid` and the scroll-target estimate
+/// in `week_day_grid` so neither can drift from the other.
+fn allday_task_strip(app: &GCalendarApp, days: &[NaiveDate]) -> (Vec<usize>, Vec<u32>) {
+    let show = db_setting(app, "show_tasks_in_allday")
+        .map(|v| v == "1")
+        .unwrap_or(true);
+    if !show {
+        return (Vec::new(), Vec::new());
+    }
+    let tz = app.display_tz.as_deref();
+    let mut task_idx: Vec<usize> = Vec::new();
+    let mut day_of: Vec<u32> = Vec::new();
+    for (di, day) in days.iter().enumerate() {
+        for (i, t) in app.tasks.iter().enumerate() {
+            if t.due
+                .as_ref()
+                .is_some_and(|due| local_date(tz, due) == *day)
+            {
+                task_idx.push(i);
+                day_of.push(di as u32);
+            }
+        }
+    }
+    (task_idx, day_of)
+}
+
 /// Packed all-day span for rendering in the strip.
 /// Contains the event, its assigned row, and geometry (left/width %).
 #[derive(Debug, Clone)]
@@ -7070,10 +7100,16 @@ fn week_day_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[
         // the extra occurrence pass (shared `pack_all_day_strip` rollup).
         let (from, to) = range(app);
         let (_, total_rows) = pack_all_day_strip(&app.occurrences(from, to), days, tz_ref);
-        let strip_h = if total_rows > 0 {
-            total_rows as f32 * ALL_DAY_ROW_H
-        } else {
-            0.0
+        let strip_h = {
+            let mut h = if total_rows > 0 {
+                total_rows as f32 * ALL_DAY_ROW_H
+            } else {
+                0.0
+            };
+            // 0.30.0 (P24): the task rows sit below the event rows — the
+            // scroll target must leave room for them too.
+            h += allday_task_strip(app, days).0.len() as f32 * ALL_DAY_ROW_H;
+            h
         };
         let target = scroll_target_px(
             now_min,
@@ -7178,8 +7214,14 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
     // Strip height = rows × 24px; chips 21px rounded-md.
     let (packed_spans, total_rows) = pack_all_day_strip(&occ, days, tz_ref);
     let has_all_day = !packed_spans.is_empty();
-    let all_day_h = if has_all_day {
-        total_rows as f32 * ALL_DAY_ROW_H
+    // 0.30.0 (P24): task chips own the rows below the all-day event rows;
+    // the strip height (and the scroll math that mirrors it) counts both.
+    let (task_strip_idx, task_day_of) = allday_task_strip(app, days);
+    let has_tasks = !task_strip_idx.is_empty();
+    let strip_rows = total_rows + task_strip_idx.len() as i32;
+    let has_strip = has_all_day || has_tasks;
+    let all_day_h = if has_strip {
+        strip_rows as f32 * ALL_DAY_ROW_H
     } else {
         0.0
     };
@@ -7195,20 +7237,60 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
     let now = Utc::now();
     let today = gcalendar_core::policy::local_date(tz_ref, &now);
 
+    // 0.30.0 (P22): the per-day header is now the reference's weekday-over-
+    // date-circle layout — weekday name (10 px, uppercase) above the date
+    // numeral in a circle; today = filled accent circle with on-accent
+    // numeral, other days = numeral only. The display-timezone's short city
+    // name sits right-aligned in the gutter corner (the grid already renders
+    // in `display_tz`).
     for (i, d) in days.iter().enumerate() {
         let x = rect.left() + gutter + i as f32 * col_w + col_w / 2.0;
         let is_today = *d == today;
+        let wd = gcalendar_i18n::weekday_name(&app.locale, d).to_uppercase();
         p.text(
-            Pos2::new(x, rect.top() + 5.0),
+            Pos2::new(x, rect.top() + 2.0),
             egui::Align2::CENTER_TOP,
-            format!("{} {}", gcalendar_i18n::weekday_name(&app.locale, d), d.day()),
-            FontId::monospace(11.0),
+            wd,
+            FontId::proportional(10.0),
             if is_today { t.accent } else { t.muted },
         );
+        let circle_c = Pos2::new(x, rect.top() + 26.0);
+        let circle_r = 10.0;
+        let num = d.day().to_string();
+        if is_today {
+            p.circle_filled(circle_c, circle_r, t.accent);
+            p.text(
+                circle_c,
+                egui::Align2::CENTER_CENTER,
+                num,
+                FontId::monospace(12.0),
+                t.on_accent,
+            );
+        } else {
+            p.text(
+                circle_c,
+                egui::Align2::CENTER_CENTER,
+                num,
+                FontId::monospace(13.0),
+                t.text,
+            );
+        }
     }
+    let tz_short = app
+        .display_tz
+        .as_deref()
+        .map(|s| s.rsplit('/').next().unwrap_or("UTC"))
+        .unwrap_or("UTC");
+    p.text(
+        Pos2::new(rect.left() + gutter - 4.0, rect.top() + 2.0),
+        egui::Align2::RIGHT_TOP,
+        tz_short.to_string(),
+        FontId::proportional(10.0),
+        t.muted,
+    );
 
     let strip_top = rect.top() + header_h;
-    if has_all_day {
+    if has_strip {
         let strip =
             Rect::from_min_size(Pos2::new(rect.left(), strip_top), Vec2::new(rect.width(), all_day_h));
         p.rect_filled(strip, 0.0, t.surface);
@@ -7217,8 +7299,9 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
             Stroke::new(1.0_f32, t.grid),
         );
 
-        // Draw horizontal row separators within the strip
-        for row in 1..total_rows {
+        // Draw horizontal row separators within the strip (event rows +
+        // 0.30.0 P24 task rows)
+        for row in 1..strip_rows {
             let y = strip_top + row as f32 * ALL_DAY_ROW_H;
             p.line(
                 vec![Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
@@ -7257,6 +7340,17 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
             let colors = card_colors(&color32_to_hex(fill), app.dark, CardStyle::Solid);
             let chip_bg = hex_color(&colors.bg, t.accent_container);
             let chip_fg = hex_color(&colors.fg, t.on_accent_container);
+            // 0.30.0 (P23): declined all-day chips render faded + strikethrough
+            // — the same treatment the timed cards already get (D2).
+            let account_email = app
+                .accounts
+                .iter()
+                .find(|a| a.id == span.event.account_id)
+                .map(|a| a.account_email.as_str());
+            let declined = card_declined(self_response_status(&span.event, account_email));
+            let chip_opacity = if declined { CARD_DECLINED_OPACITY } else { 1.0 };
+            let chip_bg = apply_opacity(chip_bg, chip_opacity);
+            let chip_fg = apply_opacity(chip_fg, chip_opacity);
 
             // Draw chip with rounded corners
             p.rect_filled(chip, corner_radius, chip_bg);
@@ -7296,13 +7390,93 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
             } else {
                 span.event.summary.clone()
             };
-            p.text(
+            let title_rect = p.text(
                 Pos2::new(chip.left() + 8.0, chip.center().y),
                 egui::Align2::LEFT_CENTER,
                 clip_text(&text, max_chars),
                 FontId::proportional(10.0),
                 chip_fg,
             );
+            if declined {
+                // 0.30.0 (P23): line-through across the title galley (the
+                // timed-card idiom).
+                let sy = title_rect.center().y;
+                p.line(
+                    vec![Pos2::new(title_rect.left(), sy), Pos2::new(title_rect.right(), sy)],
+                    Stroke::new(1.0_f32, chip_fg),
+                );
+            }
+        }
+
+        // 0.30.0 (P24): task chips — one row per task, the chip painted into
+        // the due day's column. 10 px checkbox square (accent-filled + check
+        // glyph when done) + truncated 10 px title; done chips are muted
+        // with a line-through. Pressing a chip toggles completion (the
+        // press block below hit-tests the same geometry).
+        for (ri, &ti) in task_strip_idx.iter().enumerate() {
+            let task = &app.tasks[ti];
+            let done = task.status == TaskStatus::Completed;
+            let row_top =
+                strip_top + (total_rows + ri as i32) as f32 * ALL_DAY_ROW_H;
+            let task_chip_h = 21.0;
+            let chip_y = row_top + (ALL_DAY_ROW_H - task_chip_h) / 2.0;
+            let di = task_day_of[ri] as usize;
+            let col_content_w = (col_w - 6.0).max(24.0);
+            let chip_left = rect.left() + gutter + di as f32 * col_w + 3.0;
+            let chip_width = col_content_w;
+            let chip = Rect::from_min_size(
+                Pos2::new(chip_left, chip_y),
+                Vec2::new(chip_width, task_chip_h),
+            );
+            p.rect_filled(chip, 4.0, t.surface);
+            p.rect_stroke(
+                chip.shrink(0.5),
+                4.0,
+                Stroke::new(1.0_f32, if done { t.border } else { t.muted }),
+                egui::StrokeKind::Middle,
+            );
+            let sq = Rect::from_min_size(
+                Pos2::new(chip.left() + 6.0, chip.center().y - 5.0),
+                Vec2::splat(10.0),
+            );
+            if done {
+                p.rect_filled(sq, 2.0, t.accent);
+                p.text(
+                    sq.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "✓",
+                    FontId::proportional(8.0),
+                    t.on_accent,
+                );
+            } else {
+                p.rect_stroke(
+                    sq.shrink(0.5),
+                    2.0,
+                    Stroke::new(1.0_f32, t.muted),
+                    egui::StrokeKind::Middle,
+                );
+            }
+            let title = clip_text(
+                &task.title,
+                ((chip.width() - 32.0) / 5.0).max(3.0) as usize,
+            );
+            let fg = if done { t.muted } else { t.text };
+            let title_rect = p.text(
+                Pos2::new(chip.left() + 22.0, chip.center().y),
+                egui::Align2::LEFT_CENTER,
+                title,
+                FontId::proportional(10.0),
+                fg,
+            );
+            if done {
+                p.line(
+                    vec![
+                        Pos2::new(title_rect.left(), title_rect.center().y),
+                        Pos2::new(title_rect.right(), title_rect.center().y),
+                    ],
+                    Stroke::new(1.0_f32, t.muted),
+                );
+            }
         }
     }
 
@@ -7495,6 +7669,32 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
         None
     };
 
+    // 0.30.0 (P24): hit-test the task chips (the same geometry the paint
+    // pass above used) — a press toggles completion instead of starting a
+    // strip drag.
+    let hit_task_chip = |pos: Pos2| -> Option<usize> {
+        if !has_tasks || pos.y < strip_top || pos.y >= top {
+            return None;
+        }
+        for (ri, &ti) in task_strip_idx.iter().enumerate() {
+            let row_top =
+                strip_top + (total_rows + ri as i32) as f32 * ALL_DAY_ROW_H;
+            let task_chip_h = 21.0;
+            let chip_y = row_top + (ALL_DAY_ROW_H - task_chip_h) / 2.0;
+            let di = task_day_of[ri] as usize;
+            let col_content_w = (col_w - 6.0).max(24.0);
+            let chip_left = rect.left() + gutter + di as f32 * col_w + 3.0;
+            let chip = Rect::from_min_size(
+                Pos2::new(chip_left, chip_y),
+                Vec2::new(col_content_w, task_chip_h),
+            );
+            if chip.contains(pos) {
+                return Some(ti);
+            }
+        }
+        None
+    };
+
     // Drop a drag stamped by an earlier view/anchor (view switch mid-drag).
     if let Some(d) = &app.grid_drag
         && (d.view != app.view || d.anchor != app.anchor)
@@ -7520,7 +7720,20 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
         } else if pos.y < top {
             // All-day strip: a press on an existing chip reschedules that
             // event; an empty cell drag-creates for the pressed column.
-            if let Some((row, span_idx)) = hit_test_all_day_chip(pos) {
+            // 0.30.0 (P24): a press on a task chip toggles that task's
+            // completion (durable — store + outbox, FR-6) and does NOT
+            // start a drag gesture.
+            if let Some(ti) = hit_task_chip(pos) {
+                let mut task = app.tasks[ti].clone();
+                task.status = if task.status == TaskStatus::Completed {
+                    TaskStatus::NeedsAction
+                } else {
+                    TaskStatus::Completed
+                };
+                let updated = task.clone();
+                app.tasks[ti] = task;
+                app.persist_task_update(&updated);
+            } else if let Some((row, span_idx)) = hit_test_all_day_chip(pos) {
                 let span = &packed_spans[span_idx];
                 let ev = &span.event;
                 app.grid_card_drag = Some(GridCardDragState {
@@ -17603,25 +17816,37 @@ mod tests {
 
     #[test]
     fn scroll_target_px_puts_now_minus_2h_at_the_top() {
-        // viewport 500 px → content = 20 + 0 + 24×60 + 6 = 1466, max 966
+        // 0.30.0 (P22): expressed in GRID_HEADER_H (the 20 → 36 bump moved
+        // every number below with it — keep the const, not a literal).
+        let h = GRID_HEADER_H;
+        // viewport 500 px → content = h + 0 + 24×60 + 6, max 982 (h = 36)
         let vp = 500.0;
-        // 12:00 → 10:00 at the top: header 20 + 10 h × 60 = 620 (≤ max)
-        assert_eq!(scroll_target_px(12.0 * 60.0, 0.0, vp, HOUR_PX), 620.0);
+        // 12:00 → 10:00 at the top: header h + 10 h × 60 (≤ max)
+        assert_eq!(scroll_target_px(12.0 * 60.0, 0.0, vp, HOUR_PX), h + 600.0);
         // the all-day strip shifts the target by its row height (now 24px)
-        assert_eq!(scroll_target_px(12.0 * 60.0, ALL_DAY_H, vp, HOUR_PX), 644.0);
-        // 14:37 → desired 20 + 757 = 777 ≤ max 966 → unclamped
-        let want = (20.0 + 757.0 / 60.0 * HOUR_PX).min(966.0);
+        assert_eq!(
+            scroll_target_px(12.0 * 60.0, ALL_DAY_H, vp, HOUR_PX),
+            h + 600.0 + ALL_DAY_H
+        );
+        // 14:37 → desired h + 757 px ≤ max → unclamped
+        let want = (h + 757.0 / 60.0 * HOUR_PX).min((h + 1440.0 + GRID_PAD_H - vp).max(0.0));
         assert!((scroll_target_px(14.0 * 60.0 + 37.0, 0.0, vp, HOUR_PX) - want).abs() < 1e-3);
         // before 02:00 → now − 2 h is above midnight → top of the grid
         assert_eq!(scroll_target_px(60.0, 0.0, vp, HOUR_PX), 0.0);
         // late at night the target sits at the bottom clamp
-        assert_eq!(scroll_target_px(23.0 * 60.0 + 59.0, 0.0, vp, HOUR_PX), 966.0);
+        assert_eq!(
+            scroll_target_px(23.0 * 60.0 + 59.0, 0.0, vp, HOUR_PX),
+            h + 1440.0 + GRID_PAD_H - vp
+        );
         // a viewport taller than the content never scrolls
         assert_eq!(scroll_target_px(14.0 * 60.0 + 37.0, 0.0, 1600.0, HOUR_PX), 0.0);
-        // 0.25.0 (P1): compact density shrinks the content — 20 + 24×44 + 6
-        // = 1082, max 582 at the same viewport; 12:00 → 20 + 10 h × 44 = 460
-        // (≤ max → unclamped; the row height really did shrink).
-        assert_eq!(scroll_target_px(12.0 * 60.0, 0.0, vp, hour_px(true)), 460.0);
+        // 0.25.0 (P1): compact density shrinks the content — h + 24×44 + 6
+        // (max at the same viewport); 12:00 → h + 10 h × 44 (≤ max →
+        // unclamped; the row height really did shrink).
+        assert_eq!(
+            scroll_target_px(12.0 * 60.0, 0.0, vp, hour_px(true)),
+            h + 10.0 * 44.0
+        );
     }
 
     #[test]

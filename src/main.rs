@@ -2023,6 +2023,8 @@ impl GCalendarApp {
     ///    (which turns it into the `now − 2 h` scroll offset). Mirroring
     ///    `view`/`anchor` here keeps every change path covered; the `None`
     ///    initial mirrors make the very first pass request the boot scroll.
+    ///    0.30.0 (P25): a pure Day↔Week switch (anchor unchanged) skips the
+    ///    jump so the grid keeps its scroll offset.
     /// 2. **Now-line repaint cadence**: the existing refreshes are far too
     ///    coarse for a clock line (sync poll 180 s, reminder tick 30 s), so
     ///    while a week/day view is on screen the UI wakes once per second —
@@ -2033,10 +2035,20 @@ impl GCalendarApp {
     ///    clock-driven there anyway.
     fn track_grid_scroll(&mut self, ctx: &egui::Context) {
         if self.seen_view != Some(self.view) || self.seen_anchor != Some(self.anchor) {
+            // 0.30.0 (P25): read the OLD values first — a pure Day↔Week
+            // switch (anchor unchanged, both sides day/week views) keeps the
+            // grid's scroll offset; only boot (seen_* is None) and an
+            // anchor/date change jump to the now-line.
+            let pure_view_switch = self.seen_view.is_some()
+                && matches!(
+                    self.seen_view,
+                    Some(ViewMode::Day) | Some(ViewMode::Week)
+                )
+                && self.seen_anchor == Some(self.anchor);
             self.seen_view = Some(self.view);
             self.seen_anchor = Some(self.anchor);
             if matches!(self.view, ViewMode::Week | ViewMode::Day) {
-                self.grid_scroll_pending = true;
+                self.grid_scroll_pending = !pure_view_switch;
             }
             // Close month overflow popover on view or anchor change (task D17)
             self.month_overflow = None;

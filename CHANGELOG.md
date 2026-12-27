@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.30.0] - 2026-12-27
+
+### Highlights
+
+- **The week/day header reads like a date picker.** Each day column now shows the weekday name above a date numeral in a circle — today's day sits in a filled accent circle; the grid's corner shows the display timezone's short city name (e.g. "Kyiv").
+- **Declined all-day events are visibly declined.** All-day chips for events you declined now render faded with a strikethrough title — the same treatment timed cards already had.
+- **Due tasks appear in the all-day strip.** Tasks whose due date falls on a visible day render as compact chips below the all-day event rows: a 10 px checkbox (accent-filled with a check when done) + truncated title; clicking a chip toggles completion (stored + synced like every other task change). Done chips are muted with a line-through. The existing "Show tasks in the all-day strip" setting (on by default) gates the feature.
+- **Switching between day and week no longer yanks you to "now".** A pure Day↔Week switch (same date) keeps the grid's scroll position; boot and date changes still jump to the current time.
+
+### Changed
+
+- Technical (P22–P25): the per-day header is the reference's weekday-over-date-circle layout (weekday 10 px uppercase, numeral 12 px inside a 20 px circle, today = accent fill + on-accent numeral, others = plain numeral); GRID_HEADER_H bumped 20 → 36 px (the scroll-target math and the all-day strip top both mirror the constant, the `scroll_target_px` test is now expressed in the constant); the gutter corner paints `display_tz`'s short city name (`rsplit('/').next()`, "UTC" fallback). All-day chips compute the declined state with the same `self_response_status` + `card_declined` helpers as the timed cards and paint at CARD_DECLINED_OPACITY with a 1 px title strikethrough. Task chips own the rows below the event rows in the strip (`allday_task_strip` shared by the strip paint and the scroll-target estimate so they cannot drift); a press on a chip toggles the task through `persist_task_update` (durable + outbox, FR-6) without starting a strip drag. `track_grid_scroll` now sets `grid_scroll_pending` only for boot/anchor changes — a pure Day↔Week switch (both sides day/week, anchor unchanged) keeps the ScrollArea offset.
+
 ## [0.29.0] - 2026-12-27
 
 ### Highlights
