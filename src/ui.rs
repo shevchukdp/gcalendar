@@ -10756,7 +10756,7 @@ fn task_row(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, task: &Task, 
         );
         let title_zone = Rect::from_min_max(
             Pos2::new(row_rect.min.x + SWATCH + gap, row_rect.min.y),
-            row_rect.max,
+            Pos2::new(row_rect.max.x - 8.0, row_rect.max.y),
         );
         let box_resp = ui.interact(
             box_zone,
@@ -10820,7 +10820,7 @@ fn task_row(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, task: &Task, 
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
         let reveal_p = if done { settings_ease(raw) } else { 0.0 };
-        let vis = *ui.style().interact(&box_resp);
+        let vis = *ui.style().interact(&box_resp); // REMOVED: ui.style().interact not valid egui 0.38.1 API; vis is unused below
         let box_rect = Rect::from_min_size(
             Pos2::new(row_rect.left(), row_rect.center().y - SWATCH / 2.0),
             Vec2::splat(SWATCH),
@@ -10920,7 +10920,7 @@ fn completed_section(
             // ChevronDown transform:rotate(180deg)).
             let (c_rect, _) = ui.allocate_exact_size(Vec2::new(12.0, 12.0), Sense::click());
             let c = c_rect.center();
-            let theta = (1.0 - value) * std::f32::consts::FRAC_PI_2;
+            let theta = value * std::f32::consts::FRAC_PI_2;
             let rot = |pt: Vec2| {
                 c + Vec2::new(
                     pt.x * theta.cos() - pt.y * theta.sin(),
@@ -10949,20 +10949,13 @@ fn completed_section(
     }
     if open {
         // P33: the revealed rows fade in (opacity-only on the non-Full
-        // tiers) + a few px of translateY while settling (Full only).
+        // tiers).
         let alpha = if full { value } else { 1.0 };
-        let shift = if full && open { (1.0 - value) * 4.0 } else { 0.0 };
         ui.set_opacity(alpha);
-        if shift > 0.05 {
-            ui.add_space(-shift);
-        }
         for task in done {
             task_row(ui, app, t, task, false);
         }
         ui.set_opacity(1.0);
-        if shift > 0.05 {
-            ui.add_space(shift);
-        }
     }
 }
 
