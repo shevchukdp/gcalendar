@@ -2916,18 +2916,18 @@ impl GCalendarApp {
                 return;
             }
         };
+        self.import_ics_content(&content);
+    }
+
+    /// 0.34.0 (P34): the shared .ics text pipeline — parse_ics_in + UID dedup
+    /// + validate + persist_event/events.push (the modal path and the
+    /// dropped-file path both go through this). Returns (imported, skipped,
+    /// failed); Err carries the parse error message (ics.parse_error arg).
+    fn import_ics_body(&mut self, content: &str) -> Result<(usize, usize, usize), String> {
         let acc = self.import_target_account();
         let calendar = self.import_target_calendar(&acc);
-        let imp = match gcalendar_core::parse_ics_in(&content, &acc, &calendar) {
-            Ok(imp) => imp,
-            Err(err) => {
-                self.status_line = gcalendar_i18n::fmt_msg(
-                    &gcalendar_i18n::tr(&self.locale, "ics.parse_error").unwrap_or_default(),
-                    &[&err.to_string()],
-                );
-                return;
-            }
-        };
+        let imp = gcalendar_core::parse_ics_in(content, &acc, &calendar)
+            .map_err(|err| err.to_string())?;
         // Existing UIDs on the target account: a re-import of the same file
         // must skip, not duplicate. The DB is the source of truth when
         // present; the in-memory list covers a DB-less app.
@@ -2964,8 +2964,123 @@ impl GCalendarApp {
             imported += 1;
         }
         let skipped = duplicate_skips + imp.warnings.len();
-        self.status_line = self.ics_import_summary(imported, skipped, failed);
-        self.ics_import_ok = true;
+        Ok((imported, skipped, failed))
+    }
+
+    /// 0.34.0 (P34): the import-context entry (modal Enter / button, file
+    /// path, dropped .ics): formats the aggregate summary or the parse error
+    /// into status_line.
+    pub fn import_ics_content(&mut self, content: &str) {
+        self.ics_import_ok = false;
+        match self.import_ics_body(content) {
+            Ok((imported, skipped, failed)) => {
+                self.status_line = self.ics_import_summary(imported, skipped, failed);
+                self.ics_import_ok = true;
+            }
+            Err(err) => {
+                self.status_line = gcalendar_i18n::fmt_msg(
+                    &gcalendar_i18n::tr(&self.locale, "ics.parse_error").unwrap_or_default(),
+                    &[&err],
+                );
+            }
+        }
+    }
+
+    /// 0.34.0 (P34): dropped .ics files import — the SAME pipeline as the
+    /// modal (parse_ics_in -> dedup_by_uid -> validate -> persist_event +
+    /// events.push). Only names ending with `.ics` (ASCII case-insensitive)
+    /// are imported; other dropped files are ignored (documented deviation:
+    /// silent, no extra i18n key). Totals aggregate across all dropped .ics
+    /// files into ONE status line; a parse error counts as one failed.
+    pub fn handle_dropped_ics_files(
+        &mut self,
+        files: Vec<(String, Vec<u8>)>,
+    ) -> (usize, usize, usize) {
+        let mut imported = 0usize;
+        let mut skipped = 0usize;
+        let mut failed = 0usize;
+        let mut parse_err: Option<String> = None;
+        let mut any_ics = false;
+        for (name, bytes) in files {
+            if !name.to_lowercase().ends_with(".ics") {
+                continue;
+            }
+            any_ics = true;
+            let content = String::from_utf8_lossy(&bytes);
+            match self.import_ics_body(&content) {
+                Ok((i, s, f)) => {
+                    imported += i;
+                    skipped += s;
+                    failed += f;
+                }
+                Err(err) => {
+                    failed += 1;
+                    parse_err = Some(err);
+                }
+            }
+        }
+        if !any_ics {
+            // nothing to report (no .ics named file among the dropped files)
+            return (0, 0, 0);
+        }
+        self.ics_import_ok = imported > 0;
+        if imported == 0 && skipped == 0 && failed == 0 {
+            // parsed .ics files with zero events -> the modal's no-events
+            // message (ics.parse_error + ics.no_events combo)
+            self.status_line = self.ics_import_summary(0, 0, 0);
+        } else if imported == 0 && skipped == 0 && failed > 0 {
+            // only failures (parse errors)
+            self.status_line = gcalendar_i18n::fmt_msg(
+                &gcalendar_i18n::tr(&self.locale, "ics.parse_error").unwrap_or_default(),
+                &[&parse_err.unwrap_or_default()],
+            );
+        } else {
+            self.status_line = self.ics_import_summary(imported, skipped, failed);
+        }
+        (imported, skipped, failed)
+    }
+
+    /// 0.34.0 (P34): poll the frame's dropped files (egui-winit emits
+    /// WindowEvent::DroppedFile -> raw.dropped_files; desktop only — this
+    /// build has no wasm target). Only `.ics` names are considered; a read
+    /// error surfaces as empty bytes -> parse error path.
+    fn handle_dropped_ics(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<(String, Result<Vec<u8>, String>)> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter(|d| {
+                    d.path()
+                        .display()
+                        .to_string()
+                        .to_lowercase()
+                        .ends_with(".ics")
+                })
+                .map(|d| (d.path().display().to_string(), d.bytes()))
+                .collect()
+        });
+        if dropped.is_empty() {
+            return;
+        }
+        let mut pairs: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut read_err: Option<String> = None;
+        for (name, res) in dropped {
+            match res {
+                Ok(b) => pairs.push((name, b)),
+                Err(e) => read_err = Some(e),
+            }
+        }
+        let (imported, skipped, failed) = self.handle_dropped_ics_files(pairs);
+        if imported + skipped + failed == 0
+            && let Some(e) = read_err
+        {
+            self.status_line = gcalendar_i18n::fmt_msg(
+                &gcalendar_i18n::tr(&self.locale, "ics.parse_error").unwrap_or_default(),
+                &[&e],
+            );
+            self.ics_import_ok = false;
+        }
+        ctx.request_repaint();
     }
 
     /// Localized "imported / skipped / failed" summary for the status line.
@@ -4758,6 +4873,9 @@ impl eframe::App for GCalendarApp {
         // task D6/N29: after the shortcuts, so a key-driven view/anchor switch
         // is detected in the same pass and scrolls on this frame's `ui`.
         self.track_grid_scroll(ctx);
+        // 0.34.0 (P34): dropped .ics files import (raw.dropped_files; desktop
+        // only). Runs before ui() so the import lands in the same frame.
+        self.handle_dropped_ics(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -6175,6 +6293,109 @@ END:VCALENDAR
         app.submit_ics_import();
         assert!(app.ics_import_ok, "status: {}", app.status_line);
         assert!(app.ics_import_path.is_empty(), "cleared on success");
+    }
+
+    // ---- 0.34.0 (P34): dropped .ics files import ----
+
+    #[test]
+    fn dropped_ics_files_import_through_the_same_pipeline() {
+        let mut app = ics_app("local");
+        let before = app.events.len();
+        let (i, s, f) = app.handle_dropped_ics_files(vec![
+            ("/tmp/data.ics".to_string(), ICS_TWO.as_bytes().to_vec()),
+        ]);
+        assert_eq!((i, s, f), (2, 0, 0));
+        assert_eq!(app.events.len(), before + 2, "status: {}", app.status_line);
+        assert!(app.ics_import_ok);
+        assert!(app.status_line.contains('2'), "{}", app.status_line);
+    }
+
+    #[test]
+    fn dropped_ics_files_ignore_non_ics_and_accept_case_variant() {
+        let mut app = ics_app("local");
+        let before = app.events.len();
+        // non-ics only -> ignored, no-op
+        let r = app.handle_dropped_ics_files(vec![("notes.txt".to_string(), b"hello".to_vec())]);
+        assert_eq!(r, (0, 0, 0));
+        assert_eq!(app.events.len(), before);
+        // .ICS uppercase extension -> imported
+        let r = app.handle_dropped_ics_files(vec![
+            ("EVENT.ICS".to_string(), ICS_TWO.as_bytes().to_vec()),
+        ]);
+        assert_eq!(r, (2, 0, 0));
+        assert_eq!(app.events.len(), before + 2);
+    }
+
+    #[test]
+    fn dropped_ics_files_parse_error_is_counted_failed() {
+        let mut app = wizard_test_app();
+        app.locale = "uk".into();
+        let bad = b"BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:bad\nDTSTART:not-a-date\nSUMMARY:Broken\nEND:VEVENT\nEND:VCALENDAR\n".to_vec();
+        let (i, s, f) = app.handle_dropped_ics_files(vec![("/tmp/bad.ics".to_string(), bad)]);
+        assert_eq!((i, s, f), (0, 0, 1));
+        let tpl = gcalendar_i18n::tr("uk", "ics.parse_error").unwrap();
+        let prefix = tpl.split("{}").next().unwrap();
+        assert!(app.status_line.starts_with(prefix), "{}", app.status_line);
+        assert!(!app.ics_import_ok);
+    }
+
+    #[test]
+    fn dropped_ics_files_empty_list_is_noop() {
+        let mut app = wizard_test_app();
+        let before = app.events.len();
+        let line = app.status_line.clone();
+        assert_eq!(app.handle_dropped_ics_files(Vec::new()), (0, 0, 0));
+        assert_eq!(app.events.len(), before);
+        assert_eq!(app.status_line, line);
+    }
+
+    #[test]
+    fn dropped_ics_files_aggregate_across_files() {
+        let mut app = ics_app("local");
+        let before = app.events.len();
+        let (i, s, f) = app.handle_dropped_ics_files(vec![
+            ("a.ics".to_string(), ICS_TWO.as_bytes().to_vec()),
+            ("b.ics".to_string(), ICS_TWO.as_bytes().to_vec()),
+        ]);
+        assert_eq!((i, s, f), (2, 2, 0), "second file dedups both UIDs");
+        assert_eq!(app.events.len(), before + 2);
+    }
+
+    #[test]
+    fn dropped_ics_files_via_raw_input_dropped_files() {
+        let mut app = ics_app("local");
+        let before = app.events.len();
+        let ctx = egui::Context::default();
+        let mut raw = wizard_raw_input(wizard_screen_size());
+        raw.dropped_files = vec![
+            std::sync::Arc::new(TestDrop {
+                path: std::path::PathBuf::from("/tmp/from-drop.ics"),
+                bytes: ICS_TWO.as_bytes().to_vec(),
+            }),
+            std::sync::Arc::new(TestDrop {
+                path: std::path::PathBuf::from("/tmp/ignore.txt"),
+                bytes: b"hi".to_vec(),
+            }),
+        ];
+        let mut out = ctx.run_pass(raw, |ctx| {
+            app.handle_dropped_ics(ctx);
+        });
+        out.textures_delta.clear();
+        assert_eq!(app.events.len(), before + 2, "status: {}", app.status_line);
+    }
+
+    #[derive(Debug)]
+    struct TestDrop {
+        path: std::path::PathBuf,
+        bytes: Vec<u8>,
+    }
+    impl egui::DroppedFile for TestDrop {
+        fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            Ok(self.bytes.clone())
+        }
     }
 
     // ---- credentials-wizard input (user report: "input form do not take
