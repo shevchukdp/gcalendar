@@ -458,8 +458,12 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
 
     // P4: the sidebar edge-detects the STORED `sidebar_open` flag — the D32
     // auto-collapse (viewport resize) stays a hard cut and never animates, so
-    // the floor logic at `sidebar_auto_collapsed` is untouched.
-    app.sidebar_anim.retarget(app.sidebar_open);
+    // the floor logic at `sidebar_auto_collapsed` is untouched. While the
+    // viewport is forcing the hard cut, retargets are skipped too — no
+    // animation state (or repaint loop) is restarted behind the closed panel.
+    if !crate::sidebar_auto_collapsed(viewport_width) {
+        app.sidebar_anim.retarget(app.sidebar_open);
+    }
     let sidebar_v = app.sidebar_anim.frame_value(&ctx, drawer_ms);
     let sidebar_w = if crate::sidebar_auto_collapsed(viewport_width) {
         0.0
@@ -14576,6 +14580,10 @@ fn motion_stage<R>(
 ) -> R {
     let shifted = egui::Rect::from_min_size(rect.min + egui::vec2(dx, 0.0), rect.size());
     let mut child = ui.new_child(egui::UiBuilder::new().id(egui::Id::new(id)).max_rect(shifted));
+    // The content drifts/fades INSIDE the panel boundary (the reference's
+    // `overflow: hidden`): without this clip the drifted content would bleed
+    // past the shrinking panel edge during P4/P5 collapse and P7 date slides.
+    child.set_clip_rect(rect);
     if opacity < 1.0 {
         child.multiply_opacity(opacity);
     }
