@@ -294,6 +294,7 @@ fn en() -> HashMap<&'static str, &'static str> {
         "detail.snap_motion" => "Snap {} min · motion {}",
         "motion.full" => "full",
         "motion.minimal" => "minimal",
+        "motion.reduced" => "reduced",
         "motion.off" => "off",
         "conflict.reason.both" => "both sides changed since the last pull",
         // validation (en values must match core::models::Event::validate)
@@ -1010,6 +1011,7 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "detail.snap_motion" => "шаг {} мин · анимация {}",
         "motion.full" => "полная",
         "motion.minimal" => "минимальная",
+        "motion.reduced" => "сокращённая",
         "motion.off" => "выкл",
         "conflict.reason.both" => "обе стороны изменялись после последней синхронизации",
         "validation.summary" => "название обязательно",
@@ -1706,6 +1708,7 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "detail.snap_motion" => "крок {} хв · анімація {}",
         "motion.full" => "повна",
         "motion.minimal" => "мінімальна",
+        "motion.reduced" => "зменшена",
         "motion.off" => "вимк",
         "conflict.reason.both" => "обидві сторони змінювались після останньої синхронізації",
         "validation.summary" => "назва обов’язкова",
@@ -2211,8 +2214,9 @@ fn native_extra(tag: &str, key: &str) -> Option<&'static str> {
     }
 }
 
-/// Locale month / weekday names for the long date form (§5.7).
-fn month_name(tag: &str, m: u32) -> &'static str {
+/// Locale month / weekday names for the long date form (§5.7). Also used by
+/// the P10 agenda date badge (the 1st-of-month label, "1 Dec" / "1 января").
+pub fn month_name(tag: &str, m: u32) -> &'static str {
     const EN_M: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     const RU_M: [&str; 12] = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
     const UK_M: [&str; 12] = ["січня", "лютого", "березня", "квітня", "травня", "червня", "липня", "серпня", "вересня", "жовтня", "листопада", "грудня"];
@@ -2483,6 +2487,7 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "detail.snap_motion" => "Raster {} Min. · Bewegung {}",
         "motion.full" => "voll",
         "motion.minimal" => "minimal",
+        "motion.reduced" => "reduziert",
         "motion.off" => "aus",
         "conflict.reason.both" => "beide Seiten haben sich seit dem letzten Abruf geändert",
         "validation.summary" => "Titel ist erforderlich",
@@ -3653,6 +3658,7 @@ mod tests {
             "detail.snap_motion",
             "motion.full",
             "motion.minimal",
+            "motion.reduced",
             "motion.off",
             "conflict.reason.both",
             // validation

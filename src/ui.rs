@@ -114,6 +114,13 @@ const MOTION_CHECK_MS: u32 = 160;
 // ----- 6-duration motion set (minimal tier, exact table) -----
 // 0.20.0: canonical order press, popover, modal, drawer, view, check.
 const MOTION_MINIMAL_MS: [u32; 6] = [90, 120, 120, 140, 100, 100];
+
+// ----- 6-duration motion set (reduced motion via OS preference) -----
+// P14: When OS prefers reduced motion and user hasn't explicitly set a tier,
+// clamp to these shorter durations (ref app.css:191-200).
+// 0/110/110/120/90/90 ms per design copy.
+const MOTION_REDUCED_MS: [u32; 6] = [0, 110, 110, 120, 90, 90];
+
 const MOTION_IDX_POPOVER: usize = 1;
 /// 0.21.0: modal fade-in slot (`--dur-modal`; now used by [`show_modal`]).
 const MOTION_IDX_MODAL: usize = 2;
@@ -409,11 +416,34 @@ fn gm3_style(dark: bool) -> egui::Style {
 
 /// DESIGN.md typography. The web shell uses the `Plus Jakarta Sans → Inter →
 /// Segoe UI Variable Text → Segoe UI` stack (see `src/app.css`); egui keeps its
-/// bundled offline fonts, where `Monospace` (Hack) gives the tabular figures the
-/// time gutters and numerals need.
+/// bundled offline fonts. P12: Inter family is installed as the proportional font
+/// (bundled TTF), while `Monospace` (Hack) remains for tabular figures in time
+/// gutters and numerals.
 fn install_fonts(ctx: &egui::Context) {
-    ctx.set_fonts(egui::FontDefinitions::default());
+    let mut fonts = egui::FontDefinitions::default();
+    // P12: 0.27.0 — the reference design system's UI face (the Inter family,
+    // OFL-licensed, `packaging/fonts/Inter-Regular.ttf` + `packaging/fonts/OFL.txt`)
+    // becomes the proportional family. `Monospace` (Hack) stays first in the
+    // monospace list so the tabular-figure numerals (time gutters, countdowns,
+    // the P10 date badges) keep their aligned digit columns.
+    fonts.font_data.insert(
+        "Inter".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(&INTER_TTF)),
+    );
+    fonts
+        .families
+        .get_mut(&egui::FontFamily::Proportional)
+        .unwrap()
+        .insert(0, "Inter".to_owned());
+    fonts
+        .families
+        .get_mut(&egui::FontFamily::Monospace)
+        .unwrap()
+        .insert(0, "Hack".to_owned());
+    ctx.set_fonts(fonts);
 }
+
+const INTER_TTF: &[u8] = include_bytes!("../packaging/fonts/Inter-Regular.ttf");
 
 fn txt(s: impl Into<String>, size: f32, color: Color32) -> RichText {
     RichText::new(s.into()).size(size).color(color)
@@ -426,6 +456,25 @@ fn strong(s: impl Into<String>, size: f32, color: Color32) -> RichText {
 /// Tabular figures (DESIGN.md): the monospace family keeps digit columns aligned.
 fn num(s: impl Into<String>, size: f32, color: Color32) -> RichText {
     RichText::new(s.into()).font(FontId::monospace(size)).color(color)
+}
+
+/// P13: 0.27.0 — the `:focus-visible` ring (the reference design system draws
+/// a 2 px accent ring with a 2 px offset around focused high-value controls).
+/// egui has no global focus-ring style API, so the ring is painted manually
+/// with the widget's painter *after* the content (high z within the frame)
+/// and only while `focused`. Applied to the named surfaces only — the
+/// search pill (which doubles as the command-palette query field), the
+/// quick-add title field, and the modal dialog inputs.
+fn draw_focus_ring(ui: &egui::Ui, widget_rect: egui::Rect, focused: bool, t: &Tokens) {
+    if !focused || widget_rect.width() <= 0.0 || widget_rect.height() <= 0.0 {
+        return;
+    }
+    // 2 px offset (expand each side by 2) + 2 px stroke, matching the
+    // reference ring geometry; the `Outside` stroke kind keeps the ring
+    // entirely clear of the control's own border.
+    let ring = widget_rect.expand(2.0);
+    ui.painter()
+        .rect_stroke(ring, 2.0, egui::Stroke::new(2.0, t.accent), egui::StrokeKind::Outside);
 }
 
 /// Draws one frame. egui 0.38 hands the app the root [`egui::Ui`] (no margin,
@@ -494,7 +543,9 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
                 // none). Off never gets here with v < 1.
                 let (drift, opacity) = match app.animation {
                     crate::MotionMode::Full => (-PANEL_CONTENT_DRIFT_PX * (1.0 - sidebar_v), 1.0),
-                    crate::MotionMode::Minimal => (0.0, sidebar_v),
+                    // P14: Reduced strips the transform (the reference's
+                    // reduced-motion block keeps only the opacity fade).
+                    crate::MotionMode::Minimal | crate::MotionMode::Reduced => (0.0, sidebar_v),
                     crate::MotionMode::Off => (0.0, 1.0),
                 };
                 let stage = ui.available_rect_before_wrap();
@@ -581,7 +632,7 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
                         DETAIL_PANEL_WIDTH * (1.0 - detail_v),
                         0.4 + 0.6 * detail_v,
                     ),
-                    crate::MotionMode::Minimal => (0.0, detail_v),
+                    crate::MotionMode::Minimal | crate::MotionMode::Reduced => (0.0, detail_v),
                     crate::MotionMode::Off => (0.0, 1.0),
                 };
                 let stage = ui.available_rect_before_wrap();
@@ -625,7 +676,8 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
                 // translateX(+20px)); Minimal degrades to opacity-only.
                 let (drift, opacity) = match app.animation {
                     crate::MotionMode::Full => (PANEL_CONTENT_DRIFT_PX * (1.0 - rail_v), 1.0),
-                    crate::MotionMode::Minimal => (0.0, rail_v),
+                    // P14: Reduced strips the transform (opacity fade only).
+                    crate::MotionMode::Minimal | crate::MotionMode::Reduced => (0.0, rail_v),
                     crate::MotionMode::Off => (0.0, 1.0),
                 };
                 let stage = ui.available_rect_before_wrap();
@@ -4082,11 +4134,13 @@ fn calendar_share_modal(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens)
             // Invite row: email field + role dropdown.
             ui.label(txt(tr("calendar.share.invite"), 12.0, t.muted));
             ui.horizontal(|ui| {
-                ui.add(
+                let email_resp = ui.add(
                     egui::TextEdit::singleline(&mut invite_email)
                         .hint_text(tr("calendar.share.email_placeholder"))
                         .desired_width(180.0),
                 );
+                // P13: 0.27.0 — focus-visible ring on the modal dialog input.
+                draw_focus_ring(ui, email_resp.rect, email_resp.has_focus(), t);
                 egui::ComboBox::from_id_salt("calendar-share-role")
                     .selected_text(tr(invite_role.label_key()))
                     .show_ui(ui, |ui| {
@@ -4412,7 +4466,7 @@ fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
         } else {
             Stroke::new(1.0, t.border)
         };
-        Frame::NONE
+        let pill_resp = Frame::NONE
             .fill(t.surface)
             .stroke(search_stroke)
             .corner_radius(18.0)
@@ -4473,6 +4527,10 @@ fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                     }
                 });
             });
+        // P13: 0.27.0 — focus-visible ring. The search pill doubles as the
+        // command palette's query field (Ctrl+K opens the palette over this
+        // same input), so one ring covers both named P13 surfaces.
+        draw_focus_ring(ui, pill_resp.response.rect, focused, &t);
 
         // ---- right cluster (right-to-left insertion order) ----------------
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -4685,6 +4743,16 @@ fn fmt_day(tag: &str, d: NaiveDate) -> String {
 /// The short date form already carries the year, so no extra suffix is added.
 fn fmt_day_year(tag: &str, d: NaiveDate) -> String {
     fmt_day(tag, d)
+}
+
+/// P10: 0.27.0 — the agenda date badge (1st-of-month label). Uses the
+/// i18n crate's localized short month names ("1 Dec" / "1 января").
+fn agenda_badge_text(tag: &str, d: NaiveDate) -> String {
+    if d.day() == 1 {
+        format!("{} {}", d.day(), gcalendar_i18n::month_name(tag, d.month()))
+    } else {
+        d.day().to_string()
+    }
 }
 
 fn first_of_month(d: NaiveDate) -> NaiveDate {
@@ -9267,6 +9335,11 @@ fn agenda_view(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
         .collect();
     rows.extend(vault_events.iter().cloned().map(AgendaRow::Vault));
     rows.sort_by(|a, b| a.sort_key(tz).cmp(&b.sort_key(tz)));
+    // P10: today's agenda group gets the emphasized date badge. `today` is
+    // Copy (NaiveDate), so the scroll closure captures it without borrowing
+    // `app` (the `tz` borrow above would otherwise clash with the closure's
+    // mutable `app` capture).
+    let today = gcalendar_core::policy::local_date(tz, &Utc::now());
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         // ---- N27/D13 strip: scope segmented control + count chip + today-jump ----
         ui.horizontal(|ui| {
@@ -9342,15 +9415,33 @@ fn agenda_view(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                     AgendaRow::Vault(ev) => ev.date,
                 };
                 if last != Some(d) {
-                    // D13: day header as an accent-container chip (GM3 chip
-                    // rhythm; same semibold text, chip-filled).
-                    let hdr = egui::Frame::default()
-                        .fill(t.accent_container)
-                        .corner_radius(999.0)
-                        .inner_margin(egui::Margin::symmetric(8, 2));
-                    hdr.show(ui, |ui| {
-                        ui.label(strong(fmt_day(&app.locale, d), 12.0, t.on_accent_container));
-                    });
+                    // P10: day header as a rounded-full date badge (the
+                    // reference's h-8 w-8 circle, scaled to gcalendar's
+                    // density: 28 px). Day numeral in tabular monospace;
+                    // the 1st of a month carries the localized short month
+                    // name. Today's group is emphasized (accent-container
+                    // fill); groups stay separated by the 1 px grid stroke.
+                    ui.add_space(4.0);
+                    let is_today = d == today;
+                    let badge_text = agenda_badge_text(&app.locale, d);
+                    let badge_fill = if is_today { t.accent_container } else { t.surface };
+                    let badge_color = if is_today { t.on_accent_container } else { t.text };
+                    let (slot_rect, _slot_resp) =
+                        ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+                    let p = ui.painter();
+                    p.circle_filled(slot_rect.center(), 14.0, badge_fill);
+                    if !is_today {
+                        p.circle_stroke(slot_rect.center(), 13.5, egui::Stroke::new(1.0, t.grid));
+                    }
+                    // Tabular numeral (+ short month name on the 1st),
+                    // centered in the circle.
+                    p.text(
+                        slot_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        badge_text,
+                        egui::FontId::monospace(10.0),
+                        badge_color,
+                    );
                     last = Some(d);
                 }
                 match row {
@@ -10679,13 +10770,13 @@ fn detail(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut GCalendarApp, t: &To
     ui.separator();
     if let Some(i) = app.events.iter().position(|e| e.id == ev.id) {
         let mut summary = app.events[i].summary.clone();
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut summary)
-                    .hint_text(gcalendar_i18n::tr(&app.locale, "editor.summary").unwrap_or_default()),
-            )
-            .changed()
-        {
+        let summary_resp = ui.add(
+            egui::TextEdit::singleline(&mut summary)
+                .hint_text(gcalendar_i18n::tr(&app.locale, "editor.summary").unwrap_or_default()),
+        );
+        // P13: 0.27.0 — focus-visible ring on the modal dialog's primary input.
+        draw_focus_ring(ui, summary_resp.rect, summary_resp.has_focus(), t);
+        if summary_resp.changed() {
             app.events[i].summary = summary.clone();
             // durable + queued for Google (FR-4 / §5.6 outbox)
             let updated = app.events[i].clone();
@@ -10751,6 +10842,9 @@ fn detail(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut GCalendarApp, t: &To
     let motion = match app.animation {
         crate::MotionMode::Full => "motion.full",
         crate::MotionMode::Minimal => "motion.minimal",
+        // P14: the OS-resolved reduced tier (never user-selectable) reports
+        // its own tier name.
+        crate::MotionMode::Reduced => "motion.reduced",
         crate::MotionMode::Off => "motion.off",
     };
     let snap_tpl = gcalendar_i18n::tr(&app.locale, "detail.snap_motion").unwrap_or_default();
@@ -13111,6 +13205,16 @@ fn quick_add(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                         title_rect.left_bottom(),
                         title_rect.right_bottom(),
                     ], egui::Stroke::new(2.0, t.accent));
+                    // P13: 0.27.0 — the quick-add title field is auto-focused
+                    // on open; the ring makes the focus state explicit (the
+                    // underline accent alone is easy to miss on the 19 px
+                    // headline size).
+                    draw_focus_ring(
+                        ui,
+                        title_response.rect,
+                        title_response.has_focus(),
+                        t,
+                    );
                     ui.add_space(12.0);
 
                     // Event | Task pill tabs
@@ -14415,6 +14519,7 @@ fn settings_ease(p: f32) -> f32 {
 
 /// 0.20.0: resolve the six motion durations (ms) for the current tier.
 /// Full → the full-tier `Tokens` values, Minimal → the exact minimal table,
+/// Reduced (P14) → the OS reduced-motion clamp (0/110/110/120/90/90),
 /// Off → all zero (instant animations).
 fn motion_durations(t: &Tokens, mode: crate::MotionMode) -> [u32; 6] {
     match mode {
@@ -14427,6 +14532,7 @@ fn motion_durations(t: &Tokens, mode: crate::MotionMode) -> [u32; 6] {
             t.check_ms,
         ],
         crate::MotionMode::Minimal => MOTION_MINIMAL_MS,
+        crate::MotionMode::Reduced => MOTION_REDUCED_MS,
         crate::MotionMode::Off => [0; 6],
     }
 }
@@ -16639,6 +16745,12 @@ mod tests {
             assert_eq!(
                 motion_durations(&t, crate::MotionMode::Off),
                 [0, 0, 0, 0, 0, 0]
+            );
+            // P14: the OS-resolved reduced tier (the reference's
+            // reduced-motion clamp table).
+            assert_eq!(
+                motion_durations(&t, crate::MotionMode::Reduced),
+                [0, 110, 110, 120, 90, 90]
             );
         }
         // Off (0 ms) → instant completion regardless of elapsed time, even at 0 ms.
