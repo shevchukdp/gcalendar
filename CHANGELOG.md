@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.31.0] - 2026-12-27
+
+### Highlights
+
+- **Dragging out a new event previews a real draft card.** The drag-to-create ghost now wears the primary calendar's colour — a soft palette fill with a 1 px solid border and a live `HH:mm – HH:mm` label inside the block (above it when the block is too short). Holding **Shift** while dragging snaps to 30-minute steps instead of 15, and the released range commits on the same step.
+- **Two-finger horizontal swipe steps the calendar.** A trackpad swipe (horizontal wheel delta) moves to the next/previous period with a momentum lock so the scroll tail doesn't keep stepping. The state machine is a pure, unit-tested module; vertical scrolling is untouched.
+- **Right-click an event for Edit / Delete.** A secondary click on a grid card or an all-day chip opens a compact context menu (elevated, clamped to the screen) with **Edit** (opens the editor exactly as a plain click) and **Delete** (the existing delete-with-undo path; disabled with a lock hint when the calendar is read-only). Right-click never starts a drag.
+
+### Changed
+
+- Technical (P26–P28): the drag-create ghost (P26) resolves the primary calendar's palette via `palette_color_for` + `card_colors` (soft bg fill + solid border, radius 8) and shows the live range through the same `app.hm` label the B11 reschedule ghost uses; the snap math gained `snap_drag_minutes_step` / `snap_drag_step` in core (the 15-minute default path is byte-identical, the 30-minute step also drives the minimum block height) with unit tests for both steps. The swipe module (P27, `gcalendar_core::swipe`) is a deterministic state machine — 75 px accumulation, momentum lock with quiet-gap (200 ms), reversal (≥ 8 px after ≥ 80 ms) and re-acceleration (≥ 22 px at ≥ 2.4× the decayed rate, floor 10 px) unlock rules, 10 unit tests — wired into `time_grid` feeding only horizontal deltas and stepping through the existing `shift(±1)` path; the tracker resets while a grid drag, the quick-add, or an open menu/settings drawer is live. The event context menu (P28) reuses the calendar-menu Area chrome, the `calendar_menu_outside_click` close helper, and `delete_event_from_detail` (durable + outbox + undo toast); the read-only gate is the detail panel's `calendar_access_role` predicate. No new i18n strings (menu labels reuse `detail.edit` / `detail.delete` / `detail.read_only_hint`).
+
 ## [0.30.0] - 2026-12-27
 
 ### Highlights

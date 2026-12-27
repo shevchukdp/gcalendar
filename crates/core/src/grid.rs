@@ -47,10 +47,26 @@ pub fn snap_drag(
     moved: bool,
     all_day: bool,
 ) -> (DateTime<Utc>, DateTime<Utc>) {
+    snap_drag_step(day, tz, press_min, cur_min, moved, all_day, GRID_SNAP_MIN)
+}
+
+/// 0.31.0 (P26): [`snap_drag`] with an explicit snap step — the UI passes
+/// 30 while Shift is held (the ref's `snapStep = shiftKey ? 30 : 15`);
+/// the default 15-minute behaviour is the `snap_drag` / `snap_drag_minutes`
+/// path.
+pub fn snap_drag_step(
+    day: NaiveDate,
+    tz: Option<&str>,
+    press_min: f32,
+    cur_min: f32,
+    moved: bool,
+    all_day: bool,
+    step_min: i64,
+) -> (DateTime<Utc>, DateTime<Utc>) {
     if all_day {
         return day_bounds(tz, day);
     }
-    let (start, end) = snap_drag_minutes(press_min, cur_min, moved);
+    let (start, end) = snap_drag_minutes_step(press_min, cur_min, moved, step_min);
     (
         minute_to_utc(day, tz, start),
         minute_to_utc(day, tz, end),
@@ -62,7 +78,18 @@ pub fn snap_drag(
 /// own coordinate system); the result is `(start, end)` minutes — ordered, at
 /// least one slot apart, inside `[GRID_FIRST_MIN, GRID_LAST_MIN]`.
 pub fn snap_drag_minutes(press_min: f32, cur_min: f32, moved: bool) -> (i64, i64) {
-    let snap = |m: f32| snap_minutes(m.round() as i64, GRID_SNAP_MIN);
+    snap_drag_minutes_step(press_min, cur_min, moved, GRID_SNAP_MIN)
+}
+
+/// 0.31.0 (P26): the step-variant — the snap grid AND the minimum block
+/// height both follow `step_min` (15 default, 30 with Shift).
+pub fn snap_drag_minutes_step(
+    press_min: f32,
+    cur_min: f32,
+    moved: bool,
+    step_min: i64,
+) -> (i64, i64) {
+    let snap = |m: f32| snap_minutes(m.round() as i64, step_min);
     let (start_raw, end_raw) = if moved {
         // A drag stretches from the press to the pointer; an upward drag
         // flips so the earlier point is the start.
@@ -74,11 +101,12 @@ pub fn snap_drag_minutes(press_min: f32, cur_min: f32, moved: bool) -> (i64, i64
         let s = snap(press_min);
         (s, s + GRID_CLICK_DEFAULT_MIN)
     };
-    // Minimum height: one 15-minute slot.
-    let end = end_raw.max(start_raw + GRID_MIN_BLOCK_MIN);
+    // Minimum height: one slot of the active step (15 default, 30 Shift).
+    let min_block = step_min.max(GRID_MIN_BLOCK_MIN);
+    let end = end_raw.max(start_raw + min_block);
     // Clamp into the visible window; the start leaves room for one slot.
-    let start = start_raw.clamp(GRID_FIRST_MIN, GRID_LAST_MIN - GRID_MIN_BLOCK_MIN);
-    let end = end.clamp(start + GRID_MIN_BLOCK_MIN, GRID_LAST_MIN);
+    let start = start_raw.clamp(GRID_FIRST_MIN, GRID_LAST_MIN - min_block);
+    let end = end.clamp(start + min_block, GRID_LAST_MIN);
     (start, end)
 }
 
@@ -133,6 +161,27 @@ mod tests {
         assert_eq!(snap_drag_minutes(660.0, 600.0, true), (600, 660));
         // press 11:40 (snaps to 11:45), drag up to 10:00 → [10:00, 11:45]
         assert_eq!(snap_drag_minutes(700.0, 600.0, true), (600, 705));
+    }
+
+    #[test]
+    fn step_30_snap_uses_the_30_minute_grid() {
+        // 0.31.0 (P26): the Shift-held variant snaps to 30-minute marks.
+        // 10:37 → 10:30 (7 from the mark), end 11:00 is a mark
+        assert_eq!(snap_drag_minutes_step(637.0, 660.0, true, 30), (630, 660));
+        // 10:38 is closer to 10:30 than to 11:00
+        assert_eq!(snap_drag_minutes_step(638.0, 660.0, true, 30), (630, 660));
+        // sub-slot drag clamps to one 30-minute block
+        assert_eq!(snap_drag_minutes_step(600.0, 602.0, true, 30), (600, 630));
+        // identical press/release → one 30-minute block
+        assert_eq!(snap_drag_minutes_step(600.0, 600.0, true, 30), (600, 630));
+        // the default step is byte-identical to the pinned 15-minute path
+        assert_eq!(
+            snap_drag_minutes_step(637.0, 660.0, true, 15),
+            snap_drag_minutes(637.0, 660.0, true)
+        );
+        // bottom edge: a 30-minute block at 23:30 (the 23:00 click leaves no
+        // room for the full block)
+        assert_eq!(snap_drag_minutes_step(1380.0, 1380.0, false, 30), (1350, 1380));
     }
 
     #[test]

@@ -8,6 +8,7 @@ pub mod palette;
 pub mod search;
 pub mod clock;
 pub mod grid;
+pub mod swipe;
 pub mod ics;
 pub mod migration;
 pub mod nlp;

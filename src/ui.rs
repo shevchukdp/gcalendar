@@ -721,6 +721,7 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
         palette(&ctx, app, &t);
     }
     event_hover_preview(&ctx, app, &t);
+    render_event_menu(&ctx, app, &t);
     if app.quickadd_open {
         quick_add(&ctx, app, &t);
     }
@@ -6450,6 +6451,125 @@ fn render_calendar_menu(
 /// D5 account section rows above My Calendars: Tempora-style 28 px rows with a
 /// painted primary/open ring and truncated display name. Selection still goes
 /// through `selected_account`; the login/default/remove actions stay intact.
+/// 0.31.0 (P28): the event-card context menu — a compact elevated surface
+/// (the `cal_menu` chrome: dropdown fill + border + shadow, the ref's
+/// EventContextMenu) with two actions: **Edit** (opens the detail editor
+/// exactly as a plain click) and **Delete** (the existing delete-with-undo
+/// path; disabled + lock glyph when the calendar's access role is
+/// reader/freeBusyReader — the detail panel's read-only predicate). Outside
+/// click, Escape, or a committed action closes it. The anchor is clamped
+/// to the screen with an 8 px margin (an estimated 176 × 96 px footprint).
+fn render_event_menu(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
+    let Some((ev_id, anchor)) = app.event_menu.clone() else {
+        return;
+    };
+    let Some(ev) = app.events.iter().find(|e| e.id == ev_id).cloned() else {
+        app.event_menu = None;
+        return;
+    };
+    let read_only = app
+        .db
+        .as_ref()
+        .and_then(|db| db.calendar_access_role(&ev.calendar_id).ok().flatten())
+        .is_some_and(|role| matches!(role.as_str(), "reader" | "freeBusyReader"));
+    let edit_label =
+        gcalendar_i18n::tr(&app.locale, "detail.edit").unwrap_or_default();
+    let delete_label =
+        gcalendar_i18n::tr(&app.locale, "detail.delete").unwrap_or_default();
+
+    // Clamp to the viewport with an 8 px margin (the ref's EventContextMenu
+    // rule) — an estimated footprint keeps the menu on-screen in one pass.
+    let screen = ctx.input(|i| i.viewport_rect());
+    let est_w = 176.0;
+    let est_h = 96.0;
+    let mut ax = anchor.x.max(8.0);
+    let mut ay = anchor.y.max(8.0);
+    if ax + est_w > screen.right() - 8.0 {
+        ax = (screen.right() - 8.0 - est_w).max(8.0);
+    }
+    if ay + est_h > screen.bottom() - 8.0 {
+        ay = (screen.bottom() - 8.0 - est_h).max(8.0);
+    }
+
+    let mut edit_event = false;
+    let mut delete_event = false;
+    let menu_resp = egui::Area::new(egui::Id::unique("event_context_menu"))
+        .order(egui::Order::Foreground)
+        .fixed_pos([ax, ay])
+        .show(ctx, |ui| {
+            let frame = egui::Frame::NONE
+                .fill(t.dropdown)
+                .stroke(Stroke::new(1.0_f32, t.dropdown_border))
+                .shadow(egui::epaint::Shadow {
+                    color: t.shadow_md,
+                    offset: [0, 4],
+                    blur: 12,
+                    spread: 0,
+                })
+                .inner_margin(8.0)
+                .corner_radius(8.0);
+            frame.show(ui, |ui| {
+                ui.set_min_width(est_w);
+                if ui.button(txt(edit_label.clone(), 12.0, t.text)).clicked() {
+                    edit_event = true;
+                }
+                if read_only {
+                    // The disabled widget gets no hover of its own — the
+                    // read-only hint rides a separate hover-only
+                    // interaction on the same rect (the cal_menu idiom).
+                    let disabled = ui.add_enabled(
+                        false,
+                        egui::Button::new(txt(delete_label.clone(), 12.0, t.muted)),
+                    );
+                    ui.interact(
+                        disabled.rect,
+                        ui.make_persistent_id(("event_menu_delete_disabled", ev_id.as_str())),
+                        Sense::hover(),
+                    )
+                    .on_hover_text(
+                        gcalendar_i18n::tr(&app.locale, "detail.read_only_hint")
+                            .unwrap_or_default(),
+                    );
+                } else if ui
+                    .button(txt(delete_label.clone(), 12.0, t.danger))
+                    .clicked()
+                {
+                    delete_event = true;
+                }
+            }).response.rect
+        });
+    let menu_rect = menu_resp.inner;
+
+    if edit_event {
+        // Master-level edit (the palette/quick-add semantics: no
+        // occurrence target) — the detail editor opens on the master row.
+        let ev_id = ev.id.clone();
+        app.selected = Some(ev_id);
+        app.selected_occurrence = None;
+        app.editor_open = true;
+        app.event_menu = None;
+    }
+    if delete_event {
+        delete_event_from_detail(app, &ev, "detail.event_deleted");
+        app.event_menu = None;
+    }
+
+    let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    // The opening frame's secondary click is NOT an outside click.
+    let just_opened = ctx.input(|i| i.pointer.secondary_clicked());
+    let click_pos = ctx.input(|i| {
+        if i.pointer.any_click() {
+            i.pointer.latest_pos()
+        } else {
+            None
+        }
+    });
+    let outside = calendar_menu_outside_click(menu_rect, click_pos);
+    if esc || (!just_opened && outside) {
+        app.event_menu = None;
+    }
+}
+
 fn draw_account_rows(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
     ui.label(strong(
         gcalendar_i18n::tr(&app.locale, "accounts").unwrap_or_default(),
@@ -7707,6 +7827,20 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
         app.grid_card_drag = None;
     }
 
+    // 0.31.0 (P28): a secondary click on an all-day chip opens the same
+    // event context menu as the grid cards (the chip hit-test reuses the
+    // span geometry, so a press on a task chip or an empty cell is a
+    // no-op — only real event chips open the menu).
+    if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary))
+        && let Some(pos) = ctx.input(|i| i.pointer.latest_pos())
+        && pos.y >= rect.top() + header_h
+        && pos.y < top
+        && let Some((_, span_idx)) = hit_test_all_day_chip(pos)
+    {
+        let span = &packed_spans[span_idx];
+        app.event_menu = Some((span.event.id.clone(), pos));
+    }
+
     // A fresh press inside the grid area anchors a gesture: a card/all-day-chip
     // press reschedules that event (task B11), an empty slot drag-creates
     // (the contract above). The gutter and the header never act.
@@ -7846,20 +7980,24 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
     // below covers the same-frame case).
     if resp.drag_stopped() {
         let escaped = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        // 0.31.0 (P26): Shift held at release snaps to 30-minute steps
+        // (the ref's `snapStep = shiftKey ? 30 : 15`); the default stays 15.
+        let shift = ctx.input(|i| i.modifiers.shift);
+        let step_min: i64 = if shift { 30 } else { 15 };
         if let Some(d) = app.grid_drag.take()
             && d.dragging
             && !escaped
         {
             let press_min = grid_min_at(top, start_min as f32, d.press_pos.y, hp);
             let cur_min = grid_min_at(top, start_min as f32, d.cur_pos.y, hp);
-            open_quickadd_from_grid(app, d.day, press_min, cur_min, true, d.all_day);
+            open_quickadd_from_grid(app, d.day, press_min, cur_min, true, d.all_day, step_min);
         }
     } else if resp.clicked() {
         if let Some(d) = app.grid_drag.take()
             && !d.dragging
         {
             let press_min = grid_min_at(top, start_min as f32, d.press_pos.y, hp);
-            open_quickadd_from_grid(app, d.day, press_min, press_min, false, d.all_day);
+            open_quickadd_from_grid(app, d.day, press_min, press_min, false, d.all_day, 15);
         }
     }
 
@@ -7986,25 +8124,29 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
         );
     }
 
-    // Drag-to-create ghost: a translucent accent block over the grid (no
-    // event card), reusing the grid's rect/rounding style. All-day presses
+    // Drag-to-create ghost: the ref's draft slot (0.31.0 P26) — the
+    // primary calendar's soft palette fill + 1 px solid border, radius 8;
+    // a live `HH:mm – HH:mm` label (inside when the block is ≥ 35 px tall,
+    // above the block otherwise — the B11 card-drag idiom). All-day presses
     // highlight the pressed column's strip cell instead.
     if let Some(d) = &app.grid_drag
         && d.dragging
         && let Some(col) = days.iter().position(|x| *x == d.day)
     {
-        let fill = Color32::from_rgba_unmultiplied(t.accent.r(), t.accent.g(), t.accent.b(), 70);
+        let shift = ctx.input(|i| i.modifiers.shift);
+        let step_min: i64 = if shift { 30 } else { 15 };
         if d.all_day {
             let x0 = rect.left() + gutter + col as f32 * col_w;
             let cell = Rect::from_min_size(
                 Pos2::new(x0, rect.top() + header_h),
                 Vec2::new(col_w, all_day_h),
             );
+            let fill = Color32::from_rgba_unmultiplied(t.accent.r(), t.accent.g(), t.accent.b(), 70);
             p.rect_filled(cell, 0.0, fill);
         } else {
             let press_min = grid_min_at(top, start_min as f32, d.press_pos.y, hp);
             let cur_min = grid_min_at(top, start_min as f32, d.cur_pos.y, hp);
-            let (s, e) = gcalendar_core::grid::snap_drag_minutes(press_min, cur_min, true);
+            let (s, e) = gcalendar_core::grid::snap_drag_minutes_step(press_min, cur_min, true, step_min);
             let y0 = top + (s as f32 - start_min as f32) / 60.0 * hp;
             let y1 = top + (e as f32 - start_min as f32) / 60.0 * hp;
             let x0 = rect.left() + gutter + col as f32 * col_w + 2.0;
@@ -8012,15 +8154,58 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
                 Pos2::new(x0, y0),
                 Vec2::new((col_w - 4.0).max(24.0), (y1 - y0).max(14.0)),
             );
-            // P3a: the draft slot rides the card radius (8 px, ref
-            // DayWeekGrid.svelte:720 draft slot rounded-[8px]).
-            p.rect_filled(block, 8.0, fill);
+            // 0.31.0 (P26): the draft slot wears the primary calendar's
+            // palette — soft bg fill + 1 px solid border (the ref's
+            // `gm3-draft-slot` treatment), replacing the old translucent
+            // accent block.
+            let draft_fill = palette_color_for(
+                app,
+                app.calendars.first().and_then(|c| c.color_id),
+                t,
+            );
+            let draft_colors =
+                card_colors(&color32_to_hex(draft_fill), app.dark, CardStyle::Soft);
+            let bg = hex_color(&draft_colors.bg, t.surface);
+            let border = hex_color(&draft_colors.accent, t.border);
+            let fg = hex_color(&draft_colors.fg, t.text);
+            p.rect_filled(block, 8.0, bg);
             p.rect_stroke(
                 block,
                 8.0,
-                Stroke::new(1.5_f32, t.accent),
-                egui::StrokeKind::Inside,
+                Stroke::new(1.0_f32, border),
+                egui::StrokeKind::Middle,
             );
+            // Live label: the snapped range in the grid's own time format
+            // (the same `app.hm` the B11 reschedule ghost shows); it only
+            // changes when the snapped slot changes.
+            let (start_dt, end_dt) = gcalendar_core::grid::snap_drag_step(
+                d.day,
+                tz_ref,
+                press_min,
+                cur_min,
+                true,
+                false,
+                step_min,
+            );
+            let label = format!("{} – {}", app.hm(&start_dt), app.hm(&end_dt));
+            if block.height() >= 35.0 {
+                // the card_rows threshold idiom — enough room to carry text
+                p.text(
+                    Pos2::new(block.left() + 6.0, block.top() + 4.0),
+                    egui::Align2::LEFT_TOP,
+                    label,
+                    FontId::monospace(10.0),
+                    fg,
+                );
+            } else {
+                p.text(
+                    Pos2::new(block.left() + 4.0, block.top() - 13.0),
+                    egui::Align2::LEFT_TOP,
+                    label,
+                    FontId::monospace(10.0),
+                    fg,
+                );
+            }
         }
     }
 
@@ -8111,6 +8296,38 @@ fn time_grid(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, days: &[Naiv
             );
         }
     }
+
+    // 0.31.0 (P27): two-finger horizontal swipe → period navigation. The
+    // pure state machine (gcalendar_core::swipe) sees only the HORIZONTAL
+    // wheel deltas (|dx| > |dy|) — the vertical ones are left to the
+    // ScrollArea. A live grid drag, an open quick-add, or an open menu /
+    // settings drawer resets the gesture so a swipe never steps into the
+    // wrong target. A commit steps the period through the existing
+    // `shift(±1)` path (the keyboard arrows use the same function).
+    if matches!(app.view, ViewMode::Week | ViewMode::Day)
+        && app.grid_drag.is_none()
+        && app.grid_card_drag.is_none()
+        && !app.quickadd_open
+        && app.cal_menu.is_none()
+        && !app.settings_open
+    {
+        let now_ms = (ctx.input(|i| i.time) * 1000.0) as u64;
+        ctx.input(|i| {
+            for ev in i.events.iter() {
+                if let egui::Event::MouseWheel { delta, .. } = ev {
+                    if delta.x.abs() > delta.y.abs() && delta.x != 0.0 {
+                        let dir = app.swipe.on_delta(delta.x, now_ms);
+                        if let Some(dir) = dir {
+                            app.shift(dir as i64);
+                        }
+                    }
+                }
+            }
+            false
+        });
+    } else {
+        app.swipe.reset();
+    }
 }
 
 /// Route a finished grid drag (or plain click) into the existing Quick Add
@@ -8125,14 +8342,16 @@ fn open_quickadd_from_grid(
     cur_min: f32,
     moved: bool,
     all_day: bool,
+    step_min: i64,
 ) {
-    let (start, end) = gcalendar_core::grid::snap_drag(
+    let (start, end) = gcalendar_core::grid::snap_drag_step(
         day,
         app.display_tz.as_deref(),
         press_min,
         cur_min,
         moved,
         all_day,
+        step_min,
     );
     app.quickadd_mode = if all_day {
         QuickAddMode::AllDay
@@ -8851,6 +9070,14 @@ fn draw_card(
         app.selected = Some(ev.id.clone());
         app.selected_occurrence = Some(*st);
         app.editor_open = true;
+    }
+    // 0.31.0 (P28): right-click → the event context menu (Edit / Delete).
+    // A secondary click never starts a drag — the drag-to-reschedule
+    // contract latches on the primary button only (the press block in
+    // `time_grid` reads `button_pressed(Primary)`).
+    if resp.secondary_clicked() {
+        let anchor = resp.interact_pointer_pos().unwrap_or_else(|| card.center());
+        app.event_menu = Some((ev.id.clone(), anchor));
     }
     // 0.28.0 (P17): hover-preview dwell tracking. A resting pointer starts
     // (or continues) the dwell timer; a press, an active grid drag, or the
