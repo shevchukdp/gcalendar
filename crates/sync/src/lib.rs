@@ -658,6 +658,41 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
                     }
                 },
             }
+            // 0.35.0 (P35): free/busy display — calendars with the
+            // freeBusyReader access role get their busy intervals pulled
+            // from POST /freeBusy (window: now → now + 7 days, UTC) and
+            // stored in the settings kv under `busy:<cal.id>` as JSON
+            // [["ISO","ISO"], …]. Failure isolation mirrors events_list:
+            // auth errors propagate, others record an issue and continue.
+            let role = self
+                .db
+                .calendar_access_role(&cal.id)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            if role == "freeBusyReader" {
+                let now = Utc::now();
+                let max = now + chrono::Duration::days(7);
+                match self.client.free_busy(t, &ext, now, max).await {
+                    Ok(busy) => {
+                        let payload: Vec<(String, String)> = busy
+                            .iter()
+                            .map(|(s, e)| (s.to_rfc3339(), e.to_rfc3339()))
+                            .collect();
+                        let json = serde_json::json!(payload).to_string();
+                        let _ = self.db.set_setting(&format!("busy:{}", cal.id), &json);
+                    }
+                    Err(e) if is_auth_error(&e) => return Err(e),
+                    Err(e) => {
+                        eprintln!("gcalendar: freeBusy failed for calendar {}: {e}", ext);
+                        let msg = format!("calendar {ext} freeBusy: {e}");
+                        failures.push(msg.clone());
+                        let _ = self.db.record_sync_issue(
+                            account_id, "calendar", &cal.id, &msg, Utc::now(),
+                        );
+                    }
+                }
+            }
         }
 
         // tasks — isolated exactly like the calendar loop above: a Tasks-API
@@ -1208,6 +1243,12 @@ mod tests {
         su_seen: std::sync::Mutex<Vec<Option<SendUpdates>>>,
         /// B9: every `event_upsert` PATCH body, in call order
         upsert_bodies: std::sync::Mutex<Vec<serde_json::Value>>,
+        /// 0.35.0 (P35): free/busy ranges served by `free_busy`
+        busy: Vec<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>,
+        /// 0.35.0 (P35): calendarList accessRole handed to `calendar_list`
+        cal_access_role: Option<String>,
+        /// 0.35.0 (P35): `free_busy` fails with a plain 500
+        fail_free_busy: bool,
     }
 
     impl Default for Fake {
@@ -1235,6 +1276,9 @@ mod tests {
                 fail_task_lists: false,
                 su_seen: std::sync::Mutex::new(vec![]),
                 upsert_bodies: std::sync::Mutex::new(vec![]),
+                busy: vec![],
+                cal_access_role: Some("owner".into()),
+                fail_free_busy: false,
             }
         }
     }
@@ -1284,7 +1328,7 @@ mod tests {
                     etag: None,
                     default_reminders: self.cal_defaults.clone(),
                     all_day_default_reminders: self.cal_all_day_defaults.clone(),
-                    access_role: Some("owner".into()),
+                    access_role: self.cal_access_role.clone(),
                 }],
                 Some("CL1".into()),
             ))
@@ -1317,6 +1361,26 @@ mod tests {
                 return Ok(PullOutcome::Incremental { items, next_sync_token: next });
             }
             Ok(PullOutcome::Full { items, next_sync_token: next })
+        }
+
+        async fn free_busy(
+            &self,
+            _t: &OAuthTokens,
+            _cal: &str,
+            _min: chrono::DateTime<chrono::Utc>,
+            _max: chrono::DateTime<chrono::Utc>,
+        ) -> Result<
+            Vec<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>,
+            GoogleError,
+        > {
+            if self.fail_free_busy {
+                return Err(GoogleError::Api {
+                    status: 500,
+                    message: "freeBusy down".into(),
+                    retry_after: None,
+                });
+            }
+            Ok(self.busy.clone())
         }
 
         async fn event_upsert(
@@ -3139,6 +3203,67 @@ mod tests {
         let fake = Fake::default();
         SyncEngine::new(&db, &fake).flush_outbox("a1", &mut tokens("a", Some("r")), "cid", "sec").await.unwrap();
         assert_eq!(fake.su_seen(), vec![None]);
+    }
+
+    // ---- 0.35.0 (P35): free/busy display pull ----
+
+    #[tokio::test]
+    async fn pull_free_busy_reader_calendar_stores_busy_ranges() {
+        let db = seeded();
+        let busy = vec![(
+            Utc.with_ymd_and_hms(2026, 12, 16, 7, 30, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 16, 9, 0, 0).unwrap(),
+        )];
+        let fake = Fake {
+            cal_access_role: Some("freeBusyReader".into()),
+            busy: busy.clone(),
+            ..Default::default()
+        };
+        let engine = SyncEngine::new(&db, &fake);
+        let mut t = tokens("a", Some("r"));
+        let st = engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+        assert!(st.last_error.is_none(), "{:?}", st.last_error);
+        let cals = db.list_calendars(Some(&["a1".into()])).unwrap();
+        assert_eq!(
+            db.calendar_access_role(&cals[0].id).unwrap().as_deref(),
+            Some("freeBusyReader")
+        );
+        let raw = db
+            .setting(&format!("busy:{}", cals[0].id))
+            .unwrap()
+            .unwrap_or_default();
+        let pairs: Vec<(String, String)> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].0, busy[0].0.to_rfc3339());
+        assert_eq!(pairs[0].1, busy[0].1.to_rfc3339());
+    }
+
+    #[tokio::test]
+    async fn pull_owner_calendar_skips_free_busy() {
+        let db = seeded();
+        let fake = Fake::default(); // cal_access_role: owner
+        let engine = SyncEngine::new(&db, &fake);
+        let mut t = tokens("a", Some("r"));
+        engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+        let cals = db.list_calendars(Some(&["a1".into()])).unwrap();
+        assert!(db.setting(&format!("busy:{}", cals[0].id)).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn pull_free_busy_error_is_isolated_and_recorded() {
+        let db = seeded();
+        let fake = Fake {
+            cal_access_role: Some("freeBusyReader".into()),
+            fail_free_busy: true,
+            ..Default::default()
+        };
+        let engine = SyncEngine::new(&db, &fake);
+        let mut t = tokens("a", Some("r"));
+        let st = engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+        let err = st.last_error.expect("freeBusy failure surfaced in last_error");
+        assert!(err.contains("freeBusy"), "{err}");
+        let issues = db.list_sync_issues(Some("a1")).unwrap();
+        assert!(issues.iter().any(|i| i.message.contains("freeBusy")));
     }
 
 }

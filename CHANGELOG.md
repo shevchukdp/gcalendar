@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.35.0] - 2026-12-27
+
+### Highlights
+
+- **Free/busy shown for "see only free/busy" calendars.** Calendars you can only see free/busy for (the Google `freeBusyReader` access role) now show their busy periods as soft muted blocks on the day/week time grid — read-only, painted below the event cards. On each pull the sync engine asks Google's `/freeBusy` endpoint for the busy window (now → 7 days ahead) and stores the ranges locally; only selected calendars are painted.
+
+### Changed
+
+- Technical (P35): `GoogleApi::free_busy` (trait default returns an empty vec so every existing fake compiles unchanged); `HttpGoogle` implements `POST {calendar}/freeBusy` with `timeMin`/`timeMax`/`items:[{id}]`, parses `calendars[<id>].busy` RFC3339 pairs to UTC (missing/unparseable entries skipped), errors mapped through `Self::check`. `pull_once` calls it for calendars whose stored access role is `freeBusyReader` and writes the ranges to the settings kv row `busy:<cal.id>` (JSON ISO pairs; auth errors propagate, other failures record a sync issue + continue, like events_list). `GCalendarApp.busy_ranges` is reloaded from those rows in `reload_from_db` (role gate + parse; unparseable rows skipped). `time_grid` paints muted alpha-0.30 rects clipped to each column's day window and the visible grid via the pure `busy_block_minutes` helper, before the cards paint so cards stay above. 3 Google mock HTTP tests, 3 sync tests, 1 loader test, 2 UI helper tests. Zero new i18n keys.
+- Gates: cargo 0 failed; vitest 105/105; svelte-check 0/0.
+
 ## [0.34.0] - 2026-12-27
 
 ### Highlights

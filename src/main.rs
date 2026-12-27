@@ -761,6 +761,9 @@ pub struct GCalendarApp {
     /// Cached FTS results for the current `palette_query` + account scope, so
     /// the window doesn't re-query the store every frame while open.
     palette_hits: Option<(String, Option<String>, Vec<gcalendar_db::SearchHit>)>,
+    /// 0.35.0 (P35): free/busy ranges of freeBusyReader calendars loaded from
+    /// the settings kv rows `busy:<calendar_id>` (calendar_id, start, end).
+    busy_ranges: Vec<(String, DateTime<Utc>, DateTime<Utc>)>,
     /// 0.28.0 (P16): the topbar search pill's painted rect, captured each
     /// frame in `header`. The anchored search dropdown (P16) attaches to it;
     /// `None` on the very first frame before the pill has laid out.
@@ -1245,6 +1248,7 @@ impl GCalendarApp {
             palette_open: false,
             palette_query: String::new(),
             palette_hits: None,
+            busy_ranges: Vec::new(),
             search_pill_rect: None,
             palette_highlight: 0,
             palette_open_at: std::time::Instant::now(),
@@ -2387,6 +2391,12 @@ impl GCalendarApp {
         self.tasks = tasks;
         self.conflicts = conflicts;
         self.sync_issues = sync_issues;
+        // 0.35.0 (P35): reload the sync-stored free/busy ranges (settings kv
+        // rows `busy:<calendar_id>` for freeBusyReader calendars).
+        self.busy_ranges = match self.db.as_ref() {
+            Some(db) => Self::load_busy_ranges(db, &self.calendars),
+            None => Vec::new(),
+        };
         // The palette's cached FTS results may now be stale.
         self.palette_hits = None;
         // 0.4.1: keep the conflicts-panel view in step with the fresh rows.
@@ -2395,6 +2405,46 @@ impl GCalendarApp {
             self.refresh_has_tokens();
         }
         self.status_line = self.build_status_line();
+    }
+
+    /// 0.35.0 (P35): read the free/busy ranges stored by the sync engine —
+    /// the settings kv rows `busy:<calendar_id>` (JSON `[["ISO","ISO"], …]`)
+    /// for calendars with the freeBusyReader access role. Unparseable rows
+    /// are skipped silently; non-freeBusyReader calendars are ignored.
+    fn load_busy_ranges(
+        db: &gcalendar_db::Db,
+        calendars: &[Calendar],
+    ) -> Vec<(String, DateTime<Utc>, DateTime<Utc>)> {
+        let mut out = Vec::new();
+        for cal in calendars {
+            let is_fb = db
+                .calendar_access_role(&cal.id)
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some("freeBusyReader");
+            if !is_fb {
+                continue;
+            }
+            let Ok(Some(v)) = db.setting(&format!("busy:{}", cal.id)) else {
+                continue;
+            };
+            let Ok(pairs) = serde_json::from_str::<Vec<(String, String)>>(&v) else {
+                continue;
+            };
+            for (s, e) in pairs {
+                let s = chrono::DateTime::parse_from_rfc3339(&s)
+                    .map(|d| d.with_timezone(&Utc))
+                    .ok();
+                let e = chrono::DateTime::parse_from_rfc3339(&e)
+                    .map(|d| d.with_timezone(&Utc))
+                    .ok();
+                if let (Some(s), Some(e)) = (s, e) {
+                    out.push((cal.id.clone(), s, e));
+                }
+            }
+        }
+        out
     }
 
     /// The palette's FTS hits for the current query + account scope, cached so
@@ -6441,6 +6491,7 @@ END:VCALENDAR
             palette_open: false,
             palette_query: String::new(),
             palette_hits: None,
+            busy_ranges: Vec::new(),
             search_pill_rect: None,
             palette_highlight: 0,
             palette_open_at: std::time::Instant::now(),
@@ -7536,5 +7587,77 @@ END:VCALENDAR
         );
         // No stored value + no OS preference → the Full default.
         assert_eq!(resolve_motion_tier(None, false), MotionMode::Full);
+    }
+
+    // ---- 0.35.0 (P35): free/busy range loader ----
+
+    #[test]
+    fn load_busy_ranges_reads_freebusy_reader_settings_only() {
+        let db = gcalendar_db::Db::open_in_memory().unwrap();
+        let acc = gcalendar_core::models::Account {
+            id: "a1".into(),
+            provider: "google".into(),
+            account_email: "u@e.c".into(),
+            display_name: None,
+            is_primary: true,
+            status: gcalendar_core::models::AccountStatus::Connected,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            revoked_at: None,
+        };
+        db.upsert_account(&acc).unwrap();
+        let cal = gcalendar_core::models::Calendar {
+            id: "cal-fb".into(),
+            account_id: "a1".into(),
+            external_id: Some("fb@group".into()),
+            summary: "FB".into(),
+            description: None,
+            time_zone: None,
+            color_id: None,
+            is_primary: false,
+            is_selected: true,
+            provenance: gcalendar_core::models::Provenance::Google,
+            sync_token: None,
+            etag: None,
+            deleted_at: None,
+        };
+        db.upsert_calendar(&cal).unwrap();
+        db.set_calendar_access_role("cal-fb", Some("freeBusyReader")).unwrap();
+        db.set_setting(
+            "busy:cal-fb",
+            r#"[["2026-12-16T07:30:00+00:00","2026-12-16T09:00:00+00:00"],["bad","x"]]"#,
+        )
+        .unwrap();
+        let out = GCalendarApp::load_busy_ranges(&db, &[cal.clone()]);
+        assert_eq!(out.len(), 1, "unparseable row skipped");
+        assert_eq!(out[0].0, "cal-fb");
+        assert_eq!(out[0].1.to_rfc3339(), "2026-12-16T07:30:00+00:00");
+        assert_eq!(out[0].2.to_rfc3339(), "2026-12-16T09:00:00+00:00");
+
+        // owner calendar: its busy row is ignored (role gate)
+        let cal2 = gcalendar_core::models::Calendar {
+            id: "cal-owner".into(),
+            account_id: "a1".into(),
+            external_id: Some("own@group".into()),
+            summary: "Own".into(),
+            description: None,
+            time_zone: None,
+            color_id: None,
+            is_primary: true,
+            is_selected: true,
+            provenance: gcalendar_core::models::Provenance::Google,
+            sync_token: None,
+            etag: None,
+            deleted_at: None,
+        };
+        db.upsert_calendar(&cal2).unwrap();
+        db.set_calendar_access_role("cal-owner", Some("owner")).unwrap();
+        db.set_setting(
+            "busy:cal-owner",
+            r#"[["2026-12-16T07:30:00+00:00","2026-12-16T09:00:00+00:00"]]"#,
+        )
+        .unwrap();
+        let out2 = GCalendarApp::load_busy_ranges(&db, &[cal2]);
+        assert!(out2.is_empty());
     }
 }
