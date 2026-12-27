@@ -179,6 +179,9 @@ describe("i18n", () => {
     "palette.action.cycle_theme", "palette.action.toggle_density",
     "palette.action.cycle_animation", "palette.action.cycle_language",
     "palette.action.sync", "palette.density.compact", "palette.density.comfortable",
+    // 0.33.0 (P32) inline task edit card (tasks rail)
+    "task.edit.hint", "task.edit.cancel", "task.edit.save",
+    "task.edit.notes_ph", "task.edit.due_ph",
   ];
   it("key-set parity across the four TS catalogs (single ID source, spec §5.7)", () => {
     const enKeys = Object.keys(EN).sort();

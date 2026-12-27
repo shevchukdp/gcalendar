@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.0] - 2026-12-27
+
+### Highlights
+
+- **Tasks can now be edited in place.** In the tasks rail, hovering an open task shows a pencil (✎); clicking the task's title (or the pencil) opens an edit card right there: title, a 2-row notes field, a due field, and Cancel / Save pills. Save writes through the same durable path as the checkbox (store + sync outbox); an empty due field clears the due date; the due field accepts builder dates ("2026-12-31") and relative days ("tomorrow", "next monday", "25 dec", "завтра", "nächster montag" …).
+- **The completed section now animates.** The tasks rail's "Show completed" disclosure gained a rotating chevron (▸ → ▾) and a soft fade + few-pixel slide-in for the revealed rows (over the press duration, the settings easing). Reduced-motion tiers degrade to an opacity-only fade; "Off" is instant.
+- New localisation strings for the edit card across all four languages (en/ru/uk/de), with the frontend mirror + smoke test kept in parity.
+
+### Changed
+
+- Technical (P32–P33): `task_row`'s single hit zone is split — the 16 px checkbox slot keeps the completion toggle (the FR-6 durable path, unchanged), the title slot opens the edit card (open rows only; completed rows stay checkbox-only); open rows gain an 18 px pencil slot (title/checkbox positions unchanged). New transient `TaskEditDraft` (egui temp data keyed by the task id) + `save_task_edit` via `persist_task_update`: trimmed title (empty keeps the old one), trimmed notes (empty → None), due — empty CLEARS it (the reference's clearDueDate rule); non-empty parses as a builder date (`%Y-%m-%d` / `%Y%m%d`) or the 0.32.0 date-jump NLP; unparseable due keeps the stored value. `completed_section`'s plain button is replaced by a painted two-segment chevron (rotated over the press duration with settings_ease — Full tier only; Minimal/Reduced = static chevron + opacity-only, the v1 motion-family rules; Off = instant) + a `ui.set_opacity` fade + 4 px translateY with compensated layout space. 5 new i18n keys in all 4 catalogs + the TS mirror + the vitest smoke NEW_KEYS list (strict parity).
+- Gates: cargo 0 failed; vitest 105/105; svelte-check 0/0.
+
 ## [0.32.0] - 2026-12-27
 
 ### Highlights

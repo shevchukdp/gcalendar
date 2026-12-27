@@ -10504,7 +10504,7 @@ fn tasks_rail(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                         ));
                     }
                     for task in &open {
-                        task_row(ui, app, t, task);
+                        task_row(ui, app, t, task, true);
                     }
                     if !done.is_empty() {
                         completed_section(ui, app, t, lid, &done);
@@ -10588,12 +10588,146 @@ fn task_checkbox_anim_id(task_id: &str) -> egui::Id {
     egui::Id::unique(("tasks_rail_check_anim", task_id))
 }
 
+/// 0.33.0 (P32): the transient inline edit draft for a task row — the ref's
+/// TasksSidebar edit-card fields (title / notes / due). Kept in egui temp
+/// data keyed by the task id (UI-only, not persisted; the Save pill is the
+/// durable path via `persist_task_update`).
+#[derive(Clone, Default)]
+struct TaskEditDraft {
+    title: String,
+    notes: String,
+    due: String,
+}
+
+/// 0.33.0 (P32): the Save-pill body — writes the draft into the durable
+/// store + outbox through the canonical `persist_task_update` (never
+/// memory-only: FR-6, same path the checkbox uses). An empty due CLEARS it
+/// (the ref's `clearDueDate` rule); the due text parses as a builder date
+/// (`parse_builder_date`: `%Y-%m-%d` / `%Y%m%d`) or a relative day (the
+/// 0.32.0 date-jump parser); an unparseable due keeps the stored value (the
+/// field stays editable; no crash).
+fn save_task_edit(app: &mut GCalendarApp, task: &Task, d: &TaskEditDraft) {
+    let Some(i) = app.tasks.iter().position(|x| x.id == task.id) else {
+        return;
+    };
+    let mut updated = app.tasks[i].clone();
+    let title = d.title.trim();
+    if !title.is_empty() {
+        updated.title = title.to_string();
+    }
+    let notes = d.notes.trim();
+    updated.notes = (!notes.is_empty()).then(|| notes.to_string());
+    let due_s = d.due.trim();
+    if due_s.is_empty() {
+        updated.due = None; // the ref's clearDueDate rule
+    } else {
+        let tz = app.display_tz.as_deref().unwrap_or("");
+        let nd = parse_builder_date(due_s).or_else(|| {
+            gcalendar_core::nlp::parse_date_jump(due_s, &app.locale, app.clock.now(), tz)
+        });
+        if let Some(nd) = nd {
+            updated.due = Some(gcalendar_core::policy::day_bounds(Some(tz), nd).0);
+        }
+    }
+    app.tasks[i] = updated.clone();
+    app.persist_task_update(&updated);
+}
+
+/// 0.33.0 (P32): the inline edit card — the ref's TasksSidebar card (the
+/// rounded, accent-bordered card with a title input, a 2-row notes, a due
+/// text input and the Cancel / Save pills). Cancel / Esc close the card
+/// without touching the durable store (it is transient egui data).
+fn task_edit_card(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, task: &Task) {
+    let open_id = egui::Id::unique(("task_edit_open", task.id.as_str()));
+    let draft_id = egui::Id::unique(("task_edit_draft", task.id.as_str()));
+    let ctx = ui.ctx().clone();
+    let mut draft = ctx
+        .data(|d| d.get_temp::<TaskEditDraft>(draft_id))
+        .unwrap_or_default();
+    let close = |ctx: &egui::Context| {
+        ctx.data_mut(|d| {
+            d.remove::<bool>(open_id);
+            d.remove::<TaskEditDraft>(draft_id);
+        });
+    };
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        close(&ctx);
+        return;
+    }
+    let avail = ui.available_width();
+    let inner = ui.scope(|ui| {
+        ui.add_space(2.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut draft.title)
+                .font(FontId::proportional(12.0))
+                .desired_width(avail.max(60.0)),
+        );
+        ui.add(
+            egui::TextEdit::multiline(&mut draft.notes)
+                .desired_rows(2)
+                .font(FontId::proportional(11.0))
+                .desired_width(avail.max(60.0))
+                .hint_text(txt(set_tr(app, "task.edit.notes_ph"), 11.0, t.muted)),
+        );
+        ui.add(
+            egui::TextEdit::singleline(&mut draft.due)
+                .font(FontId::proportional(11.0))
+                .desired_width(avail.max(60.0))
+                .hint_text(txt(set_tr(app, "task.edit.due_ph"), 11.0, t.muted)),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // Cancel / Save pills (the calendars-delete-row idiom: frameless
+            // 14 px-radius buttons).
+            let cancel_pill =
+                egui::Button::new(txt(set_tr(app, "task.edit.cancel"), 12.0, t.text2))
+                    .corner_radius(14.0);
+            if ui.add(cancel_pill).clicked() {
+                close(&ctx);
+            }
+            let save_pill =
+                egui::Button::new(txt(set_tr(app, "task.edit.save"), 12.0, t.on_accent))
+                    .corner_radius(14.0);
+            if ui.add(save_pill).clicked() {
+                save_task_edit(app, task, &draft);
+                close(&ctx);
+            }
+        });
+        ui.add_space(2.0);
+    });
+    // the accent card border (4-arg rect_stroke, StrokeKind::Middle — the
+    // 0.38.1 signature).
+    ui.painter().rect_stroke(
+        inner.response.rect,
+        10.0,
+        egui::Stroke::new(1.0, t.accent),
+        egui::StrokeKind::Middle,
+    );
+}
+
 /// D11: one task row in the rail — a durable checkbox (store + outbox via
 /// `persist_task_update`, never memory-only: FR-6) plus the due badge + snooze
 /// for open tasks (the same path as the agenda). This is the migrated body of
 /// the old left-sidebar task row.
-fn task_row(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, task: &Task) {
-    let mut done = task.status == TaskStatus::Completed;
+///
+/// 0.33.0 (P32): the checkbox slot keeps the completion toggle; the title
+/// slot (open rows only, `editable`) opens the inline edit card — the ref's
+/// TasksSidebar affordance (the hover ✎ + the title click). Completed-section
+/// rows pass `editable = false` and keep the checkbox-only row (the ref's
+/// completed-section delete is out of scope).
+fn task_row(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, task: &Task, editable: bool) {
+    let done = task.status == TaskStatus::Completed;
+    // P32: while the inline edit card is open, the row is replaced by the
+    // card itself (the ref's card-in-place behavior).
+    if editable && !done {
+        let open_id = egui::Id::unique(("task_edit_open", task.id.as_str()));
+        let edit_open = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+        if edit_open {
+            task_edit_card(ui, app, t, task);
+            return;
+        }
+    }
     let color = if done { t.muted } else { t.text2 };
     // clone the title: the row keeps using `task` for the badge
     let title = task.title.clone();
@@ -10608,12 +10742,38 @@ fn task_row(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, task: &Task) 
             .x;
         let max_title_w = (ui.available_size().x - SWATCH - gap).max(0.0);
         let title_w = title_w.min(max_title_w);
-        let row_w = SWATCH + gap + title_w;
+        // P32: the hover-pencil slot (open rows only) + the split hit zones
+        // below (checkbox slot toggles, title slot opens the edit card).
+        let pencil_slot = f32::from(editable && !done) * 18.0;
+        let row_w = SWATCH + gap + title_w + pencil_slot;
         let row_h = ui.spacing().interact_size.y.max(SWATCH);
-        let (row_rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
+        let (row_rect, _resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
         let ctx = ui.ctx().clone();
         let anim_id = task_checkbox_anim_id(task.id.as_str());
-        if resp.clicked() {
+        let box_zone = Rect::from_min_max(
+            row_rect.min,
+            Pos2::new(row_rect.min.x + SWATCH + gap + 4.0, row_rect.max.y),
+        );
+        // P32/P33 review #4: leave an 8 px margin on the right edge of the
+        // title zone for the due badge (open rows only — the badge is drawn
+        // after the row; completed rows keep their plain checkbox-only rect).
+        let title_margin = if editable && !done { 8.0 } else { 0.0 };
+        let title_zone = Rect::from_min_max(
+            Pos2::new(row_rect.min.x + SWATCH + gap, row_rect.min.y),
+            Pos2::new(row_rect.max.x - title_margin, row_rect.max.y),
+        );
+        let box_resp = ui.interact(
+            box_zone,
+            egui::Id::unique(("task_row_box", task.id.as_str())),
+            Sense::click(),
+        );
+        let title_resp = ui.interact(
+            title_zone,
+            egui::Id::unique(("task_row_title", task.id.as_str())),
+            Sense::click(),
+        );
+        let mut done = done;
+        if box_resp.clicked() {
             done = !done;
             if let Some(i) = app.tasks.iter().position(|x| x.id == task.id) {
                 app.tasks[i].status =
@@ -10628,6 +10788,31 @@ fn task_row(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, task: &Task) 
                 ctx.data_mut(|d| d.insert_temp(anim_id, None::<std::time::Instant>));
             }
         }
+        if title_resp.clicked() && editable && !done {
+            // P32: open the inline edit card pre-filled from the task (the
+            // due is the display-zone ISO date the save path parses back).
+            let open_id = egui::Id::unique(("task_edit_open", task.id.as_str()));
+            let already_open = ctx.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+            if !already_open {
+                let due_prefill = task.due.as_ref().map(|d| {
+                    gcalendar_core::policy::local_date(app.display_tz.as_deref(), d)
+                        .format("%Y-%m-%d")
+                        .to_string()
+                });
+                let draft = TaskEditDraft {
+                    title: task.title.clone(),
+                    notes: task.notes.clone().unwrap_or_default(),
+                    due: due_prefill.unwrap_or_default(),
+                };
+                ctx.data_mut(|d| {
+                    d.insert_temp(open_id, true);
+                    d.insert_temp(
+                        egui::Id::unique(("task_edit_draft", task.id.as_str())),
+                        draft,
+                    );
+                });
+            }
+        }
         let anim_at: Option<std::time::Instant> = ctx
             .data(|d| d.get_temp::<Option<std::time::Instant>>(anim_id))
             .flatten();
@@ -10639,7 +10824,7 @@ fn task_row(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, task: &Task) 
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
         let reveal_p = if done { settings_ease(raw) } else { 0.0 };
-        let vis = *ui.style().interact(&resp);
+        let vis = *ui.style().interact(&box_resp); // verified: Style::interact exists (egui/style/mod.rs:208); lightning #1 FP
         let box_rect = Rect::from_min_size(
             Pos2::new(row_rect.left(), row_rect.center().y - SWATCH / 2.0),
             Vec2::splat(SWATCH),
@@ -10662,6 +10847,17 @@ fn task_row(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, task: &Task) 
         }
         let text_pos = Pos2::new(box_rect.right() + gap, row_rect.center().y);
         paint_text_truncated(ui.painter(), text_pos, &title, 11.0, color, title_w);
+        // P32: the hover pencil (open rows only) — the ref's reveal-on-hover
+        // edit affordance (the `task.edit.hint` tooltip).
+        if editable && !done && title_resp.hovered() {
+            ui.painter().text(
+                Pos2::new(row_rect.max.x - 13.0, row_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                "✎".to_string(),
+                FontId::proportional(11.0),
+                t.muted,
+            );
+        }
         // due badge + snooze for open tasks (same path as agenda)
         if !done {
             task_due_badge(ui, app, t, task);
@@ -10682,6 +10878,9 @@ fn completed_section(
     done: &[Task],
 ) {
     let id = egui::Id::unique(("tasks_rail_completed_open", list_id));
+    // P33: the collapse-reveal animation anchor (the Instant of the last
+    // toggle; the same transient-egui-data idiom as the open flag).
+    let anim_id = egui::Id::unique(("tasks_rail_completed_anim", list_id));
     let open = ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
     let key = if open {
         "tasks.rail_completed"
@@ -10693,12 +10892,84 @@ fn completed_section(
         gcalendar_i18n::tr(&app.locale, key).unwrap_or_default(),
         done.len()
     );
-    if ui.small_button(txt(label, 11.0, t.muted)).clicked() {
-        ui.ctx().data_mut(|d| d.insert_temp(id, !open));
+    // P33: the reveal progress — 1.0 (expanded) ↔ 0.0 (collapsed). Full tier:
+    // the press duration with settings_ease (the ref's ChevronDown
+    // transform:rotate(180deg) transition); Minimal / Reduced degrade to a
+    // static chevron + opacity-only (the v1 motion-family rules); Off is
+    // instant.
+    let full = matches!(app.animation, crate::MotionMode::Full);
+    let press_ms = motion_durations(t, app.animation)[0];
+    let at: Option<std::time::Instant> = ui
+        .ctx()
+        .data(|d| d.get_temp::<Option<std::time::Instant>>(anim_id))
+        .flatten();
+    let raw = if full {
+        at.map(|a| anim_progress(a.elapsed().as_millis() as f32, press_ms))
+            .unwrap_or(1.0)
+    } else {
+        1.0
+    };
+    if full && raw < 1.0 {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+    }
+    let p = if full { settings_ease(raw) } else { 1.0 };
+    let target: f32 = f32::from(open);
+    // `value` eases from the previous state toward the toggle target.
+    let value = (1.0 - target) + (2.0 * target - 1.0) * p;
+    let inner = ui.scope(|ui| {
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            // P33: the rotating chevron (▸ collapsed → ▾ expanded) — a two-
+            // segment "v" rotated over the press duration (the ref's
+            // ChevronDown transform:rotate(180deg)).
+            let (c_rect, _) = ui.allocate_exact_size(Vec2::new(12.0, 12.0), Sense::click());
+            let c = c_rect.center();
+            // P33: θ = (value − 1)·π/2 → collapsed (value=0) θ=−π/2 ⇒ ▸
+            // (vertex right), expanded (value=1) θ=0 ⇒ ▾ (vertex down).
+            let theta = (value - 1.0) * std::f32::consts::FRAC_PI_2;
+            let rot = |pt: Vec2| {
+                c + Vec2::new(
+                    pt.x * theta.cos() - pt.y * theta.sin(),
+                    pt.x * theta.sin() + pt.y * theta.cos(),
+                )
+            };
+            let a = rot(Vec2::new(-3.0, -2.0));
+            let b = rot(Vec2::new(0.0, 2.0));
+            let c2 = rot(Vec2::new(3.0, -2.0));
+            let chevron = Stroke::new(1.5, t.muted);
+            ui.painter().line_segment([a, b], chevron);
+            ui.painter().line_segment([b, c2], chevron);
+            ui.label(txt(label, 11.0, t.muted));
+        });
+    });
+    let row_resp = ui.interact(
+        inner.response.rect,
+        egui::Id::unique(("tasks_rail_completed_row", list_id)),
+        Sense::click(),
+    );
+    if row_resp.clicked() {
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(id, !open);
+            d.insert_temp(anim_id, Some(std::time::Instant::now()));
+        });
     }
     if open {
+        // P33: the revealed rows fade in (opacity-only on the non-Full
+        // tiers) + a few px of translateY while settling (Full only). The
+        // negative space advance is safe: Placer::advance_cursor adds the
+        // amount without clamping (egui/layout.rs:674-692) — lightning #3 FP.
+        let alpha = if full { value } else { 1.0 };
+        let shift = if full { (1.0 - value) * 4.0 } else { 0.0 };
+        ui.set_opacity(alpha);
+        if shift > 0.05 {
+            ui.add_space(-shift);
+        }
         for task in done {
-            task_row(ui, app, t, task);
+            task_row(ui, app, t, task, false);
+        }
+        ui.set_opacity(1.0);
+        if shift > 0.05 {
+            ui.add_space(shift);
         }
     }
 }

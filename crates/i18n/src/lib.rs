@@ -693,6 +693,11 @@ fn en() -> HashMap<&'static str, &'static str> {
         "tasks.rail_add" => "Add task",
         "tasks.rail_show_completed" => "Show completed",
         "tasks.rail_completed" => "Completed",
+        "task.edit.hint" => "Edit",
+        "task.edit.cancel" => "Cancel",
+        "task.edit.save" => "Save",
+        "task.edit.notes_ph" => "Notes",
+        "task.edit.due_ph" => "Due: 2026-12-31 or 'tomorrow'",
         // D27 empty states: day/week grid centered message + popover
         // calendar dropdown empty line (the dd-empty fix). common.no_events
         // mirrors the top-level no_events for the namespaced grid message
@@ -1403,6 +1408,11 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "tasks.rail_add" => "Добавить задачу",
         "tasks.rail_show_completed" => "Показать выполненные",
         "tasks.rail_completed" => "Выполненные",
+        "task.edit.hint" => "Редактировать",
+        "task.edit.cancel" => "Отмена",
+        "task.edit.save" => "Сохранить",
+        "task.edit.notes_ph" => "Заметки",
+        "task.edit.due_ph" => "Срок: 2026-12-31 или «завтра»",
         // D27 empty states: day/week grid centered message + popover
         // calendar dropdown empty line (the dd-empty fix). common.no_events
         // mirrors the top-level no_events for the namespaced grid message
@@ -2112,6 +2122,11 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "tasks.rail_add" => "Додати завдання",
         "tasks.rail_show_completed" => "Показати виконані",
         "tasks.rail_completed" => "Виконані",
+        "task.edit.hint" => "Редагувати",
+        "task.edit.cancel" => "Скасувати",
+        "task.edit.save" => "Зберегти",
+        "task.edit.notes_ph" => "Нотатки",
+        "task.edit.due_ph" => "Термін: 2026-12-31 або «завтра»",
         // D27 empty states: day/week grid centered message + popover
         // calendar dropdown empty line (the dd-empty fix). common.no_events
         // mirrors the top-level no_events for the namespaced grid message
@@ -2908,6 +2923,11 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "tasks.rail_add" => "Aufgabe hinzufügen",
         "tasks.rail_show_completed" => "Erledigte anzeigen",
         "tasks.rail_completed" => "Erledigt",
+        "task.edit.hint" => "Bearbeiten",
+        "task.edit.cancel" => "Abbrechen",
+        "task.edit.save" => "Speichern",
+        "task.edit.notes_ph" => "Notizen",
+        "task.edit.due_ph" => "Fällig: 2026-12-31 oder »morgen«",
         // D27 empty states: day/week grid centered message + popover
         // calendar dropdown empty line (the dd-empty fix). common.no_events
         // mirrors the top-level no_events for the namespaced grid message
