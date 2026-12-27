@@ -18,7 +18,7 @@ use gcalendar_core::recurrence::{
 
 use crate::data;
 use crate::{
-    AgendaScope, GridCardDragState, GridDragState, QuickAddMode, QuickAddDraft,
+    AgendaScope, GridCardDragState, GridDragState, HoverPreview, QuickAddMode, QuickAddDraft,
     QuickAddScheduleDraft, QuickAddGuestsDraft, QuickAddAttendee, QuickAddSendUpdates,
     QuickAddMeetDraft, QuickAddCalendarSettingsDraft, QuickAddPopoverDrag, GCalendarApp,
     ViewMode,
@@ -716,6 +716,7 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
     if app.palette_open {
         palette(&ctx, app, &t);
     }
+    event_hover_preview(&ctx, app, &t);
     if app.quickadd_open {
         quick_add(&ctx, app, &t);
     }
@@ -4481,8 +4482,7 @@ fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                         )
                         .clicked()
                     {
-                        app.palette_open = true;
-                        app.reload_saved_searches();
+                        app.open_palette();
                     }
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut app.palette_query)
@@ -4495,8 +4495,7 @@ fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                             .desired_width(search_w),
                     );
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        app.palette_open = true;
-                        app.reload_saved_searches();
+                        app.open_palette();
                     }
                     if !app.palette_query.is_empty()
                         && ui
@@ -4522,8 +4521,7 @@ fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                         )
                         .clicked()
                     {
-                        app.palette_open = true;
-                        app.reload_saved_searches();
+                        app.open_palette();
                     }
                 });
             });
@@ -4531,6 +4529,8 @@ fn header(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
         // command palette's query field (Ctrl+K opens the palette over this
         // same input), so one ring covers both named P13 surfaces.
         draw_focus_ring(ui, pill_resp.response.rect, focused, &t);
+        // 0.28.0 (P16): the anchored search dropdown attaches to this rect.
+        app.search_pill_rect = Some(pill_resp.response.rect);
 
         // ---- right cluster (right-to-left insertion order) ----------------
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -8599,6 +8599,25 @@ fn draw_card(
         app.selected = Some(ev.id.clone());
         app.selected_occurrence = Some(*st);
         app.editor_open = true;
+    }
+    // 0.28.0 (P17): hover-preview dwell tracking. A resting pointer starts
+    // (or continues) the dwell timer; a press, an active grid drag, or the
+    // pointer leaving the card (checked in `event_hover_preview`) clears it.
+    let primary_down = ui.ctx().input(|i| i.pointer.primary_down());
+    let dragging = app.grid_card_drag.is_some() || app.grid_drag.is_some();
+    if resp.hovered() && !primary_down && !dragging {
+        let ev_id = ev.id.clone();
+        match &app.hover_preview {
+            Some(pv) if pv.event_id == ev_id && pv.anchor_rect == card => {}
+            _ => {
+                app.hover_preview = Some(HoverPreview {
+                    event_id: ev_id,
+                    anchor_rect: card,
+                    since: std::time::Instant::now(),
+                    visible_since: None,
+                });
+            }
+        }
     }
 }
 
@@ -12718,21 +12737,362 @@ fn unit_name(app: &GCalendarApp, u: ReminderUnit) -> String {
 /// summary — instead of a title-only substring filter, so the box is genuinely
 /// full-text. Results are grouped by entity type (events / tasks / calendars),
 /// capped at 9, and scoped to the selected account.
-fn palette(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
-    egui::Window::new(gcalendar_i18n::tr(&app.locale, "search").unwrap_or_default())
-        .default_pos([300.0, 60.0])
-        .show(ctx, |ui| {
-            // Cached per (query, account) so the store isn't re-queried each frame.
-            let hits = app.palette_hits_current();
-            // Split the (already relevance-ordered) hits into events, tasks and
-            // calendars, preserving their order within each group.
-            let (events, rest): (Vec<_>, Vec<_>) = hits
-                .iter()
-                .take(9)
-                .partition(|h| matches!(h, gcalendar_db::SearchHit::Event(_)));
-            let (tasks, calendars): (Vec<_>, Vec<_>) =
-                rest.into_iter().partition(|h| matches!(h, gcalendar_db::SearchHit::Task(_)));
+/// 0.28.0 (P16): one search hit row — rounded (8 px) background that
+/// lights up on hover or when the keyboard highlight is on this row
+/// (`app.palette_highlight`); a highlighted row is scrolled into view
+/// (the results render inside the panel's `ScrollArea`).
+fn search_hit_row(
+    ui: &mut egui::Ui,
+    app: &mut GCalendarApp,
+    t: &Tokens,
+    row: usize,
+    label: String,
+    on_click: impl FnOnce(&mut GCalendarApp),
+) {
+    let highlighted = row == app.palette_highlight;
+    let resp = egui::Frame::NONE
+        .fill(if highlighted { t.hover } else { Color32::TRANSPARENT })
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            if ui.button(txt(label, 12.0, t.text)).clicked() {
+                on_click(app);
+            }
+        });
+    if highlighted {
+        ui.scroll_to_rect(resp.response.rect, Some(egui::Align::Center));
+    }
+}
 
+/// 0.28.0 (P17): the event hover-preview popover. After a 450 ms dwell on a
+/// card (`app.hover_preview`, tracked in `draw_card`) a 348 px elevated
+/// popover (16 px radius, shadow, opacity-only enter — the panel grammar,
+/// tier-aware) anchors below the card (flipped above near the screen
+/// bottom). Content: colour dot + title, time range (+ date when not
+/// today) + calendar name, location and attendees when present, and
+/// Join / Remind pills. Suppressed while a press/drag is active and cleared
+/// when the pointer leaves the painted anchor rect.
+const HOVER_PREVIEW_DWELL_MS: u64 = 450;
+const HOVER_PREVIEW_W: f32 = 348.0;
+
+fn event_hover_preview(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
+    let pv = match app.hover_preview.take() {
+        Some(pv) => pv,
+        None => return,
+    };
+    // Keep it only while the pointer rests on the painted anchor rect and no
+    // grid drag is in progress; anything else clears the stale hover (this is
+    // also how view/anchor changes kill a lingering preview — the card rects
+    // move, the pointer is no longer inside the old anchor).
+    let resting = ctx
+        .input(|i| i.pointer.hover_pos())
+        .is_some_and(|p| pv.anchor_rect.contains(p));
+    let dragging = app.grid_card_drag.is_some() || app.grid_drag.is_some();
+    if !resting || dragging {
+        return;
+    }
+    app.hover_preview = Some(pv.clone());
+    let elapsed_ms = pv.since.elapsed().as_millis();
+    if elapsed_ms < HOVER_PREVIEW_DWELL_MS as u128 {
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        return;
+    }
+    // The enter animation clocks against the moment the preview became
+    // visible, not the hover start (dwell is invisible).
+    let visible_since = match pv.visible_since {
+        Some(v) => v,
+        None => {
+            let v = std::time::Instant::now();
+            app.hover_preview
+                .as_mut()
+                .map(|p| p.visible_since = Some(v));
+            v
+        }
+    };
+    let Some(ev) = app.events.iter().find(|e| e.id == pv.event_id).cloned() else {
+        return;
+    };
+
+    let elapsed_v = visible_since.elapsed().as_secs_f32() * 1000.0;
+    let popover_ms = motion_durations(t, app.animation)[MOTION_IDX_POPOVER];
+    let alpha = anim_progress(elapsed_v, popover_ms);
+    if alpha < 1.0 {
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+
+    let monitor = ctx
+        .input(|i| i.viewport().monitor_size)
+        .unwrap_or(egui::vec2(1100.0, 700.0));
+    let left = (pv.anchor_rect.center().x - HOVER_PREVIEW_W / 2.0)
+        .clamp(12.0, (monitor.x - HOVER_PREVIEW_W - 12.0).max(12.0));
+    let est_h = 168.0;
+    let below = pv.anchor_rect.bottom() + 6.0;
+    let top = if below + est_h > monitor.y - 8.0 {
+        (pv.anchor_rect.top() - 6.0 - est_h).max(8.0)
+    } else {
+        below
+    };
+
+    let cal_name = app
+        .calendars
+        .iter()
+        .find(|c| c.id == ev.calendar_id)
+        .map(|c| c.summary.clone())
+        .unwrap_or_default();
+    let fill = palette_color_for(app, ev.color_id, t);
+    let time_range = if ev.all_day {
+        gcalendar_i18n::tr(&app.locale, "quickadd.all_day").unwrap_or_default()
+    } else {
+        format!("{} – {}", app.hm(&ev.start), app.hm(&ev.end))
+    };
+    let tz = app.display_tz.clone();
+    let ev_date = gcalendar_core::policy::local_date(tz.as_deref(), &ev.start);
+    let today = gcalendar_core::policy::local_date(tz.as_deref(), &Utc::now());
+    let date_label = if ev_date != today {
+        Some(format!(
+            " · {} {}",
+            gcalendar_i18n::weekday_name(&app.locale, &ev_date),
+            gcalendar_i18n::month_name(&app.locale, ev_date.month0() + 1)
+        ))
+    } else {
+        None
+    };
+    let join_url = ev.conferences.first().map(|c| c.entry_point.clone());
+    let attendee_names: Vec<String> = ev
+        .attendees
+        .iter()
+        .take(3)
+        .map(|a| a.display_name.clone().unwrap_or_else(|| a.email.clone()))
+        .collect();
+    let more = ev.attendees.len().saturating_sub(3);
+
+    let mut join_clicked: Option<String> = None;
+    let mut remind_clicked = false;
+
+    egui::Area::new(egui::Id::unique("event-hover-preview"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::LEFT_TOP, [left, top])
+        .interactable(true)
+        .show(ctx, |ui| {
+            if alpha < 1.0 {
+                ui.multiply_opacity(alpha);
+            }
+            egui::Frame::default()
+                .fill(t.surface)
+                .stroke(Stroke::new(1.0, t.border))
+                .corner_radius(16.0)
+                .inner_margin(egui::Margin::symmetric(14, 12))
+                .shadow(egui::epaint::Shadow {
+                    color: t.shadow_lg,
+                    offset: [0, 12],
+                    blur: 32,
+                    spread: 0,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(HOVER_PREVIEW_W - 28.0);
+                    // Row 1: colour dot + title.
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(txt("●", 13.0, fill)).sense(egui::Sense::hover()),
+                        );
+                        ui.label(strong(ev.summary.clone(), 13.0, t.text));
+                    });
+                    // Row 2: time range (+ date when not today) + calendar name.
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            txt(
+                                format!("{time_range}{}", date_label.unwrap_or_default()),
+                                11.0,
+                                t.muted,
+                            ),
+                        );
+                        if !cal_name.is_empty() {
+                            ui.label(txt(format!(" · {cal_name}"), 11.0, t.muted));
+                        }
+                    });
+                    // Row 3: location (when present).
+                    if let Some(loc) = ev
+                        .location
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        ui.label(txt(loc.to_string(), 11.0, t.text2));
+                    }
+                    // Row 4: attendees (when present) — first three + "+N".
+                    if !attendee_names.is_empty() {
+                        let mut names = attendee_names.join(", ");
+                        if more > 0 {
+                            names = format!("{names} +{more}");
+                        }
+                        ui.label(txt(names, 11.0, t.text2));
+                    }
+                    // Row 5: pills — Join (only with a conference link) + Remind.
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if let Some(url) = &join_url {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        txt(
+                                            gcalendar_i18n::tr(&app.locale, "join")
+                                                .unwrap_or_default(),
+                                            11.0,
+                                            t.accent,
+                                        ),
+                                    )
+                                    .frame(false)
+                                    .corner_radius(10.0),
+                                )
+                                .on_hover_text(url.clone())
+                                .clicked()
+                            {
+                                join_clicked = Some(url.clone());
+                            }
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    txt(
+                                        gcalendar_i18n::tr(&app.locale, "preview.remind")
+                                            .unwrap_or_default(),
+                                        11.0,
+                                        t.text2,
+                                    ),
+                                )
+                                .frame(false)
+                                .corner_radius(10.0),
+                            )
+                            .clicked()
+                        {
+                            remind_clicked = true;
+                        }
+                    });
+                });
+            if let Some(url) = join_clicked.clone() {
+                crate::open_browser(&url);
+            }
+            if remind_clicked {
+                open_reminder_editor_modal(ctx, ev.calendar_id.clone(), cal_name.clone());
+            }
+        });
+}
+
+fn palette(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
+    // 0.28.0 (P16): the search results open as an anchored dropdown below
+    // the topbar search pill instead of a floating Window at a fixed
+    // position. The command palette itself stays "instant" (DESIGN.md:33)
+    // — only the anchor surface gets the 180 ms panel-grammar enter, and
+    // as a panel surface it degrades to opacity-only in Minimal/Reduced
+    // and is instant in Off. The legacy floating Window is kept as the
+    // fallback for the first frame (before the pill has laid out).
+    let monitor =
+        ctx.input(|i| i.viewport().monitor_size).unwrap_or(egui::vec2(1100.0, 700.0));
+
+    // Entry clock: the closed→open transition stamped `palette_open_at`
+    // (`open_palette`). The ramp resolves against the popover duration —
+    // Off (0 ms) resolves instantly, so no repaint loop in that tier.
+    let elapsed_ms = app.palette_open_at.elapsed().as_secs_f32() * 1000.0;
+    let popover_ms = motion_durations(t, app.animation)[MOTION_IDX_POPOVER];
+    let eased = anim_progress(elapsed_ms, popover_ms);
+    let alpha = match app.animation {
+        crate::MotionMode::Off => 1.0,
+        _ => eased,
+    };
+    if alpha < 1.0 {
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+
+    // Anchor geometry: centred on the pill, below it, clamped to the
+    // screen so a small window never pushes the panel off-viewport
+    // (width and available height are both clamped).
+    let panel_w = app
+        .search_pill_rect
+        .map(|r| r.width())
+        .unwrap_or(480.0)
+        .max(480.0)
+        .min((monitor.x - 32.0).max(320.0));
+    let left = app
+        .search_pill_rect
+        .map(|r| {
+            (r.left() + (r.width() - panel_w) / 2.0).clamp(16.0, (monitor.x - panel_w - 16.0).max(16.0))
+        })
+        .unwrap_or((monitor.x - panel_w) / 2.0);
+    let top = app
+        .search_pill_rect
+        .map(|r| (r.bottom() + 6.0).min((monitor.y - 200.0).max(60.0)))
+        .unwrap_or(60.0);
+    let avail_h = (monitor.y - top - 16.0).max(160.0);
+
+    // Cached per (query, account) so the store isn't re-queried each frame.
+    let hits = app.palette_hits_current();
+    // Split the (already relevance-ordered) hits into events, tasks and
+    // calendars, preserving their order within each group.
+    let (events, rest): (Vec<_>, Vec<_>) = hits
+        .iter()
+        .take(9)
+        .partition(|h| matches!(h, gcalendar_db::SearchHit::Event(_)));
+    let (tasks, calendars): (Vec<_>, Vec<_>) =
+        rest.into_iter().partition(|h| matches!(h, gcalendar_db::SearchHit::Task(_)));
+
+    // ---- 0.28.0 (P16): keyboard highlight tracking ----
+    // Up/Down move the highlight (End/Home jump), Enter activates the
+    // highlighted row — the same actions the row buttons run on click.
+    let total_rows = events.len() + tasks.len() + calendars.len();
+    app.palette_highlight = app.palette_highlight.min(total_rows.saturating_sub(1));
+    let key = |k: egui::Key| ctx.input(|i| i.key_pressed(k));
+    if key(egui::Key::ArrowDown) {
+        app.palette_highlight = (app.palette_highlight + 1).min(total_rows.saturating_sub(1));
+    }
+    if key(egui::Key::ArrowUp) {
+        app.palette_highlight = app.palette_highlight.saturating_sub(1);
+    }
+    if key(egui::Key::Home) {
+        app.palette_highlight = 0;
+    }
+    if key(egui::Key::End) {
+        app.palette_highlight = total_rows.saturating_sub(1);
+    }
+    let highlighted = app.palette_highlight;
+    let mut activate = |row: usize| {
+        let row = row.min(total_rows.saturating_sub(1));
+        if row < events.len() {
+            let (id, _) = match &events[row] {
+                gcalendar_db::SearchHit::Event(e) => (e.id.clone(), e.summary.clone()),
+                _ => unreachable!(),
+            };
+            app.selected = Some(id);
+            app.selected_occurrence = None;
+            app.editor_open = true;
+            app.palette_open = false;
+        } else if row < events.len() + tasks.len() {
+            if tasks[row - events.len()].as_task().is_some() {
+                set_tasks_rail_open(app, true);
+                app.palette_open = false;
+            }
+        } else if let Some(cal) = calendars[row - events.len() - tasks.len()].as_calendar() {
+            let id = cal.id.clone();
+            if let Some(i) = app.calendars.iter().position(|c| c.id == id) {
+                app.calendars[i].is_selected = !app.calendars[i].is_selected;
+                app.persist_calendar_selection();
+            }
+            app.palette_open = false;
+        }
+    };
+    if key(egui::Key::Enter) && total_rows > 0 {
+        activate(highlighted);
+    }
+    drop(activate);
+
+    // Shared content — the anchored Area and the fallback Window both run
+    // it (the hit-list logic is unchanged, only the rows gained the
+    // highlight affordance).
+    // Captured before the content closure (it borrows `app` for its
+    // whole scope, so `app` fields are only read here while it is alive).
+    let anchor = app.search_pill_rect;
+    let win_title = gcalendar_i18n::tr(&app.locale, "search").unwrap_or_default();
+    let mut content = |ui: &mut egui::Ui| {
             // ---- 0.4.0: filter chips + saved searches (above the results) ----
             ui.horizontal(|ui| {
                 // Date-range chips: 7d/30d open an open-ended window over the
@@ -12958,22 +13318,25 @@ fn palette(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                     });
                 }
             }
-
             // Events (open in the editor, as before).
             if !events.is_empty() {
                 ui.label(strong(gcalendar_i18n::tr(&app.locale, "events").unwrap_or_default(), 12.0, t.accent));
             }
-            for h in &events {
-                let (id, text) = match h {
-                    gcalendar_db::SearchHit::Event(e) => (e.id.clone(), e.summary.clone()),
+            for (i, h) in events.iter().enumerate() {
+                let text = match h {
+                    gcalendar_db::SearchHit::Event(e) => e.summary.clone(),
                     _ => unreachable!(),
                 };
-                if ui.button(txt(text, 12.0, t.text)).clicked() {
+                search_hit_row(ui, app, t, i, text, |app| {
+                    let id = match h {
+                        gcalendar_db::SearchHit::Event(e) => e.id.clone(),
+                        _ => unreachable!(),
+                    };
                     app.selected = Some(id);
                     app.selected_occurrence = None;
                     app.editor_open = true;
                     app.palette_open = false;
-                }
+                });
             }
 
             // Tasks (D11: open the tasks right rail so the task is visible —
@@ -12982,13 +13345,13 @@ fn palette(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
             if !tasks.is_empty() {
                 ui.label(strong(gcalendar_i18n::tr(&app.locale, "tasks").unwrap_or_default(), 12.0, t.accent));
             }
-            for h in &tasks {
+            for (i, h) in tasks.iter().enumerate() {
                 if let Some(task) = h.as_task() {
                     let title = task.title.clone();
-                    if ui.button(txt(title, 12.0, t.text)).clicked() {
+                    search_hit_row(ui, app, t, events.len() + i, title, |app| {
                         set_tasks_rail_open(app, true);
                         app.palette_open = false;
-                    }
+                    });
                 }
             }
 
@@ -12996,16 +13359,17 @@ fn palette(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
             if !calendars.is_empty() {
                 ui.label(strong(gcalendar_i18n::tr(&app.locale, "panel.calendars").unwrap_or_default(), 12.0, t.accent));
             }
-            for h in &calendars {
+            for (i, h) in calendars.iter().enumerate() {
                 if let Some(cal) = h.as_calendar() {
-                    let (id, text) = (cal.id.clone(), cal.summary.clone());
-                    if ui.button(txt(text, 12.0, t.text)).clicked() {
-                        if let Some(i) = app.calendars.iter().position(|c| c.id == id) {
-                            app.calendars[i].is_selected = !app.calendars[i].is_selected;
+                    let text = cal.summary.clone();
+                    search_hit_row(ui, app, t, events.len() + tasks.len() + i, text, |app| {
+                        let id = cal.id.clone();
+                        if let Some(j) = app.calendars.iter().position(|c| c.id == id) {
+                            app.calendars[j].is_selected = !app.calendars[j].is_selected;
                             app.persist_calendar_selection();
                         }
                         app.palette_open = false;
-                    }
+                    });
                 }
             }
 
@@ -13028,7 +13392,49 @@ fn palette(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                 11.0,
                 t.muted,
             ));
-        });
+        
+    };
+    if let Some(_anchor) = anchor {
+        egui::Area::new(egui::Id::unique("search_dropdown"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::LEFT_TOP, [left, top])
+            .interactable(true)
+            .show(ctx, |ui| {
+                if alpha < 1.0 {
+                    ui.multiply_opacity(alpha);
+                }
+                egui::Frame::default()
+                    .fill(t.surface)
+                    .stroke(Stroke::new(1.0, t.border))
+                    .corner_radius(12.0)
+                    .shadow(egui::epaint::Shadow {
+                        color: t.shadow_lg,
+                        offset: [0, 8],
+                        blur: 24,
+                        spread: 0,
+                    })
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .max_height(avail_h)
+                            .show(ui, |ui| {
+                                ui.set_max_width(panel_w - 24.0);
+                                content(ui);
+                            });
+                    });
+            });
+    } else {
+        // First frame: the pill has not laid out yet, so the legacy
+        // floating Window keeps working (it is a one-frame fallback).
+        egui::Window::new(win_title)
+            .default_pos([300.0, 60.0])
+            .show(ctx, |ui| {
+                if alpha < 1.0 {
+                    ui.multiply_opacity(alpha);
+                }
+                content(ui);
+            });
+    }
 }
 
 fn quick_add(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {

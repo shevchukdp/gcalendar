@@ -171,6 +171,8 @@ describe("i18n", () => {
     // 0.24.0 sync log window (on/off setting + floating log panel)
     "settings.log_window_label", "settings.log_window_hint",
     "synclog.title", "synclog.recent", "synclog.issues", "synclog.empty",
+    // 0.28.0 (P17) event hover-preview popover (Remind pill)
+    "preview.remind",
   ];
   it("key-set parity across the four TS catalogs (single ID source, spec §5.7)", () => {
     const enKeys = Object.keys(EN).sort();
