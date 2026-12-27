@@ -347,6 +347,7 @@ fn en() -> HashMap<&'static str, &'static str> {
         "grid.moved" => "Event moved",
         "grid.resized" => "Event duration changed",
         "grid.cannot_move_recurring" => "Recurring events cannot be moved on the grid",
+        "grid.moved_calendar" => "Event moved to calendar “{}”",
         // demo → Google migration (B12)
         "migration.open" => "Review demo data",
         "migration.title" => "Move your demo data to Google?",
@@ -1078,6 +1079,7 @@ fn ru() -> HashMap<&'static str, &'static str> {
         "grid.moved" => "Событие перемещено",
         "grid.resized" => "Длительность события изменена",
         "grid.cannot_move_recurring" => "Повторяющиеся события нельзя перемещать в сетке",
+        "grid.moved_calendar" => "Событие перемещено в календарь «{}»",
         // demo → Google migration (B12)
         "migration.open" => "Проверить демонстрационные данные",
         "migration.title" => "Перенести демонстрационные данные в Google?",
@@ -1792,6 +1794,7 @@ fn uk() -> HashMap<&'static str, &'static str> {
         "grid.moved" => "Подію переміщено",
         "grid.resized" => "Тривалість події змінено",
         "grid.cannot_move_recurring" => "Повторювані події не можна переміщувати в сітці",
+        "grid.moved_calendar" => "Подію переміщено в календар «{}»",
         // demo → Google migration (B12)
         "migration.open" => "Переглянути демонстраційні дані",
         "migration.title" => "Перенести демонстраційні дані в Google?",
@@ -2589,6 +2592,7 @@ fn de_overlay() -> HashMap<&'static str, &'static str> {
         "grid.resized" => "Dauer des Termins geändert",
         "grid.cannot_move_recurring" =>
             "Wiederkehrende Termine können im Raster nicht verschoben werden",
+        "grid.moved_calendar" => "Termin verschoben nach Kalender „{}“",
         // demo → Google migration (B12)
         "migration.open" => "Demodaten prüfen",
         "migration.title" => "Demodaten zu Google verschieben?",
@@ -4324,4 +4328,18 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn moved_calendar_key_exists_and_formats_in_all_locales() {
+        for loc in ["en", "ru", "uk", "de"] {
+            let tpl = tr(loc, "grid.moved_calendar").unwrap();
+            assert!(tpl.contains("{}"), "{loc}: {tpl}");
+            let line = fmt_msg(&tpl, &["Work"]);
+            assert!(line.contains("Work"), "{loc}: {line}");
+            assert!(!line.contains("{}"), "{loc}: unfilled placeholder: {line}");
+        }
+        for loc in ["ru", "uk", "de"] {
+            assert_ne!(tr(loc, "grid.moved_calendar"), tr("en", "grid.moved_calendar"));
+        }
+    }
+
 }

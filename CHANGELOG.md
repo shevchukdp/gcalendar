@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.36.0] - 2026-12-28
+
+### Highlights
+
+- **Drag a card onto a calendar to move the event between calendars.** Dragging an existing event card (timed or all-day) out of the grid onto a sidebar calendar row now moves that event into the chosen calendar — and queues Google's `move` for it. Dropping on the grid still reschedules/resizes as before. Hovering a calendar row while dragging highlights the row and labels the destination calendar on the ghost; the undo toast restores the event's original calendar.
+
+### Changed
+
+- Technical (P36): the sidebar calendar rows painted each frame are captured into `GCalendarApp.calendar_row_rects` by `draw_calendar_rows` (cleared at the start of `ui::draw`, so a hidden sidebar leaves no stale drop targets). A pure `calendar_drop_target(pos, rects)` hit-test resolves the row under the pointer; on card-drag release `commit_card_calendar_move` reassigns `calendar_id` (same-calendar drops and rows from another account are no-ops) and calls the new `persist_event_move_calendar(prev_calendar_id, ev)`: upserts the local row, then for Google accounts with an event external id and both source/target calendar external ids enqueues the sync engine's `("event","move")` op (entity_id = Google event id, payload `{"calendarId": src_ext, "destination": dst_ext}`, key `op-<id>-move`) — matching the existing exec arm; otherwise it reassigns locally without an op. Undo reverts through `restore_event_calendar_in` + `persist_event_move_calendar(moved_to, updated)`, queued behind the move op so Google ends on the pre-drag calendar. Status line shows `grid.moved_calendar` formatted with the destination calendar name; while hovering a calendar row the ghost pins to the original card/chip rect and labels that calendar name. 2 persistence tests (Google move op shape/local row, local-only no-op), a drop-target hit-test and a calendar-restore helper test. 1 new i18n key `grid.moved_calendar` (one placeholder) in all four Rust catalogs + TS mirror + smoke `NEW_KEYS` + multi-arg placeholder list + authoritative values, plus a Rust locale test.
+- Gates: cargo 0 failed; vitest 105/105; svelte-check 0/0.
+
 ## [0.35.0] - 2026-12-27
 
 ### Highlights
