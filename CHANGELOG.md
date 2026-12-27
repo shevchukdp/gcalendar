@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.26.0] - 2026-12-27
+
+### Highlights
+
+- **Panels now move with the reference motion grammar.** Opening/closing the left sidebar, the tasks rail, and the event detail panel is a 240 ms eased slide (content drifts and fades a few px while the panel width eases); in Minimal mode only the fade remains, and in Off mode everything stays instant with no animation at all. One shared motion state machine drives all four surfaces, so there is no per-panel timer.
+- **Navigating the calendar now has a view transition.** Moving to the previous/next period slides the calendar stage 22 px in the travel direction with a soft fade; switching views (month/week/day/agenda) fades the stage in — 160 ms, instant in Minimal/Off, and never on the first frame.
+- **The detail panel now slides in from the right with a soft elevation shadow** instead of appearing instantly.
+
+### Changed
+
+- Technical: new `ui::PanelAnim` (settled/retarget/pulse/settle/frame_value) + `motion_stage` clip/opacity wrapper; `GCalendarApp.nav_dir` carries the travel direction; the D32 auto-collapse hard cut is preserved (retargets are skipped while the viewport forces the sidebar closed); the content drift is clipped to the panel boundary (the reference's `overflow: hidden` parity, egui `Ui::set_clip_rect`). The Off tier resolves every surface instantly with zero repaint loops. No new i18n keys, no new dependencies.
+
 ## [0.25.0] - 2026-12-26
 
 ### Highlights
