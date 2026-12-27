@@ -13338,10 +13338,14 @@ fn palette_cycle_animation(app: &mut GCalendarApp) {
 /// 0.32.0 (P30): the language cycle (en → ru → uk → de) — the settings row's
 /// exact setter (live re-render + the `ui_locale` row).
 fn palette_cycle_language(app: &mut GCalendarApp) {
+    // The cycle is en → ru → uk → de → en (the launch-locale order, the
+    // settings row's full list).
     let next = match app.locale.as_str() {
         "ru" => "uk",
         "uk" => "de",
-        _ => "en",
+        "de" => "en",
+        // "en" (and any unrecognized tag) → the first launch locale.
+        _ => "ru",
     };
     app.locale = gcalendar_i18n::resolve_locale(Some(next));
     db_set(app, "ui_locale", next);
