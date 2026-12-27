@@ -260,6 +260,17 @@ pub fn parse_quick_add(
         if used[i] || day.is_some() {
             continue;
         }
+        // 0.32.0 (P31): a bare absolute date ("25 dec" / "dec 25") wins at
+        // this position before the day-word table (the ref's parseDateJump
+        // shapes).
+        if let Some((d, consumed)) = bare_date_at(&words[..], &lower[..], i, n, locale, today) {
+            day = Some(d);
+            for k in i..i + consumed {
+                used[k] = true;
+                temporal.push(k);
+            }
+            break;
+        }
         for (phrase, dw) in day_words(locale) {
             let pw: Vec<&str> = phrase.split_whitespace().collect();
             let plen = pw.len();
@@ -272,6 +283,16 @@ pub fn parse_quick_add(
                 DayWord::AfterTomorrow => add_days(today, 2),
                 DayWord::Yesterday => add_days(today, -1),
                 DayWord::Weekday(iso) => next_weekday(today, iso),
+                // "next <weekday>": the occurrence strictly after today (if
+                // today is that weekday, the one a week later).
+                DayWord::NextWeekday(iso) => {
+                    let d = next_weekday(today, iso);
+                    if d == today {
+                        add_days(d, 7)
+                    } else {
+                        d
+                    }
+                }
                 DayWord::Workdays => next_workday(today),
             });
             for k in i..i + plen {
@@ -461,6 +482,43 @@ pub fn parse_quick_add(
     }
 }
 
+/// 0.32.0 (P31): a bare-date search query → the date to jump to.
+///
+/// Reuses the quick-add parser's date extraction (the ref's
+/// `parseDateJump` rule): the whole query parses to a matched date with NO
+/// event-creation intent — no leftover title words, no wall-clock time, no
+/// duration, and no calendar/location/recurrence qualifiers — i.e. exactly
+/// the all-day day-word / bare-date cases ("tomorrow", "next monday",
+/// "25 dec", "сегодня", "montag"). Anything carrying an event shape is a
+/// search, not a jump.
+///
+/// Returns the local date (in `tz`) the calendar should jump to.
+pub fn parse_date_jump(
+    query: &str,
+    locale: &str,
+    now: DateTime<Utc>,
+    tz: &str,
+) -> Option<NaiveDate> {
+    let p = parse_quick_add(query, locale, now, tz);
+    // A jump query has nothing left after the date: no title words, no
+    // clock, no duration, no #calendar / @location / recurrence qualifier.
+    if !p.title.trim().is_empty() || !p.all_day {
+        return None;
+    }
+    if p.calendar_hint.is_some()
+        || p.location.is_some()
+        || p.recurrence_hint.is_some()
+        || p.start.is_none()
+    {
+        return None;
+    }
+    // `start` is the local midnight (day_bounds) in `tz` — the jump target
+    // is its local date.
+    let tz_trim = tz.trim();
+    let zone: chrono_tz::Tz = tz_trim.parse::<chrono_tz::Tz>().unwrap_or(chrono_tz::UTC);
+    p.start.map(|s| s.with_timezone(&zone).date_naive())
+}
+
 // ------------------------------------------------------------------ helpers
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -471,6 +529,9 @@ enum DayWord {
     Yesterday,
     /// ISO weekday 1 = Monday … 7 = Sunday.
     Weekday(u32),
+    /// 0.32.0 (P31): "next <weekday>" — the occurrence strictly AFTER today
+    /// (if today is that weekday, the one a week later).
+    NextWeekday(u32),
     /// будни / будні — the next Mon–Fri strictly after today.
     Workdays,
 }
@@ -720,6 +781,85 @@ fn next_workday(today: NaiveDate) -> NaiveDate {
     d
 }
 
+/// 0.32.0 (P31): month names (lowercase) per locale — full names plus
+/// 3-letter abbreviations, for the bare-date jump forms ("25 dec").
+fn month_names(locale: &str) -> &'static [(&'static str, u32)] {
+    match norm_locale(locale) {
+        "ru" => &[
+            ("январь", 1), ("февраль", 2), ("март", 3), ("апрель", 4),
+            ("май", 5), ("июнь", 6), ("июль", 7), ("август", 8),
+            ("сентябрь", 9), ("октябрь", 10), ("ноябрь", 11), ("декабрь", 12),
+            ("янв", 1), ("фев", 2), ("мар", 3), ("апр", 4), ("июн", 6),
+            ("июл", 7), ("авг", 8), ("сен", 9), ("окт", 10), ("ноя", 11), ("дек", 12),
+        ],
+        "uk" => &[
+            ("січень", 1), ("лютий", 2), ("березень", 3), ("квітень", 4),
+            ("травень", 5), ("червень", 6), ("липень", 7), ("серпень", 8),
+            ("вересень", 9), ("жовтень", 10), ("листопад", 11), ("грудень", 12),
+            ("січ", 1), ("лют", 2), ("бер", 3), ("кві", 4), ("трав", 5), ("черв", 6),
+            ("лип", 7), ("серп", 8), ("вер", 9), ("жовт", 10), ("листоп", 11), ("гру", 12),
+        ],
+        "de" => &[
+            ("januar", 1), ("februar", 2), ("märz", 3), ("april", 4), ("mai", 5),
+            ("juni", 6), ("juli", 7), ("august", 8), ("september", 9), ("oktober", 10),
+            ("november", 11), ("dezember", 12),
+            ("jan", 1), ("feb", 2), ("mär", 3), ("apr", 4), ("jun", 6), ("jul", 7),
+            ("aug", 8), ("sep", 9), ("okt", 10), ("nov", 11), ("dez", 12),
+        ],
+        _ => &[
+            ("january", 1), ("february", 2), ("march", 3), ("april", 4), ("may", 5),
+            ("june", 6), ("july", 7), ("august", 8), ("september", 9), ("october", 10),
+            ("november", 11), ("december", 12),
+            ("jan", 1), ("feb", 2), ("mar", 3), ("apr", 4), ("jun", 6), ("jul", 7),
+            ("aug", 8), ("sep", 9), ("sept", 9), ("oct", 10), ("nov", 11), ("dec", 12),
+        ],
+    }
+}
+
+/// 0.32.0 (P31): a bare absolute date at `i` — "D MONTH" or "MONTH D"
+/// (day number 1–31 + a month name, either order). Returns the date and
+/// the number of tokens consumed (always 2).
+fn bare_date_at(
+    words: &[&str],
+    lower: &[String],
+    i: usize,
+    n: usize,
+    locale: &str,
+    today: NaiveDate,
+) -> Option<(NaiveDate, usize)> {
+    if i + 1 >= n {
+        return None;
+    }
+    let day_num = |s: &str| s.parse::<u32>().ok().filter(|d| (1..=31).contains(d));
+    let month = |s: &str| month_names(locale).iter().find(|(w, _)| *w == s).map(|(_, m)| *m);
+    // shape A: "25 dec" (day number, then month name)
+    if let Some(d) = day_num(words[i]) {
+        if let Some(m) = month(&lower[i + 1]) {
+            return bare_date_of(d, m, today).map(|x| (x, 2));
+        }
+    }
+    // shape B: "dec 25" (month name, then day number)
+    if let Some(m) = month(&lower[i]) {
+        if let Some(d) = day_num(words[i + 1]) {
+            return bare_date_of(d, m, today).map(|x| (x, 2));
+        }
+    }
+    None
+}
+
+/// The bare-date year: the current year; when that date already passed in
+/// it, the next year ("25 dec" typed on Dec 27 means next year's Dec 25).
+/// `None` for impossible dates (Feb 30).
+fn bare_date_of(d: u32, m: u32, today: NaiveDate) -> Option<NaiveDate> {
+    let year = today.year();
+    let cand = NaiveDate::from_ymd_opt(year, m, d)?;
+    if cand < today {
+        NaiveDate::from_ymd_opt(year + 1, m, d)
+    } else {
+        Some(cand)
+    }
+}
+
 /// Wall-clock `(h, m)` on `day` in `zone` → UTC instant. Localizes like
 /// [`day_bounds`]: DST folds/skips keep the wall clock 1:1 instead of
 /// shifting; unknown zones already fell back to UTC upstream.
@@ -757,6 +897,14 @@ fn day_words(locale: &str) -> &'static [(&'static str, DayWord)] {
             ("суббота", DayWord::Weekday(6)),
             ("субботу", DayWord::Weekday(6)),
             ("воскресенье", DayWord::Weekday(7)),
+            // 0.32.0 (P31): the "next <weekday>" jump forms.
+            ("следующий понедельник", DayWord::NextWeekday(1)),
+            ("следующий вторник", DayWord::NextWeekday(2)),
+            ("следующая среда", DayWord::NextWeekday(3)),
+            ("следующий четверг", DayWord::NextWeekday(4)),
+            ("следующая пятница", DayWord::NextWeekday(5)),
+            ("следующая суббота", DayWord::NextWeekday(6)),
+            ("следующее воскресенье", DayWord::NextWeekday(7)),
         ],
         "uk" => &[
             ("сьогодні", DayWord::Today),
@@ -775,6 +923,14 @@ fn day_words(locale: &str) -> &'static [(&'static str, DayWord)] {
             ("суботу", DayWord::Weekday(6)),
             ("неділя", DayWord::Weekday(7)),
             ("неділю", DayWord::Weekday(7)),
+            // 0.32.0 (P31): the "next <weekday>" jump forms.
+            ("наступний понеділок", DayWord::NextWeekday(1)),
+            ("наступний вівторок", DayWord::NextWeekday(2)),
+            ("наступна середа", DayWord::NextWeekday(3)),
+            ("наступний четвер", DayWord::NextWeekday(4)),
+            ("наступна п'ятниця", DayWord::NextWeekday(5)),
+            ("наступна субота", DayWord::NextWeekday(6)),
+            ("наступна неділя", DayWord::NextWeekday(7)),
         ],
         "de" => &[
             ("heute", DayWord::Today),
@@ -795,6 +951,14 @@ fn day_words(locale: &str) -> &'static [(&'static str, DayWord)] {
             ("freitags", DayWord::Weekday(5)),
             ("samstags", DayWord::Weekday(6)),
             ("sonntags", DayWord::Weekday(7)),
+            // 0.32.0 (P31): the "next <weekday>" jump forms.
+            ("nächster montag", DayWord::NextWeekday(1)),
+            ("nächster dienstag", DayWord::NextWeekday(2)),
+            ("nächster mittwoch", DayWord::NextWeekday(3)),
+            ("nächster donnerstag", DayWord::NextWeekday(4)),
+            ("nächster freitag", DayWord::NextWeekday(5)),
+            ("nächster samstag", DayWord::NextWeekday(6)),
+            ("nächster sonntag", DayWord::NextWeekday(7)),
         ],
         _ => &[
             ("the day after tomorrow", DayWord::AfterTomorrow),
@@ -809,6 +973,14 @@ fn day_words(locale: &str) -> &'static [(&'static str, DayWord)] {
             ("friday", DayWord::Weekday(5)),
             ("saturday", DayWord::Weekday(6)),
             ("sunday", DayWord::Weekday(7)),
+            // 0.32.0 (P31): the "next <weekday>" jump forms.
+            ("next monday", DayWord::NextWeekday(1)),
+            ("next tuesday", DayWord::NextWeekday(2)),
+            ("next wednesday", DayWord::NextWeekday(3)),
+            ("next thursday", DayWord::NextWeekday(4)),
+            ("next friday", DayWord::NextWeekday(5)),
+            ("next saturday", DayWord::NextWeekday(6)),
+            ("next sunday", DayWord::NextWeekday(7)),
             ("mon", DayWord::Weekday(1)),
             ("tue", DayWord::Weekday(2)),
             ("wed", DayWord::Weekday(3)),
@@ -1753,5 +1925,85 @@ mod tests {
         let p = ru("завтра послезавтра");
         assert_eq!(p.start, Some(kyiv(0, 0, 17)));
         assert_eq!(p.title, "послезавтра"); // second day word stays title text
+    }
+
+    // ------------------------------------------------ P31: date-jump
+
+    /// now = Wed 2026-12-16 09:00 Kyiv → tomorrow = Dec 17.
+    #[test]
+    fn date_jump_relative_day_words() {
+        assert_eq!(
+            parse_date_jump("tomorrow", "en", now(), TZ),
+            Some(date(2026, 12, 17))
+        );
+        assert_eq!(
+            parse_date_jump("завтра", "ru", now(), TZ),
+            Some(date(2026, 12, 17))
+        );
+        // next Monday after Wed Dec 16 = Dec 21
+        assert_eq!(
+            parse_date_jump("next monday", "en", now(), TZ),
+            Some(date(2026, 12, 21))
+        );
+        assert_eq!(
+            parse_date_jump("montag", "de", now(), TZ),
+            Some(date(2026, 12, 21))
+        );
+    }
+
+    #[test]
+    fn date_jump_absolute_date() {
+        // bare absolute date with no year → the next occurrence
+        assert_eq!(
+            parse_date_jump("25 dec", "en", now(), TZ),
+            Some(date(2026, 12, 25))
+        );
+        // shape B: "dec 25"
+        assert_eq!(
+            parse_date_jump("dec 25", "en", now(), TZ),
+            Some(date(2026, 12, 25))
+        );
+        // a past date rolls to the next year (Dec 27 → next year's Dec 25)
+        let late = Utc.with_ymd_and_hms(2026, 12, 29, 7, 0, 0).unwrap();
+        assert_eq!(
+            parse_date_jump("25 dec", "en", late, TZ),
+            Some(date(2027, 12, 25))
+        );
+        // other locales (ru bare date)
+        assert_eq!(
+            parse_date_jump("25 дек", "ru", now(), TZ),
+            Some(date(2026, 12, 25))
+        );
+    }
+
+    #[test]
+    fn date_jump_next_weekday_is_strictly_after() {
+        // now = Wed Dec 16 → "next monday" = Mon Dec 21 (today is not a
+        // Monday, so it matches the plain weekday)
+        assert_eq!(
+            parse_date_jump("next monday", "en", now(), TZ),
+            Some(date(2026, 12, 21))
+        );
+        // now = Mon Dec 21 → "next monday" is strictly after = Dec 28
+        let mon = Utc.with_ymd_and_hms(2026, 12, 21, 7, 0, 0).unwrap();
+        assert_eq!(
+            parse_date_jump("next monday", "en", mon, TZ),
+            Some(date(2026, 12, 28))
+        );
+    }
+
+    #[test]
+    fn date_jump_negative_cases_are_not_jumps() {
+        // event shape: leftover title words
+        assert_eq!(parse_date_jump("tomorrow standup", "en", now(), TZ), None);
+        // event shape: a wall-clock time makes it an event
+        assert_eq!(parse_date_jump("tomorrow 9:30", "en", now(), TZ), None);
+        // event shape: duration
+        assert_eq!(parse_date_jump("today 2h", "en", now(), TZ), None);
+        // qualifier: #calendar-scoped search, not a jump
+        assert_eq!(parse_date_jump("#work tomorrow", "en", now(), TZ), None);
+        // no date at all
+        assert_eq!(parse_date_jump("standup", "en", now(), TZ), None);
+        assert_eq!(parse_date_jump("", "en", now(), TZ), None);
     }
 }

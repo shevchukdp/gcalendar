@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.32.0] - 2026-12-27
+
+### Highlights
+
+- **Search results show colour and time.** Every event row in the search palette now carries its calendar's colour dot and a right-aligned date/time sublabel (all-day events show the date + the "all day" word); task rows show their due date (or the list name when there is none), and calendar rows get a swatch dot.
+- **The search palette now lists app commands.** With the query empty (or filtered by substring) a new actions group appears: New event (C), Quick add (Ctrl+Alt+N), Today (T), view switches (D/W/M/A), theme / density / animation / language toggles (each showing the current value), Sync now (R, showing pending changes) and Settings. Every row runs the exact same code path as its keyboard shortcut.
+- **Type a date and jump to it.** Searching for a bare date or relative day — "tomorrow", "next monday", "25 dec", "сегодня", "montag" — offers a "Jump to …" result at the top of the palette that moves the calendar to that date (the view is kept; the scroll lands on the new date).
+- New localisation strings for the actions group and the jump label across all four languages (en/ru/uk/de), with the frontend mirror + smoke test kept in parity.
+
+### Changed
+
+- Technical (P29–P31): the hit row (`search_hit_row`) gained an optional colour dot and a right-aligned sublabel (≈ 0.78 alpha, tabular monospace) — presentation-only, hit-list logic and click behaviour untouched (P29). P30 adds a `PaletteActionKind` group to the palette: the static actions are filtered by substring on a non-empty query; shortcut rows show their key hint in the right slot, the cycle toggles show the current value; the cycle actions reuse the settings rows' exact setters (theme install, `density` row, `animation_mode`, `ui_locale`) and the KeyAction bodies for the shortcuts. P31 adds the pure `gcalendar_core::nlp::parse_date_jump` (reuses the quick-add parser's date extraction; a jump requires the whole query to be a matched date with no event-creation intent) with unit tests (relative/absolute day words + negative cases); the jump row sets `app.anchor` (the 0.30.0 P25 scroll-target math lands the grid) and closes the palette. 11 new i18n keys in 4 catalogs + TS mirror + the smoke NEW_KEYS list.
+- Gates: cargo 0 failed; vitest 105/105 + i18n parity; svelte-check 0/0.
+
 ## [0.31.0] - 2026-12-27
 
 ### Highlights

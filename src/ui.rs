@@ -13234,27 +13234,225 @@ fn unit_name(app: &GCalendarApp, u: ReminderUnit) -> String {
 /// lights up on hover or when the keyboard highlight is on this row
 /// (`app.palette_highlight`); a highlighted row is scrolled into view
 /// (the results render inside the panel's `ScrollArea`).
+/// 0.32.0 (P30): the palette's static actions group — one kind per row.
+/// Each row runs the SAME code path as its keyboard shortcut (the KeyAction
+/// bodies in main.rs) or the shared settings setters; the cycle toggles'
+/// sublabels show the current value.
+#[derive(Clone, Copy)]
+enum PaletteActionKind {
+    NewEvent,
+    QuickAddToggle,
+    Today,
+    ViewDay,
+    ViewWeek,
+    ViewMonth,
+    ViewAgenda,
+    CycleTheme,
+    ToggleDensity,
+    CycleAnimation,
+    CycleLanguage,
+    Sync,
+    Settings,
+}
+
+/// 0.32.0 (P30): run one actions-row — the shortcut's code path (the
+/// KeyAction body) or the settings setter; the caller closes the palette.
+fn run_palette_action(app: &mut GCalendarApp, ctx: &egui::Context, kind: PaletteActionKind) {
+    match kind {
+        // KeyAction::Create body.
+        PaletteActionKind::NewEvent => app.quickadd_open = true,
+        // KeyAction::QuickAddToggle body.
+        PaletteActionKind::QuickAddToggle => {
+            app.quickadd_open = !app.quickadd_open;
+            if !app.quickadd_open {
+                // closing the dialog drops a stale grid prefill with it
+                app.quickadd_prefill = None;
+            }
+        }
+        // KeyAction::Today body (the 0.26.0 P7 anchor jump).
+        PaletteActionKind::Today => {
+            let to = gcalendar_core::policy::local_date(
+                app.display_tz.as_deref(),
+                &app.clock.now(),
+            );
+            app.jump_anchor(to);
+        }
+        PaletteActionKind::ViewDay => app.switch_view(ViewMode::Day),
+        PaletteActionKind::ViewWeek => app.switch_view(ViewMode::Week),
+        PaletteActionKind::ViewMonth => app.switch_view(ViewMode::Month),
+        PaletteActionKind::ViewAgenda => app.switch_view(ViewMode::Agenda),
+        PaletteActionKind::CycleTheme => palette_cycle_theme(app, ctx),
+        PaletteActionKind::ToggleDensity => palette_toggle_density(app),
+        PaletteActionKind::CycleAnimation => palette_cycle_animation(app),
+        PaletteActionKind::CycleLanguage => palette_cycle_language(app),
+        // KeyAction::Sync body (`R` / F5 — "Sync now").
+        PaletteActionKind::Sync => app.start_sync(),
+        PaletteActionKind::Settings => app.settings_open = true,
+    }
+}
+
+/// 0.32.0 (P30): the cycle-theme action — steps system → light → dark and
+/// applies exactly like the settings row (persist + live install + the
+/// Tauri shell's `theme_mode` fan-out).
+fn palette_cycle_theme(app: &mut GCalendarApp, ctx: &egui::Context) {
+    let cur = db_setting(app, "theme_mode").unwrap_or_else(|| "system".into());
+    let next = match cur.as_str() {
+        "system" => "light",
+        "light" => "dark",
+        _ => "system",
+    };
+    let mode = crate::ThemeMode::from_stored(next);
+    let system_dark = ctx.system_theme() == Some(egui::Theme::Dark);
+    let dark = crate::resolve_theme(mode, system_dark);
+    app.theme_mode = mode;
+    app.last_system_dark = system_dark;
+    app.dark = dark;
+    ctx.set_theme(mode.preference());
+    install(ctx, dark);
+    db_set(app, "theme_mode", next);
+}
+
+/// 0.32.0 (P30): the density toggle — the topbar setter's exact body
+/// (flip + the `density` setting row).
+fn palette_toggle_density(app: &mut GCalendarApp) {
+    app.density_compact = !app.density_compact;
+    if let Some(d) = app.db.as_ref() {
+        let value = if app.density_compact { "compact" } else { "comfortable" };
+        let _ = d.set_setting("density", value);
+    }
+}
+
+/// 0.32.0 (P30): the animation-mode cycle (full → minimal → off) — the
+/// settings row's exact setter.
+fn palette_cycle_animation(app: &mut GCalendarApp) {
+    let cur = db_setting(app, "animation_mode").unwrap_or_else(|| "full".into());
+    let next = match cur.as_str() {
+        "full" => "minimal",
+        "minimal" => "off",
+        _ => "full",
+    };
+    app.animation = crate::MotionMode::from_stored(next);
+    db_set(app, "animation_mode", next);
+}
+
+/// 0.32.0 (P30): the language cycle (en → ru → uk → de) — the settings row's
+/// exact setter (live re-render + the `ui_locale` row).
+fn palette_cycle_language(app: &mut GCalendarApp) {
+    let next = match app.locale.as_str() {
+        "ru" => "uk",
+        "uk" => "de",
+        _ => "en",
+    };
+    app.locale = gcalendar_i18n::resolve_locale(Some(next));
+    db_set(app, "ui_locale", next);
+}
+
+/// 0.32.0 (P30): the Sync row's sublabel — the pending-changes word for
+/// the selected account (the topbar's `sync.pending` template), or None
+/// when the outbox is empty.
+fn sync_state_sublabel(app: &GCalendarApp) -> Option<String> {
+    let db = app.db.as_ref()?;
+    let account_id = app.selected_account.as_ref()?;
+    let ops = db.pending_ops(account_id).ok()?;
+    (ops.len() > 0).then(|| {
+        gcalendar_i18n::fmt_msg(
+            &gcalendar_i18n::tr(&app.locale, "sync.pending").unwrap_or_default(),
+            &[&ops.len().to_string()],
+        )
+    })
+}
+
+/// 0.32.0 (P29): the hit row gained the ref SearchDropdown's row chrome —
+/// a leading colour dot (the event's calendar palette solid) and a
+/// right-aligned muted sublabel (event date/time, task due date or list
+/// title, calendar rows keep the plain label + a swatch dot). The click
+/// target stays the title button exactly as before; the sublabel paints
+/// at ≈ 0.78 alpha in tabular monospace (the ref's `tabular-nums …
+/// opacity: 0.78` sublabel).
 fn search_hit_row(
     ui: &mut egui::Ui,
     app: &mut GCalendarApp,
     t: &Tokens,
     row: usize,
     label: String,
+    sub: Option<String>,
+    dot: Option<Color32>,
     on_click: impl FnOnce(&mut GCalendarApp),
 ) {
     let highlighted = row == app.palette_highlight;
+    let sub_color = apply_opacity(t.muted, 0.78);
     let resp = egui::Frame::NONE
         .fill(if highlighted { t.hover } else { Color32::TRANSPARENT })
         .corner_radius(8.0)
         .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            if ui.button(txt(label, 12.0, t.text)).clicked() {
-                on_click(app);
-            }
+            ui.horizontal(|ui| {
+                if let Some(c) = dot {
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 12.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 4.0, c);
+                    ui.add_space(2.0);
+                }
+                if ui.button(txt(label, 12.0, t.text)).clicked() {
+                    on_click(app);
+                }
+                if let Some(sub) = sub {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(txt(sub, 10.0, sub_color));
+                    });
+                }
+            });
         });
     if highlighted {
         ui.scroll_to_rect(resp.response.rect, Some(egui::Align::Center));
+    }
+}
+
+/// 0.32.0 (P29): the event row sublabel — "MMM d · HH:mm" in the display
+/// timezone (the all-day events show the date + the existing
+/// `quickadd.all_day` word; a foreign year appends itself). Reuses the
+/// hover-preview date idiom (`policy::local_date` + `month_name`).
+fn search_event_sublabel(app: &GCalendarApp, e: &Event) -> String {
+    let tz = app.display_tz.as_deref();
+    let ev_date = gcalendar_core::policy::local_date(tz, &e.start);
+    let today = gcalendar_core::policy::local_date(tz, &Utc::now());
+    let mut s = format!(
+        "{} {}",
+        gcalendar_i18n::month_name(&app.locale, ev_date.month0() + 1),
+        ev_date.day()
+    );
+    if ev_date.year() != today.year() {
+        s.push_str(&format!(" {}", ev_date.year()));
+    }
+    if e.all_day {
+        s.push_str(&format!(" · {}", gcalendar_i18n::tr(&app.locale, "quickadd.all_day").unwrap_or_default()));
+    } else {
+        s.push_str(&format!(" · {}", app.hm(&e.start)));
+    }
+    s
+}
+
+/// 0.32.0 (P29): the task row sublabel — the due date (display timezone,
+/// same "MMM d" form) or the owning list's title when there is no due.
+fn search_task_sublabel(app: &GCalendarApp, task: &Task) -> Option<String> {
+    if let Some(due) = task.due {
+        let tz = app.display_tz.as_deref();
+        let due_date = gcalendar_core::policy::local_date(tz, &due);
+        let today = gcalendar_core::policy::local_date(tz, &Utc::now());
+        let mut s = format!(
+            "{} {}",
+            gcalendar_i18n::month_name(&app.locale, due_date.month0() + 1),
+            due_date.day()
+        );
+        if due_date.year() != today.year() {
+            s.push_str(&format!(" {}", due_date.year()));
+        }
+        Some(s)
+    } else {
+        app.task_lists
+            .iter()
+            .find(|l| l.id == task.task_list_id)
+            .map(|l| l.title.clone())
     }
 }
 
@@ -13529,10 +13727,138 @@ fn palette(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
     let (tasks, calendars): (Vec<_>, Vec<_>) =
         rest.into_iter().partition(|h| matches!(h, gcalendar_db::SearchHit::Task(_)));
 
+    // ---- 0.32.0 (P31): the date-jump row ----
+    // A bare date intent ("tomorrow", "next monday", "25 dec") prepends a
+    // "Jump to …" row above the events group (the ref's date-jump search
+    // behavior). The row is computed from the query alone — the FTS hit
+    // list and its cache are untouched.
+    let jump_date = gcalendar_core::nlp::parse_date_jump(
+        &app.palette_query,
+        &app.locale,
+        app.clock.now(),
+        app.display_tz.as_deref().unwrap_or(""),
+    );
+    let jump_label = jump_date.as_ref().map(|d| {
+        let tpl = gcalendar_i18n::tr(&app.locale, "search.jump_to").unwrap_or_default();
+        gcalendar_i18n::fmt_msg(&tpl, &[&gcalendar_i18n::format_date(&app.locale, d)])
+    });
+
+    // ---- 0.32.0 (P30): the static actions group ----
+    // Shown in full on an empty query, filtered by substring otherwise
+    // (the ref's staticActions rule). Shortcut rows carry their key hint;
+    // the cycle toggles carry the current value as the right slot.
+    let query_l = app.palette_query.trim().to_lowercase();
+    let theme_sub = match db_setting(app, "theme_mode").as_deref().unwrap_or("system") {
+        "light" => set_tr(app, "settings.theme.light"),
+        "dark" => set_tr(app, "settings.theme.dark"),
+        _ => set_tr(app, "settings.theme.system"),
+    };
+    let anim_sub = match db_setting(app, "animation_mode").as_deref().unwrap_or("full") {
+        "minimal" => set_tr(app, "settings.animation.minimal"),
+        "off" => set_tr(app, "settings.animation.off"),
+        _ => set_tr(app, "settings.animation.full"),
+    };
+    let lang_sub = app.locale.to_uppercase();
+    let density_sub = if app.density_compact {
+        set_tr(app, "palette.density.compact")
+    } else {
+        set_tr(app, "palette.density.comfortable")
+    };
+    let sync_sub = sync_state_sublabel(app);
+    let all_actions: Vec<(PaletteActionKind, String, Option<&'static str>, Option<String>)> = vec![
+        (
+            PaletteActionKind::NewEvent,
+            set_tr(app, "palette.action.new_event"),
+            Some("C"),
+            None,
+        ),
+        (
+            PaletteActionKind::QuickAddToggle,
+            set_tr(app, "palette.action.quick_add"),
+            Some("Ctrl+Alt+N"),
+            None,
+        ),
+        (PaletteActionKind::Today, set_tr(app, "today"), Some("T"), None),
+        (
+            PaletteActionKind::ViewDay,
+            view_trigger_label(ViewMode::Day, &app.locale),
+            Some("D"),
+            None,
+        ),
+        (
+            PaletteActionKind::ViewWeek,
+            view_trigger_label(ViewMode::Week, &app.locale),
+            Some("W"),
+            None,
+        ),
+        (
+            PaletteActionKind::ViewMonth,
+            view_trigger_label(ViewMode::Month, &app.locale),
+            Some("M"),
+            None,
+        ),
+        (
+            PaletteActionKind::ViewAgenda,
+            view_trigger_label(ViewMode::Agenda, &app.locale),
+            Some("A"),
+            None,
+        ),
+        (
+            PaletteActionKind::CycleTheme,
+            set_tr(app, "palette.action.cycle_theme"),
+            None,
+            Some(theme_sub),
+        ),
+        (
+            PaletteActionKind::ToggleDensity,
+            set_tr(app, "palette.action.toggle_density"),
+            None,
+            Some(density_sub),
+        ),
+        (
+            PaletteActionKind::CycleAnimation,
+            set_tr(app, "palette.action.cycle_animation"),
+            None,
+            Some(anim_sub),
+        ),
+        (
+            PaletteActionKind::CycleLanguage,
+            set_tr(app, "palette.action.cycle_language"),
+            None,
+            Some(lang_sub),
+        ),
+        (
+            PaletteActionKind::Sync,
+            set_tr(app, "palette.action.sync"),
+            Some("R"),
+            sync_sub.clone(),
+        ),
+        (
+            PaletteActionKind::Settings,
+            set_tr(app, "settings"),
+            None,
+            None,
+        ),
+    ];
+    let actions: Vec<_> = if query_l.is_empty() {
+        all_actions
+    } else {
+        all_actions
+            .into_iter()
+            .filter(|(_, label, hint, _)| {
+                label.to_lowercase().contains(&query_l)
+                    || hint.is_some_and(|h| h.to_lowercase().contains(&query_l))
+            })
+            .collect()
+    };
+    let jump_offset = usize::from(jump_date.is_some());
+
     // ---- 0.28.0 (P16): keyboard highlight tracking ----
     // Up/Down move the highlight (End/Home jump), Enter activates the
     // highlighted row — the same actions the row buttons run on click.
-    let total_rows = events.len() + tasks.len() + calendars.len();
+    // 0.32.0: the row order is [jump?, events, tasks, calendars, actions…].
+    let total_rows =
+        jump_offset + events.len() + tasks.len() + calendars.len() + actions.len();
     app.palette_highlight = app.palette_highlight.min(total_rows.saturating_sub(1));
     let key = |k: egui::Key| ctx.input(|i| i.key_pressed(k));
     if key(egui::Key::ArrowDown) {
@@ -13550,6 +13876,21 @@ fn palette(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
     let highlighted = app.palette_highlight;
     let mut activate = |row: usize| {
         let row = row.min(total_rows.saturating_sub(1));
+        let row = if jump_date.is_some() {
+            if row == 0 {
+                // P31: the jump — the anchor moves (the 0.30.0 P25
+                // scroll-target math lands the grid on the new date; the
+                // view is kept, matching the ref's date-jump).
+                if let Some(d) = jump_date {
+                    app.anchor = d;
+                }
+                app.palette_open = false;
+                return;
+            }
+            row - 1
+        } else {
+            row
+        };
         if row < events.len() {
             let (id, _) = match &events[row] {
                 gcalendar_db::SearchHit::Event(e) => (e.id.clone(), e.summary.clone()),
@@ -13570,6 +13911,10 @@ fn palette(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                 app.calendars[i].is_selected = !app.calendars[i].is_selected;
                 app.persist_calendar_selection();
             }
+            app.palette_open = false;
+        } else if let Some((kind, _, _, _)) = actions.get(row - events.len() - tasks.len() - calendars.len()) {
+            // P30: an actions row runs its shortcut's code path.
+            run_palette_action(app, ctx, *kind);
             app.palette_open = false;
         }
     };
@@ -13811,20 +14156,31 @@ fn palette(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
                     });
                 }
             }
+            // P31: the date-jump row — above the events group (the ref's
+            // 'jump' group), only when the query parses to a bare date.
+            if let Some(label) = jump_label.clone() {
+                let target = jump_date.unwrap_or(app.anchor);
+                search_hit_row(ui, app, t, 0, label, None, None, |app| {
+                    // The same anchor jump the keyboard path runs.
+                    app.anchor = target;
+                    app.palette_open = false;
+                });
+            }
             // Events (open in the editor, as before).
             if !events.is_empty() {
                 ui.label(strong(gcalendar_i18n::tr(&app.locale, "events").unwrap_or_default(), 12.0, t.accent));
             }
             for (i, h) in events.iter().enumerate() {
-                let text = match h {
-                    gcalendar_db::SearchHit::Event(e) => e.summary.clone(),
+                let ev = match h {
+                    gcalendar_db::SearchHit::Event(e) => e,
                     _ => unreachable!(),
                 };
-                search_hit_row(ui, app, t, i, text, |app| {
-                    let id = match h {
-                        gcalendar_db::SearchHit::Event(e) => e.id.clone(),
-                        _ => unreachable!(),
-                    };
+                // P29: colour dot (the event's palette solid) + the
+                // "MMM d · HH:mm" sublabel (all-day → date + the word).
+                let dot = Some(palette_color_for(app, ev.color_id, t));
+                let sub = Some(search_event_sublabel(app, ev));
+                search_hit_row(ui, app, t, i + jump_offset, ev.summary.clone(), sub, dot, |app| {
+                    let id = ev.id.clone();
                     app.selected = Some(id);
                     app.selected_occurrence = None;
                     app.editor_open = true;
@@ -13840,8 +14196,11 @@ fn palette(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
             }
             for (i, h) in tasks.iter().enumerate() {
                 if let Some(task) = h.as_task() {
-                    let title = task.title.clone();
-                    search_hit_row(ui, app, t, events.len() + i, title, |app| {
+                    // P29: the due-date sublabel (or the list title when
+                    // there is no due) — no dot on task rows (the ref's
+                    // task rows show the due date only).
+                    let sub = search_task_sublabel(app, task);
+                    search_hit_row(ui, app, t, events.len() + i + jump_offset, task.title.clone(), sub, None, |app| {
                         set_tasks_rail_open(app, true);
                         app.palette_open = false;
                     });
@@ -13854,13 +14213,45 @@ fn palette(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) {
             }
             for (i, h) in calendars.iter().enumerate() {
                 if let Some(cal) = h.as_calendar() {
-                    let text = cal.summary.clone();
-                    search_hit_row(ui, app, t, events.len() + tasks.len() + i, text, |app| {
-                        let id = cal.id.clone();
-                        if let Some(j) = app.calendars.iter().position(|c| c.id == id) {
-                            app.calendars[j].is_selected = !app.calendars[j].is_selected;
-                            app.persist_calendar_selection();
-                        }
+                    // P29: the small swatch dot (the calendar's palette
+                    // solid) next to the plain label.
+                    let dot = Some(palette_color_for(app, cal.color_id, t));
+                    search_hit_row(
+                        ui,
+                        app,
+                        t,
+                        events.len() + tasks.len() + i + jump_offset,
+                        cal.summary.clone(),
+                        None,
+                        dot,
+                        |app| {
+                            let id = cal.id.clone();
+                            if let Some(j) = app.calendars.iter().position(|c| c.id == id) {
+                                app.calendars[j].is_selected = !app.calendars[j].is_selected;
+                                app.persist_calendar_selection();
+                            }
+                            app.palette_open = false;
+                        },
+                    );
+                }
+            }
+
+            // P30: the actions group — the full list on an empty query,
+            // the substring-filtered rows otherwise (the ref's rule).
+            // Shortcut rows show their key hint in the right slot; the
+            // cycle toggles show the current value instead; Sync shows the
+            // pending-changes word (falling back to the hint).
+            if !actions.is_empty() {
+                ui.label(strong(set_tr(app, "palette.actions"), 12.0, t.accent));
+                for (i, (kind, label, hint, sub)) in actions.iter().enumerate() {
+                    let right = sub
+                        .clone()
+                        .or_else(|| hint.map(|h| h.to_string()));
+                    let idx =
+                        events.len() + tasks.len() + calendars.len() + i + jump_offset;
+                    let kind = *kind;
+                    search_hit_row(ui, app, t, idx, label.clone(), right, None, move |app| {
+                        run_palette_action(app, ctx, kind);
                         app.palette_open = false;
                     });
                 }
