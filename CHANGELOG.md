@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.0] - 2026-12-27
+
+### Highlights
+
+- **Drop an .ics file onto the window to import it.** Dropping a calendar file (.ics) anywhere on the gcalendar window now imports its events straight away — the same pipeline as the "Import .ics…" modal (parse, UID dedup, validation, persistence). Only `.ics` files are imported; other dropped files are ignored. Totals from all dropped .ics files land in the status line (imported / skipped / failed).
+
+### Changed
+
+- Technical (P34): dropped `.ics` files are polled in `eframe::App::logic` via `ctx.input(|i| i.raw.dropped_files)` (egui-winit emits `WindowEvent::DroppedFile`; desktop-only — no wasm target in this build). The modal's pipeline was split: `import_ics_file` keeps its path/read-error handling and calls the new `import_ics_content(&content)`, which formats the summary or the parse error; the shared `import_ics_body` (parse_ics_in + `dedup_by_uid` + validate + `persist_event`/`events.push`) returns `(imported, skipped, failed)` or the parse error. `handle_dropped_ics_files(files: Vec<(String, Vec<u8>)>)` filters names ending `.ics` (ASCII case-insensitive), imports through the SAME body, aggregates totals across all dropped files into ONE status line, and counts a parse error as one failed (ics.parse_error when nothing imported/skipped; zero-event files keep the modal's no-events message; a read error surfaces as ics.parse_error). 6 new tests (import, non-ics ignore + uppercase extension, parse-error count, empty list no-op, aggregation/dedup, real `raw.dropped_files` pass with a test `DroppedFile` impl). Zero new i18n keys.
+- Gates: cargo 0 failed; vitest 105/105; svelte-check 0/0.
+
 ## [0.33.0] - 2026-12-27
 
 ### Highlights
