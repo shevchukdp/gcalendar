@@ -924,6 +924,12 @@ pub struct GCalendarApp {
     seen_view: Option<ViewMode>,
     seen_anchor: Option<NaiveDate>,
 
+    /// 0.31.0 (P27): the two-finger horizontal-swipe tracker (the pure state
+    /// machine in `gcalendar_core::swipe`), fed from the grid's horizontal
+    /// wheel deltas by the `time_grid` wiring; a commit steps the period
+    /// through `shift(±1)`.
+    swipe: gcalendar_core::swipe::SwipeTracker,
+
     /// Topbar (task D4): user-edited app title, persisted as the db setting
     /// `header_title`; empty means fall back to the i18n `app.title`.
     header_title: String,
@@ -954,6 +960,12 @@ pub struct GCalendarApp {
     /// stored point, the same pattern as `month_overflow` (D17). Read/written
     /// only by `ui::sidebar`.
     cal_menu: Option<(String, Pos2)>,
+    /// 0.31.0 (P28): the event-card context menu (Edit / Delete) — the same
+    /// `egui::Area` pattern as `cal_menu`: `(event id, menu anchor in screen
+    /// space)`, `None` = closed. Set by a secondary click on a grid card or
+    /// an all-day chip; cleared by outside click / Esc / a committed action.
+    /// Read/written only by `ui`.
+    event_menu: Option<(String, Pos2)>,
 
     /// N27 agenda scope (21-day window / All ±5y). Read from the
     /// `agenda_scope` settings row at startup; written on change by
@@ -1300,6 +1312,7 @@ impl GCalendarApp {
             grid_scroll_pending: false,
             seen_view: None,
             seen_anchor: None,
+            swipe: gcalendar_core::swipe::SwipeTracker::new(),
             header_title,
             header_title_editing: false,
             header_title_draft: String::new(),
@@ -1309,6 +1322,7 @@ impl GCalendarApp {
             // task D5: sidebar state (mini-month month + calendar context menu)
             mini_month_first: None,
             cal_menu: None,
+            event_menu: None,
             agenda_scope,
             // task D8: settings drawer state (pure UI; see the field docs)
             settings_open: false,
@@ -1566,7 +1580,7 @@ impl GCalendarApp {
         parts.join(" · ")
     }
 
-    fn shift(&mut self, dir: i64) {
+    pub fn shift(&mut self, dir: i64) {
         let n = dir.unsigned_abs();
         let fwd = dir >= 0;
         // 0.26.0 (P7): remember the pre-shift anchor so a shift that cannot
@@ -6277,6 +6291,7 @@ END:VCALENDAR
             grid_scroll_pending: false,
             seen_view: None,
             seen_anchor: None,
+            swipe: gcalendar_core::swipe::SwipeTracker::new(),
             header_title: String::new(),
             header_title_editing: false,
             header_title_draft: String::new(),
@@ -6284,6 +6299,7 @@ END:VCALENDAR
             month_overflow: None,
             mini_month_first: None,
             cal_menu: None,
+            event_menu: None,
             agenda_scope: AgendaScope::from_stored("21d"),
             settings_open: false,
             settings_anim_at: None,
