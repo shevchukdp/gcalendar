@@ -110,7 +110,7 @@ describe("i18n", () => {
     "sync.syncing", "sync.done", "sync.failed", "sync.db_error", "sync.runtime_error",
     "sync.revoked",
     // detail panel
-    "detail.snap_motion", "motion.full", "motion.minimal", "motion.off",
+    "detail.snap_motion", "motion.full", "motion.minimal", "motion.reduced", "motion.off",
     "conflict.reason.both",
     // validation
     "validation.summary", "validation.end_before_start", "validation.reminders_max",

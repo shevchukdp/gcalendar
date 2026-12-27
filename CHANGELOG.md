@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.27.0] - 2026-12-27
+
+### Highlights
+
+- **The agenda view is grouped by day with rounded date badges.** Each day's rows get a header with a circular date badge (the day numeral, in aligned tabular figures; on the 1st of a month the localized short month name, "1 Dec" / "1 января"), groups separated by hairline dividers, and today's group emphasized. The scope pill, count chip and today-jump row are unchanged.
+- **The UI now renders in a bundled, OFL-licensed typeface.** Inter (v4.1 Regular) is compiled into the binary as the proportional family on every platform — no network or OS-font dependency — while the monospace (Hack) tabular-figure path for time gutters, countdowns and the new date badges is retained, so digit columns stay aligned.
+- **Focused inputs now get a visible focus ring.** A 2 px accent ring (2 px offset) appears around the high-value surfaces when they have keyboard focus: the search pill (which doubles as the command-palette query field), the quick-add title field, and the modal dialog inputs.
+- **The app now honours the OS reduced-motion preference.** When the system prefers reduced motion and you have not explicitly chosen a motion tier, gcalendar resolves to a "Reduced" tier: the six-duration motion table is clamped to 0/110/110/120/90/90 ms and transform-type motion (slides/drifts) is stripped to fades only. An explicit user tier always wins; the resolved tier is logged at boot.
+
+### Changed
+
+- Technical: new `ui::PanelAnim`-family constants `MOTION_REDUCED_MS` + `MotionMode::Reduced` (string-stored as `"reduced"`; user-selectable tiers are unchanged); a pure `resolve_motion_tier()` (explicit setting wins, OS preference only demotes the default) with unit tests; the agenda day badge (`agenda_badge_text` + the i18n crate's localized `month_name` now `pub`); `draw_focus_ring` helper wired to the four named surfaces; the bundled Inter TTF (`packaging/fonts/Inter-Regular.ttf` + `OFL.txt`, SIL OFL 1.1) registered in `install_fonts`. New i18n key `motion.reduced` (en/ru/uk/de + TS mirror + smoke lists). No new dependencies beyond the `windows` crate (target-gated, Windows only, reduced-motion probe) and `log`.
+- Deviations: the macOS reduced-motion probe is a documented stub (the ObjC NSWorkspace flag would add an `objc` dependency the cross-compile setup keeps out of the graph; the user tier wins regardless); the Linux probe reads the desktop's own setting files (`$HOME/.config/gtk-3.0/settings.ini`, `kdeglobals`) — no D-Bus round-trip at boot.
+- Gates: cargo test workspace green (0 failed / 1 ignored), vitest 105/105, svelte-check 0 errors / 0 warnings.
+
 ## [0.26.0] - 2026-12-27
 
 ### Highlights

@@ -275,6 +275,7 @@ fn append_event_full_fidelity(payload: &mut serde_json::Value, e: &Event) {
 pub enum MotionMode {
     Full,
     Minimal,
+    Reduced,
     Off,
 }
 
@@ -284,6 +285,7 @@ impl MotionMode {
         match self {
             MotionMode::Full => "full",
             MotionMode::Minimal => "minimal",
+            MotionMode::Reduced => "reduced",
             MotionMode::Off => "off",
         }
     }
@@ -292,6 +294,7 @@ impl MotionMode {
     pub fn from_stored(stored: &str) -> Self {
         match stored {
             "minimal" => MotionMode::Minimal,
+            "reduced" => MotionMode::Reduced,
             "off" => MotionMode::Off,
             _ => MotionMode::Full,
         }
@@ -380,6 +383,102 @@ impl AgendaScope {
             _ => AgendaScope::TwentyOneDays,
         }
     }
+}
+
+// P14: OS reduced-motion preference detection (per-platform probes; the
+/// Windows probe uses the `windows` crate, the others are best-effort or
+/// documented stubs — see each function).
+
+/// P14: boot-time motion-tier resolution. The explicit user setting (the
+/// `animation_mode` settings row) always wins; only when nothing is stored
+/// can the OS reduced-motion preference demote the default `Full` tier to
+/// `Reduced` (the reference design system's reduced-motion table). Pure.
+fn resolve_motion_tier(stored: Option<&str>, os_reduced_motion: bool) -> MotionMode {
+    if let Some(s) = stored {
+        MotionMode::from_stored(s)
+    } else if os_reduced_motion {
+        MotionMode::Reduced
+    } else {
+        MotionMode::Full
+    }
+}
+
+/// P14: platform dispatch for the OS reduced-motion probe (compile-time —
+/// only the host platform's probe is compiled in).
+fn detect_os_reduced_motion() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        detect_windows_reduced_motion()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        detect_macos_reduced_motion()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        detect_linux_reduced_motion()
+    }
+}
+
+/// Detect OS reduced-motion preference on Windows via SystemParametersInfoW.
+/// Returns true if the OS prefers reduced motion (client-area animation off).
+#[cfg(target_os = "windows")]
+fn detect_windows_reduced_motion() -> bool {
+    use std::mem::MaybeUninit;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+    let mut enabled: MaybeUninit<i32> = MaybeUninit::uninit();
+    // SAFETY: SystemParametersInfoW writes an i32 (Win32 BOOL) out-parameter
+    // for SPI_GETCLIENTAREAANIMATION: non-zero = window animation enabled.
+    // Reading succeeded; reduced motion = client-area animation disabled (0).
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(enabled.as_mut_ptr() as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+    };
+    if ok {
+        let enabled_val = unsafe { enabled.assume_init() };
+        enabled_val == 0
+    } else {
+        false
+    }
+}
+
+/// P14: macOS reduced-motion detection. DEVIATION: the NSWorkspace
+/// `accessibilityDisplayShouldReduceMotion` user default (and the ObjC
+/// runtime) would require an `objc`/`core-graphics` dependency that the
+/// cross-compile setup keeps out of the graph, so the macOS stub reports
+/// "no preference" — the user's explicit tier always wins regardless.
+#[cfg(target_os = "macos")]
+fn detect_macos_reduced_motion() -> bool {
+    false
+}
+
+/// P14: Linux reduced-motion detection. The XDG portal is not reachable
+/// without a D-Bus round-trip at boot (and the GTK setting is per-user), so
+/// the practical check is the desktop's own setting files under `$HOME` —
+/// GNOME's `gtk-enable-animations` and the KDE motion-reduction knob. Any
+/// read failure is a no-op (the user tier stays as-is).
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn detect_linux_reduced_motion() -> bool {
+    let home = match std::env::var("HOME") {
+        Ok(h) => h,
+        Err(_) => return false,
+    };
+    if let Ok(gsettings) = std::fs::read_to_string(format!("{home}/.config/gtk-3.0/settings.ini")) {
+        return gsettings.contains("gtk-enable-animations=0")
+            || gsettings.contains("gtk-enable-animations=false");
+    }
+    if let Ok(kdeglobals) = std::fs::read_to_string(format!("{home}/.config/kdeglobals")) {
+        return kdeglobals.contains("ReduceMotion=true")
+            || kdeglobals.contains("AnimationDurationFactor=0");
+    }
+    false
 }
 
 /// In-progress drag-to-create gesture on the week/day time grid: a press on
@@ -575,6 +674,12 @@ struct OAuthWizard {
     /// (see `GCalendarApp::poll_login`); drives the Connect pill's
     /// "connected" state. Reset only by reopening the wizard.
     connected: bool,
+    /// 0.27.0: the on-screen rects of the two draft fields, captured every
+    /// frame the wizard renders. The bundled Inter font (P12) changed the
+    /// proportional metrics, so the headless test harness clicks these live
+    /// rects instead of the 0.22.0-era hardcoded screen points.
+    id_field_rect: Option<egui::Rect>,
+    secret_field_rect: Option<egui::Rect>,
 }
 
 pub struct GCalendarApp {
@@ -976,11 +1081,22 @@ impl GCalendarApp {
             .map(|v| ThemeMode::from_stored(&v))
             .unwrap_or(ThemeMode::System);
         let dark = resolve_theme(theme_mode, system_dark);
-        let animation = db
+        let stored_animation = db
             .as_ref()
-            .and_then(|d| d.setting("animation_mode").ok().flatten())
-            .map(|v| MotionMode::from_stored(&v))
-            .unwrap_or(MotionMode::Full);
+            .and_then(|d| d.setting("animation_mode").ok().flatten());
+        // P14: the explicit user tier (stored setting) always wins; only the
+        // default (no stored value) can be demoted to the OS reduced-motion
+        // tier. Windows: SystemParametersInfo(SPI_GETCLIENTAREAANIMATION)
+        // via the windows crate; macOS: stub (see `detect_macos_reduced_motion`);
+        // Linux: the desktop's own setting files (GTK/KDE, see
+        // `detect_linux_reduced_motion`).
+        let animation = resolve_motion_tier(
+            stored_animation.as_deref(),
+            detect_os_reduced_motion(),
+        );
+        if animation == MotionMode::Reduced {
+            log::info!("P14: OS reduced-motion preference detected, using the Reduced tier");
+        }
         // Topbar (task D4): editable title + density preference.
         let header_title = db
             .as_ref()
@@ -2070,6 +2186,8 @@ impl GCalendarApp {
             test_rx: None,
             test_msg: None,
             connected: false,
+            id_field_rect: None,
+            secret_field_rect: None,
         });
     }
 
@@ -4374,10 +4492,18 @@ fn draw_oauth_wizard(ctx: &egui::Context, app: &mut GCalendarApp) {
             oauth_step_header(ui, 3, &tr("oauth.step3_title"), &t);
             ui.add_space(4.0);
             ui.label(egui::RichText::new(tr("oauth.client_id")).color(t.text2).size(12.0));
-            ui.add(egui::TextEdit::singleline(&mut wiz.id_draft));
+            // 0.27.0: capture the field rect — the headless test harness
+            // (wizard_paste/typed-text regression guards) clicks these live
+            // rects, because the P12 bundled Inter font shifted the metrics
+            // off the 0.22.0-era hardcoded screen points.
+            let id_resp = ui.add(egui::TextEdit::singleline(&mut wiz.id_draft));
+            wiz.id_field_rect = Some(id_resp.rect);
             ui.add_space(4.0);
             ui.label(egui::RichText::new(tr("oauth.client_secret")).color(t.text2).size(12.0));
-            ui.add(egui::TextEdit::singleline(&mut wiz.secret_draft).password(true));
+            let secret_resp = ui.add(
+                egui::TextEdit::singleline(&mut wiz.secret_draft).password(true),
+            );
+            wiz.secret_field_rect = Some(secret_resp.rect);
             if let Some(msg) = wiz.test_msg.as_ref() {
                 ui.add_space(4.0);
                 ui.add(
@@ -4743,7 +4869,8 @@ mod tests {
         event_update_op_payload,
         key_action, mask_secret, nav_dir_between,
         next_esc_target, oauth_first_incomplete_step, oauth_step_complete,
-        pending_events_for_calendar, plan_calendar_delete, sidebar_auto_collapsed, ui,
+        pending_events_for_calendar, plan_calendar_delete, resolve_motion_tier,
+        sidebar_auto_collapsed, ui,
         SIDEBAR_AUTO_COLLAPSE_FLOOR_PX, REMINDER_TICK_SECS,
     };
     use crate::storage::DataLocation;
@@ -6079,6 +6206,8 @@ END:VCALENDAR
                 test_rx: None,
                 test_msg: None,
                 connected: false,
+                id_field_rect: None,
+                secret_field_rect: None,
             }),
             sync_rx: None,
             sync_in_flight: false,
@@ -6365,11 +6494,25 @@ END:VCALENDAR
     /// these points sit at the centre of each band. (An earlier revision of
     /// this harness clicked at y=570 — below the window entirely — which made
     /// the repro test fail for the wrong reason.)
-    fn wizard_client_id_click() -> egui::Pos2 {
-        egui::pos2(695.0, 379.0)
+    /// 0.27.0: the wizard draft-field click point. Since P12 bundles the Inter
+    /// font (which shifts proportional metrics), the 0.22.0-era hardcoded
+    /// points no longer line up with the laid-out fields; the wizard now
+    /// captures its field rects each render (`OAuthWizard::id_field_rect` /
+    /// `secret_field_rect`) and the harness clicks their centres. The legacy
+    /// points stay as the fallback for frame 0 (before the first render).
+    fn wizard_client_id_click(app: &GCalendarApp) -> egui::Pos2 {
+        app.oauth_wizard
+            .as_ref()
+            .and_then(|w| w.id_field_rect)
+            .map(|r| r.center())
+            .unwrap_or(egui::pos2(695.0, 379.0))
     }
-    fn wizard_client_secret_click() -> egui::Pos2 {
-        egui::pos2(695.0, 427.0)
+    fn wizard_client_secret_click(app: &GCalendarApp) -> egui::Pos2 {
+        app.oauth_wizard
+            .as_ref()
+            .and_then(|w| w.secret_field_rect)
+            .map(|r| r.center())
+            .unwrap_or(egui::pos2(695.0, 427.0))
     }
 
     /// One frame with a full primary-button click at `at` (move + press +
@@ -6441,17 +6584,18 @@ END:VCALENDAR
         // assertions below would test nothing.
         let rect = wizard_window_rect(&ctx).expect("wizard window not shown");
         assert!(
-            rect.contains(wizard_client_id_click()),
+            rect.contains(wizard_client_id_click(&app)),
             "Client ID click point {:?} drifted outside the window {rect:?}",
-            wizard_client_id_click()
+            wizard_client_id_click(&app)
         );
         assert!(
-            rect.contains(wizard_client_secret_click()),
+            rect.contains(wizard_client_secret_click(&app)),
             "Client secret click point {:?} drifted outside the window {rect:?}",
-            wizard_client_secret_click()
+            wizard_client_secret_click(&app)
         );
 
-        wizard_click_frame(&mut app, &ctx, wizard_client_id_click());
+        let click = wizard_client_id_click(&app);
+        wizard_click_frame(&mut app, &ctx, click);
         wizard_type(&mut app, &ctx, "abc");
         let id_draft = app
             .oauth_wizard
@@ -6463,7 +6607,8 @@ END:VCALENDAR
             "typed text did not land in the Client ID field (got {id_draft:?})"
         );
 
-        wizard_click_frame(&mut app, &ctx, wizard_client_secret_click());
+        let click = wizard_client_secret_click(&app);
+        wizard_click_frame(&mut app, &ctx, click);
         wizard_type(&mut app, &ctx, "xyz");
         let secret_draft = app
             .oauth_wizard
@@ -6541,7 +6686,8 @@ END:VCALENDAR
         // Frame 1 is the window's sizing pass (see the typing test above);
         // the paste lands frames later, like a real Ctrl+V.
         wizard_frame(&mut app, &ctx, wizard_raw_input(wizard_screen_size()));
-        wizard_click_frame(&mut app, &ctx, wizard_client_id_click());
+        let click = wizard_client_id_click(&app);
+        wizard_click_frame(&mut app, &ctx, click);
         wizard_paste_frame(&mut app, &ctx, "paste-id");
 
         let id_draft = app
@@ -6565,7 +6711,8 @@ END:VCALENDAR
 
         // The secret field is `.password(true)` — paste must work there
         // too (password only masks display and blocks copy-out).
-        wizard_click_frame(&mut app, &ctx, wizard_client_secret_click());
+        let click = wizard_client_secret_click(&app);
+        wizard_click_frame(&mut app, &ctx, click);
         wizard_paste_frame(&mut app, &ctx, "paste-secret");
         let secret_draft = app
             .oauth_wizard
@@ -7059,5 +7206,38 @@ END:VCALENDAR
                  build: {line}"
             );
         }
+    }
+
+    // ---- P14 (0.27.0): boot-time motion-tier resolution ----
+    #[test]
+    fn resolve_motion_tier_explicit_user_setting_always_wins() {
+        // A stored tier survives even when the OS prefers reduced motion.
+        assert_eq!(
+            resolve_motion_tier(Some("minimal"), true),
+            MotionMode::Minimal
+        );
+        assert_eq!(
+            resolve_motion_tier(Some("off"), true),
+            MotionMode::Off
+        );
+        assert_eq!(
+            resolve_motion_tier(Some("full"), true),
+            MotionMode::Full
+        );
+        assert_eq!(
+            resolve_motion_tier(Some("reduced"), false),
+            MotionMode::Reduced
+        );
+    }
+
+    #[test]
+    fn resolve_motion_tier_only_demotes_the_default_when_os_prefers_reduced() {
+        // No stored value + OS reduced-motion preference → Reduced.
+        assert_eq!(
+            resolve_motion_tier(None, true),
+            MotionMode::Reduced
+        );
+        // No stored value + no OS preference → the Full default.
+        assert_eq!(resolve_motion_tier(None, false), MotionMode::Full);
     }
 }
