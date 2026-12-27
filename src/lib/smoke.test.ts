@@ -173,6 +173,12 @@ describe("i18n", () => {
     "synclog.title", "synclog.recent", "synclog.issues", "synclog.empty",
     // 0.28.0 (P17) event hover-preview popover (Remind pill)
     "preview.remind",
+    // 0.32.0 (P29-P31) search rows + palette actions group + date-jump row
+    "search.jump_to", "palette.actions",
+    "palette.action.new_event", "palette.action.quick_add",
+    "palette.action.cycle_theme", "palette.action.toggle_density",
+    "palette.action.cycle_animation", "palette.action.cycle_language",
+    "palette.action.sync", "palette.density.compact", "palette.density.comfortable",
   ];
   it("key-set parity across the four TS catalogs (single ID source, spec §5.7)", () => {
     const enKeys = Object.keys(EN).sort();
