@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.40.0] - 2026-12-28
+
+### Highlights
+
+- **Taskbar klick opens the pill popover.** On Windows 11, clicking the gcalendar taskbar deskband now shows/focuses the keep-alive pill popover window (same path as tray/hotkey open, including clearing stale notification focus). Previously the click only logged a TODO placeholder.
+
+### Changed
+
+- Technical (P40): `src-tauri/src/taskbar_widget.rs` — `DeskbandHost` owns `user_data: Box<AppHandle>` with a stable heap pointer stored in the window's `GWLP_USERDATA` via `SetWindowLongPtrW` (verified with `GetWindowLongPtrW`); pointer is cleared on registration failure and before `DestroyWindow` in `deregister`; `WM_LBUTTONUP` retrieves the pointer and calls `crate::show_pill_popover` (now `pub(crate)` in `main.rs`). Pure `ClickAction::from_user_data(raw)` route helper in Windows/stub + 2 unit tests. Verified windows-target `cargo check` and `cargo test --no-run` for src-tauri on `x86_64-pc-windows-gnu`. Gates: root cargo 32 suites 0 failed; vitest 105/105; svelte-check 0/0.
+
 ## [0.39.0] - 2026-12-28
 
 ### Highlights

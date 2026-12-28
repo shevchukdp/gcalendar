@@ -63,6 +63,7 @@ mod windows_impl {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW,
         PostQuitMessage, RegisterClassW, ShowWindow,
+        GetWindowLongPtrW, GWLP_USERDATA, SetWindowLongPtrW,
         CW_USEDEFAULT, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, SW_SHOWNOACTIVATE,
         WM_DESTROY, WM_LBUTTONUP, WM_PAINT, WM_SETCURSOR, WNDCLASSW, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, HTCLIENT,
@@ -105,6 +106,11 @@ mod windows_impl {
         pub fn from_left_click() -> Self {
             Self { show_pill_popover: true }
         }
+
+        /// Click-routing decision from the raw GWLP_USERDATA value.
+        pub fn from_user_data(raw: isize) -> Self {
+            Self { show_pill_popover: raw != 0 }
+        }
     }
 
     /// Holds the deskband host and associated state.
@@ -116,6 +122,10 @@ mod windows_impl {
         hwnd: HWND,
         app_handle: AppHandle,
         pill_content: Arc<Mutex<PillContent>>,
+        /// Owns the heap-allocated AppHandle whose pointer lives in the
+        /// window's GWLP_USERDATA; its heap address stays stable when
+        /// DeskbandHost moves.
+        user_data: Box<AppHandle>,
     }
 
     impl DeskbandHost {
@@ -163,15 +173,36 @@ mod windows_impl {
                 handle_host_event(&event, &app_clone, &pill_content_for_handler);
             });
 
+            // Store a stable pointer to the AppHandle in GWLP_USERDATA for
+            // wnd_proc's WM_LBUTTONUP handler.
+            let app_box = Box::new(app_handle.clone());
+            let app_ptr = &*app_box as *const AppHandle as isize;
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr);
+            }
+            if unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } != app_ptr {
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                }
+                return Err("failed to store app handle in GWLP_USERDATA".into());
+            }
+
             // Attach asynchronously (returns immediately, outcome via event).
-            host.attach_when_layout_ready()
-                .map_err(|e| format!("attach_when_layout_ready failed: {e:?}"))?;
+            if let Err(e) = host.attach_when_layout_ready() {
+                // Clear the window pointer before dropping the box on failure.
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                }
+                drop(app_box);
+                return Err(format!("attach_when_layout_ready failed: {e:?}"));
+            }
 
             Ok(Self {
                 host: Some(host),
                 hwnd,
                 app_handle,
                 pill_content: pill_content_clone,
+                user_data: app_box,
             })
         }
 
@@ -201,6 +232,9 @@ mod windows_impl {
             }
             if self.hwnd.0 != ptr::null_mut() {
                 unsafe {
+                    // Clear GWLP_USERDATA before destroying the window so no
+                    // click callback dereferences the Box dropped afterwards.
+                    let _ = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                     let _ = DestroyWindow(self.hwnd);
                 }
                 self.hwnd = HWND(ptr::null_mut());
@@ -341,11 +375,18 @@ mod windows_impl {
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                // Left click -> show pill popover.
-                // The app handle is stored in window user data via SetWindowLongPtr.
-                // For simplicity we just log here; the real wiring would retrieve
-                // the AppHandle from GWLP_USERDATA and call show_pill_popover.
-                eprintln!("gcalendar: deskband left click (TODO: wire to popover via GWLP_USERDATA)");
+                // Left click -> show/focus the pill-popover window via the
+                // AppHandle pointer registered in GWLP_USERDATA.
+                let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+                if ClickAction::from_user_data(raw).show_pill_popover {
+                    let app_ptr = raw as *const AppHandle;
+                    if !app_ptr.is_null() {
+                        // SAFETY: DeskbandHost.user_data owns the Box<AppHandle>
+                        // this pointer references, and it outlives the window.
+                        let app = unsafe { &*app_ptr };
+                        crate::show_pill_popover(app);
+                    }
+                }
                 LRESULT(0)
             }
             WM_SETCURSOR => {
@@ -451,6 +492,11 @@ mod stub {
         pub fn from_left_click() -> Self {
             Self { show_pill_popover: true }
         }
+
+        /// Click-routing decision from the raw GWLP_USERDATA value.
+        pub fn from_user_data(raw: isize) -> Self {
+            Self { show_pill_popover: raw != 0 }
+        }
     }
 
     pub struct DeskbandHost;
@@ -503,5 +549,15 @@ mod tests {
     fn click_action_routes_to_pill_popover() {
         let action = ClickAction::from_left_click();
         assert!(action.show_pill_popover);
+    }
+
+    #[test]
+    fn click_action_without_user_data_is_a_noop() {
+        assert!(!ClickAction::from_user_data(0).show_pill_popover);
+    }
+
+    #[test]
+    fn click_action_with_user_data_shows_popover() {
+        assert!(ClickAction::from_user_data(42).show_pill_popover);
     }
 }

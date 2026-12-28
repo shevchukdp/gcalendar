@@ -253,7 +253,7 @@ fn main() {
 /// Show + focus the keep-alive pill popover (single instance, hide-not-destroy).
 /// Generic over the runtime: the tray handler passes the Wry `&App` (deref to
 /// `&AppHandle`), the global-shortcut callback passes its `&AppHandle<R>`.
-fn show_pill_popover<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+pub(crate) fn show_pill_popover<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     use tauri::Emitter;
     if let Some(w) = app.get_webview_window("pill-popover") {
         let _ = w.show();
