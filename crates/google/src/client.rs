@@ -247,6 +247,17 @@ pub trait GoogleApi: Send + Sync {
         task_id: Option<&str>,
     ) -> impl std::future::Future<Output = Result<GTask, GoogleError>> + Send;
 
+    /// 0.37.0: Google Tasks `DELETE /lists/{taskListId}/tasks/{taskId}`.
+    /// The default body keeps every existing test fake compiling unchanged.
+    fn task_delete(
+        &self,
+        _tokens: &OAuthTokens,
+        _task_list_id: &str,
+        _task_id: &str,
+    ) -> impl std::future::Future<Output = Result<(), GoogleError>> + Send {
+        async { Ok(()) }
+    }
+
     fn refresh(
         &self,
         client_id: &str,
@@ -637,6 +648,21 @@ impl GoogleApi for HttpGoogle {
         };
         let resp = Self::check(self.bearer(req.json(&payload), tokens).send().await?).await?;
         Ok(resp.json().await?)
+    }
+
+    async fn task_delete(
+        &self,
+        tokens: &OAuthTokens,
+        task_list_id: &str,
+        task_id: &str,
+    ) -> Result<(), GoogleError> {
+        let list = encode_path_segment(task_list_id);
+        let tid = encode_path_segment(task_id);
+        let req = self
+            .http
+            .delete(format!("{}/lists/{list}/tasks/{tid}", self.tasks));
+        Self::check(self.bearer(req, tokens).send().await?).await?;
+        Ok(())
     }
 
     async fn refresh(

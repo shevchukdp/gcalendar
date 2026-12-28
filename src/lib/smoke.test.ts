@@ -111,6 +111,7 @@ describe("i18n", () => {
     "sync.revoked",
     // detail panel
     "detail.snap_motion", "motion.full", "motion.minimal", "motion.reduced", "motion.off",
+    "tasks.deleted_undo",
     "conflict.reason.both",
     // validation
     "validation.summary", "validation.end_before_start", "validation.reminders_max",
@@ -234,6 +235,10 @@ describe("i18n", () => {
     expect(tr("de", "conflict.keep_remote")).toBe("Remote-Version behalten");
     expect(tr("en", "shortcut.search_hint")).toBe("Search (Ctrl+K)");
     expect(tr("de", "shortcut.search_hint")).toBe("Suchen (Ctrl+K)");
+    expect(tr("en", "tasks.deleted_undo")).toBe("Task deleted");
+    expect(tr("ru", "tasks.deleted_undo")).toBe("Задача удалена");
+    expect(tr("uk", "tasks.deleted_undo")).toBe("Завдання видалено");
+    expect(tr("de", "tasks.deleted_undo")).toBe("Aufgabe gelöscht");
     expect(tr("en", "grid.moved_calendar")).toBe("Event moved to calendar “{}”");
     expect(tr("ru", "grid.moved_calendar")).toBe("Событие перемещено в календарь «{}»");
     expect(tr("uk", "grid.moved_calendar")).toBe("Подію переміщено в календар «{}»");

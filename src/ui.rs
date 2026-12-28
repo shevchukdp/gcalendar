@@ -494,6 +494,10 @@ pub fn draw(ui: &mut egui::Ui, app: &mut GCalendarApp) {
     // 0.36.0 (P36): the sidebar calendar rows repaint below in this frame;
     // start clean so a hidden sidebar never leaves stale drop targets.
     app.calendar_row_rects.clear();
+    // 0.37.0: drop inline task-edit temp data whose task vanished (sync
+    // reload / account removal / backup restore) so the transient map does not
+    // grow across the session.
+    purge_orphan_task_edit_temps(&ctx, &app.tasks);
 
     // Task D32: viewport-width-driven sidebar auto-collapse.
     // When the viewport is narrower than 720 px, the sidebar is visually
@@ -867,6 +871,57 @@ fn restore_deleted_event_in(events: &mut Vec<Event>, prev: &Event) -> Event {
         None => events.push(restored.clone()),
     }
     restored
+}
+
+/// 0.37.0: put a deleted task back into the in-memory snapshot with the
+/// tombstone cleared — replace the row when one is present, else append it.
+fn restore_deleted_task_in(tasks: &mut Vec<Task>, prev: &Task) -> Task {
+    let mut restored = prev.clone();
+    restored.deleted_at = None;
+    match tasks.iter().position(|t| t.id == restored.id) {
+        Some(idx) => tasks[idx] = restored.clone(),
+        None => tasks.push(restored.clone()),
+    }
+    restored
+}
+
+/// 0.37.0: queued task `delete` ops matching a restored Google task's external
+/// id — dropped by the undo revert so the next sync cannot erase the restored
+/// task remotely.
+fn cancel_task_delete_op_seqs(
+    ops: &[(i64, String, String, String)],
+    external_id: &str,
+) -> Vec<i64> {
+    ops.iter()
+        .filter(|(_, entity, entity_id, action)| {
+            entity == "task" && action == "delete" && entity_id == external_id
+        })
+        .map(|(seq, _, _, _)| *seq)
+        .collect()
+}
+
+/// 0.37.0: remove the transient task-edit temp entries for one task id
+/// (open flag, draft, checkbox animation anchor). Called on delete / undo.
+fn purge_task_edit_temp(ctx: &egui::Context, task_id: &str) {
+    ctx.data_mut(|d| {
+        d.remove::<bool>(egui::Id::unique(("task_edit_open", task_id)));
+        d.remove::<TaskEditDraft>(egui::Id::unique(("task_edit_draft", task_id)));
+        d.remove::<Option<std::time::Instant>>(task_checkbox_anim_id(task_id));
+    });
+}
+
+/// 0.37.0: prune inline-edit drafts whose task no longer exists in the loaded
+/// task list. Scans TaskEditDraft temp values, so it catches sync reloads,
+/// account removal and backup restore — not just the UI delete button.
+fn purge_orphan_task_edit_temps(ctx: &egui::Context, tasks: &[Task]) {
+    let drafts: Vec<TaskEditDraft> = ctx
+        .data(|d| d.iter_temp_by_type::<TaskEditDraft>().cloned().collect());
+    for draft in drafts {
+        if draft.task_id.is_empty() || tasks.iter().any(|t| t.id == draft.task_id) {
+            continue;
+        }
+        purge_task_edit_temp(ctx, &draft.task_id);
+    }
 }
 
 /// Pure: which queued `delete` ops (outbox rows as `pending_ops` returns
@@ -10717,6 +10772,13 @@ const TASK_CHECK_START: Vec2 = Vec2::new(-3.2, 0.0);
 const TASK_CHECK_KNEE: Vec2 = Vec2::new(-1.0, 2.2);
 const TASK_CHECK_END: Vec2 = Vec2::new(3.2, -2.6);
 
+/// 0.37.0 (Tempora TasksSidebar parity): the trailing trash-button slot
+/// (24 px — the reference's `h-6 w-6` button) and the hover pencil slot (18 px
+/// open rows only). Both reserve space in the row layout; the trash glyph is
+/// revealed on row hover / focus-within (the reference's opacity transition).
+const TASK_DELETE_SLOT: f32 = 24.0;
+const TASK_PENCIL_SLOT: f32 = 18.0;
+
 /// 0.20.0: the partial checkmark polyline for reveal progress `p`.
 /// `p <= 0` → empty, `p >= 1` → both segments, intermediate values reveal the
 /// first `p` fraction of the total path length (splitting the segment join
@@ -10767,6 +10829,9 @@ fn task_checkbox_anim_id(task_id: &str) -> egui::Id {
 /// durable path via `persist_task_update`).
 #[derive(Clone, Default)]
 struct TaskEditDraft {
+    /// 0.37.0: owning task id — lets the orphan purge remove drafts for tasks
+    /// that vanished from the loaded task list.
+    task_id: String,
     title: String,
     notes: String,
     due: String,
@@ -10804,6 +10869,44 @@ fn save_task_edit(app: &mut GCalendarApp, task: &Task, d: &TaskEditDraft) {
     }
     app.tasks[i] = updated.clone();
     app.persist_task_update(&updated);
+}
+
+/// 0.37.0: durable task delete — tombstone + Google Tasks delete op through
+/// [`GCalendarApp::persist_task_delete`], drop the row from `app.tasks`, purge
+/// its transient edit temp data, and queue the undo toast whose revert restores
+/// the tombstone-cleared row and drops the queued delete op.
+fn delete_task_row(app: &mut GCalendarApp, task: &Task, ctx: &egui::Context) {
+    let restore = task.clone();
+    if !app.persist_task_delete(task) {
+        return;
+    }
+    app.tasks.retain(|t| t.id != task.id);
+    purge_task_edit_temp(ctx, &task.id);
+    app.palette_hits = None;
+    app.status_line = app.build_status_line();
+    push_undo_toast(app, "tasks.deleted_undo", move |app| {
+        revert_deleted_task(app, &restore);
+    });
+}
+
+/// 0.37.0: undo revert for a deleted task — restore the tombstone-cleared row
+/// and drop any queued task delete op for its Google external id (the remote
+/// task was never erased, so no compensating update op is needed).
+fn revert_deleted_task(app: &mut GCalendarApp, restore: &Task) {
+    let restored = restore_deleted_task_in(&mut app.tasks, restore);
+    if let Some(ext) = restored.external_id.clone()
+        && let Some(db) = app.db.as_ref()
+        && let Ok(ops) = db.pending_ops(&restored.account_id)
+    {
+        let narrowed: Vec<_> = ops
+            .into_iter()
+            .map(|(seq, entity, entity_id, action, ..)| (seq, entity, entity_id, action))
+            .collect();
+        for seq in cancel_task_delete_op_seqs(&narrowed, &ext) {
+            let _ = db.complete_op(seq);
+        }
+    }
+    app.status_line = app.build_status_line();
 }
 
 /// 0.33.0 (P32): the inline edit card — the ref's TasksSidebar card (the
@@ -10904,25 +11007,41 @@ fn task_row(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, task: &Task, 
     let color = if done { t.muted } else { t.text2 };
     // clone the title: the row keeps using `task` for the badge
     let title = task.title.clone();
+    let delete_label = set_tr(app, "detail.delete");
+    // 0.37.0 (Tempora TasksSidebar parity): open rows show the task notes as a
+    // muted second line under the title when present; completed rows keep the
+    // title-only look.
+    let notes_line: Option<String> = (!done && editable)
+        .then(|| task.notes.as_deref().map(str::trim).filter(|n| !n.is_empty()))
+        .flatten()
+        .map(str::to_string);
     ui.horizontal(|ui| {
         // Keep the legacy checkbox leading slot (icon_width + icon_spacing = 18 px)
         // so the title/badge start positions stay unchanged with the 16 px box.
         let gap = (ui.spacing().icon_width + ui.spacing().icon_spacing - SWATCH).max(0.0);
-        let title_w = ui
+        let title_raw_w = ui
             .painter()
             .layout_no_wrap(title.clone(), FontId::proportional(11.0), color)
             .size()
             .x;
-        let max_title_w = (ui.available_size().x - SWATCH - gap).max(0.0);
-        let title_w = title_w.min(max_title_w);
         // P32: the hover-pencil slot (open rows only) + the split hit zones
         // below (checkbox slot toggles, title slot opens the edit card).
-        let pencil_slot = f32::from(editable && !done) * 18.0;
-        let row_w = SWATCH + gap + title_w + pencil_slot;
-        let row_h = ui.spacing().interact_size.y.max(SWATCH);
-        let (row_rect, _resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
+        let pencil_slot = f32::from(editable && !done) * TASK_PENCIL_SLOT;
+        // 0.37.0: trailing trash-button slot on every row (the reference's
+        // 24 px button; revealed on hover/focus-within).
+        let delete_slot = TASK_DELETE_SLOT;
+        let max_title_w = (ui.available_size().x - SWATCH - gap - pencil_slot - delete_slot).max(0.0);
+        let title_w = title_raw_w.min(max_title_w);
+        // 0.37.0: row height carries the 24 px trash button slot and, for rows
+        // with notes, one extra muted notes line (12 px).
+        let base_h = ui.spacing().interact_size.y.max(SWATCH).max(TASK_DELETE_SLOT);
+        let notes_h = if notes_line.is_some() { 12.0 } else { 0.0 };
+        let row_h = base_h + notes_h;
+        let row_w = SWATCH + gap + title_w + pencil_slot + delete_slot;
+        let (row_rect, row_resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
         let ctx = ui.ctx().clone();
         let anim_id = task_checkbox_anim_id(task.id.as_str());
+        let top_center_y = row_rect.min.y + base_h / 2.0;
         let box_zone = Rect::from_min_max(
             row_rect.min,
             Pos2::new(row_rect.min.x + SWATCH + gap + 4.0, row_rect.max.y),
@@ -10933,7 +11052,14 @@ fn task_row(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, task: &Task, 
         let title_margin = if editable && !done { 8.0 } else { 0.0 };
         let title_zone = Rect::from_min_max(
             Pos2::new(row_rect.min.x + SWATCH + gap, row_rect.min.y),
-            Pos2::new(row_rect.max.x - title_margin, row_rect.max.y),
+            Pos2::new(row_rect.max.x - delete_slot - title_margin, row_rect.max.y),
+        );
+        let delete_rect = Rect::from_min_size(
+            Pos2::new(
+                row_rect.max.x - delete_slot,
+                row_rect.min.y + (base_h - TASK_DELETE_SLOT) / 2.0,
+            ),
+            Vec2::splat(TASK_DELETE_SLOT),
         );
         let box_resp = ui.interact(
             box_zone,
@@ -10945,6 +11071,19 @@ fn task_row(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, task: &Task, 
             egui::Id::unique(("task_row_title", task.id.as_str())),
             Sense::click(),
         );
+        let delete_resp = ui.interact(
+            delete_rect,
+            egui::Id::unique(("task_row_delete", task.id.as_str())),
+            Sense::click(),
+        );
+        delete_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), delete_label.as_str())
+        });
+        let delete_resp = delete_resp.on_hover_text(delete_label.clone());
+        if delete_resp.clicked() {
+            delete_task_row(app, task, &ctx);
+            return;
+        }
         let mut done = done;
         if box_resp.clicked() {
             done = !done;
@@ -10961,6 +11100,17 @@ fn task_row(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, task: &Task, 
                 ctx.data_mut(|d| d.insert_temp(anim_id, None::<std::time::Instant>));
             }
         }
+        // 0.37.0: restore egui::Checkbox accessibility semantics on the
+        // custom painted box — AccessKit CheckBox role with the toggled state
+        // and the task title, plus the focus-visible ring.
+        box_resp.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::Role::CheckBox,
+                ui.is_enabled(),
+                done,
+                title.as_str(),
+            )
+        });
         if title_resp.clicked() && editable && !done {
             // P32: open the inline edit card pre-filled from the task (the
             // due is the display-zone ISO date the save path parses back).
@@ -10973,6 +11123,7 @@ fn task_row(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, task: &Task, 
                         .to_string()
                 });
                 let draft = TaskEditDraft {
+                    task_id: task.id.clone(),
                     title: task.title.clone(),
                     notes: task.notes.clone().unwrap_or_default(),
                     due: due_prefill.unwrap_or_default(),
@@ -10999,7 +11150,7 @@ fn task_row(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, task: &Task, 
         let reveal_p = if done { settings_ease(raw) } else { 0.0 };
         let vis = *ui.style().interact(&box_resp); // verified: Style::interact exists (egui/style/mod.rs:208); lightning #1 FP
         let box_rect = Rect::from_min_size(
-            Pos2::new(row_rect.left(), row_rect.center().y - SWATCH / 2.0),
+            Pos2::new(row_rect.left(), top_center_y - SWATCH / 2.0),
             Vec2::splat(SWATCH),
         );
         ui.painter().rect_filled(box_rect, 4.0, vis.bg_fill);
@@ -11018,18 +11169,55 @@ fn task_row(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, task: &Task, 
                 ui.painter().line_segment([a, b], stroke);
             }
         }
-        let text_pos = Pos2::new(box_rect.right() + gap, row_rect.center().y);
+        draw_focus_ring(ui, box_rect, box_resp.has_focus(), t);
+        let text_pos = Pos2::new(box_rect.right() + gap, top_center_y);
         paint_text_truncated(ui.painter(), text_pos, &title, 11.0, color, title_w);
+        // 0.37.0: notes preview line under the title (open rows only), muted
+        // like the reference's tasks notes div, truncated to the title width.
+        if let Some(notes) = notes_line.as_deref() {
+            paint_text_truncated(
+                ui.painter(),
+                Pos2::new(box_rect.right() + gap, row_rect.min.y + base_h + 6.0),
+                notes,
+                11.0,
+                t.muted,
+                title_w,
+            );
+        }
         // P32: the hover pencil (open rows only) — the ref's reveal-on-hover
-        // edit affordance (the `task.edit.hint` tooltip).
+        // edit affordance (the `task.edit.hint` tooltip). The pencil slot sits
+        // just left of the trailing trash slot.
         if editable && !done && title_resp.hovered() {
             ui.painter().text(
-                Pos2::new(row_rect.max.x - 13.0, row_rect.center().y),
+                Pos2::new(row_rect.max.x - delete_slot - 13.0, top_center_y),
                 egui::Align2::LEFT_CENTER,
                 "✎".to_string(),
                 FontId::proportional(11.0),
                 t.muted,
             );
+        }
+        // 0.37.0 (Tempora TasksSidebar parity): the trash button is revealed on
+        // row hover or focus-within (the reference's opacity-0→1 hover/focus
+        // transition); clicking it deletes the task durably.
+        let reveal_delete = row_resp.hovered()
+            || row_resp.has_focus()
+            || box_resp.hovered()
+            || box_resp.has_focus()
+            || title_resp.hovered()
+            || title_resp.has_focus()
+            || delete_resp.hovered()
+            || delete_resp.has_focus();
+        if reveal_delete {
+            if delete_resp.hovered() || delete_resp.has_focus() {
+                ui.painter().rect_filled(delete_rect, 12.0, t.hover);
+            }
+            draw_detail_glyph(
+                ui.painter(),
+                delete_rect.shrink(4.0),
+                DetailGlyph::Trash,
+                t.muted,
+            );
+            draw_focus_ring(ui, delete_rect, delete_resp.has_focus(), t);
         }
         // due badge + snooze for open tasks (same path as agenda)
         if !done {
@@ -11037,7 +11225,6 @@ fn task_row(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens, task: &Task, 
         }
     });
 }
-
 /// D11: the collapsed "Completed" section of a task list. Starts closed; the
 /// disclosure reads "Show completed (N)" while collapsed and flips to the
 /// "Completed (N)" heading once expanded. Open/closed state is transient egui
@@ -20548,6 +20735,63 @@ let (_, _, _, _, share_open, _, _, _, _) = persisted_modals_open(&ctx);
         // vanished event → None, snapshot untouched
         let mut missing = Vec::new();
         assert!(restore_event_calendar_in(&mut missing, &prev).is_none());
+    }
+
+    #[test]
+    fn task_delete_revert_reinserts_with_tombstone_cleared() {
+        let mut deleted = crate::data::demo_tasks()[0].clone();
+        deleted.deleted_at = Some(Utc::now());
+        let mut tasks: Vec<Task> = vec![];
+        let restored = restore_deleted_task_in(&mut tasks, &deleted);
+        assert_eq!(tasks.len(), 1);
+        assert!(restored.deleted_at.is_none());
+        assert!(tasks[0].deleted_at.is_none());
+        // stale row replaced, not duplicated
+        tasks[0].title = "stale".into();
+        let again = restore_deleted_task_in(&mut tasks, &deleted);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].title, deleted.title);
+        assert!(again.deleted_at.is_none());
+    }
+
+    #[test]
+    fn task_delete_undo_cancels_only_matching_task_delete_op() {
+        let ops: Vec<(i64, String, String, String)> = vec![
+            (1, "task".into(), "gt-9".into(), "delete".into()),
+            (2, "task".into(), "gt-9".into(), "update".into()),
+            (3, "task".into(), "gt-8".into(), "delete".into()),
+            (4, "event".into(), "gt-9".into(), "delete".into()),
+        ];
+        assert_eq!(cancel_task_delete_op_seqs(&ops, "gt-9"), vec![1]);
+        assert!(cancel_task_delete_op_seqs(&ops, "local-t").is_empty());
+    }
+
+    #[test]
+    fn orphan_task_edit_temp_is_purged_when_task_vanishes() {
+        let ctx = egui::Context::default();
+        let draft_for = |id: &str, title: &str| TaskEditDraft {
+            task_id: id.to_string(),
+            title: title.to_string(),
+            notes: String::new(),
+            due: String::new(),
+        };
+        let open_for = |id: &str| egui::Id::unique(("task_edit_open", id));
+        let draft_id_for = |id: &str| egui::Id::unique(("task_edit_draft", id));
+        ctx.data_mut(|d| {
+            d.insert_temp(open_for("task-live"), true);
+            d.insert_temp(draft_id_for("task-live"), draft_for("task-live", "Live"));
+            d.insert_temp(open_for("task-gone"), true);
+            d.insert_temp(draft_id_for("task-gone"), draft_for("task-gone", "Gone"));
+        });
+        let mut live = crate::data::demo_tasks()[0].clone();
+        live.id = "task-live".into();
+        purge_orphan_task_edit_temps(&ctx, &[live]);
+        // orphan draft/open removed
+        assert!(ctx.data(|d| d.get_temp::<TaskEditDraft>(draft_id_for("task-gone"))).is_none());
+        assert!(!ctx.data(|d| d.get_temp::<bool>(open_for("task-gone")).unwrap_or(false)));
+        // live draft/open kept
+        assert!(ctx.data(|d| d.get_temp::<TaskEditDraft>(draft_id_for("task-live"))).is_some());
+        assert!(ctx.data(|d| d.get_temp::<bool>(open_for("task-live")).unwrap_or(false)));
     }
 
 }

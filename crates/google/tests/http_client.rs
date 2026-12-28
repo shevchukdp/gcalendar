@@ -644,6 +644,17 @@ async fn task_upsert_create_and_update() {
 }
 
 #[tokio::test]
+async fn task_delete_sends_delete_and_accepts_204() {
+    let server = MockServer::start(vec![Reply::empty(204)]).await;
+    let client = client_for(&server);
+    client.task_delete(&tokens(), "tl/1", "t1").await.unwrap();
+    let reqs = server.records();
+    assert_eq!(reqs[0].method, "DELETE");
+    assert_eq!(reqs[0].path, "/tasks/lists/tl%2F1/tasks/t1");
+    assert_eq!(reqs[0].header("authorization"), Some("Bearer test-access-token"));
+}
+
+#[tokio::test]
 async fn tasks_404_maps_to_api_error() {
     let server = MockServer::start(vec![Reply::json(
         404,

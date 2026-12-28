@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.37.0] - 2026-12-28
+
+### Highlights
+
+- **Delete tasks from the tasks rail.** Every task row — open or completed — now reveals a trash button on hover or keyboard focus; clicking it removes the task locally and queues the matching Google Tasks delete. An undo toast restores the deleted task (and cancels the queued remote delete). Open task rows also show the task notes as a muted second line under the title, matching the reference design system's tasks sidebar. The painted task checkbox now exposes proper checkbox accessibility semantics (role, toggled state, task title) and a visible focus ring, and the delete button is keyboard-focusable with its own focus ring.
+
+### Changed
+
+- Technical (P37): GoogleApi gains `task_delete` with a default Ok body (existing fakes unchanged); HttpGoogle issues `DELETE /lists/{taskListId}/tasks/{taskId}` (path segments encoded). The sync engine adds the `("task","delete")` exec arm reading payload `taskListId` + entity_id Google task id, and the task-pull pending guard now also matches `ExternalId` so a tombstoned task is not resurrected before the delete op flushes. `GCalendarApp::persist_task_delete` upserts the tombstone (`deleted_at`) and queues the Google delete op (entity_id external id, payload external list id) only when the account is Google and both task + list external ids exist; local-only tasks tombstone with no op. UI: task rows reserve a 24 px trailing trash slot (revealed on hover/focus-within; painted trash glyph + hover fill + focus ring) and an 18 px pencil slot; open rows paint an optional 12 px notes preview line; clicking trash calls `delete_task_row` (tombstone + remove row + purge transient edit data + undo toast `tasks.deleted_undo`) and undo reverts via `restore_deleted_task_in` + `cancel_task_delete_op_seqs`. Checkbox accessibility: `WidgetInfo::selected(Role::CheckBox, …, done, title)` + `draw_focus_ring`; delete button: `WidgetInfo::labeled(Role::Button, …, localized Delete)` + focus ring. Orphan inline-edit temp drafts (`TaskEditDraft` now carries `task_id`) are pruned each frame for tasks no longer present. Tests: Google HTTP DELETE 204, sync flush exec arm, sync pull tombstone survival under pending delete, app Google delete op/local no-op persistence, UI restore/cancel-op/orphan-purge helpers. 1 new i18n key `tasks.deleted_undo` in en/ru/uk/de Rust catalogs + TS mirror + smoke NEW_KEYS + authoritative values.
+- Gates: cargo 0 failed; vitest 105/105; svelte-check 0/0.
+
 ## [0.36.0] - 2026-12-28
 
 ### Highlights
