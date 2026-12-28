@@ -72,42 +72,68 @@ fn is_markdown(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
-    #[test]
-    fn watcher_reports_markdown_changes_and_drains() {
-        let dir = std::env::temp_dir().join(format!(
-            "gcal-obsidian-watch-{}-{}",
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "gcal-obsidian-watch-{label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.subsec_nanos())
                 .unwrap_or(0)
-        ));
+        ))
+    }
+
+    /// Poll `drain` until a tick is seen or `budget` elapses. notify backends
+    /// (inotify/FSEvents/ReadDirectoryChangesW) deliver asynchronously and
+    /// macOS/Windows CI runners can take longer than a 1 s budget.
+    fn wait_for_tick(watcher: &VaultWatcher, budget: Duration) -> bool {
+        let until = Instant::now() + budget;
+        loop {
+            if watcher.drain() {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn watcher_reports_markdown_changes_and_drains() {
+        let dir = unique_temp_dir("changes");
         std::fs::create_dir_all(&dir).unwrap();
         let watcher = VaultWatcher::start(std::slice::from_ref(&dir)).unwrap();
         // No event yet → nothing to drain.
         assert!(!watcher.drain());
-        // A markdown write must eventually surface as a tick. inotify/FSEvents
-        // delivery is async, so poll briefly instead of sleeping blindly.
+        // A markdown write must eventually surface as a tick.
         let note = dir.join("2026-12-20.md");
         std::fs::write(&note, "## 14:00 test\n").unwrap();
-        let mut seen = false;
-        for _ in 0..50 {
-            if watcher.drain() {
-                seen = true;
+        assert!(
+            wait_for_tick(&watcher, Duration::from_secs(5)),
+            "markdown write must raise a watch tick within 5 seconds"
+        );
+        // one write can emit several backend events (create/modify/metadata);
+        // wait for a poll that drains to an empty queue.
+        let settle_until = Instant::now() + Duration::from_secs(2);
+        let mut drained_empty = false;
+        while Instant::now() < settle_until {
+            std::thread::sleep(Duration::from_millis(50));
+            if !watcher.drain() {
+                drained_empty = true;
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(seen, "markdown write must raise a watch tick");
-        // Draining twice in a row is empty again.
-        assert!(!watcher.drain());
+        assert!(drained_empty, "watcher ticks must settle to an empty queue");
+        drop(watcher);
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn start_on_missing_root_is_an_error() {
-        let missing = std::env::temp_dir().join("gcal-obsidian-watch-missing-root");
+        let missing = unique_temp_dir("missing-root");
         let res = VaultWatcher::start(std::slice::from_ref(&missing));
         assert!(res.is_err());
     }

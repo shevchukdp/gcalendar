@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.39.0] - 2026-12-28
+
+### Highlights
+
+- **Sync/obsidian test stability.** The Obsidian vault watcher test no longer relies on a 1 s polling window or an immediate empty-drain assertion; it now waits up to 5 s for the async filesystem event and lets trailing notify events settle before checking the queue. Test temp directories use unique names and the watcher is dropped before cleanup. No app behaviour changed.
+
+### Changed
+
+- Technical (P39): `crates/obsidian/src/watch.rs` tests — `wait_for_tick` bounded poll (5 s), quiet-queue settle loop (2 s), unique `unique_temp_dir(label)` for both tests, drop watcher before `remove_dir_all`. Gates: cargo 0 failed; vitest 105/105; svelte-check 0/0.
+
 ## [0.38.0] - 2026-12-28
 
 ### Highlights
