@@ -1,7 +1,7 @@
 # gcalendar
 
 [Repository](https://github.com/shevchukdp/gcalendar) ·
-[Release v0.3.0](https://github.com/shevchukdp/gcalendar/releases/tag/v0.3.0) ·
+[![Latest release](https://img.shields.io/github/v/release/shevchukdp/gcalendar?label=release)](https://github.com/shevchukdp/gcalendar/releases/latest) ·
 Docs: [USER-GUIDE](docs/USER-GUIDE.md) · [SECURITY](SECURITY.md) ·
 [LIVE-OAUTH](docs/LIVE-OAUTH.md)
 
@@ -72,7 +72,7 @@ a durable outbox that keeps working when the network doesn't.
 | --- | --- | --- |
 | ![Agenda view](docs/screenshot-agenda.png) | ![Russian locale](docs/screenshot-ru.png) | ![German locale](docs/screenshot-de.png) |
 
-New in 0.3.0 — the feature states, captured headlessly by the `feature_shots`
+Feature-state screenshots — captured headlessly by the `feature_shots`
 test harness (no binary, no X server; see
 [docs/screenshots.md](docs/screenshots.md)):
 
@@ -110,7 +110,7 @@ Grab the latest Windows x64 build from
 [**Releases**](https://github.com/shevchukdp/gcalendar/releases/latest):
 
 ```
-gcalendar-0.3.0-win-x64.zip
+gcalendar-<version>-win-x64.zip
 ├── gcalendar.exe
 ├── README.md
 └── LICENSE
@@ -295,9 +295,10 @@ frontend tests, type-check and build.
 powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 ```
 
-Builds the release binary and stages `release\gcalendar-0.3.0-win-x64\`
+Builds the release binary and stages `release\gcalendar-<version>-win-x64\`
 (`gcalendar.exe`, `README.md`, `LICENSE`) plus
-`release\gcalendar-0.3.0-win-x64.zip`. Pass `-SkipBuild` to reuse an existing
+`release\gcalendar-<version>-win-x64.zip` (the version resolved from root
+`Cargo.toml`). Pass `-SkipBuild` to reuse an existing
 `target\release\gcalendar.exe`. Release artifacts are uploaded to GitHub
 Releases; they are not committed to the repository.
 
@@ -307,7 +308,8 @@ gcalendar follows [Semantic Versioning](https://semver.org/) and
 [Keep a Changelog](https://keepachangelog.com/). All packages in the repository
 — the root `gcalendar` crate, every `gcalendar-*` workspace crate, the Tauri
 shell (`src-tauri/Cargo.toml`, `tauri.conf.json`) and `package.json` — share
-the same version, currently **0.3.0**.
+the same version, resolved from the root `Cargo.toml` (the README release
+badge above shows the current published release).
 
 | Change | Version bump |
 | --- | --- |
