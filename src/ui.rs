@@ -17976,6 +17976,128 @@ fn section_conflicts(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
     }
 }
 
+/// 0.38.0: label for one durable sync issue target — calendar id resolves to
+/// the calendar summary, task-list id to the task list title; unknown targets
+/// and scope-level rows (e.g. `tasks`) fall back to the raw target/scope.
+fn sync_issue_target_label(
+    scope: &str,
+    target_id: &str,
+    calendars: &[Calendar],
+    task_lists: &[gcalendar_core::models::TaskList],
+) -> String {
+    match scope {
+        "calendar" => calendars
+            .iter()
+            .find(|c| c.id == target_id)
+            .map(|c| c.summary.clone())
+            .unwrap_or_else(|| target_id.to_string()),
+        "task_list" => task_lists
+            .iter()
+            .find(|l| l.id == target_id)
+            .map(|l| l.title.clone())
+            .unwrap_or_else(|| target_id.to_string()),
+        other => {
+            if target_id.is_empty() || target_id == other {
+                other.to_string()
+            } else {
+                target_id.to_string()
+            }
+        }
+    }
+}
+
+/// 0.38.0: drop one durable sync-issue row from the store + in-memory snapshot
+/// (the Settings drawer's per-issue Clear action).
+fn clear_sync_issue_row(
+    app: &mut GCalendarApp,
+    account_id: &str,
+    scope: &str,
+    target_id: &str,
+) {
+    if let Some(db) = app.db.as_ref() {
+        let _ = db.clear_sync_issue(account_id, scope, target_id);
+    }
+    app.sync_issues.retain(|i| {
+        !(i.account_id == account_id && i.scope == scope && i.target_id == target_id)
+    });
+    app.status_line = app.build_status_line();
+}
+
+/// 0.38.0 (0.19 backlog option): Sync issues — durable per-target pull-failure
+/// cards (account · target · message · first/last seen) with a per-row Clear
+/// pill that drops the durable record. Clears the sidebar ⚠ count too.
+fn section_sync_issues(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
+    settings_section(
+        ui,
+        t,
+        "⚠",
+        t.warning,
+        &set_tr(app, "settings.section_sync_issues"),
+    );
+    if app.sync_issues.is_empty() {
+        ui.label(txt(set_tr(app, "settings.no_sync_issues"), 11.5, t.muted));
+        return;
+    }
+    let clear_label = set_tr(app, "settings.sync_issue_clear");
+    let issues: Vec<(String, String, String, String, String, String)> = app
+        .sync_issues
+        .iter()
+        .map(|i| {
+            (
+                i.account_id.clone(),
+                i.scope.clone(),
+                i.target_id.clone(),
+                i.message.clone(),
+                i.first_seen.clone(),
+                i.last_seen.clone(),
+            )
+        })
+        .collect();
+    let locale = app.locale.clone();
+    let fmt_seen = |raw: &str| {
+        DateTime::parse_from_rfc3339(raw)
+            .map(|d| {
+                gcalendar_i18n::format_datetime(
+                    &locale,
+                    &d.with_timezone(&Utc),
+                    gcalendar_i18n::DateFormat::Short,
+                )
+            })
+            .unwrap_or_else(|_| raw.to_string())
+    };
+    for (account_id, scope, target_id, message, first_seen, last_seen) in issues {
+        let account = app
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .map(|a| a.account_email.clone())
+            .unwrap_or_else(|| account_id.clone());
+        let target = sync_issue_target_label(&scope, &target_id, &app.calendars, &app.task_lists);
+        let first = fmt_seen(&first_seen);
+        let last = fmt_seen(&last_seen);
+        let mut clear = false;
+        settings_warning_card(ui, t, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(txt("⚠", 12.0, t.warning));
+                ui.label(strong(format!("{account} · {target}"), 12.0, t.text));
+            });
+            ui.label(txt(message.clone(), 10.5, t.text2));
+            ui.add_space(4.0);
+            ui.label(txt(format!("{first} – {last}"), 10.0, t.muted));
+            ui.add_space(6.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if settings_pill(ui, t, &clear_label, t.text2, t.border) {
+                    clear = true;
+                }
+            });
+        });
+        if clear {
+            clear_sync_issue_row(app, &account_id, &scope, &target_id);
+        }
+        ui.add_space(8.0);
+    }
+}
+
 /// 0.21.0: the conflicts modal's Area id — the ONE source for both
 /// `ModalSpec.id` and the open-path fade reset.
 fn conflicts_area_id() -> egui::Id {
@@ -18516,6 +18638,8 @@ pub fn settings_drawer(ctx: &egui::Context, app: &mut GCalendarApp, t: &Tokens) 
                             section_obsidian(ui, app, t);
                             settings_divider(ui, t);
                             section_conflicts(ui, app, t);
+                            settings_divider(ui, t);
+                            section_sync_issues(ui, app, t);
                             settings_divider(ui, t);
                             section_storage(ui, app, t);
                             settings_divider(ui, t);
@@ -19882,6 +20006,10 @@ mod card_tests {
                 // Obsidian Phase 1: the vault connector is a drawer section too.
                 "obsidian.section",
                 "settings.section_conflicts",
+                // 0.38.0: durable sync-issues section (0.19 backlog option).
+                "settings.section_sync_issues",
+                "settings.no_sync_issues",
+                "settings.sync_issue_clear",
                 "settings.section_storage",
                 // 0.5.3: backup & restore section + path modal keys.
                 "settings.section_backup",
@@ -20792,6 +20920,32 @@ let (_, _, _, _, share_open, _, _, _, _) = persisted_modals_open(&ctx);
         // live draft/open kept
         assert!(ctx.data(|d| d.get_temp::<TaskEditDraft>(draft_id_for("task-live"))).is_some());
         assert!(ctx.data(|d| d.get_temp::<bool>(open_for("task-live")).unwrap_or(false)));
+    }
+
+    #[test]
+    fn sync_issue_target_label_resolves_calendar_and_task_list_names() {
+        let calendars = crate::data::demo_calendars();
+        let task_lists = crate::data::demo_task_lists();
+        assert_eq!(
+            sync_issue_target_label("calendar", &calendars[0].id, &calendars, &task_lists),
+            calendars[0].summary
+        );
+        assert_eq!(
+            sync_issue_target_label("calendar", "gone-cal", &calendars, &task_lists),
+            "gone-cal"
+        );
+        assert_eq!(
+            sync_issue_target_label("task_list", &task_lists[0].id, &calendars, &task_lists),
+            task_lists[0].title
+        );
+        assert_eq!(
+            sync_issue_target_label("task_list", "gone-list", &calendars, &task_lists),
+            "gone-list"
+        );
+        assert_eq!(
+            sync_issue_target_label("tasks", "tasks", &calendars, &task_lists),
+            "tasks"
+        );
     }
 
 }

@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.38.0] - 2026-12-28
+
+### Highlights
+
+- **Sync issues now appear in Settings.** The Settings drawer has a Sync issues section that lists every durable pull-failure record as a warning card — account, failing calendar/task list, message and first/last seen time — with a Clear pill on each row to drop that issue and update the sidebar ⚠ count. Empty lists show a calm "No sync issues" line.
+
+### Changed
+
+- Technical (P38): Settings drawer gains `section_sync_issues` (placed between Sync Conflicts and Storage) backed by the existing durable `sync_issues` table; each row shows the account e-mail, resolved target label (`sync_issue_target_label`: calendar id → summary, task-list id → title, scope-level rows fall back to target), message and formatted first/last seen; Clear calls `Db::clear_sync_issue` + `clear_sync_issue_row` (removes the in-memory row and rebuilds the status line). 3 new i18n keys (`settings.section_sync_issues`, `settings.no_sync_issues`, `settings.sync_issue_clear`) in en/ru/uk/de Rust catalogs + TS mirror + smoke NEW_KEYS + authoritative values, and the Rust settings-drawer key list. Pure target-label test.
+- Gates: cargo 0 failed; vitest 105/105; svelte-check 0/0.
+
 ## [0.37.0] - 2026-12-28
 
 ### Highlights

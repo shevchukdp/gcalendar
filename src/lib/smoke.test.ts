@@ -134,6 +134,8 @@ describe("i18n", () => {
     "rec.preset.every_2_weeks", "rec.preset.monthly_day_1",
     // 0.5.3: backup & restore (settings-drawer section + path modal)
     "settings.section_backup", "backup.export", "backup.restore", "backup.title",
+    // 0.38.0 settings Sync issues section
+    "settings.section_sync_issues", "settings.no_sync_issues", "settings.sync_issue_clear",
     "backup.path_label", "backup.export_hint", "backup.restore_hint", "backup.confirm",
     "backup.confirm_restore", "backup.cancel", "backup.export_ok", "backup.restore_ok",
     "backup.inspect_line", "backup.corrupt", "backup.version_mismatch",
@@ -235,6 +237,12 @@ describe("i18n", () => {
     expect(tr("de", "conflict.keep_remote")).toBe("Remote-Version behalten");
     expect(tr("en", "shortcut.search_hint")).toBe("Search (Ctrl+K)");
     expect(tr("de", "shortcut.search_hint")).toBe("Suchen (Ctrl+K)");
+    expect(tr("en", "settings.section_sync_issues")).toBe("Sync issues");
+    expect(tr("en", "settings.no_sync_issues")).toBe("No sync issues");
+    expect(tr("en", "settings.sync_issue_clear")).toBe("Clear issue");
+    expect(tr("ru", "settings.section_sync_issues")).toBe("Проблемы синхронизации");
+    expect(tr("uk", "settings.section_sync_issues")).toBe("Проблеми синхронізації");
+    expect(tr("de", "settings.sync_issue_clear")).toBe("Sync-Problem entfernen");
     expect(tr("en", "tasks.deleted_undo")).toBe("Task deleted");
     expect(tr("ru", "tasks.deleted_undo")).toBe("Задача удалена");
     expect(tr("uk", "tasks.deleted_undo")).toBe("Завдання видалено");
