@@ -88,12 +88,12 @@ one set:
 they come out byte-identical. Both are captured so the docs tree stays
 consistent as a set.
 
-## Feature screenshots (0.3.0)
+## Feature screenshots
 
-The standard seven frames show the four views; the 0.3.0 feature set (Obsidian
-vault connector, Calendar ACL sharing, quick-join, per-event reminders) lives
-in feature states the `--screenshot` CLI cannot reach — they are only
-reachable through the interactive UI. Those frames come from a headless
+The standard seven frames show the four views; feature states introduced with
+0.3.0 (Obsidian vault connector, Calendar ACL sharing, quick-join, per-event
+reminders) are not reachable through the `--screenshot` CLI — they only open
+through the interactive UI. Those frames come from a headless
 **test harness** instead: `feature_shots` in `src/main.rs`. Each test seeds
 one feature state on the demo snapshot, rasterizes it through the same
 software capture path the binary uses (`snap::capture_with_setup` — no
