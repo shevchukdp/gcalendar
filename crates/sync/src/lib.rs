@@ -354,6 +354,10 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
                     eng.client.event_move(t, src, entity_id, dst).await?;
                     Ok(())
                 }
+                ("task", "delete") => {
+                    let tl = payload.get("taskListId").and_then(|v| v.as_str()).unwrap_or("default");
+                    eng.client.task_delete(t, tl, entity_id).await
+                }
                 ("task", "insert") | ("task", "update") => {
                     let tl = payload.get("taskListId").and_then(|v| v.as_str()).unwrap_or("default");
                     let mut body = payload.clone();
@@ -737,7 +741,15 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
                 let local_task_id = format!("task-{account_id}-{i}-{j}");
                 let task = gcalendar_google::map_task(gt, account_id, &list.id, &local_task_id);
                 // pending local op wins over remote snapshot for LWW
-                let has_pending = self.db.has_pending_op(account_id, "task", &task.id)?;
+                // 0.37.0: a queued delete op carries the Google task id as its
+                // entity_id, so the pending guard must also match external_id.
+                // Without the second arm a tombstoned task would be resurrected
+                // by the next pull before the delete op flushed.
+                let has_pending = self.db.has_pending_op(account_id, "task", &task.id)?
+                    || task
+                        .external_id
+                        .as_deref()
+                        .is_some_and(|ext| self.db.has_pending_op(account_id, "task", ext).unwrap_or(false));
                 if !has_pending {
                     self.db.upsert_task(&task)?;
                 }
@@ -1491,6 +1503,16 @@ mod tests {
                 title: payload.get("title").and_then(|v| v.as_str()).map(str::to_string),
                 ..Default::default()
             })
+        }
+
+        async fn task_delete(
+            &self,
+            _t: &OAuthTokens,
+            list: &str,
+            id: &str,
+        ) -> Result<(), GoogleError> {
+            self.calls.lock().unwrap().push(format!("task_delete:{}:{id}", list));
+            Ok(())
         }
 
         async fn refresh(
@@ -3264,6 +3286,77 @@ mod tests {
         assert!(err.contains("freeBusy"), "{err}");
         let issues = db.list_sync_issues(Some("a1")).unwrap();
         assert!(issues.iter().any(|i| i.message.contains("freeBusy")));
+    }
+
+    #[tokio::test]
+    async fn flush_outbox_task_delete_calls_google_task_delete() {
+        let db = seeded();
+        let fake = Fake::default();
+        let engine = SyncEngine::new(&db, &fake);
+        let mut t = tokens("a", Some("r"));
+        db.enqueue(
+            "a1",
+            "task",
+            "gtask-1",
+            "delete",
+            "k-td",
+            Some(r#"{"taskListId":"glist"}"#),
+            None,
+            0,
+        )
+        .unwrap();
+        let done = engine.flush_outbox("a1", &mut t, "cid", "sec").await.unwrap();
+        assert!(done >= 1);
+        assert!(fake.calls().contains(&"task_delete:glist:gtask-1".to_string()));
+        assert!(db.pending_ops("a1").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pull_task_tombstone_survives_pending_delete() {
+        let db = seeded();
+        let fake = Fake::default();
+        let tombstones = gcalendar_core::models::Task {
+            id: "task-a1-0-0".into(),
+            account_id: "a1".into(),
+            task_list_id: "tl-a1-0".into(),
+            external_id: Some("t1".into()),
+            title: "Deleted".into(),
+            notes: None,
+            status: gcalendar_core::models::TaskStatus::NeedsAction,
+            due: None,
+            parent_task_id: None,
+            position: None,
+            etag: None,
+            deleted_at: Some(Utc::now()),
+        };
+        db.upsert_task(&tombstones).unwrap();
+        db.enqueue(
+            "a1",
+            "task",
+            "t1",
+            "delete",
+            "k-td",
+            Some(r#"{"taskListId":"tl1"}"#),
+            None,
+            0,
+        )
+        .unwrap();
+        let engine = SyncEngine::new(&db, &fake);
+        let mut t = tokens("a", Some("r"));
+        engine.pull_account("a1", &mut t, "cid", "sec").await.unwrap();
+        assert!(
+            db.list_tasks("tl-a1-0").unwrap().is_empty(),
+            "pending delete by external id must stop the remote task resurrecting the tombstone"
+        );
+        let row: Option<String> = db
+            .conn()
+            .query_row(
+                "SELECT deleted_at FROM tasks WHERE id='task-a1-0-0'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(row.is_some(), "tombstone timestamp preserved");
     }
 
 }

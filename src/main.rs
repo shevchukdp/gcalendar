@@ -3402,6 +3402,55 @@ impl GCalendarApp {
         );
     }
 
+    /// 0.37.0 (Tempora TasksSidebar delete parity): tombstone the local task row
+    /// (`deleted_at` set through the existing upsert path, so the next reload
+    /// filters it out) and queue the Google Tasks `delete` op for Google tasks
+    /// that carry an external id and whose list has a Google external id. The
+    /// op's entity_id is the Google task id and its payload carries the Google
+    /// task-list id (`taskListId`) exactly as the sync engine's
+    /// `("task","delete")` exec arm reads. Local-only tasks tombstone without
+    /// an op. Returns false only when the store itself rejects the tombstone.
+    pub fn persist_task_delete(&mut self, t: &Task) -> bool {
+        let Some(db) = self.db.as_ref() else { return false };
+        let mut tomb = t.clone();
+        tomb.deleted_at = Some(Utc::now());
+        if db.upsert_task(&tomb).is_err() {
+            return false;
+        }
+        let is_google = self
+            .accounts
+            .iter()
+            .find(|a| a.id == t.account_id)
+            .is_some_and(|a| a.provider.eq_ignore_ascii_case("google"));
+        if !is_google {
+            return true;
+        }
+        let Some(task_ext) = t.external_id.as_deref() else {
+            return true;
+        };
+        let Some(list_ext) = self
+            .task_lists
+            .iter()
+            .find(|l| l.id == t.task_list_id)
+            .and_then(|l| l.external_id.clone())
+        else {
+            return true;
+        };
+        let payload = serde_json::json!({ "taskListId": list_ext });
+        let key = format!("op-{}-delete", t.id);
+        let _ = db.enqueue(
+            &t.account_id,
+            "task",
+            task_ext,
+            "delete",
+            &key,
+            Some(&payload.to_string()),
+            None,
+            0,
+        );
+        true
+    }
+
     /// Persists calendar visibility (a local preference; no Google op).
     pub fn persist_calendar_selection(&mut self) {
         let Some(db) = self.db.as_ref() else { return };
@@ -7825,6 +7874,66 @@ END:VCALENDAR
             )
             .unwrap();
         assert_eq!(rows.iter().find(|e| e.id == ev.id).unwrap().calendar_id, "cal-b");
+        assert!(db.pending_ops(&account_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn persist_task_delete_tombstones_and_queues_google_delete_op() {
+        let mut app = ics_app("google");
+        let account_id = app.accounts[0].id.clone();
+        let tl = gcalendar_core::models::TaskList {
+            id: "tl-a".into(),
+            account_id: account_id.clone(),
+            external_id: Some("glist".into()),
+            title: "Work".into(),
+            etag: None,
+            deleted_at: None,
+        };
+        app.task_lists = vec![tl.clone()];
+        app.tasks.clear();
+        let mut task = crate::data::demo_tasks()[0].clone();
+        task.account_id = account_id.clone();
+        task.task_list_id = "tl-a".into();
+        task.external_id = Some("gtask".into());
+        task.deleted_at = None;
+        app.tasks.push(task.clone());
+        {
+            let db = app.db.as_ref().unwrap();
+            db.upsert_task_list(&tl).unwrap();
+            db.upsert_task(&task).unwrap();
+        }
+        assert!(app.persist_task_delete(&task));
+        let db = app.db.as_ref().unwrap();
+        assert!(db.list_tasks("tl-a").unwrap().is_empty(), "tombstone filtered");
+        let ops = db.pending_ops(&account_id).unwrap();
+        let dels: Vec<_> = ops
+            .iter()
+            .filter(|o| o.1 == "task" && o.3 == "delete")
+            .collect();
+        assert_eq!(dels.len(), 1);
+        assert_eq!(dels[0].2, "gtask");
+        let payload: serde_json::Value =
+            serde_json::from_str(dels[0].4.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["taskListId"], "glist");
+    }
+
+    #[test]
+    fn persist_task_delete_local_only_tombstones_without_op() {
+        let mut app = ics_app("local");
+        let account_id = app.accounts[0].id.clone();
+        app.tasks.clear();
+        let mut task = crate::data::demo_tasks()[0].clone();
+        task.account_id = account_id.clone();
+        task.external_id = Some("gtask".into());
+        task.deleted_at = None;
+        app.tasks.push(task.clone());
+        {
+            let db = app.db.as_ref().unwrap();
+            db.upsert_task(&task).unwrap();
+        }
+        assert!(app.persist_task_delete(&task));
+        let db = app.db.as_ref().unwrap();
+        assert!(db.list_tasks(&task.task_list_id).unwrap().is_empty());
         assert!(db.pending_ops(&account_id).unwrap().is_empty());
     }
 
