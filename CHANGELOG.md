@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.42.0] - 2026-12-29
+
+### Highlights
+
+- **Clearer period titles.** The header now shows a localized compact range: a single day as "5 December 2026", a week inside one month as "December 2026", weeks across months as "Nov – Dec 2026", and across years as "Dec 2026 – Jan 2027". Russian/Ukrainian month names use the nominative forms ("Ноябрь", "Грудень"), never the genitive ("ноября").
+- **Month grid labels.** The 1st of each month now reads "1 Dec" / "1 грудня" (month name) instead of the weekday ("1 Tue").
+
+<details>
+<summary>Technical details (P40 + P41)</summary>
+
+- `crates/i18n/src/lib.rs`: new nominative helpers `month_short_name`, `period_title_for_day`, `period_title_for_week` (`format_month` unchanged).
+- `src/ui.rs`: `period_title` uses those helpers (day / week same month / cross month / cross year); month-view 1st-of-month cell label uses `month_name` via `agenda_badge_text` (`1 Dec` / `1 грудня`).
+- `src/App.svelte`: period-title mirror updated to the same localized compact grammar via Intl.
+- Tests: i18n 4-locale tests for day + 4 week forms; ui.rs month-cell label test en/ru/uk/de (gates root cargo 32 suites 0 failed; vitest 105/105; svelte-check 0/0).
+- No new i18n keys.
+</details>
+
 ## [0.41.0] - 2026-12-29
 
 ### Highlights

@@ -2316,6 +2316,60 @@ pub fn format_month(tag: &str, year: i32, month: u32) -> String {
     format!("{name} {year}")
 }
 
+/// Nominative month names for compact period titles (P40): English keeps the
+/// short forms ("Nov"), ru/uk/de return capitalized nominative full names
+/// ("Ноябрь", "Грудень", "November") — NOT the genitive forms of
+/// `month_name()`. Month is clamped to 1..=12.
+pub fn month_short_name(tag: &str, m: u32) -> &'static str {
+    const EN_SHORT: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const RU_NOM: [&str; 12] = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"];
+    const UK_NOM: [&str; 12] = ["Січень", "Лютий", "Березень", "Квітень", "Травень", "Червень", "Липень", "Серпень", "Вересень", "Жовтень", "Листопад", "Грудень"];
+    const DE_NOM: [&str; 12] = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"];
+    let i = (m.clamp(1, 12) - 1) as usize;
+    match tag {
+        "ru" => RU_NOM[i],
+        "uk" => UK_NOM[i],
+        "de" => DE_NOM[i],
+        _ => EN_SHORT[i],
+    }
+}
+
+/// Full nominative month name for a single-day period title (P40).
+fn month_title_name(tag: &str, m: u32) -> &'static str {
+    const EN_FULL: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    const RU_FULL: [&str; 12] = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"];
+    const UK_FULL: [&str; 12] = ["Січень", "Лютий", "Березень", "Квітень", "Травень", "Червень", "Липень", "Серпень", "Вересень", "Жовтень", "Листопад", "Грудень"];
+    const DE_FULL: [&str; 12] = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"];
+    let i = (m.clamp(1, 12) - 1) as usize;
+    match tag {
+        "ru" => RU_FULL[i],
+        "uk" => UK_FULL[i],
+        "de" => DE_FULL[i],
+        _ => EN_FULL[i],
+    }
+}
+
+/// Day period title (P40): "<day> <nominative month> <year>".
+pub fn period_title_for_day(tag: &str, d: NaiveDate) -> String {
+    format!("{} {} {}", d.day(), month_title_name(tag, u32::from(d.month())), d.year())
+}
+
+/// Week period title (P40): same month -> month title; same year -> "Nov – Dec 2026";
+/// cross-year -> "Dec 2026 – Jan 2027".
+pub fn period_title_for_week(tag: &str, first: NaiveDate, last: NaiveDate) -> String {
+    let (fy, fm) = (first.year(), u32::from(first.month()));
+    let (ly, lm) = (last.year(), u32::from(last.month()));
+    if fy == ly {
+        if fm == lm {
+            format_month(tag, fy, fm)
+        } else {
+            format!("{} – {} {}", month_short_name(tag, fm), month_short_name(tag, lm), fy)
+        }
+    } else {
+        format!("{} {} – {} {}", month_short_name(tag, fm), fy, month_short_name(tag, lm), ly)
+    }
+}
+
 /// Short weekday names per locale, shared by the long date form (§5.7) and
 /// the time-grid / month headers (single ID source, no drift).
 pub fn weekday_name(tag: &str, d: &NaiveDate) -> &'static str {
@@ -3947,6 +4001,64 @@ mod tests {
         assert_eq!(format_month("ru", 2026, 99), "Декабрь 2026");
         assert_eq!(format_month("uk", 2026, 0), "Січень 2026");
         assert_eq!(format_month("de", 2026, u32::MAX), "Dezember 2026");
+    }
+
+    #[test]
+    fn period_title_for_week_is_localized_and_nominative() {
+        let same_month = (
+            NaiveDate::from_ymd_opt(2026, 11, 23).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 11, 29).unwrap(),
+        );
+        assert_eq!(period_title_for_week("en", same_month.0, same_month.1), "November 2026");
+        assert_eq!(period_title_for_week("ru", same_month.0, same_month.1), "Ноябрь 2026");
+        assert_eq!(period_title_for_week("uk", same_month.0, same_month.1), "Листопад 2026");
+        assert_eq!(period_title_for_week("de", same_month.0, same_month.1), "November 2026");
+
+        let across_months = (
+            NaiveDate::from_ymd_opt(2026, 11, 30).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 12, 6).unwrap(),
+        );
+        assert_eq!(period_title_for_week("en", across_months.0, across_months.1), "Nov – Dec 2026");
+        assert_eq!(period_title_for_week("ru", across_months.0, across_months.1), "Ноябрь – Декабрь 2026");
+        assert_eq!(period_title_for_week("uk", across_months.0, across_months.1), "Листопад – Грудень 2026");
+        assert_eq!(period_title_for_week("de", across_months.0, across_months.1), "November – Dezember 2026");
+
+        let across_years = (
+            NaiveDate::from_ymd_opt(2026, 12, 28).unwrap(),
+            NaiveDate::from_ymd_opt(2027, 1, 3).unwrap(),
+        );
+        assert_eq!(period_title_for_week("en", across_years.0, across_years.1), "Dec 2026 – Jan 2027");
+        assert_eq!(period_title_for_week("ru", across_years.0, across_years.1), "Декабрь 2026 – Январь 2027");
+        assert_eq!(period_title_for_week("uk", across_years.0, across_years.1), "Грудень 2026 – Січень 2027");
+        assert_eq!(period_title_for_week("de", across_years.0, across_years.1), "Dezember 2026 – Januar 2027");
+
+        // nominative, never the genitive used by the long date form
+        assert_ne!(period_title_for_week("ru", across_years.0, across_years.1), "декабря 2026 – января 2027");
+        assert_ne!(period_title_for_week("uk", across_years.0, across_years.1), "грудня 2026 – січня 2027");
+        // unknown tags fall back to the English short forms
+        assert_eq!(period_title_for_week("xx", across_months.0, across_months.1), "Nov – Dec 2026");
+    }
+
+    #[test]
+    fn period_title_for_day_is_localized_and_nominative() {
+        let d = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        assert_eq!(period_title_for_day("en", d), "5 December 2026");
+        assert_eq!(period_title_for_day("ru", d), "5 Декабрь 2026");
+        assert_eq!(period_title_for_day("uk", d), "5 Грудень 2026");
+        assert_eq!(period_title_for_day("de", d), "5 Dezember 2026");
+        assert_ne!(period_title_for_day("ru", d), "5 декабря 2026");
+        assert_eq!(period_title_for_day("xx", d), "5 December 2026");
+    }
+
+    #[test]
+    fn month_short_name_is_nominative_and_clamped() {
+        assert_eq!(month_short_name("en", 11), "Nov");
+        assert_eq!(month_short_name("ru", 11), "Ноябрь");
+        assert_eq!(month_short_name("uk", 12), "Грудень");
+        assert_eq!(month_short_name("de", 1), "Januar");
+        assert_eq!(month_short_name("en", 0), "Jan");
+        assert_eq!(month_short_name("ru", 99), "Декабрь");
+        assert_eq!(month_short_name("uk", 0), "Січень");
     }
 
     #[test]

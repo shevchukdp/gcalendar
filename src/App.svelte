@@ -117,18 +117,37 @@
     (view === "day" ? monday.slice(0, 1) : monday).every((d) => onDay(d, filtered).length === 0)
   );
 
-  // D32: TopBar period title (mirrors `period_title` in src/ui.rs). The CSS
-  // below clamps it by viewport tier: sm 100px → lg 210px → xl none.
+  // P40: localized compact period title (mirrors `period_title_for_week` /
+  // `period_title_for_day` in crates/i18n). English keeps the short month
+  // names; ru/uk/de use capitalized nominative full names.
+  const monthLabel = (d: Date, singleMonth: boolean): string => {
+    const tag = locale === "en" ? "en-GB" : locale;
+    const useShort = locale === "en" && !singleMonth;
+    const raw = new Intl.DateTimeFormat(tag, {
+      month: useShort ? "short" : "long",
+      timeZone: "UTC",
+    }).format(d);
+    return raw.charAt(0).toLocaleUpperCase(tag) + raw.slice(1);
+  };
+
   const periodTitle = $derived.by(() => {
     if (view === "month") {
-      return new Intl.DateTimeFormat(locale === "en" ? "en-GB" : locale, {
-        month: "long",
-        year: "numeric",
-        timeZone: "UTC",
-      }).format(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)));
+      return `${monthLabel(now, true)} ${now.getUTCFullYear()}`;
     }
-    if (view === "day") return fmtDate(now, locale);
-    if (view === "week") return `${fmtDate(monday[0], locale)} – ${fmtDate(monday[6], locale)}`;
+    if (view === "day") {
+      return `${now.getUTCDate()} ${monthLabel(now, true)} ${now.getUTCFullYear()}`;
+    }
+    if (view === "week") {
+      const first = monday[0];
+      const last = monday[6];
+      if (first.getUTCMonth() === last.getUTCMonth()) {
+        return `${monthLabel(first, true)} ${first.getUTCFullYear()}`;
+      }
+      if (first.getUTCFullYear() === last.getUTCFullYear()) {
+        return `${monthLabel(first, false)} – ${monthLabel(last, false)} ${first.getUTCFullYear()}`;
+      }
+      return `${monthLabel(first, false)} ${first.getUTCFullYear()} – ${monthLabel(last, false)} ${last.getUTCFullYear()}`;
+    }
     return `${fmtDate(now, locale)} +${WINDOW_DAYS.agenda}d`;
   });
 </script>
