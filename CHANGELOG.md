@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.50.2] - 2026-12-29
+
+### Highlights
+
+- **Sync issues are now durable and visible.** Pull failures for a calendar, a Google Tasks list, or the Tasks API are recorded per target and shown in Settings as warning cards (target name, message, first/last seen date) with a **Clear issue** pill on each card.
+- Records clear automatically when the failing target pulls successfully again, and manual Clear drops the durable record immediately. The Settings Sync issues section is translated in all five interface locales.
+
+<details>
+<summary>Technical details (0.50.2 overlay Cluster B sync issues)</summary>
+
+- Schema v2 (`CURRENT_SCHEMA_VERSION = 2`) adds `sync_issues(scope, target_id, message, first_seen, last_seen)`; migration runs idempotently for existing v1 DBs.
+- Rust models `SyncIssueScope {calendar,task_list,tasks}` + `SyncIssueDto`; `Db::record_sync_issue` upserts preserving `first_seen` and refreshing `message`/`last_seen`, `Db::list_sync_issues`, `Db::clear_sync_issue`.
+- `SyncEngine::pull_all` isolates non-auth calendar/task-list/tasks failures, records durable issues, continues healthy targets, clears each record on successful pull/recovery, and propagates `Unauthorized` as auth errors.
+- Tauri commands `list_sync_issues` and `clear_sync_issue` registered; frontend IPC `listSyncIssues`/`clearSyncIssue`, appStore `syncIssues` + refresh on bootstrap/sync-status/syncNow/clear.
+- SettingsDrawer adds Sync issues section after Sync Conflict Recovery in Tempora GM3 styling: warning cards resolve calendar summary / task-list title / localized Google Tasks label, show failure message + first/last seen dates, and rounded Clear pill calls `clearSyncIssue`.
+- 3 keys (`settings.syncIssuesSection`, `settings.noSyncIssues`, `settings.syncIssueClear`) added in en/id/ru/uk/de Tempora dictionaries (+ manual ru/uk/de translations).
+- Tests: schema v2 + table list, DB sync_issues upsert/clear roundtrip, SyncEngine failure record/recovery/clear for Calendar/TaskList/Tasks via mock HTTP, locale key parity.
+- Gates: vitest 55/55; svelte-check 0/0; vite build OK; crates cargo 31 suites 0 failed; src-tauri windows-target cargo check + test --no-run EXIT=0; cargo metadata --locked root/src-tauri OK.
+
+</details>
+
 ## [0.50.1] - 2026-12-29
 
 ### Highlights

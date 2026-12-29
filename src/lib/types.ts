@@ -194,6 +194,16 @@ export interface SyncConflictDto {
   expiresAt: string;
 }
 
+export type SyncIssueScope = 'calendar' | 'task_list' | 'tasks';
+
+export interface SyncIssueDto {
+  scope: SyncIssueScope;
+  targetId: string;
+  message: string;
+  firstSeen: string;
+  lastSeen: string;
+}
+
 export interface MigrationPromptDto {
   localEventsCount: number;
   localTasksCount: number;

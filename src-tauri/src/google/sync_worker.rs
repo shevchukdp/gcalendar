@@ -22,7 +22,7 @@ use crate::google::tasks_api::{TasksApiClient, GOOGLE_TASKS_API_BASE};
 use crate::models::{
     AccessRole, AppError, AppErrorCode, CalendarRecord, ConflictEntityType, ConflictStatus,
     DataChangedPayload, EntityRemappedPayload, EventRecord, Provenance, ReminderRule, SendUpdates,
-    SyncStateKind, SyncStatusDto, TaskRecord,
+    SyncIssueScope, SyncStateKind, SyncStatusDto, TaskRecord,
 };
 use crate::recurrence::google_instance_id;
 use crate::state::{AppState, DesktopSignal, SyncSignal};
@@ -1440,7 +1440,7 @@ impl SyncEngine {
                 }
             }
 
-            let page = match self
+            let page_result = self
                 .cal_api
                 .list_events(
                     access_token,
@@ -1448,17 +1448,41 @@ impl SyncEngine {
                     &cal.time_zone,
                     cal.sync_token.as_deref(),
                 )
-                .await
-            {
+                .await;
+            let page = match page_result {
                 Ok(p) => p,
+                Err(ApiError::Unauthorized(m)) => return Err(AppError::auth(m)),
                 Err(ApiError::Gone(_)) => {
                     self.db.set_calendar_sync_token(&cal.id, None)?;
-                    self.cal_api
+                    match self
+                        .cal_api
                         .list_events(access_token, &cal.id, &cal.time_zone, None)
                         .await
-                        .map_err(api_error_to_app_error)?
+                    {
+                        Ok(p) => p,
+                        Err(ApiError::Unauthorized(m)) => return Err(AppError::auth(m)),
+                        Err(e) => {
+                            let msg = format!("calendar {}: {}", cal.id, e);
+                            let _ = self.db.record_sync_issue(
+                                SyncIssueScope::Calendar,
+                                &cal.id,
+                                &msg,
+                                now,
+                            );
+                            continue;
+                        }
+                    }
                 }
-                Err(e) => return Err(api_error_to_app_error(e)),
+                Err(e) => {
+                    let msg = format!("calendar {}: {}", cal.id, e);
+                    let _ = self.db.record_sync_issue(
+                        SyncIssueScope::Calendar,
+                        &cal.id,
+                        &msg,
+                        now,
+                    );
+                    continue;
+                }
             };
 
             for remote_ev in page.events {
@@ -1470,16 +1494,21 @@ impl SyncEngine {
             if let Some(next_token) = page.next_sync_token {
                 self.db.set_calendar_sync_token(&cal.id, Some(&next_token))?;
             }
+            let _ = self.db.clear_sync_issue(SyncIssueScope::Calendar, &cal.id);
         }
 
         // 3. Pull Google Task Lists & Tasks (when full pull)
         if only_calendar_id.is_none() {
             match self.tasks_api.list_task_lists(access_token).await {
                 Ok(lists) => {
+                    let _ = self.db.clear_sync_issue(SyncIssueScope::Tasks, "tasks");
                     for tl in lists {
                         self.db.upsert_task_list(&tl)?;
                         match self.tasks_api.list_tasks(access_token, &tl.id).await {
                             Ok(tasks) => {
+                                let _ = self
+                                    .db
+                                    .clear_sync_issue(SyncIssueScope::TaskList, &tl.id);
                                 for task in tasks {
                                     if apply_pulled_task_with_lww_check(&self.db, task, now)? {
                                         any_changed = true;
@@ -1487,12 +1516,25 @@ impl SyncEngine {
                                 }
                             }
                             Err(ApiError::Unauthorized(m)) => return Err(AppError::auth(m)),
-                            Err(_) => {}
+                            Err(e) => {
+                                let msg = format!("tasks list {}: {}", tl.id, e);
+                                let _ = self.db.record_sync_issue(
+                                    SyncIssueScope::TaskList,
+                                    &tl.id,
+                                    &msg,
+                                    now,
+                                );
+                            }
                         }
                     }
                 }
                 Err(ApiError::Unauthorized(m)) => return Err(AppError::auth(m)),
-                Err(_) => {}
+                Err(e) => {
+                    let msg = format!("tasks: {}", e);
+                    let _ = self
+                        .db
+                        .record_sync_issue(SyncIssueScope::Tasks, "tasks", &msg, now);
+                }
             }
         }
 

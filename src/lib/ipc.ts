@@ -21,6 +21,8 @@ import type {
   RsvpStatus,
   SendUpdates,
   SyncConflictDto,
+  SyncIssueDto,
+  SyncIssueScope,
   SyncStatusDto,
   TaskListRecord,
   TaskRecord,
@@ -114,6 +116,11 @@ export const ipc = {
 
   dismissConflict: (params: { conflictId: string }) =>
     invoke<void>('dismiss_conflict', params),
+
+  listSyncIssues: () => invoke<SyncIssueDto[]>('list_sync_issues'),
+
+  clearSyncIssue: (params: { scope: SyncIssueScope; targetId: string }) =>
+    invoke<void>('clear_sync_issue', params),
 
   migrateLocalToGoogle: () =>
     invoke<MigrationResultDto>('migrate_local_to_google'),

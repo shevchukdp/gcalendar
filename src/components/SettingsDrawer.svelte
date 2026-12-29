@@ -20,6 +20,7 @@
     AnimationMode,
     CalendarView,
     Language,
+    SyncIssueDto,
     TaskbarPlacement,
     ThemeMode,
   } from '../lib/types';
@@ -70,6 +71,17 @@
     if (!isTauriRuntime()) return;
     const status = await ipc.oauthDisconnect();
     appStore.oauth = status;
+  }
+
+  function syncIssueTargetLabel(issue: SyncIssueDto): string {
+    if (issue.scope === 'calendar') {
+      return appStore.calendars.find((c) => c.id === issue.targetId)?.summary ?? issue.targetId;
+    }
+    if (issue.scope === 'task_list') {
+      return appStore.taskLists.find((l) => l.id === issue.targetId)?.title ?? issue.targetId;
+    }
+    if (issue.scope === 'tasks') return d.tasks.title;
+    return issue.targetId || issue.scope;
   }
 
   function conflictBadgeColor(mode: string) {
@@ -618,6 +630,57 @@
                 >
                   <RotateCcw size={12} />
                   <span>{d.settings.restoreLocal}</span>
+                </button>
+              </div>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </section>
+
+    <!-- 6. Sync Issues -->
+    <section class="space-y-3 border-t pt-4" style="border-color: var(--border-grid);">
+      <h3 class="flex items-center gap-2 text-[14px] font-semibold" style="color: var(--text-primary);">
+        <AlertTriangle size={16} style="color: var(--warning);" />
+        <span>{d.settings.syncIssuesSection}</span>
+      </h3>
+
+      {#if appStore.syncIssues.length === 0}
+        <p class="text-[12px]" style="color: var(--text-muted);">{d.settings.noSyncIssues}</p>
+      {:else}
+        <div class="space-y-2.5">
+          {#each appStore.syncIssues as issue (`${issue.scope}:${issue.targetId}`)}
+            <div
+              class="space-y-2 rounded-xl border p-3"
+              style="background-color: var(--bg-surface); border-color: var(--warning-border);"
+            >
+              <div class="flex items-start justify-between gap-2">
+                <div>
+                  <div class="flex items-center gap-1.5 font-semibold" style="color: var(--text-primary);">
+                    <AlertTriangle size={14} style="color: var(--warning);" />
+                    <span>{syncIssueTargetLabel(issue)}</span>
+                  </div>
+                  <div class="mt-0.5 text-[11px]" style="color: var(--text-muted);">
+                    {issue.message}
+                  </div>
+                </div>
+                <span class="tabular-nums text-[10px]" style="color: var(--text-muted);">
+                  {issue.lastSeen.slice(0, 10)}
+                </span>
+              </div>
+
+              <div class="text-[10px]" style="color: var(--text-muted);">
+                {issue.firstSeen.slice(0, 10)} – {issue.lastSeen.slice(0, 10)}
+              </div>
+
+              <div class="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onclick={() => void appStore.clearSyncIssue(issue.scope, issue.targetId)}
+                  class="gm3-pressable gm3-hover-surface rounded-full px-3 py-1 text-[12px]"
+                  style="color: var(--text-secondary);"
+                >
+                  {d.settings.syncIssueClear}
                 </button>
               </div>
             </div>

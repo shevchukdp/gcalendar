@@ -745,6 +745,42 @@ pub struct SyncConflictDto {
     pub expires_at: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncIssueScope {
+    Calendar,
+    TaskList,
+    Tasks,
+}
+
+impl SyncIssueScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Calendar => "calendar",
+            Self::TaskList => "task_list",
+            Self::Tasks => "tasks",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "calendar" => Self::Calendar,
+            "task_list" => Self::TaskList,
+            _ => Self::Tasks,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncIssueDto {
+    pub scope: SyncIssueScope,
+    pub target_id: String,
+    pub message: String,
+    pub first_seen: String,
+    pub last_seen: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MigrationPromptDto {

@@ -29,8 +29,9 @@ use crate::models::{
     BootstrapStateDto, CalendarRecord, CreateCalendarInput, CreateEventInput, CreateTaskInput,
     DataChangedPayload, DiscardResultDto, EditScope, EventInstance, EventRecord, EventStatus,
     FtsSearchResult, MigrationResultDto, OAuthConnectionState, OAuthStatusDto, Provenance,
-    RsvpStatus, SendUpdates, SyncConflictDto, SyncStatusDto, TaskListRecord, TaskRecord,
-    TaskStatus, UpdateCalendarInput, UpdateEventInput, UpdateTaskInput,
+    RsvpStatus, SendUpdates, SyncConflictDto, SyncIssueDto, SyncIssueScope, SyncStatusDto,
+    TaskListRecord, TaskRecord, TaskStatus, UpdateCalendarInput, UpdateEventInput,
+    UpdateTaskInput,
 };
 use crate::recurrence::expander::canonical_start_key;
 use crate::recurrence::{
@@ -1013,6 +1014,23 @@ pub async fn dismiss_conflict(
     conflict_id: String,
 ) -> Result<(), AppError> {
     run_dismiss_conflict(&state.db, &conflict_id)?;
+    emit_sync_status(&app, &state);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn list_sync_issues(state: State<'_, AppState>) -> Result<Vec<SyncIssueDto>, AppError> {
+    state.db.list_sync_issues()
+}
+
+#[tauri::command]
+pub async fn clear_sync_issue(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: SyncIssueScope,
+    target_id: String,
+) -> Result<(), AppError> {
+    state.db.clear_sync_issue(scope, &target_id)?;
     emit_sync_status(&app, &state);
     Ok(())
 }

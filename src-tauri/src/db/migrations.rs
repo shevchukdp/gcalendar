@@ -2,7 +2,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use crate::models::AppError;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 1;
+pub const CURRENT_SCHEMA_VERSION: i32 = 2;
 
 const MIGRATION_V1_SQL: &str = r#"
 -- 1. Calendars (sub-calendars with independent Google default reminders + local all-day defaults)
@@ -244,6 +244,18 @@ CREATE TRIGGER IF NOT EXISTS tasks_au AFTER UPDATE ON tasks BEGIN
 END;
 "#;
 
+/// V2: durable per-target pull-failure records for the Settings Sync issues section.
+const MIGRATION_V2_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS sync_issues (
+    scope       TEXT NOT NULL,
+    target_id   TEXT NOT NULL,
+    message     TEXT NOT NULL,
+    first_seen  TEXT NOT NULL,
+    last_seen   TEXT NOT NULL,
+    PRIMARY KEY (scope, target_id)
+);
+"#;
+
 pub fn configure_connection(conn: &Connection) -> Result<(), AppError> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -260,6 +272,7 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), AppError> {
     if user_version < CURRENT_SCHEMA_VERSION {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(MIGRATION_V1_SQL)?;
+        tx.execute_batch(MIGRATION_V2_SQL)?;
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
         tx.commit()?;
     }
