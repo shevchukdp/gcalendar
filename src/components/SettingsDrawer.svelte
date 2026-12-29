@@ -1,0 +1,626 @@
+<script lang="ts">
+  import {
+    AlertTriangle,
+    Bell,
+    CheckCircle,
+    CheckCircle2,
+    Monitor,
+    RefreshCw,
+    RotateCcw,
+    ShieldAlert,
+    UserCheck,
+    WifiOff,
+    X,
+  } from 'lucide-svelte';
+  import { appStore, isTauriRuntime } from '../lib/stores/app.svelte';
+  import { fmt, i18n } from '../lib/i18n.svelte';
+  import { ipc } from '../lib/ipc';
+  import Dropdown from './Dropdown.svelte';
+  import type {
+    AnimationMode,
+    CalendarView,
+    Language,
+    TaskbarPlacement,
+    ThemeMode,
+  } from '../lib/types';
+
+  interface Props {
+    onClose: () => void;
+    onOpenOAuth: () => void;
+  }
+
+  let { onClose, onOpenOAuth }: Props = $props();
+
+  const d = $derived(i18n.dict);
+  let toastTestSent = $state(false);
+  let shortcutDraft = $state(appStore.settings.quickAddShortcut);
+  let headerTitleDraft = $state(appStore.settings.headerTitle ?? '');
+
+  $effect(() => {
+    shortcutDraft = appStore.settings.quickAddShortcut;
+    headerTitleDraft = appStore.settings.headerTitle ?? '';
+  });
+
+  function parseSnapshotSummary(json: string): string {
+    try {
+      const obj = JSON.parse(json) as {
+        summary?: string;
+        title?: string;
+        startAt?: string;
+        start_at?: string;
+      };
+      const label = obj.summary || obj.title || '';
+      const time = obj.startAt || obj.start_at || '';
+      return time ? `${label} (${time})` : label;
+    } catch {
+      return json.slice(0, 100);
+    }
+  }
+
+  async function sendTestToast() {
+    if (!isTauriRuntime()) return;
+    await ipc.testToastNotification();
+    toastTestSent = true;
+    setTimeout(() => {
+      toastTestSent = false;
+    }, 2500);
+  }
+
+  async function disconnectGoogle() {
+    if (!isTauriRuntime()) return;
+    const status = await ipc.oauthDisconnect();
+    appStore.oauth = status;
+  }
+
+  function conflictBadgeColor(mode: string) {
+    if (mode === 'docked') {
+      return 'background-color: var(--success-bg); color: var(--success); border-color: var(--success-border);';
+    }
+    if (mode === 'floating_fallback') {
+      return 'background-color: var(--warning-bg); color: var(--warning); border-color: var(--warning-border);';
+    }
+    return 'background-color: var(--bg-surface); color: var(--text-muted); border-color: var(--border-subtle);';
+  }
+</script>
+
+<aside
+  aria-label={d.settings.title}
+  class="gm3-drawer-right fixed inset-y-0 right-0 z-40 flex w-full max-w-[460px] flex-col border-l"
+  style="background-color: var(--bg-elevated); border-color: var(--border-subtle); box-shadow: var(--shadow-lg);"
+>
+  <div
+    class="flex items-center justify-between border-b px-5 py-4"
+    style="border-color: var(--border-grid);"
+  >
+    <h2 class="text-[18px] font-semibold" style="color: var(--text-primary);">
+      {d.settings.title}
+    </h2>
+    <button
+      type="button"
+      onclick={onClose}
+      aria-label={d.common.close}
+      class="gm3-pressable gm3-hover-surface flex h-8 w-8 items-center justify-center rounded-full"
+      style="color: var(--text-secondary);"
+    >
+      <X size={18} />
+    </button>
+  </div>
+
+  <div class="flex-1 space-y-6 overflow-y-auto px-5 py-4 text-[13px]">
+    <!-- 1. Google Account -->
+    <section class="space-y-2.5">
+      <h3 class="flex items-center gap-2 text-[14px] font-semibold" style="color: var(--text-primary);">
+        <UserCheck size={16} style="color: var(--accent);" />
+        <span>{d.settings.accountSection}</span>
+      </h3>
+
+      <div
+        class="rounded-xl border p-3.5"
+        style="background-color: var(--bg-surface); border-color: var(--border-grid);"
+      >
+        {#if appStore.oauth.state === 'connected'}
+          <div class="space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <div class="min-w-0">
+                <div class="flex items-center gap-1.5">
+                  {#if appStore.sync.state === 'error'}
+                    <AlertTriangle size={14} class="shrink-0" style="color: var(--danger);" />
+                  {:else if appStore.sync.state === 'offline'}
+                    <WifiOff size={14} class="shrink-0" style="color: var(--warning);" />
+                  {:else if appStore.sync.state === 'syncing'}
+                    <RefreshCw
+                      size={14}
+                      class="shrink-0 {appStore.settings.animationMode !== 'off' ? 'gm3-sync-spin' : ''}"
+                      style="color: var(--text-muted);"
+                    />
+                  {:else if appStore.isSynced}
+                    <CheckCircle2 size={14} class="shrink-0" style="color: var(--success);" />
+                  {/if}
+                  <div class="truncate font-medium" style="color: var(--text-primary);">
+                    {fmt(d.settings.connectedAs, {
+                      email: appStore.oauth.accountEmail ?? 'Google',
+                    })}
+                  </div>
+                </div>
+                {#if appStore.sync.lastSyncedAt}
+                  <div class="tabular-nums mt-0.5 text-[11px]" style="color: var(--text-muted);">
+                    {appStore.sync.lastSyncedAt}
+                  </div>
+                {/if}
+              </div>
+              <div class="flex shrink-0 gap-1.5">
+                <button
+                  type="button"
+                  onclick={() => appStore.syncNow()}
+                  class="gm3-pressable inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[12px]"
+                  style="border-color: var(--border-subtle); background-color: var(--bg-elevated);"
+                >
+                  <RefreshCw
+                    size={12}
+                    class={appStore.sync.state === 'syncing' && appStore.settings.animationMode !== 'off'
+                      ? 'gm3-sync-spin'
+                      : ''}
+                    style="color: {appStore.sync.state === 'syncing' ? 'var(--text-muted)' : 'inherit'};"
+                  />
+                  <span>{d.topbar.syncNow}</span>
+                </button>
+                <button
+                  type="button"
+                  onclick={disconnectGoogle}
+                  class="gm3-pressable rounded-full border px-2.5 py-1 text-[12px]"
+                  style="border-color: var(--danger-border); color: var(--danger);"
+                >
+                  {d.settings.disconnectGoogle}
+                </button>
+              </div>
+            </div>
+
+            {#if appStore.sync.state === 'error' && appStore.sync.lastError}
+              <div
+                class="flex items-start gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px]"
+                style="background-color: var(--danger-bg); border-color: var(--danger-border); color: var(--danger);"
+              >
+                <AlertTriangle size={13} class="mt-0.5 shrink-0" />
+                <span class="break-words">{appStore.sync.lastError}</span>
+              </div>
+            {/if}
+          </div>
+        {:else if appStore.oauth.state === 'expired'}
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[12px] font-medium" style="color: var(--warning);">
+              {d.settings.expiredSession}
+            </span>
+            <button
+              type="button"
+              onclick={onOpenOAuth}
+              class="gm3-pressable shrink-0 rounded-full px-3.5 py-1.5 text-[12px] font-semibold"
+              style="background-color: var(--accent); color: var(--on-accent);"
+            >
+              {d.common.reconnectGoogle}
+            </button>
+          </div>
+        {:else}
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[12px]" style="color: var(--text-secondary);">
+              {d.settings.notConnected}
+            </span>
+            <button
+              type="button"
+              onclick={onOpenOAuth}
+              class="gm3-pressable shrink-0 rounded-full px-3.5 py-1.5 text-[12px] font-semibold"
+              style="background-color: var(--accent); color: var(--on-accent);"
+            >
+              {d.settings.setupGoogle}
+            </button>
+          </div>
+        {/if}
+      </div>
+    </section>
+
+    <!-- 2. Appearance & Language -->
+    <section class="space-y-3 border-t pt-4" style="border-color: var(--border-grid);">
+      <h3 class="text-[14px] font-semibold" style="color: var(--text-primary);">
+        {d.settings.appearanceSection}
+      </h3>
+
+      <label class="block space-y-1">
+        <span class="block text-[12px] font-medium" style="color: var(--text-secondary);">
+          {d.settings.headerName}
+        </span>
+        <input
+          type="text"
+          maxlength={32}
+          bind:value={headerTitleDraft}
+          placeholder={d.settings.headerNamePlaceholder}
+          onblur={() => {
+            const trimmed = headerTitleDraft.trim().slice(0, 32);
+            const nextVal = trimmed && trimmed !== d.appName ? trimmed : null;
+            if (nextVal !== appStore.settings.headerTitle) {
+              void appStore.updateSettings({ headerTitle: nextVal ?? '' });
+            }
+          }}
+          onkeydown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              e.currentTarget.blur();
+            }
+          }}
+          class="h-9 w-full rounded-lg border px-2.5 text-[13px]"
+          style="background-color: var(--bg-surface); border-color: var(--border-subtle); color: var(--text-primary);"
+        />
+      </label>
+
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div class="space-y-1">
+          <span class="block text-[12px] font-medium" style="color: var(--text-secondary);">
+            {d.settings.language}
+          </span>
+          <Dropdown
+            fullWidth={true}
+            ariaLabel={d.settings.language}
+            value={appStore.settings.language}
+            options={[
+              { value: 'id', label: d.settings.languageId },
+              { value: 'en', label: d.settings.languageEn },
+            ]}
+            onChange={(v) => void appStore.updateSettings({ language: v as Language })}
+          />
+        </div>
+
+        <div class="space-y-1">
+          <span class="block text-[12px] font-medium" style="color: var(--text-secondary);">
+            {d.settings.theme}
+          </span>
+          <Dropdown
+            fullWidth={true}
+            ariaLabel={d.settings.theme}
+            value={appStore.settings.theme}
+            options={[
+              { value: 'system', label: d.settings.themeSystem },
+              { value: 'light', label: d.settings.themeLight },
+              { value: 'dark', label: d.settings.themeDark },
+            ]}
+            onChange={(v) => void appStore.updateSettings({ theme: v as ThemeMode })}
+          />
+        </div>
+      </div>
+
+      <div class="space-y-1">
+        <span class="block text-[12px] font-medium" style="color: var(--text-secondary);">
+          {d.settings.animation}
+        </span>
+        <Dropdown
+          fullWidth={true}
+          ariaLabel={d.settings.animation}
+          value={appStore.settings.animationMode}
+          options={[
+            { value: 'full', label: d.settings.animationFull },
+            { value: 'minimal', label: d.settings.animationMinimal },
+            { value: 'off', label: d.settings.animationOff },
+          ]}
+          onChange={(v) => void appStore.setExplicitAnimationMode(v as AnimationMode)}
+        />
+      </div>
+    </section>
+
+    <!-- 3. Calendar Defaults -->
+    <section class="space-y-3 border-t pt-4" style="border-color: var(--border-grid);">
+      <h3 class="text-[14px] font-semibold" style="color: var(--text-primary);">
+        {d.settings.calendarSection}
+      </h3>
+
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <div class="space-y-1">
+          <span class="block text-[12px] font-medium" style="color: var(--text-secondary);">
+            {d.settings.defaultView}
+          </span>
+          <Dropdown
+            fullWidth={true}
+            ariaLabel={d.settings.defaultView}
+            value={appStore.settings.defaultView}
+            options={[
+              { value: 'day', label: d.topbar.viewDay },
+              { value: 'week', label: d.topbar.viewWeek },
+              { value: 'month', label: d.topbar.viewMonth },
+              { value: 'agenda', label: d.topbar.viewAgenda },
+            ]}
+            onChange={(v) => void appStore.updateSettings({ defaultView: v as CalendarView })}
+          />
+        </div>
+
+        <div class="space-y-1">
+          <span class="block text-[12px] font-medium" style="color: var(--text-secondary);">
+            {d.settings.weekStartsOn}
+          </span>
+          <Dropdown
+            fullWidth={true}
+            ariaLabel={d.settings.weekStartsOn}
+            value={String(appStore.settings.weekStartsOn)}
+            options={[
+              { value: '1', label: d.settings.weekStartMonday },
+              { value: '0', label: d.settings.weekStartSunday },
+              { value: '6', label: d.settings.weekStartSaturday },
+            ]}
+            onChange={(v) =>
+              void appStore.updateSettings({
+                weekStartsOn: Number(v) as 0 | 1 | 6,
+              })}
+          />
+        </div>
+
+        <div class="space-y-1">
+          <span class="block text-[12px] font-medium" style="color: var(--text-secondary);">
+            {d.settings.timeFormat}
+          </span>
+          <Dropdown
+            fullWidth={true}
+            ariaLabel={d.settings.timeFormat}
+            value={appStore.settings.timeFormat}
+            options={[
+              { value: '24h', label: d.settings.time24h },
+              { value: '12h', label: d.settings.time12h },
+            ]}
+            onChange={(v) =>
+              void appStore.updateSettings({ timeFormat: v as '24h' | '12h' })}
+          />
+        </div>
+      </div>
+
+      <label class="flex items-center gap-2.5 text-[13px]">
+        <input
+          type="checkbox"
+          checked={appStore.settings.showTasksInAllDay}
+          onchange={(e) =>
+            appStore.updateSettings({ showTasksInAllDay: e.currentTarget.checked })}
+        />
+        <span style="color: var(--text-primary);">{d.settings.showTasksInAllDay}</span>
+      </label>
+    </section>
+
+    <!-- 4. Windows Desktop & Notifications -->
+    <section class="space-y-3 border-t pt-4" style="border-color: var(--border-grid);">
+      <h3 class="flex items-center gap-2 text-[14px] font-semibold" style="color: var(--text-primary);">
+        <Monitor size={16} style="color: var(--accent);" />
+        <span>{d.settings.desktopSection}</span>
+      </h3>
+
+      <label class="flex items-center gap-2.5 text-[13px]">
+        <input
+          type="checkbox"
+          checked={appStore.settings.autostart}
+          onchange={(e) => appStore.updateSettings({ autostart: e.currentTarget.checked })}
+        />
+        <span style="color: var(--text-primary);">{d.settings.autostart}</span>
+      </label>
+
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <label class="space-y-1">
+          <span class="block text-[12px] font-medium" style="color: var(--text-secondary);">
+            {d.settings.globalShortcut}
+          </span>
+          <input
+            type="text"
+            bind:value={shortcutDraft}
+            onblur={() => {
+              const trimmed = shortcutDraft.trim();
+              if (trimmed && trimmed !== appStore.settings.quickAddShortcut) {
+                void appStore.updateSettings({ quickAddShortcut: trimmed });
+              }
+            }}
+            class="h-9 w-full rounded-lg border px-2.5 text-[12px]"
+            style="background-color: var(--bg-surface); border-color: var(--border-subtle); color: var(--text-primary);"
+          />
+        </label>
+
+        <label class="space-y-1">
+          <span class="block text-[12px] font-medium" style="color: var(--text-secondary);">
+            {d.settings.snoozeMinutes}
+          </span>
+          <input
+            type="number"
+            min={1}
+            max={120}
+            value={appStore.settings.snoozeMinutes}
+            onchange={(e) => {
+              const v = parseInt(e.currentTarget.value, 10);
+              if (Number.isFinite(v)) {
+                void appStore.updateSettings({ snoozeMinutes: Math.max(1, Math.min(120, v)) });
+              }
+            }}
+            class="tabular-nums h-9 w-full rounded-lg border px-2.5 text-[12px]"
+            style="background-color: var(--bg-surface); border-color: var(--border-subtle); color: var(--text-primary);"
+          />
+        </label>
+      </div>
+
+      <!-- Daily Task Reminder -->
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <label class="flex items-center gap-2.5 text-[13px]">
+          <input
+            type="checkbox"
+            checked={appStore.settings.dailyTasksReminderEnabled}
+            onchange={(e) =>
+              appStore.updateSettings({ dailyTasksReminderEnabled: e.currentTarget.checked })}
+          />
+          <span style="color: var(--text-primary);">{d.settings.dailyTasksReminder}</span>
+        </label>
+
+        {#if appStore.settings.dailyTasksReminderEnabled}
+          <input
+            type="time"
+            aria-label={d.settings.dailyTasksReminderTime}
+            value={appStore.settings.dailyTasksReminderTime}
+            onchange={(e) =>
+              appStore.updateSettings({ dailyTasksReminderTime: e.currentTarget.value })}
+            class="tabular-nums h-8 rounded-lg border px-2 text-[12px]"
+            style="background-color: var(--bg-surface); border-color: var(--border-subtle); color: var(--text-primary);"
+          />
+        {/if}
+      </div>
+
+      <!-- Taskbar Widget + Live Host Status -->
+      <div
+        class="space-y-2.5 rounded-xl border p-3.5"
+        style="background-color: var(--bg-surface); border-color: var(--border-grid);"
+      >
+        <label class="flex items-center gap-2.5 text-[13px] font-medium">
+          <input
+            type="checkbox"
+            checked={appStore.settings.taskbarWidgetEnabled}
+            onchange={(e) =>
+              appStore.updateSettings({ taskbarWidgetEnabled: e.currentTarget.checked })}
+          />
+          <span style="color: var(--text-primary);">{d.settings.taskbarWidget}</span>
+        </label>
+
+        {#if appStore.settings.taskbarWidgetEnabled}
+          <div class="space-y-1">
+            <span class="block text-[12px]" style="color: var(--text-secondary);">
+              {d.settings.taskbarPlacement}
+            </span>
+            <Dropdown
+              size="sm"
+              fullWidth={true}
+              triggerClass="bg-[var(--bg-elevated)]"
+              ariaLabel={d.settings.taskbarPlacement}
+              value={appStore.settings.taskbarPlacement}
+              options={[
+                { value: 'auto', label: d.settings.placementAuto },
+                { value: 'left_edge', label: d.settings.placementLeftEdge },
+                { value: 'before_notification_area', label: d.settings.placementBeforeTray },
+                { value: 'before_start_button', label: d.settings.placementBeforeStart },
+              ]}
+              onChange={(v) =>
+                void appStore.updateSettings({
+                  taskbarPlacement: v as TaskbarPlacement,
+                })}
+            />
+          </div>
+        {/if}
+
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+          <span class="text-[12px]" style="color: var(--text-muted);">
+            {d.settings.hostStatusLabel}:
+          </span>
+          <span
+            class="tabular-nums inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
+            style={conflictBadgeColor(appStore.taskbarHost.mode)}
+          >
+            <span>
+              {appStore.taskbarHost.mode === 'docked'
+                ? d.settings.hostDocked
+                : appStore.taskbarHost.mode === 'floating_fallback'
+                  ? d.settings.hostFloating
+                  : d.settings.hostDisabled}
+            </span>
+            {#if appStore.taskbarHost.width > 0}
+              <span>
+                · {Math.round(appStore.taskbarHost.width)}×{Math.round(appStore.taskbarHost.height)}
+              </span>
+            {/if}
+          </span>
+        </div>
+
+        {#if appStore.taskbarHost.reason}
+          <p class="text-[11px]" style="color: var(--text-muted);">
+            {appStore.taskbarHost.reason}
+          </p>
+        {/if}
+      </div>
+
+      <!-- Test Toast Button -->
+      <div class="flex items-center gap-3">
+        <button
+          type="button"
+          onclick={sendTestToast}
+          class="gm3-pressable gm3-hover-surface inline-flex items-center gap-2 rounded-full border px-4 py-1.5 text-[12px] font-medium"
+          style="border-color: var(--border-subtle); background-color: var(--bg-surface); color: var(--text-primary);"
+        >
+          <Bell size={14} />
+          <span>{d.settings.testToast}</span>
+        </button>
+        {#if toastTestSent}
+          <span class="inline-flex items-center gap-1 text-[12px]" style="color: var(--success);">
+            <CheckCircle size={13} />
+            <span>{d.settings.testToastSent}</span>
+          </span>
+        {/if}
+      </div>
+    </section>
+
+    <!-- 5. Sync Conflict Recovery -->
+    <section class="space-y-3 border-t pt-4" style="border-color: var(--border-grid);">
+      <h3 class="flex items-center gap-2 text-[14px] font-semibold" style="color: var(--text-primary);">
+        <ShieldAlert size={16} style="color: var(--warning);" />
+        <span>{d.settings.conflictsSection}</span>
+      </h3>
+
+      {#if appStore.openConflicts.length === 0}
+        <p class="text-[12px]" style="color: var(--text-muted);">{d.settings.noConflicts}</p>
+      {:else}
+        <div class="space-y-2.5">
+          {#each appStore.openConflicts as conflict (conflict.id)}
+            <div
+              class="space-y-2 rounded-xl border p-3"
+              style="background-color: var(--bg-surface); border-color: var(--warning-border);"
+            >
+              <div class="flex items-start justify-between gap-2">
+                <div>
+                  <div class="flex items-center gap-1.5 font-semibold" style="color: var(--text-primary);">
+                    <AlertTriangle size={14} style="color: var(--warning);" />
+                    <span>{conflict.summary}</span>
+                  </div>
+                  <div class="mt-0.5 text-[11px]" style="color: var(--text-muted);">
+                    {conflict.reason}
+                  </div>
+                </div>
+                <span class="tabular-nums text-[10px]" style="color: var(--text-muted);">
+                  {conflict.createdAt.slice(0, 10)}
+                </span>
+              </div>
+
+              <div class="space-y-1 rounded-lg p-2 text-[11px]" style="background-color: var(--bg-elevated);">
+                <div>
+                  <span class="font-semibold" style="color: var(--accent);">
+                    {d.settings.conflictLocal}:
+                  </span>
+                  <span style="color: var(--text-secondary);">
+                    {parseSnapshotSummary(conflict.localSnapshotJson)}
+                  </span>
+                </div>
+                <div>
+                  <span class="font-semibold" style="color: var(--text-muted);">
+                    {d.settings.conflictRemote}:
+                  </span>
+                  <span style="color: var(--text-secondary);">
+                    {parseSnapshotSummary(conflict.remoteSnapshotJson)}
+                  </span>
+                </div>
+              </div>
+
+              <div class="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onclick={() => appStore.dismissConflict(conflict.id)}
+                  class="gm3-pressable gm3-hover-surface rounded-full px-3 py-1 text-[12px]"
+                  style="color: var(--text-secondary);"
+                >
+                  {d.common.dismiss}
+                </button>
+                <button
+                  type="button"
+                  onclick={() => appStore.restoreConflict(conflict.id)}
+                  class="gm3-pressable inline-flex items-center gap-1 rounded-full px-3.5 py-1 text-[12px] font-semibold"
+                  style="background-color: var(--accent); color: var(--on-accent);"
+                >
+                  <RotateCcw size={12} />
+                  <span>{d.settings.restoreLocal}</span>
+                </button>
+              </div>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </section>
+  </div>
+</aside>

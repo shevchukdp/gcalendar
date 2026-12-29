@@ -1,7 +1,18 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The webview only invokes app-defined commands (accounts/events/tasks/sync/settings); those need no ACL entry, so this capability deliberately grants no core or plugin permissions.",
-  "windows": ["main", "popover", "quickadd", "pill-popover"],
-  "permissions": []
+  "description": "Capability for gcalendar on-demand windows",
+  "windows": ["main", "popover", "quickadd"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-close",
+    "core:window:allow-set-focus",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-start-dragging",
+    "opener:default",
+    "global-shortcut:default",
+    "autostart:default",
+    "deep-link:default"
+  ]
 }

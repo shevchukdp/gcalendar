@@ -1,18 +1,24 @@
-import { defineConfig } from "vite";
-import { svelte } from "@sveltejs/vite-plugin-svelte";
+import { defineConfig } from 'vite';
+import { svelte } from '@sveltejs/vite-plugin-svelte';
+import tailwindcss from '@tailwindcss/vite';
+import { resolve } from 'node:path';
 
-// Multi-window Tauri surfaces (spec §5.3): main, tray popover, quick-add.
 export default defineConfig({
-  plugins: [svelte()],
+  plugins: [tailwindcss(), svelte()],
   clearScreen: false,
-  server: { port: 5173, strictPort: true },
+  server: {
+    port: 1420,
+    strictPort: true,
+    watch: {
+      ignored: ['**/src-tauri/**'],
+    },
+  },
   build: {
-    outDir: "dist",
     rollupOptions: {
       input: {
-        main: "index.html",
-        popover: "popover.html",
-        quickadd: "quickadd.html",
+        main: resolve(import.meta.dirname, 'index.html'),
+        popover: resolve(import.meta.dirname, 'popover.html'),
+        quickadd: resolve(import.meta.dirname, 'quickadd.html'),
       },
     },
   },

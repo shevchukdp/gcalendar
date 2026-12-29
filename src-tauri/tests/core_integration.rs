@@ -1,0 +1,4065 @@
+use std::collections::HashMap;
+
+use chrono::{TimeZone, Utc};
+use gcalendar_lib::db::{sanitize_fts_query, Db, NewSyncQueueOp, SyncQueueAction, SyncQueueEntity};
+use gcalendar_lib::google::auth::{
+    ensure_valid_access_token, generate_pkce_pair, load_oauth_status, save_client_credentials,
+    save_oauth_tokens, AuthTokenOutcome, MemoryCredentialStore, StoredOAuthTokens,
+};
+use gcalendar_lib::google::calendar_api::{
+    event_to_google_json, event_to_google_patch_json, parse_google_event_json,
+};
+use gcalendar_lib::google::migrate::{
+    discard_local_data, handle_post_signin_demo_and_migration, migrate_local_to_google,
+};
+use gcalendar_lib::google::sync_worker::{
+    apply_pulled_event_with_lww_check, apply_pulled_task_with_lww_check, dismiss_conflict,
+    restore_conflict, upsert_remote_calendars_preserving_prefs, SyncEndpoints, SyncEngine,
+};
+use gcalendar_lib::models::{
+    normalize_transparency, normalize_visibility, resolve_calendar_color, AccessRole, AppErrorCode,
+    Attendee, AttendeeInput, CalendarRecord, ConflictEntityType, EditScope, EntityRemappedPayload,
+    EventRecord, EventStatus, MeetingProvider, OAuthConnectionState, Provenance, ReminderMethod,
+    ReminderRule, RsvpStatus, SendUpdates, TaskListRecord, TaskRecord, TaskStatus,
+    UpdateEventInput, UpdateTaskInput, GOOGLE_CALENDAR_COLORS,
+};
+use gcalendar_lib::recurrence::{
+    build_event_instance, expand_events, extract_meeting_url, infer_platform_label,
+    is_trigger_due_at_epoch, plan_event_delete, plan_event_rsvp, plan_event_update,
+    resolve_effective_reminders, resolve_popup_triggers, validate_reminders,
+};
+
+fn sample_calendar(id: &str, summary: &str, default_reminders: Vec<ReminderRule>, all_day: Vec<ReminderRule>) -> CalendarRecord {
+    CalendarRecord {
+        id: id.to_string(),
+        summary: summary.to_string(),
+        description: String::new(),
+        time_zone: "Asia/Jakarta".to_string(),
+        color_id: Some("9".to_string()),
+        background_color: "#3F51B5".to_string(),
+        foreground_color: "#FFFFFF".to_string(),
+        access_role: AccessRole::Owner,
+        is_primary: id == "cal_primary",
+        is_selected: true,
+        default_reminders,
+        all_day_default_reminders: all_day,
+        provenance: Provenance::Local,
+        has_sync_token: false,
+        updated_at: "2026-12-02T00:00:00Z".to_string(),
+        sync_token: None,
+        etag: None,
+        deleted_at: None,
+    }
+}
+
+fn sample_event(id: &str, calendar_id: &str, summary: &str, start_at: &str, end_at: &str) -> EventRecord {
+    EventRecord {
+        id: id.to_string(),
+        calendar_id: calendar_id.to_string(),
+        ical_uid: None,
+        summary: summary.to_string(),
+        description: "Meeting link https://meet.google.com/abc-defg-hij".to_string(),
+        location: "Ruang Rapat 3".to_string(),
+        start_at: start_at.to_string(),
+        end_at: end_at.to_string(),
+        start_tz: "Asia/Jakarta".to_string(),
+        end_tz: "Asia/Jakarta".to_string(),
+        is_all_day: false,
+        color_id: None,
+        status: EventStatus::Confirmed,
+        visibility: "default".to_string(),
+        transparency: "opaque".to_string(),
+        rrule: None,
+        exdate: vec![],
+        rdate: vec![],
+        recurring_event_id: None,
+        original_start_time: None,
+        use_default_reminders: true,
+        reminders_overrides: vec![],
+        organizer_email: Some("me@example.com".to_string()),
+        organizer_display_name: Some("Me".to_string()),
+        is_organizer: true,
+        guests_can_modify: false,
+        self_rsvp: RsvpStatus::Accepted,
+        attendees: vec![],
+        conference_url: None,
+        conference_data_json: None,
+        pending_meet: false,
+        pending_send_updates: None,
+        provenance: Provenance::Local,
+        etag: None,
+        updated_at: "2026-12-02T00:00:00Z".to_string(),
+        deleted_at: None,
+    }
+}
+
+#[test]
+fn db_migrations_create_all_tables_and_fts5() {
+    let db = Db::open_in_memory().expect("open in-memory db");
+    let conn = db.conn.lock().unwrap();
+
+    let version: i32 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 1);
+
+    let tables: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type IN ('table','view') ORDER BY name")
+            .unwrap();
+        stmt.query_map([], |row| row.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+
+    for expected in [
+        "calendars",
+        "events",
+        "events_fts",
+        "fired_reminders",
+        "settings",
+        "snoozed_reminders",
+        "sync_conflicts",
+        "sync_queue",
+        "task_lists",
+        "tasks",
+        "tasks_fts",
+    ] {
+        assert!(tables.contains(&expected.to_string()), "missing table {expected}");
+    }
+}
+
+#[test]
+fn db_demo_seed_is_bilingual_with_expected_calendars_and_idempotent() {
+    let db = Db::open_in_memory().expect("open db");
+    let now = Utc.with_ymd_and_hms(2026, 12, 2, 7, 0, 0).unwrap();
+
+    assert!(db.ensure_demo_seed_if_empty(now).unwrap());
+    assert!(!db.ensure_demo_seed_if_empty(now).unwrap());
+
+    let calendars = db.list_calendars().unwrap();
+    let by_summary: HashMap<String, CalendarRecord> =
+        calendars.into_iter().map(|c| (c.summary.clone(), c)).collect();
+
+    assert_eq!(
+        by_summary["Kuliah"].default_reminders,
+        vec![
+            ReminderRule { method: ReminderMethod::Popup, minutes: 30 },
+            ReminderRule { method: ReminderMethod::Popup, minutes: 10 },
+        ]
+    );
+    assert_eq!(
+        by_summary["Event"].default_reminders,
+        vec![
+            ReminderRule { method: ReminderMethod::Popup, minutes: 1440 },
+            ReminderRule { method: ReminderMethod::Popup, minutes: 120 },
+            ReminderRule { method: ReminderMethod::Popup, minutes: 15 },
+        ]
+    );
+    assert_eq!(
+        by_summary["Pribadi"].default_reminders,
+        vec![ReminderRule { method: ReminderMethod::Popup, minutes: 15 }]
+    );
+    assert!(by_summary["Hari Libur"].default_reminders.is_empty());
+    assert!(by_summary["Hari Libur"].all_day_default_reminders.is_empty());
+
+    let fts = db.search_fts("Algoritma", 10).unwrap();
+    assert!(!fts.events.is_empty() || !fts.tasks.is_empty());
+}
+
+#[test]
+fn db_sanitize_fts_query_strips_operators_and_search_fts_matches_events_and_tasks() {
+    assert_eq!(sanitize_fts_query("  *** \"\" () :- ^ "), None);
+    assert_eq!(
+        sanitize_fts_query("foo* \"bar\": (baz) -qux"),
+        Some("\"foo\"* \"bar\"* \"baz\"* \"qux\"*".to_string())
+    );
+
+    let db = Db::open_in_memory().unwrap();
+    let cal = sample_calendar("cal_primary", "Kerja", vec![], vec![]);
+    db.upsert_calendar(&cal).unwrap();
+
+    let ev = sample_event(
+        "local_evt_1",
+        "cal_primary",
+        "Review Arsitektur Backend",
+        "2026-12-02T09:00:00Z",
+        "2026-12-02T10:00:00Z",
+    );
+    db.upsert_event(&ev).unwrap();
+
+    let mut deleted_ev = sample_event(
+        "local_evt_deleted",
+        "cal_primary",
+        "Arsitektur Lama Dihapus",
+        "2026-12-02T11:00:00Z",
+        "2026-12-02T12:00:00Z",
+    );
+    deleted_ev.deleted_at = Some("2026-12-02T08:00:00Z".to_string());
+    db.upsert_event(&deleted_ev).unwrap();
+
+    let tl = TaskListRecord {
+        id: "tl_1".to_string(),
+        title: "Tugas".to_string(),
+        is_default: true,
+        provenance: Provenance::Local,
+        updated_at: "2026-12-02T00:00:00Z".to_string(),
+        etag: None,
+        deleted_at: None,
+    };
+    db.upsert_task_list(&tl).unwrap();
+
+    let task = TaskRecord {
+        id: "local_task_1".to_string(),
+        task_list_id: "tl_1".to_string(),
+        title: "Finalisasi Arsitektur SQLite".to_string(),
+        notes: "Cek indeks FTS5".to_string(),
+        due_date: Some("2026-12-02".to_string()),
+        status: TaskStatus::NeedsAction,
+        completed_at: None,
+        position: "0001".to_string(),
+        parent_task_id: None,
+        provenance: Provenance::Local,
+        updated_at: "2026-12-02T00:00:00Z".to_string(),
+        etag: None,
+        deleted_at: None,
+    };
+    db.upsert_task(&task).unwrap();
+
+    let res = db.search_fts("Arsitek* : (SQLite)", 10).unwrap();
+    assert_eq!(res.events.len(), 0); // "SQLite" is only in task, not event
+    assert_eq!(res.tasks.len(), 1);
+    assert_eq!(res.tasks[0].id, "local_task_1");
+
+    // Boolean keywords in user input are safely quoted so FTS5 never throws syntax error
+    let safe_bool = db.search_fts("Arsitektur OR NOT", 10);
+    assert!(safe_bool.is_ok());
+
+    let res_arch = db.search_fts("Arsitektur", 10).unwrap();
+    assert_eq!(res_arch.events.len(), 1);
+    assert_eq!(res_arch.events[0].event_id, "local_evt_1");
+    assert_eq!(res_arch.tasks.len(), 1);
+    assert_eq!(res_arch.tasks[0].id, "local_task_1");
+
+    // Empty/operator-only query returns empty result safely
+    let empty_res = db.search_fts("\"***()\"", 10).unwrap();
+    assert!(empty_res.events.is_empty());
+    assert!(empty_res.tasks.is_empty());
+}
+
+#[test]
+fn db_settings_and_reminder_dedup_and_snoozes_work() {
+    let db = Db::open_in_memory().unwrap();
+    let mut settings = db.get_settings().unwrap();
+    assert_eq!(settings.snooze_minutes, 5);
+    settings.snooze_minutes = 10;
+    db.save_settings(&settings).unwrap();
+    assert_eq!(db.get_settings().unwrap().snooze_minutes, 10);
+
+    assert!(!db.is_reminder_fired("evt_1", "2026-12-02T09:00:00Z", 15).unwrap());
+    db.mark_reminder_fired("evt_1", "2026-12-02T09:00:00Z", 15, "2026-12-02T08:45:00Z").unwrap();
+    // Idempotent insert + dedup check per (event_id, instance_start, reminder_minutes)
+    db.mark_reminder_fired("evt_1", "2026-12-02T09:00:00Z", 15, "2026-12-02T08:45:05Z").unwrap();
+    assert!(db.is_reminder_fired("evt_1", "2026-12-02T09:00:00Z", 15).unwrap());
+    assert!(!db.is_reminder_fired("evt_1", "2026-12-02T09:00:00Z", 30).unwrap());
+
+    let s_id = db
+        .insert_snoozed_reminder("evt_1", "2026-12-02T09:00:00Z", "2026-12-02T08:50:00Z")
+        .unwrap();
+    assert!(db.list_due_snoozed_reminders("2026-12-02T08:49:59Z").unwrap().is_empty());
+    let due = db.list_due_snoozed_reminders("2026-12-02T08:50:00Z").unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].id, s_id);
+    db.mark_snoozed_fired(&s_id).unwrap();
+    assert!(db.list_due_snoozed_reminders("2026-12-02T08:55:00Z").unwrap().is_empty());
+}
+
+#[test]
+fn db_atomic_remap_event_id_updates_all_referencing_tables() {
+    let db = Db::open_in_memory().unwrap();
+    let cal = sample_calendar("cal_primary", "Kerja", vec![], vec![]);
+    db.upsert_calendar(&cal).unwrap();
+
+    let mut master = sample_event(
+        "local_master_1",
+        "cal_primary",
+        "Standup Harian",
+        "2026-12-02T02:00:00Z",
+        "2026-12-02T02:30:00Z",
+    );
+    master.rrule = Some("FREQ=DAILY;COUNT=5".to_string());
+    master.provenance = Provenance::Google;
+    db.upsert_event(&master).unwrap();
+
+    let mut exc = sample_event(
+        "local_exc_1",
+        "cal_primary",
+        "Standup Khusus",
+        "2026-12-03T03:00:00Z",
+        "2026-12-03T03:30:00Z",
+    );
+    exc.recurring_event_id = Some("local_master_1".to_string());
+    exc.original_start_time = Some("2026-12-03T02:00:00Z".to_string());
+    exc.provenance = Provenance::Google;
+    db.upsert_event(&exc).unwrap();
+
+    db.mark_reminder_fired("local_master_1", "2026-12-02T02:00:00Z", 15, "2026-12-02T01:45:00Z").unwrap();
+    db.insert_snoozed_reminder("local_master_1", "2026-12-02T02:00:00Z", "2026-12-02T01:50:00Z").unwrap();
+
+    {
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO sync_queue (id, txn_group_id, step_index, entity_type, entity_id, action, payload_json, status, created_at, updated_at)
+             VALUES ('q1', 'grp1', 2, 'event', 'local_exc_1', 'reparent_exception', '{\"masterId\":\"local_master_1\",\"calendarId\":\"cal_primary\"}', 'pending', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO sync_conflicts (id, entity_type, entity_id, summary, local_snapshot_json, remote_snapshot_json, reason, status, created_at, expires_at)
+             VALUES ('c1', 'event', 'local_master_1', 'Standup', '{}', '{}', 'etag', 'open', '2026-12-02T00:00:00Z', '2027-01-01T00:00:00Z')",
+            [],
+        ).unwrap();
+    }
+
+    db.remap_event_id("local_master_1", "google_evt_999").unwrap();
+
+    assert!(db.get_event("local_master_1").unwrap().is_none());
+    assert!(db.get_event("google_evt_999").unwrap().is_some());
+    assert_eq!(
+        db.get_event("local_exc_1").unwrap().unwrap().recurring_event_id.as_deref(),
+        Some("google_evt_999")
+    );
+    assert!(db.is_reminder_fired("google_evt_999", "2026-12-02T02:00:00Z", 15).unwrap());
+
+    let due = db.list_due_snoozed_reminders("2026-12-02T01:55:00Z").unwrap();
+    assert_eq!(due[0].event_id, "google_evt_999");
+
+    let conn = db.conn.lock().unwrap();
+    let payload: String = conn
+        .query_row("SELECT payload_json FROM sync_queue WHERE id = 'q1'", [], |r| r.get(0))
+        .unwrap();
+    assert!(payload.contains("\"google_evt_999\""));
+    let conflict_eid: String = conn
+        .query_row("SELECT entity_id FROM sync_conflicts WHERE id = 'c1'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(conflict_eid, "google_evt_999");
+}
+
+#[test]
+fn recurrence_reminders_exact_google_calendar_parity() {
+    let cal_kuliah = sample_calendar(
+        "cal_kuliah",
+        "Kuliah",
+        vec![
+            ReminderRule { method: ReminderMethod::Popup, minutes: 30 },
+            ReminderRule { method: ReminderMethod::Popup, minutes: 10 },
+        ],
+        vec![ReminderRule { method: ReminderMethod::Popup, minutes: 540 }],
+    );
+    let cal_event = sample_calendar(
+        "cal_event",
+        "Event",
+        vec![
+            ReminderRule { method: ReminderMethod::Popup, minutes: 1440 },
+            ReminderRule { method: ReminderMethod::Popup, minutes: 120 },
+            ReminderRule { method: ReminderMethod::Popup, minutes: 15 },
+        ],
+        vec![ReminderRule { method: ReminderMethod::Popup, minutes: 900 }],
+    );
+
+    // 1. Kuliah vs Event inheritance
+    let ev_kuliah = sample_event("e1", "cal_kuliah", "Algoritma", "2026-12-02T09:00:00Z", "2026-12-02T10:00:00Z");
+    assert_eq!(resolve_effective_reminders(&ev_kuliah, Some(&cal_kuliah)), cal_kuliah.default_reminders);
+
+    let ev_event = sample_event("e2", "cal_event", "Konferensi", "2026-12-02T09:00:00Z", "2026-12-02T10:00:00Z");
+    assert_eq!(resolve_effective_reminders(&ev_event, Some(&cal_event)), cal_event.default_reminders);
+
+    // 2. use_default_reminders=false with empty overrides stays strictly silent (NO fallback!)
+    let mut ev_silent = sample_event("e3", "cal_kuliah", "Hari Libur", "2026-12-02", "2026-12-03");
+    ev_silent.is_all_day = true;
+    ev_silent.use_default_reminders = false;
+    ev_silent.reminders_overrides = vec![];
+    assert!(resolve_effective_reminders(&ev_silent, Some(&cal_kuliah)).is_empty());
+    assert!(resolve_popup_triggers(&ev_silent, Some(&cal_kuliah), "2026-12-02", chrono_tz::Asia::Jakarta).is_empty());
+
+    // 3. Declined RSVP & Cancelled status silence all reminders
+    let mut ev_declined = ev_event.clone();
+    ev_declined.self_rsvp = RsvpStatus::Declined;
+    assert!(resolve_effective_reminders(&ev_declined, Some(&cal_event)).is_empty());
+
+    let mut ev_cancelled = ev_event.clone();
+    ev_cancelled.status = EventStatus::Cancelled;
+    assert!(resolve_effective_reminders(&ev_cancelled, Some(&cal_event)).is_empty());
+
+    // 4. Popup vs Email filtering + All-day local midnight calculation (900m before 2026-12-02 00:00 Jakarta = 2026-12-01 09:00 Jakarta = 2026-12-01T02:00:00Z)
+    let mut ev_mixed = ev_event.clone();
+    ev_mixed.use_default_reminders = false;
+    ev_mixed.reminders_overrides = vec![
+        ReminderRule { method: ReminderMethod::Email, minutes: 1440 },
+        ReminderRule { method: ReminderMethod::Popup, minutes: 30 },
+        ReminderRule { method: ReminderMethod::Popup, minutes: 10 },
+    ];
+    let triggers = resolve_popup_triggers(&ev_mixed, Some(&cal_event), "2026-12-02T09:00:00Z", chrono_tz::Asia::Jakarta);
+    assert_eq!(triggers.len(), 2);
+    assert_eq!(triggers[0].reminder_minutes, 30);
+    assert_eq!(triggers[0].fire_at, Utc.with_ymd_and_hms(2026, 12, 2, 8, 30, 0).unwrap());
+    assert_eq!(triggers[1].reminder_minutes, 10);
+
+    let mut ev_allday_default = sample_event("e4", "cal_event", "Festival", "2026-12-02", "2026-12-03");
+    ev_allday_default.is_all_day = true;
+    let allday_triggers = resolve_popup_triggers(&ev_allday_default, Some(&cal_event), "2026-12-02", chrono_tz::Asia::Jakarta);
+    assert_eq!(allday_triggers.len(), 1);
+    assert_eq!(allday_triggers[0].reminder_minutes, 900);
+    assert_eq!(allday_triggers[0].fire_at, Utc.with_ymd_and_hms(2026, 12, 1, 2, 0, 0).unwrap());
+
+    // 5. Validation limits (max 5 rules, max 40320 mins, deduplication)
+    assert!(validate_reminders(&vec![
+        ReminderRule { method: ReminderMethod::Popup, minutes: 5 },
+        ReminderRule { method: ReminderMethod::Popup, minutes: 5 },
+        ReminderRule { method: ReminderMethod::Email, minutes: 60 },
+    ]).unwrap().len() == 2);
+
+    assert!(validate_reminders(&vec![
+        ReminderRule { method: ReminderMethod::Popup, minutes: 1 }; 6
+    ]).is_err());
+
+    assert!(validate_reminders(&vec![
+        ReminderRule { method: ReminderMethod::Popup, minutes: 40_321 }
+    ]).is_err());
+}
+
+#[test]
+fn recurrence_meeting_url_extraction_priority_and_providers() {
+    let (url, prov) = extract_meeting_url(
+        None,
+        Some(r#"{"entryPoints":[{"entryPointType":"video","uri":"https://meet.google.com/xyz-abcd-efg"}]}"#),
+        "https://zoom.us/j/12345",
+        "",
+    );
+    assert_eq!(url.as_deref(), Some("https://meet.google.com/xyz-abcd-efg"));
+    assert_eq!(prov, Some(MeetingProvider::Meet));
+
+    let (url2, prov2) = extract_meeting_url(
+        None,
+        None,
+        "",
+        "Join here (https://us02web.zoom.us/j/99887766?pwd=abc).",
+    );
+    assert_eq!(url2.as_deref(), Some("https://us02web.zoom.us/j/99887766?pwd=abc"));
+    assert_eq!(prov2, Some(MeetingProvider::Zoom));
+
+    let (url3, prov3) = extract_meeting_url(
+        None,
+        None,
+        "https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc,",
+        "",
+    );
+    assert_eq!(url3.as_deref(), Some("https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc"));
+    assert_eq!(prov3, Some(MeetingProvider::Teams));
+
+    let (url4, prov4) = extract_meeting_url(None, None, "", "Voice chat https://discord.gg/abcXYZ");
+    assert_eq!(url4.as_deref(), Some("https://discord.gg/abcXYZ"));
+    assert_eq!(prov4, Some(MeetingProvider::Discord));
+    assert_eq!(infer_platform_label(url4.as_deref().unwrap(), prov4.unwrap()), "Join Discord");
+
+    let (url5, prov5) = extract_meeting_url(None, None, "https://meet.jit.si/KelasPagi", "");
+    assert_eq!(prov5, Some(MeetingProvider::Jitsi));
+    assert_eq!(infer_platform_label(url5.as_deref().unwrap(), prov5.unwrap()), "Join Jitsi");
+
+    let (url6, prov6) = extract_meeting_url(Some("https://bbb.kampus.id/r/123"), None, "", "");
+    assert_eq!(prov6, Some(MeetingProvider::Other));
+    assert_eq!(infer_platform_label(url6.as_deref().unwrap(), prov6.unwrap()), "Join Kampus");
+}
+
+#[test]
+fn recurrence_expander_handles_dst_exdate_rdate_and_rescheduled_exceptions() {
+    let cal = sample_calendar("cal_ny", "NY", vec![ReminderRule { method: ReminderMethod::Popup, minutes: 10 }], vec![]);
+    let mut calendars = HashMap::new();
+    calendars.insert(cal.id.clone(), cal);
+
+    // 2026-03-08 is US Spring Forward (02:00 EST -> 03:00 EDT).
+    // 09:00 EST on Mar 7 = 14:00Z. 09:00 EDT on Mar 8 = 13:00Z.
+    let mut master = sample_event(
+        "m_dst",
+        "cal_ny",
+        "Daily Standup",
+        "2026-03-07T14:00:00Z",
+        "2026-03-07T14:30:00Z",
+    );
+    master.start_tz = "America/New_York".to_string();
+    master.end_tz = "America/New_York".to_string();
+    master.rrule = Some("FREQ=DAILY;COUNT=4".to_string());
+    // Exclude Mar 8 occurrence, add extra RDATE on Mar 11 13:00Z
+    master.exdate = vec!["2026-03-08T13:00:00Z".to_string()];
+    master.rdate = vec!["2026-03-11T13:00:00Z".to_string()];
+
+    // Cancelled exception on Mar 9
+    let mut exc_cancel = sample_event(
+        "exc_cancel",
+        "cal_ny",
+        "Daily Standup",
+        "2026-03-09T13:00:00Z",
+        "2026-03-09T13:30:00Z",
+    );
+    exc_cancel.recurring_event_id = Some("m_dst".to_string());
+    exc_cancel.original_start_time = Some("2026-03-09T13:00:00Z".to_string());
+    exc_cancel.status = EventStatus::Cancelled;
+
+    // Exception from BEFORE window (Mar 6) rescheduled INTO window (Mar 10 15:00Z)
+    let mut exc_moved_in = sample_event(
+        "exc_moved",
+        "cal_ny",
+        "Rescheduled Standup",
+        "2026-03-10T15:00:00Z",
+        "2026-03-10T15:30:00Z",
+    );
+    exc_moved_in.recurring_event_id = Some("m_dst".to_string());
+    exc_moved_in.original_start_time = Some("2026-03-06T14:00:00Z".to_string());
+
+    let instances = expand_events(
+        &[master],
+        &[exc_cancel, exc_moved_in],
+        &calendars,
+        Utc.with_ymd_and_hms(2026, 3, 7, 0, 0, 0).unwrap(),
+        Utc.with_ymd_and_hms(2026, 3, 12, 0, 0, 0).unwrap(),
+        chrono_tz::America::New_York,
+    );
+
+    let starts: Vec<(&str, &str)> = instances
+        .iter()
+        .map(|i| (i.start_at.as_str(), i.summary.as_str()))
+        .collect();
+    assert_eq!(
+        starts,
+        vec![
+            ("2026-03-07T14:00:00Z", "Daily Standup"),
+            ("2026-03-10T13:00:00Z", "Daily Standup"),
+            ("2026-03-10T15:00:00Z", "Rescheduled Standup"),
+            ("2026-03-11T13:00:00Z", "Daily Standup"),
+        ]
+    );
+}
+
+#[test]
+fn recurrence_splitter_offline_this_and_following_creates_chained_queue_and_enforces_permissions() {
+    let mut master = sample_event(
+        "google_master_1",
+        "cal_primary",
+        "Weekly Sync",
+        "2026-12-01T02:00:00Z",
+        "2026-12-01T03:00:00Z",
+    );
+    master.provenance = Provenance::Google;
+    master.rrule = Some("FREQ=WEEKLY;COUNT=5".to_string());
+    master.etag = Some("\"etag_m\"".to_string());
+
+    let mut future_exc = sample_event(
+        "google_exc_future",
+        "cal_primary",
+        "Weekly Sync (Special)",
+        "2026-12-22T04:00:00Z",
+        "2026-12-22T05:00:00Z",
+    );
+    future_exc.provenance = Provenance::Google;
+    future_exc.recurring_event_id = Some("google_master_1".to_string());
+    future_exc.original_start_time = Some("2026-12-22T02:00:00Z".to_string());
+
+    // Split at occurrence #3 (2026-12-15T02:00:00Z)
+    let update_input = UpdateEventInput {
+        event_id: "google_master_1".to_string(),
+        scope: EditScope::ThisAndFollowing,
+        instance_start: Some("2026-12-15T02:00:00Z".to_string()),
+        calendar_id: None,
+        summary: Some("Weekly Sync v2".to_string()),
+        description: None,
+        location: None,
+        start_at: Some("2026-12-15T03:00:00Z".to_string()),
+        end_at: Some("2026-12-15T04:00:00Z".to_string()),
+        start_tz: None,
+        end_tz: None,
+        is_all_day: None,
+        color_id: None,
+        clear_color_id: None,
+        rrule: None,
+        clear_rrule: None,
+        use_default_reminders: None,
+        reminders_overrides: None,
+        attendees: None,
+        create_meet: Some(true),
+        send_updates: Some(SendUpdates::All),
+        visibility: None,
+        transparency: None,
+    };
+
+    let plan = plan_event_update(
+        &master,
+        None,
+        &[future_exc],
+        &update_input,
+        "2026-12-10T00:00:00Z",
+    )
+    .unwrap();
+
+    assert_eq!(plan.queue_ops.len(), 3);
+    assert_eq!(plan.queue_ops[0].step_index, 0);
+    assert_eq!(plan.queue_ops[0].action, SyncQueueAction::Patch);
+    assert_eq!(plan.queue_ops[0].entity_id, "google_master_1");
+
+    assert_eq!(plan.queue_ops[1].step_index, 1);
+    assert_eq!(plan.queue_ops[1].action, SyncQueueAction::Create);
+    assert!(plan.queue_ops[1].entity_id.starts_with("local_"));
+
+    assert_eq!(plan.queue_ops[2].step_index, 2);
+    assert_eq!(plan.queue_ops[2].action, SyncQueueAction::ReparentException);
+    assert_eq!(plan.queue_ops[2].entity_id, "google_exc_future");
+    assert_eq!(plan.queue_ops[0].txn_group_id, plan.queue_ops[1].txn_group_id);
+    assert_eq!(plan.queue_ops[1].txn_group_id, plan.queue_ops[2].txn_group_id);
+
+    // Check old master truncated to UNTIL=20261215T015959Z and new master got COUNT=3 (5 - 2 prior)
+    let updated_old = plan.upsert_events.iter().find(|e| e.id == "google_master_1").unwrap();
+    assert_eq!(updated_old.rrule.as_deref(), Some("FREQ=WEEKLY;UNTIL=20261215T015959Z"));
+
+    let new_master = plan.upsert_events.iter().find(|e| e.id == plan.queue_ops[1].entity_id).unwrap();
+    assert_eq!(new_master.rrule.as_deref(), Some("FREQ=WEEKLY;COUNT=3"));
+    assert_eq!(new_master.summary, "Weekly Sync v2");
+    assert!(new_master.pending_meet);
+
+    let reparented = plan.upsert_events.iter().find(|e| e.id == "google_exc_future").unwrap();
+    assert_eq!(reparented.recurring_event_id.as_deref(), Some(new_master.id.as_str()));
+    assert_eq!(reparented.original_start_time.as_deref(), Some("2026-12-22T03:00:00Z"));
+
+    // Permission guard: non-organizer & !guests_can_modify cannot alter schedule/summary, only RSVP/color/reminders
+    let mut guest_ev = sample_event("guest_ev", "cal_primary", "Invited", "2026-12-02T09:00:00Z", "2026-12-02T10:00:00Z");
+    guest_ev.is_organizer = false;
+    guest_ev.guests_can_modify = false;
+    let blocked = plan_event_update(
+        &guest_ev,
+        None,
+        &[],
+        &UpdateEventInput {
+            event_id: "guest_ev".to_string(),
+            scope: EditScope::All,
+            instance_start: None,
+            calendar_id: None,
+            summary: Some("Hacked".to_string()),
+            description: None,
+            location: None,
+            start_at: None,
+            end_at: None,
+            start_tz: None,
+            end_tz: None,
+            is_all_day: None,
+            color_id: None,
+            clear_color_id: None,
+            rrule: None,
+            clear_rrule: None,
+            use_default_reminders: None,
+            reminders_overrides: None,
+            attendees: None,
+            create_meet: None,
+            send_updates: None,
+            visibility: None,
+            transparency: None,
+        },
+        "2026-12-02T00:00:00Z",
+    );
+    assert!(blocked.is_err());
+
+    let allowed_rsvp = plan_event_rsvp(
+        &guest_ev,
+        None,
+        None,
+        RsvpStatus::Tentative,
+        EditScope::All,
+        "2026-12-02T00:00:00Z",
+    )
+    .unwrap();
+    assert_eq!(allowed_rsvp.upsert_events[0].self_rsvp, RsvpStatus::Tentative);
+
+    let del_plan = plan_event_delete(
+        &master,
+        None,
+        &[],
+        EditScope::ThisAndFollowing,
+        Some("2026-12-15T02:00:00Z"),
+        None,
+        "2026-12-10T00:00:00Z",
+    )
+    .unwrap();
+    assert_eq!(del_plan.queue_ops.len(), 1);
+    assert_eq!(del_plan.queue_ops[0].action, SyncQueueAction::Patch);
+}
+
+async fn spawn_mock_http_server<F, Fut>(handler: F) -> String
+where
+    F: Fn(String, String, String) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = (u16, String)> + Send,
+{
+    spawn_mock_http_server_with_headers(move |method, target, body, _headers| {
+        handler(method, target, body)
+    })
+    .await
+}
+
+async fn spawn_mock_http_server_with_headers<F, Fut>(handler: F) -> String
+where
+    F: Fn(String, String, String, String) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = (u16, String)> + Send,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler = std::sync::Arc::new(handler);
+
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let handler = handler.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+
+                loop {
+                    let n = match socket.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&buf[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if buf.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+
+                let end = header_end.unwrap_or(buf.len());
+                let hdr_str = String::from_utf8_lossy(&buf[..end]).to_string();
+                let first_line = hdr_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET").to_string();
+                let target = parts.next().unwrap_or("/").to_string();
+                let body = String::from_utf8_lossy(&buf[end..]).to_string();
+
+                let (status, resp_body) = handler(method, target, body, hdr_str).await;
+                let reason = match status {
+                    200 => "OK",
+                    201 => "Created",
+                    204 => "No Content",
+                    400 => "Bad Request",
+                    404 => "Not Found",
+                    409 => "Conflict",
+                    410 => "Gone",
+                    412 => "Precondition Failed",
+                    500 => "Internal Server Error",
+                    _ => "OK",
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    format!("http://127.0.0.1:{}", addr.port())
+}
+
+#[tokio::test]
+async fn google_oauth_pkce_silent_refresh_and_invalid_grant_degradation() {
+    let (verifier, challenge) = generate_pkce_pair();
+    assert!(verifier.len() >= 43);
+    assert!(!challenge.contains('='));
+
+    let store = MemoryCredentialStore::default();
+    save_client_credentials(&store, "1234567890-client.apps.googleusercontent.com", "secret-xyz").unwrap();
+
+    let status = load_oauth_status(&store).unwrap();
+    assert!(status.has_client_credentials);
+    assert_eq!(status.state, OAuthConnectionState::Disconnected);
+
+    let mode = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let mode_c = mode.clone();
+    let base = spawn_mock_http_server(move |_method, _target, body| {
+        let mode_c = mode_c.clone();
+        async move {
+            assert!(body.contains("refresh_token"));
+            if mode_c.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                (200, r#"{"access_token":"fresh_tok_1","expires_in":3600,"token_type":"Bearer"}"#.to_string())
+            } else {
+                (400, r#"{"error":"invalid_grant","error_description":"Token has been revoked."}"#.to_string())
+            }
+        }
+    }).await;
+
+    let expired_tokens = StoredOAuthTokens {
+        access_token: "stale_tok".to_string(),
+        refresh_token: Some("refresh_tok_abc".to_string()),
+        expires_at: "2020-01-01T00:00:00Z".to_string(),
+        account_email: Some("user@gmail.com".to_string()),
+        account_name: Some("User".to_string()),
+        expired: false,
+    };
+    save_oauth_tokens(&store, &expired_tokens).unwrap();
+
+    let http = reqwest::Client::new();
+    let res = ensure_valid_access_token(&http, &store, &format!("{base}/token")).await.unwrap();
+    assert_eq!(res, AuthTokenOutcome::Valid("fresh_tok_1".to_string()));
+
+    // Force expiry + invalid_grant
+    let mut tok2 = expired_tokens.clone();
+    tok2.access_token = "stale_again".to_string();
+    save_oauth_tokens(&store, &tok2).unwrap();
+    mode.store(1, std::sync::atomic::Ordering::SeqCst);
+
+    let res2 = ensure_valid_access_token(&http, &store, &format!("{base}/token")).await.unwrap();
+    assert!(matches!(res2, AuthTokenOutcome::InvalidGrant(_)));
+    let st_after = load_oauth_status(&store).unwrap();
+    assert_eq!(st_after.state, OAuthConnectionState::Expired);
+}
+
+#[tokio::test]
+async fn google_sync_flushes_chained_split_series_and_remaps_ids_before_reparent() {
+    let db = Db::open_in_memory().unwrap();
+    let mut cal = sample_calendar("cal_google_1", "Kerja", vec![], vec![]);
+    cal.provenance = Provenance::Google;
+    cal.is_primary = true;
+    db.upsert_calendar(&cal).unwrap();
+
+    let mut master = sample_event("g_master_1", "cal_google_1", "Standup", "2026-12-01T02:00:00Z", "2026-12-01T02:30:00Z");
+    master.provenance = Provenance::Google;
+    master.rrule = Some("FREQ=WEEKLY;COUNT=5".to_string());
+    db.upsert_event(&master).unwrap();
+
+    let mut future_exc = sample_event("g_exc_future", "cal_google_1", "Standup Khusus", "2026-12-22T04:00:00Z", "2026-12-22T04:30:00Z");
+    future_exc.provenance = Provenance::Google;
+    future_exc.recurring_event_id = Some("g_master_1".to_string());
+    future_exc.original_start_time = Some("2026-12-22T02:00:00Z".to_string());
+    db.upsert_event(&future_exc).unwrap();
+
+    let plan = plan_event_update(
+        &master,
+        None,
+        &[future_exc],
+        &UpdateEventInput {
+            event_id: "g_master_1".to_string(),
+            scope: EditScope::ThisAndFollowing,
+            instance_start: Some("2026-12-15T02:00:00Z".to_string()),
+            calendar_id: None,
+            summary: Some("Standup Baru".to_string()),
+            description: None,
+            location: None,
+            start_at: Some("2026-12-15T03:00:00Z".to_string()),
+            end_at: Some("2026-12-15T03:30:00Z".to_string()),
+            start_tz: None,
+            end_tz: None,
+            is_all_day: None,
+            color_id: None,
+            clear_color_id: None,
+            rrule: None,
+            clear_rrule: None,
+            use_default_reminders: None,
+            reminders_overrides: None,
+            attendees: None,
+            create_meet: Some(true),
+            send_updates: Some(SendUpdates::All),
+            visibility: None,
+            transparency: None,
+        },
+        "2026-12-10T00:00:00Z",
+    ).unwrap();
+    db.apply_split_plan(&plan).unwrap();
+
+    let recorded_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String, String)>::new()));
+    let calls_c = recorded_calls.clone();
+
+    let base = spawn_mock_http_server(move |method, target, body| {
+        let calls_c = calls_c.clone();
+        async move {
+            calls_c.lock().unwrap().push((method.clone(), target.clone(), body.clone()));
+            if method == "PATCH" && target.contains("/events/g_master_1") {
+                (200, r#"{"id":"g_master_1","etag":"\"e1\"","summary":"Standup","status":"confirmed","start":{"dateTime":"2026-12-01T02:00:00Z","timeZone":"Asia/Jakarta"},"end":{"dateTime":"2026-12-01T02:30:00Z","timeZone":"Asia/Jakarta"},"recurrence":["RRULE:FREQ=WEEKLY;UNTIL=20261215T015959Z"],"updated":"2026-12-10T00:01:00Z"}"#.to_string())
+            } else if method == "POST" && target.contains("/calendars/cal_google_1/events") {
+                assert!(target.contains("conferenceDataVersion=1"));
+                assert!(target.contains("sendUpdates=all"));
+                (200, r#"{"id":"google_new_master_777","etag":"\"e2\"","summary":"Standup Baru","status":"confirmed","start":{"dateTime":"2026-12-15T03:00:00Z","timeZone":"Asia/Jakarta"},"end":{"dateTime":"2026-12-15T03:30:00Z","timeZone":"Asia/Jakarta"},"recurrence":["RRULE:FREQ=WEEKLY;COUNT=3"],"hangoutLink":"https://meet.google.com/new-meet-777","updated":"2026-12-10T00:01:01Z"}"#.to_string())
+            } else if method == "PATCH" && target.contains("google_new_master_777_20261222T030000Z") {
+                // Step 2 ReparentException patches the new master's instance ID after Step 1 remaps local_* -> google_new_master_777
+                (200, r#"{"id":"google_exc_reparented","etag":"\"e3\"","summary":"Standup Khusus","status":"confirmed","recurringEventId":"google_new_master_777","originalStartTime":{"dateTime":"2026-12-22T03:00:00Z","timeZone":"Asia/Jakarta"},"start":{"dateTime":"2026-12-22T04:00:00Z","timeZone":"Asia/Jakarta"},"end":{"dateTime":"2026-12-22T04:30:00Z","timeZone":"Asia/Jakarta"},"updated":"2026-12-10T00:01:02Z"}"#.to_string())
+            } else if target.contains("/calendarList") {
+                (200, r##"{"items":[{"id":"cal_google_1","summary":"Kerja","timeZone":"Asia/Jakarta","accessRole":"owner","primary":true,"backgroundColor":"#3F51B5","foregroundColor":"#FFFFFF","defaultReminders":[]}]}"##.to_string())
+            } else if target.contains("/lists") {
+                (200, r#"{"items":[]}"#.to_string())
+            } else {
+                (200, r#"{"items":[],"nextSyncToken":"tok_sync_1"}"#.to_string())
+            }
+        }
+    }).await;
+
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: format!("{base}/cal"),
+            tasks_base: format!("{base}/tasks"),
+            token_endpoint: format!("{base}/token"),
+        },
+    );
+
+    engine.flush_queue("tok_ok", Utc::now()).await.unwrap();
+    assert_eq!(db.count_pending_sync_ops().unwrap(), 0);
+
+    let new_m = db.get_event("google_new_master_777").unwrap().expect("remapped master");
+    assert_eq!(new_m.conference_url.as_deref(), Some("https://meet.google.com/new-meet-777"));
+    assert!(!new_m.pending_meet);
+    assert!(new_m.pending_send_updates.is_none());
+
+    let calls = recorded_calls.lock().unwrap();
+    assert!(calls.len() >= 3);
+}
+
+#[tokio::test]
+async fn google_sync_selected_only_410_resync_and_lww_conflict_capture_restore() {
+    let db = Db::open_in_memory().unwrap();
+    let mut cal_sel = sample_calendar("cal_sel", "Selected", vec![], vec![]);
+    cal_sel.provenance = Provenance::Google;
+    cal_sel.is_selected = true;
+    cal_sel.sync_token = Some("expired_sync_tok".to_string());
+    db.upsert_calendar(&cal_sel).unwrap();
+
+    let mut cal_unsel = sample_calendar("cal_unsel", "Unselected", vec![], vec![]);
+    cal_unsel.provenance = Provenance::Google;
+    cal_unsel.is_selected = false;
+    db.upsert_calendar(&cal_unsel).unwrap();
+
+    let mut ev_conflict = sample_event("g_ev_conflict", "cal_sel", "Local Title", "2026-12-02T09:00:00Z", "2026-12-02T10:00:00Z");
+    ev_conflict.provenance = Provenance::Google;
+    ev_conflict.etag = Some("\"old_etag\"".to_string());
+    db.upsert_event(&ev_conflict).unwrap();
+
+    db.enqueue_sync_ops(&[NewSyncQueueOp {
+        txn_group_id: "grp_conf".to_string(),
+        step_index: 0,
+        entity_type: SyncQueueEntity::Event,
+        entity_id: "g_ev_conflict".to_string(),
+        action: SyncQueueAction::Patch,
+        payload_json: serde_json::json!({
+            "calendarId": "cal_sel",
+            "event": ev_conflict,
+            "expectedEtag": "\"old_etag\""
+        }).to_string(),
+    }]).unwrap();
+
+    // Unrelated group that fails with 500 -> should be backed off without blocking other operations
+    let mut ev_fail = sample_event("g_ev_fail", "cal_sel", "Fail Event", "2026-12-02T11:00:00Z", "2026-12-02T12:00:00Z");
+    ev_fail.provenance = Provenance::Google;
+    db.upsert_event(&ev_fail).unwrap();
+    db.enqueue_sync_ops(&[NewSyncQueueOp {
+        txn_group_id: "grp_fail".to_string(),
+        step_index: 0,
+        entity_type: SyncQueueEntity::Event,
+        entity_id: "g_ev_fail".to_string(),
+        action: SyncQueueAction::Patch,
+        payload_json: serde_json::json!({ "calendarId": "cal_sel", "event": ev_fail }).to_string(),
+    }]).unwrap();
+
+    let patch_attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let patch_attempts_c = patch_attempts.clone();
+    let base = spawn_mock_http_server_with_headers(move |method, target, _body, hdrs| {
+        let patch_attempts_c = patch_attempts_c.clone();
+        async move {
+            assert!(!target.contains("cal_unsel"), "unselected calendar must NOT be synced");
+            if method == "PATCH" && target.contains("g_ev_conflict") {
+                patch_attempts_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if hdrs.to_ascii_lowercase().contains("if-match:") {
+                    (412, r#"{"error":{"code":412,"message":"Precondition Failed"}}"#.to_string())
+                } else {
+                    (200, r#"{"id":"g_ev_conflict","etag":"\"force_etag_2\"","summary":"Local Title","status":"confirmed","start":{"dateTime":"2026-12-02T09:00:00Z","timeZone":"Asia/Jakarta"},"end":{"dateTime":"2026-12-02T10:00:00Z","timeZone":"Asia/Jakarta"},"updated":"2026-12-02T08:05:00Z"}"#.to_string())
+                }
+            } else if method == "PATCH" && target.contains("g_ev_fail") {
+                (500, r#"{"error":{"code":500}}"#.to_string())
+            } else if method == "GET" && target.contains("syncToken=expired_sync_tok") {
+                (410, r#"{"error":{"code":410,"message":"Sync token invalid"}}"#.to_string())
+            } else if method == "GET" && target.contains("/calendars/cal_sel/events") {
+                (200, r#"{"items":[],"nextSyncToken":"fresh_sync_tok_99"}"#.to_string())
+            } else if target.contains("/calendarList") {
+                (200, r##"{"items":[{"id":"cal_sel","summary":"Selected","timeZone":"Asia/Jakarta","accessRole":"owner","primary":true,"backgroundColor":"#3F51B5","foregroundColor":"#FFFFFF","defaultReminders":[]},{"id":"cal_unsel","summary":"Unselected","timeZone":"Asia/Jakarta","accessRole":"owner","primary":false,"backgroundColor":"#0B8043","foregroundColor":"#FFFFFF","defaultReminders":[]}]}"##.to_string())
+            } else {
+                (200, r#"{"items":[]}"#.to_string())
+            }
+        }
+    }).await;
+
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: format!("{base}/cal"),
+            tasks_base: format!("{base}/tasks"),
+            token_endpoint: format!("{base}/token"),
+        },
+    );
+
+    engine.flush_queue("tok_ok", Utc::now()).await.unwrap();
+    engine.pull_all("tok_ok", None, Utc::now()).await.unwrap();
+
+    // 410 Gone triggered clean resync and saved fresh_sync_tok_99
+    let updated_cal = db.get_calendar("cal_sel").unwrap().unwrap();
+    assert_eq!(updated_cal.sync_token.as_deref(), Some("fresh_sync_tok_99"));
+    assert!(!db.get_calendar("cal_unsel").unwrap().unwrap().is_selected);
+
+    // 412 triggered silent force-push (without If-Match): local title won, etag updated, 0 conflicts!
+    assert_eq!(patch_attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let after_force = db.get_event("g_ev_conflict").unwrap().unwrap();
+    assert_eq!(after_force.summary, "Local Title");
+    assert_eq!(after_force.etag.as_deref(), Some("\"force_etag_2\""));
+    assert!(db.list_conflicts(false).unwrap().is_empty());
+
+    // Backoff recorded on grp_fail without blocking force-push
+    assert_eq!(db.count_pending_sync_ops().unwrap(), 1);
+
+    // Manual conflict capture + 1-click restore + dismiss still work when explicitly inserted
+    let manual_c = db.insert_conflict(
+        ConflictEntityType::Event,
+        "g_ev_conflict",
+        "Manual Conflict",
+        &serde_json::to_string(&ev_conflict).unwrap(),
+        "{}",
+        "manual",
+        Utc::now(),
+    ).unwrap();
+    restore_conflict(&db, &manual_c.id).unwrap();
+    let restored = db.get_event("g_ev_conflict").unwrap().unwrap();
+    assert_eq!(restored.summary, "Local Title");
+    assert_eq!(restored.etag.as_deref(), Some("\"force_etag_2\""));
+    assert_eq!(db.count_open_conflicts().unwrap(), 0);
+    assert_eq!(db.count_pending_sync_ops().unwrap(), 2);
+
+    // Dismiss flow check
+    let c2 = db.insert_conflict(
+        ConflictEntityType::Event,
+        "g_ev_conflict",
+        "Test",
+        "{}",
+        "{}",
+        "test",
+        Utc::now(),
+    ).unwrap();
+    dismiss_conflict(&db, &c2.id).unwrap();
+    assert_eq!(db.count_open_conflicts().unwrap(), 0);
+}
+
+#[test]
+fn google_migrate_wipes_demo_prompts_local_and_migrates_atomically() {
+    let db = Db::open_in_memory().unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 2, 8, 0, 0).unwrap();
+    db.ensure_demo_seed_if_empty(now).unwrap();
+
+    // User creates non-subcalendar local container, local master + local exception, and local task
+    let local_cal = sample_calendar("local_default_cal", "Catatan Lokal", vec![], vec![]);
+    db.upsert_calendar(&local_cal).unwrap();
+    let mut local_master = sample_event("local_m_1", "local_default_cal", "Rutin Lokal", "2026-12-03T02:00:00Z", "2026-12-03T03:00:00Z");
+    local_master.rrule = Some("FREQ=DAILY;COUNT=3".to_string());
+    db.upsert_event(&local_master).unwrap();
+    let mut local_exc = sample_event("local_e_1", "local_default_cal", "Rutin Khusus", "2026-12-04T04:00:00Z", "2026-12-04T05:00:00Z");
+    local_exc.recurring_event_id = Some("local_m_1".to_string());
+    local_exc.original_start_time = Some("2026-12-04T02:00:00Z".to_string());
+    db.upsert_event(&local_exc).unwrap();
+
+    let local_tl = TaskListRecord {
+        id: "local_tl_1".to_string(),
+        title: "List Lokal".to_string(),
+        is_default: false,
+        provenance: Provenance::Local,
+        updated_at: "2026-12-02T00:00:00Z".to_string(),
+        etag: None,
+        deleted_at: None,
+    };
+    db.upsert_task_list(&local_tl).unwrap();
+    db.upsert_task(&TaskRecord {
+        id: "local_t_1".to_string(),
+        task_list_id: "local_tl_1".to_string(),
+        title: "Tugas Lokal".to_string(),
+        notes: String::new(),
+        due_date: Some("2026-12-03".to_string()),
+        status: TaskStatus::NeedsAction,
+        completed_at: None,
+        position: "0001".to_string(),
+        parent_task_id: None,
+        provenance: Provenance::Local,
+        updated_at: "2026-12-02T00:00:00Z".to_string(),
+        etag: None,
+        deleted_at: None,
+    }).unwrap();
+
+    // Primary Google calendar & default Google task list synced on sign-in
+    let mut g_cal = sample_calendar("primary_google", "user@gmail.com", vec![], vec![]);
+    g_cal.provenance = Provenance::Google;
+    g_cal.is_primary = true;
+    db.upsert_calendar(&g_cal).unwrap();
+    db.upsert_task_list(&TaskListRecord {
+        id: "google_tl_default".to_string(),
+        title: "My Tasks".to_string(),
+        is_default: true,
+        provenance: Provenance::Google,
+        updated_at: "2026-12-02T00:00:00Z".to_string(),
+        etag: None,
+        deleted_at: None,
+    }).unwrap();
+
+    let prompt = handle_post_signin_demo_and_migration(&db, "user@gmail.com", "My Tasks")
+        .unwrap()
+        .expect("should prompt local migration");
+    assert_eq!(prompt.local_events_count, 2);
+    assert_eq!(prompt.local_tasks_count, 1);
+
+    // Demo calendars & events were wiped cleanly
+    assert!(db.get_calendar("demo_cal_kuliah").unwrap().is_none());
+    assert!(db.get_event("demo_evt_meet_sync").unwrap().is_none());
+
+    let migrated = migrate_local_to_google(&db).unwrap();
+    assert_eq!(migrated.migrated_events, 2);
+    assert_eq!(migrated.migrated_tasks, 1);
+
+    assert_eq!(db.get_event("local_m_1").unwrap().unwrap().calendar_id, "primary_google");
+    assert_eq!(db.get_event("local_m_1").unwrap().unwrap().provenance, Provenance::Google);
+    assert_eq!(db.get_task("local_t_1").unwrap().unwrap().task_list_id, "google_tl_default");
+
+    let ops = db.list_pending_sync_ops().unwrap();
+    assert_eq!(ops.len(), 3);
+    // Master event queued BEFORE exception event in the same txn_group
+    let master_pos = ops.iter().position(|o| o.entity_id == "local_m_1").unwrap();
+    let exc_pos = ops.iter().position(|o| o.entity_id == "local_e_1").unwrap();
+    assert!(master_pos < exc_pos);
+
+    // Verify discard_local_data on a fresh local item
+    let local_cal2 = sample_calendar("local_cal_2", "Temp", vec![], vec![]);
+    db.upsert_calendar(&local_cal2).unwrap();
+    db.upsert_event(&sample_event("local_tmp_ev", "local_cal_2", "Temp", "2026-12-03T02:00:00Z", "2026-12-03T03:00:00Z")).unwrap();
+    let disc = discard_local_data(&db).unwrap();
+    assert_eq!(disc.discarded_events, 1);
+    assert!(db.get_event("local_tmp_ev").unwrap().is_none());
+}
+
+#[test]
+fn google_demo_wipe_preserves_local_items_inside_demo_containers_and_remap_task_id() {
+    let db = Db::open_in_memory().unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 2, 8, 0, 0).unwrap();
+    db.ensure_demo_seed_if_empty(now).unwrap();
+
+    // User created a local event inside demo_cal_kuliah and a local task inside demo_tl_default
+    let local_ev = sample_event(
+        "local_user_evt",
+        "demo_cal_kuliah",
+        "Acara Buatan User",
+        "2026-12-03T05:00:00Z",
+        "2026-12-03T06:00:00Z",
+    );
+    db.upsert_event(&local_ev).unwrap();
+    db.upsert_task(&TaskRecord {
+        id: "local_user_task".to_string(),
+        task_list_id: "demo_tl_default".to_string(),
+        title: "Tugas Buatan User".to_string(),
+        notes: String::new(),
+        due_date: Some("2026-12-03".to_string()),
+        status: TaskStatus::NeedsAction,
+        completed_at: None,
+        position: "0010".to_string(),
+        parent_task_id: None,
+        provenance: Provenance::Local,
+        updated_at: "2026-12-02T08:00:00Z".to_string(),
+        etag: None,
+        deleted_at: None,
+    })
+    .unwrap();
+
+    let mut g_cal = sample_calendar("g_primary", "me@gmail.com", vec![], vec![]);
+    g_cal.provenance = Provenance::Google;
+    g_cal.is_primary = true;
+    db.upsert_calendar(&g_cal).unwrap();
+    db.upsert_task_list(&TaskListRecord {
+        id: "g_tl".to_string(),
+        title: "My Tasks".to_string(),
+        is_default: true,
+        provenance: Provenance::Google,
+        updated_at: "2026-12-02T08:00:00Z".to_string(),
+        etag: None,
+        deleted_at: None,
+    })
+    .unwrap();
+
+    // Wiping demo MUST NOT cascade-delete local_user_evt or local_user_task
+    let prompt = handle_post_signin_demo_and_migration(&db, "me@gmail.com", "My Tasks")
+        .unwrap()
+        .expect("local items preserved");
+    assert_eq!(prompt.local_events_count, 1);
+    assert_eq!(prompt.local_tasks_count, 1);
+    assert!(db.get_event("local_user_evt").unwrap().is_some());
+    assert!(db.get_task("local_user_task").unwrap().is_some());
+
+    let mig = migrate_local_to_google(&db).unwrap();
+    assert_eq!(mig.migrated_events, 1);
+    assert_eq!(mig.migrated_tasks, 1);
+
+    // Atomic remap_task_id updates tasks, queue, and conflicts
+    db.remap_task_id("local_user_task", "google_task_888").unwrap();
+    assert!(db.get_task("local_user_task").unwrap().is_none());
+    assert_eq!(db.get_task("google_task_888").unwrap().unwrap().title, "Tugas Buatan User");
+}
+
+#[test]
+fn recurrence_bounded_infinite_all_day_and_pull_lww_conflict_prune() {
+    let db = Db::open_in_memory().unwrap();
+    let mut cal = sample_calendar("cal_1", "Kerja", vec![], vec![]);
+    cal.provenance = Provenance::Google;
+    db.upsert_calendar(&cal).unwrap();
+
+    // Infinite all-day daily event
+    let mut allday_rec = sample_event("allday_inf", "cal_1", "Daily Note", "2026-12-01", "2026-12-02");
+    allday_rec.is_all_day = true;
+    allday_rec.rrule = Some("FREQ=DAILY".to_string());
+    allday_rec.provenance = Provenance::Google;
+    db.upsert_event(&allday_rec).unwrap();
+
+    let mut cals = HashMap::new();
+    cals.insert(cal.id.clone(), cal);
+    // 2026-12-01 00:00 WIB .. 2026-12-05 00:00 WIB == 2026-11-30T17:00Z .. 2026-12-04T17:00Z
+    let insts = expand_events(
+        &[allday_rec.clone()],
+        &[],
+        &cals,
+        Utc.with_ymd_and_hms(2026, 11, 30, 17, 0, 0).unwrap(),
+        Utc.with_ymd_and_hms(2026, 12, 4, 17, 0, 0).unwrap(),
+        chrono_tz::Asia::Jakarta,
+    );
+    assert_eq!(insts.len(), 4);
+    assert_eq!(insts[0].start_at, "2026-12-01");
+    assert_eq!(insts[3].start_at, "2026-12-04");
+
+    // Pull protection: while offline edit is queued, even newer remote change is skipped with 0 conflicts
+    db.enqueue_sync_ops(&[NewSyncQueueOp {
+        txn_group_id: "g_pull_lww".to_string(),
+        step_index: 0,
+        entity_type: SyncQueueEntity::Event,
+        entity_id: "allday_inf".to_string(),
+        action: SyncQueueAction::Patch,
+        payload_json: "{}".to_string(),
+    }])
+    .unwrap();
+
+    let mut remote_newer = allday_rec;
+    remote_newer.summary = "Remote Updated Daily Note".to_string();
+    remote_newer.updated_at = "2026-12-10T00:00:00Z".to_string();
+
+    let now = Utc.with_ymd_and_hms(2026, 12, 10, 1, 0, 0).unwrap();
+    let applied_while_queued =
+        apply_pulled_event_with_lww_check(&db, remote_newer.clone(), now).unwrap();
+    assert!(!applied_while_queued);
+    assert_eq!(db.get_event("allday_inf").unwrap().unwrap().summary, "Daily Note");
+    assert_eq!(db.count_open_conflicts().unwrap(), 0);
+    assert_eq!(db.count_pending_sync_ops().unwrap(), 1);
+
+    // Once queue drains, remote update applies cleanly
+    db.delete_sync_ops_for_entity(SyncQueueEntity::Event, "allday_inf").unwrap();
+    let applied_after_drain = apply_pulled_event_with_lww_check(&db, remote_newer, now).unwrap();
+    assert!(applied_after_drain);
+    assert_eq!(
+        db.get_event("allday_inf").unwrap().unwrap().summary,
+        "Remote Updated Daily Note"
+    );
+
+    // Explicit conflict record expires after 31 days
+    db.insert_conflict(
+        ConflictEntityType::Event,
+        "allday_inf",
+        "Expired conflict",
+        "{}",
+        "{}",
+        "test",
+        now,
+    )
+    .unwrap();
+    assert_eq!(db.count_open_conflicts().unwrap(), 1);
+    let pruned = db
+        .prune_expired_conflicts(&(now + chrono::Duration::days(31)).format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .unwrap();
+    assert_eq!(pruned, 1);
+    assert_eq!(db.count_open_conflicts().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn verifier_regression_blocked_txn_group_never_executes_subsequent_steps_and_empty_flush_returns_false() {
+    let db = Db::open_in_memory().unwrap();
+    let mut cal = sample_calendar("cal_g", "Work", vec![], vec![]);
+    cal.provenance = Provenance::Google;
+    db.upsert_calendar(&cal).unwrap();
+
+    let mut master = sample_event("g_m", "cal_g", "Series", "2026-12-01T02:00:00Z", "2026-12-01T03:00:00Z");
+    master.provenance = Provenance::Google;
+    master.rrule = Some("FREQ=DAILY;COUNT=5".to_string());
+    db.upsert_event(&master).unwrap();
+
+    let plan = plan_event_update(
+        &master,
+        None,
+        &[],
+        &UpdateEventInput {
+            event_id: "g_m".to_string(),
+            scope: EditScope::ThisAndFollowing,
+            instance_start: Some("2026-12-03T02:00:00Z".to_string()),
+            calendar_id: None,
+            summary: Some("Split Series".to_string()),
+            description: None,
+            location: None,
+            start_at: None,
+            end_at: None,
+            start_tz: None,
+            end_tz: None,
+            is_all_day: None,
+            color_id: None,
+            clear_color_id: None,
+            rrule: None,
+            clear_rrule: None,
+            use_default_reminders: None,
+            reminders_overrides: None,
+            attendees: None,
+            create_meet: None,
+            send_updates: None,
+            visibility: None,
+            transparency: None,
+        },
+        "2026-12-02T00:00:00Z",
+    )
+    .unwrap();
+    db.apply_split_plan(&plan).unwrap();
+
+    let post_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let post_c = post_count.clone();
+    let base = spawn_mock_http_server(move |method, _target, _body| {
+        let post_c = post_c.clone();
+        async move {
+            if method == "PATCH" {
+                (400, r#"{"error":{"code":400,"message":"Bad Request"}}"#.to_string())
+            } else {
+                post_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (200, r#"{"id":"should_never_happen"}"#.to_string())
+            }
+        }
+    })
+    .await;
+
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: format!("{base}/cal"),
+            tasks_base: format!("{base}/tasks"),
+            token_endpoint: format!("{base}/token"),
+        },
+    );
+
+    // Tick 1: Step 0 fails with 400 -> entire txn_group_id marked blocked, Step 1 does NOT execute.
+    let changed1 = engine.flush_queue("tok", Utc::now()).await.unwrap();
+    assert!(!changed1);
+    assert_eq!(post_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+    // Tick 2: list_pending_sync_ops excludes blocked txn_group_id so Step 1 NEVER runs!
+    assert!(db.list_pending_sync_ops().unwrap().is_empty());
+    let changed2 = engine.flush_queue("tok", Utc::now()).await.unwrap();
+    assert!(!changed2);
+    assert_eq!(post_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
+fn verifier_regression_lww_preserves_newer_local_edits_parses_frac_secs_cleans_txn_group_and_checks_tasks() {
+    let db = Db::open_in_memory().unwrap();
+    let mut cal = sample_calendar("cal_g", "Work", vec![], vec![]);
+    cal.provenance = Provenance::Google;
+    db.upsert_calendar(&cal).unwrap();
+
+    let mut ev = sample_event("g_ev_lww", "cal_g", "Newer Local Edit", "2026-12-02T09:00:00Z", "2026-12-02T10:00:00Z");
+    ev.provenance = Provenance::Google;
+    ev.updated_at = "2026-12-02T10:05:00Z".to_string();
+    db.upsert_event(&ev).unwrap();
+
+    db.enqueue_sync_ops(&[
+        NewSyncQueueOp {
+            txn_group_id: "grp_split_1".to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Event,
+            entity_id: "g_ev_lww".to_string(),
+            action: SyncQueueAction::Patch,
+            payload_json: "{}".to_string(),
+        },
+        NewSyncQueueOp {
+            txn_group_id: "grp_split_1".to_string(),
+            step_index: 1,
+            entity_type: SyncQueueEntity::Event,
+            entity_id: "local_orphan_step".to_string(),
+            action: SyncQueueAction::Create,
+            payload_json: "{}".to_string(),
+        },
+    ])
+    .unwrap();
+
+    // 1. Stale remote (10:00:00Z) MUST NOT overwrite queued local offline edit (10:05:00Z).
+    let mut stale_remote = ev.clone();
+    stale_remote.summary = "Stale Remote".to_string();
+    stale_remote.updated_at = "2026-12-02T10:00:00Z".to_string();
+    let applied = apply_pulled_event_with_lww_check(&db, stale_remote, Utc::now()).unwrap();
+    assert!(!applied);
+    assert_eq!(db.get_event("g_ev_lww").unwrap().unwrap().summary, "Newer Local Edit");
+    assert_eq!(db.count_pending_sync_ops().unwrap(), 2);
+
+    // 2. Even newer fractional-second remote (10:05:00.500Z > 10:05:00Z) MUST preserve queued local edit & whole txn_group!
+    let mut frac_remote = ev.clone();
+    frac_remote.summary = "Remote 500ms Newer".to_string();
+    frac_remote.updated_at = "2026-12-02T10:05:00.500Z".to_string();
+    let applied2 = apply_pulled_event_with_lww_check(&db, frac_remote.clone(), Utc::now()).unwrap();
+    assert!(!applied2);
+    assert_eq!(db.get_event("g_ev_lww").unwrap().unwrap().summary, "Newer Local Edit");
+    assert_eq!(db.count_pending_sync_ops().unwrap(), 2);
+    assert_eq!(db.count_open_conflicts().unwrap(), 0);
+
+    // Once queue drains, subsequent pull applies remote update cleanly.
+    db.delete_sync_txn_groups_for_entity(SyncQueueEntity::Event, "g_ev_lww").unwrap();
+    let applied_after_drain = apply_pulled_event_with_lww_check(&db, frac_remote, Utc::now()).unwrap();
+    assert!(applied_after_drain);
+    assert_eq!(db.get_event("g_ev_lww").unwrap().unwrap().summary, "Remote 500ms Newer");
+
+    // 3. Task pull protection preserves queued task edits regardless of remote timestamp!
+    db.upsert_task_list(&TaskListRecord {
+        id: "tl_g".to_string(),
+        title: "Tasks".to_string(),
+        is_default: true,
+        provenance: Provenance::Google,
+        updated_at: "2026-12-02T00:00:00Z".to_string(),
+        etag: None,
+        deleted_at: None,
+    })
+    .unwrap();
+    let local_task = TaskRecord {
+        id: "g_task_1".to_string(),
+        task_list_id: "tl_g".to_string(),
+        title: "Local Task Edit".to_string(),
+        notes: String::new(),
+        due_date: None,
+        status: TaskStatus::NeedsAction,
+        completed_at: None,
+        position: "1".to_string(),
+        parent_task_id: None,
+        provenance: Provenance::Google,
+        updated_at: "2026-12-02T12:00:00Z".to_string(),
+        etag: None,
+        deleted_at: None,
+    };
+    db.upsert_task(&local_task).unwrap();
+    db.enqueue_sync_ops(&[NewSyncQueueOp {
+        txn_group_id: "grp_task".to_string(),
+        step_index: 0,
+        entity_type: SyncQueueEntity::Task,
+        entity_id: "g_task_1".to_string(),
+        action: SyncQueueAction::Patch,
+        payload_json: "{}".to_string(),
+    }])
+    .unwrap();
+
+    let mut stale_task = local_task.clone();
+    stale_task.title = "Stale Remote Task".to_string();
+    stale_task.updated_at = "2026-12-02T11:59:59Z".to_string();
+    assert!(!apply_pulled_task_with_lww_check(&db, stale_task, Utc::now()).unwrap());
+    assert_eq!(db.get_task("g_task_1").unwrap().unwrap().title, "Local Task Edit");
+
+    let mut newer_task = local_task;
+    newer_task.title = "Remote Task Wins".to_string();
+    newer_task.updated_at = "2026-12-02T12:00:00.250Z".to_string();
+    assert!(!apply_pulled_task_with_lww_check(&db, newer_task.clone(), Utc::now()).unwrap());
+    assert_eq!(db.get_task("g_task_1").unwrap().unwrap().title, "Local Task Edit");
+    assert_eq!(db.count_pending_sync_ops().unwrap(), 1);
+    assert_eq!(db.count_open_conflicts().unwrap(), 0);
+
+    db.delete_sync_ops_for_entity(SyncQueueEntity::Task, "g_task_1").unwrap();
+    assert!(apply_pulled_task_with_lww_check(&db, newer_task, Utc::now()).unwrap());
+    assert_eq!(db.get_task("g_task_1").unwrap().unwrap().title, "Remote Task Wins");
+}
+
+#[test]
+fn verifier_regression_google_api_organizer_reminders_patch_clear_attendees_and_single_end_shift() {
+    // 1. High #4: organizer.self omitted => is_organizer == false
+    let guest_json = serde_json::json!({
+        "id": "g_inv_1",
+        "summary": "Boss Meeting",
+        "organizer": { "email": "boss@company.com", "displayName": "Boss" },
+        "start": { "dateTime": "2026-12-02T09:00:00Z", "timeZone": "UTC" },
+        "end": { "dateTime": "2026-12-02T10:00:00Z", "timeZone": "UTC" },
+        "attendees": [
+            { "email": "boss@company.com", "organizer": true, "responseStatus": "accepted" },
+            { "email": "me@company.com", "self": true, "responseStatus": "tentative" }
+        ]
+    });
+    let mut parsed_guest = parse_google_event_json(&guest_json, "cal_1", "UTC").unwrap();
+    assert!(!parsed_guest.is_organizer);
+    assert_eq!(parsed_guest.self_rsvp, RsvpStatus::Tentative);
+
+    // Non-organizer cannot split recurring series with ThisAndFollowing even for colorId
+    parsed_guest.rrule = Some("FREQ=WEEKLY".to_string());
+    let split_blocked = plan_event_update(
+        &parsed_guest,
+        None,
+        &[],
+        &UpdateEventInput {
+            event_id: "g_inv_1".to_string(),
+            scope: EditScope::ThisAndFollowing,
+            instance_start: Some("2026-12-09T09:00:00Z".to_string()),
+            calendar_id: None,
+            summary: None,
+            description: None,
+            location: None,
+            start_at: None,
+            end_at: None,
+            start_tz: None,
+            end_tz: None,
+            is_all_day: None,
+            color_id: Some("3".to_string()),
+            clear_color_id: None,
+            rrule: None,
+            clear_rrule: None,
+            use_default_reminders: None,
+            reminders_overrides: None,
+            attendees: None,
+            create_meet: None,
+            send_updates: None,
+            visibility: None,
+            transparency: None,
+        },
+        "2026-12-02T00:00:00Z",
+    );
+    assert!(split_blocked.is_err());
+
+    // 2. High #6 & Medium #16: useDefault=true omits overrides; PATCH sends null/[] for cleared color/rrule/attendees
+    let mut org_ev = sample_event("local_unsynced", "cal_1", "Team", "2026-12-02T09:00:00Z", "2026-12-02T10:00:00Z");
+    org_ev.provenance = Provenance::Google;
+    org_ev.use_default_reminders = false;
+    org_ev.reminders_overrides = vec![ReminderRule { method: ReminderMethod::Popup, minutes: 15 }];
+    org_ev.color_id = Some("5".to_string());
+    org_ev.rrule = Some("FREQ=WEEKLY".to_string());
+    org_ev.attendees = vec![
+        Attendee {
+            email: "me@company.com".to_string(),
+            display_name: Some("Me".to_string()),
+            response_status: RsvpStatus::Accepted,
+            organizer: true,
+            is_self: true,
+            optional: false,
+        },
+        Attendee {
+            email: "Guest@Company.com".to_string(),
+            display_name: Some("Guest".to_string()),
+            response_status: RsvpStatus::Accepted,
+            organizer: false,
+            is_self: false,
+            optional: false,
+        },
+    ];
+
+    // High #7 + #8: editing local_* enqueues Patch (not 2nd Create), merges attendees case-insensitively, clears overrides when use_default=true
+    let update_plan = plan_event_update(
+        &org_ev,
+        None,
+        &[],
+        &UpdateEventInput {
+            event_id: "local_unsynced".to_string(),
+            scope: EditScope::All,
+            instance_start: None,
+            calendar_id: None,
+            summary: Some("Team Updated".to_string()),
+            description: None,
+            location: None,
+            start_at: None,
+            end_at: None,
+            start_tz: None,
+            end_tz: None,
+            is_all_day: None,
+            color_id: None,
+            clear_color_id: Some(true),
+            rrule: None,
+            clear_rrule: Some(true),
+            use_default_reminders: Some(true),
+            reminders_overrides: None,
+            attendees: Some(vec![
+                AttendeeInput { email: "me@company.com".to_string(), display_name: None, optional: None },
+                AttendeeInput { email: "guest@company.com".to_string(), display_name: None, optional: Some(true) },
+            ]),
+            create_meet: None,
+            send_updates: None,
+            visibility: None,
+            transparency: None,
+        },
+        "2026-12-02T01:00:00Z",
+    )
+    .unwrap();
+    assert_eq!(update_plan.queue_ops[0].action, SyncQueueAction::Patch);
+    let updated_ev = &update_plan.upsert_events[0];
+    assert!(updated_ev.reminders_overrides.is_empty());
+    assert!(updated_ev.attendees[0].organizer && updated_ev.attendees[0].is_self);
+    assert_eq!(updated_ev.attendees[1].response_status, RsvpStatus::Accepted);
+    assert!(updated_ev.attendees[1].optional);
+
+    let post_json = event_to_google_json(updated_ev, false);
+    assert_eq!(post_json["reminders"]["useDefault"], true);
+    assert!(post_json["reminders"].get("overrides").is_none());
+
+    let mut cleared_ev = updated_ev.clone();
+    cleared_ev.attendees.clear();
+    let patch_json = event_to_google_patch_json(&cleared_ev, false);
+    assert!(patch_json["colorId"].is_null());
+    assert_eq!(patch_json["recurrence"], serde_json::json!([]));
+    assert_eq!(patch_json["attendees"], serde_json::json!([]));
+
+    // 3. High #9: Single RSVP and all-day Single update both shift exc.end_at properly
+    let mut rec_timed = sample_event("g_rec_timed", "cal_1", "Standup", "2026-12-01T09:00:00Z", "2026-12-01T10:00:00Z");
+    rec_timed.rrule = Some("FREQ=WEEKLY".to_string());
+    let rsvp_plan = plan_event_rsvp(
+        &rec_timed,
+        None,
+        Some("2026-12-15T09:00:00Z"),
+        RsvpStatus::Declined,
+        EditScope::Single,
+        "2026-12-02T00:00:00Z",
+    )
+    .unwrap();
+    assert_eq!(rsvp_plan.upsert_events[0].start_at, "2026-12-15T09:00:00Z");
+    assert_eq!(rsvp_plan.upsert_events[0].end_at, "2026-12-15T10:00:00Z");
+
+    let mut rec_allday = sample_event("g_rec_allday", "cal_1", "Sprint", "2026-12-01", "2026-12-03");
+    rec_allday.is_all_day = true;
+    rec_allday.rrule = Some("FREQ=WEEKLY".to_string());
+    let ad_plan = plan_event_update(
+        &rec_allday,
+        None,
+        &[],
+        &UpdateEventInput {
+            event_id: "g_rec_allday".to_string(),
+            scope: EditScope::Single,
+            instance_start: Some("2026-12-15".to_string()),
+            calendar_id: None,
+            summary: Some("Sprint 2".to_string()),
+            description: None,
+            location: None,
+            start_at: None,
+            end_at: None,
+            start_tz: None,
+            end_tz: None,
+            is_all_day: None,
+            color_id: None,
+            clear_color_id: None,
+            rrule: None,
+            clear_rrule: None,
+            use_default_reminders: None,
+            reminders_overrides: None,
+            attendees: None,
+            create_meet: None,
+            send_updates: None,
+            visibility: None,
+            transparency: None,
+        },
+        "2026-12-02T00:00:00Z",
+    )
+    .unwrap();
+    assert_eq!(ad_plan.upsert_events[0].start_at, "2026-12-15");
+    assert_eq!(ad_plan.upsert_events[0].end_at, "2026-12-17");
+}
+
+#[tokio::test]
+async fn verifier_regression_8digit_exdate_demo_wiped_suppression_migrate_no_tasklist_and_401_auth_err() {
+    let db = Db::open_in_memory().unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 2, 8, 0, 0).unwrap();
+    db.ensure_demo_seed_if_empty(now).unwrap();
+
+    // Medium #13: delete_all_demo_data writes valid demo_wiped=true so demo doesn't re-seed!
+    db.delete_all_demo_data().unwrap();
+    assert!(!db.ensure_demo_seed_if_empty(now).unwrap());
+
+    // Medium #14: migrate_local_to_google works when local_tasks is empty and no Google task_list exists
+    let local_cal = sample_calendar("local_c", "Lokal", vec![], vec![]);
+    db.upsert_calendar(&local_cal).unwrap();
+    db.upsert_event(&sample_event("local_e", "local_c", "Acara", "2026-12-03T02:00:00Z", "2026-12-03T03:00:00Z")).unwrap();
+    let mut g_cal = sample_calendar("g_cal", "Google", vec![], vec![]);
+    g_cal.provenance = Provenance::Google;
+    g_cal.is_primary = true;
+    db.upsert_calendar(&g_cal).unwrap();
+
+    let mig = migrate_local_to_google(&db).unwrap();
+    assert_eq!(mig.migrated_events, 1);
+    assert_eq!(mig.migrated_tasks, 0);
+
+    // Medium #16: 8-digit YYYYMMDD EXDATE on all-day event excludes that occurrence
+    let mut ad = sample_event("ad_ex", "g_cal", "Daily", "2026-12-01", "2026-12-02");
+    ad.is_all_day = true;
+    ad.rrule = Some("FREQ=DAILY;COUNT=3".to_string());
+    ad.exdate = vec!["20261202".to_string()];
+    let mut cals = HashMap::new();
+    cals.insert(g_cal.id.clone(), g_cal);
+    let insts = expand_events(
+        &[ad],
+        &[],
+        &cals,
+        Utc.with_ymd_and_hms(2026, 11, 30, 17, 0, 0).unwrap(),
+        Utc.with_ymd_and_hms(2026, 12, 4, 17, 0, 0).unwrap(),
+        chrono_tz::Asia::Jakarta,
+    );
+    let dates: Vec<&str> = insts.iter().map(|i| i.start_at.as_str()).collect();
+    assert_eq!(dates, vec!["2026-12-01", "2026-12-03"]);
+
+    // Medium #15: pull_all surfaces 401 as AppErrorCode::Auth
+    let base = spawn_mock_http_server(|_m, _t, _b| async {
+        (401, r#"{"error":{"code":401,"message":"Invalid Credentials"}}"#.to_string())
+    })
+    .await;
+    let engine = SyncEngine::new(
+        db,
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: format!("{base}/cal"),
+            tasks_base: format!("{base}/tasks"),
+            token_endpoint: format!("{base}/token"),
+        },
+    );
+    let err = engine.pull_all("revoked_tok", None, Utc::now()).await.unwrap_err();
+    assert_eq!(err.code, AppErrorCode::Auth);
+}
+
+#[test]
+fn batch2_visibility_and_transparency_round_trip() {
+    assert_eq!(normalize_visibility(Some("public")), "public");
+    assert_eq!(normalize_visibility(Some("private")), "private");
+    assert_eq!(normalize_visibility(Some("bogus")), "default");
+    assert_eq!(normalize_visibility(None), "default");
+
+    assert_eq!(normalize_transparency(Some("transparent")), "transparent");
+    assert_eq!(normalize_transparency(Some("opaque")), "opaque");
+    assert_eq!(normalize_transparency(Some("bogus")), "opaque");
+    assert_eq!(normalize_transparency(None), "opaque");
+
+    let cal = sample_calendar("cal_v", "Work", vec![], vec![]);
+    let mut ev = sample_event(
+        "ev_vis",
+        "cal_v",
+        "Private Focus Block",
+        "2026-12-03T09:00:00Z",
+        "2026-12-03T10:00:00Z",
+    );
+    ev.visibility = "private".to_string();
+    ev.transparency = "transparent".to_string();
+
+    let inst = build_event_instance(&ev, Some(&cal), false, false);
+    assert_eq!(inst.visibility, "private");
+    assert_eq!(inst.transparency, "transparent");
+
+    let post_json = event_to_google_json(&ev, false);
+    assert_eq!(post_json["visibility"], "private");
+    assert_eq!(post_json["transparency"], "transparent");
+
+    let plan = plan_event_update(
+        &ev,
+        None,
+        &[],
+        &UpdateEventInput {
+            event_id: "ev_vis".to_string(),
+            scope: EditScope::All,
+            instance_start: None,
+            calendar_id: None,
+            summary: None,
+            description: None,
+            location: None,
+            start_at: None,
+            end_at: None,
+            start_tz: None,
+            end_tz: None,
+            is_all_day: None,
+            color_id: None,
+            clear_color_id: None,
+            rrule: None,
+            clear_rrule: None,
+            use_default_reminders: None,
+            reminders_overrides: None,
+            attendees: None,
+            create_meet: None,
+            send_updates: None,
+            visibility: Some("public".to_string()),
+            transparency: Some("opaque".to_string()),
+        },
+        "2026-12-03T00:00:00Z",
+    )
+    .unwrap();
+    let updated = &plan.upsert_events[0];
+    assert_eq!(updated.visibility, "public");
+    assert_eq!(updated.transparency, "opaque");
+
+    let patch_json = event_to_google_patch_json(updated, false);
+    assert_eq!(patch_json["visibility"], "public");
+    assert_eq!(patch_json["transparency"], "opaque");
+
+    let parsed = parse_google_event_json(
+        &serde_json::json!({
+            "id": "g_vis_1",
+            "summary": "Public Free",
+            "start": { "dateTime": "2026-12-03T09:00:00Z", "timeZone": "UTC" },
+            "end": { "dateTime": "2026-12-03T10:00:00Z", "timeZone": "UTC" },
+            "visibility": "private",
+            "transparency": "transparent"
+        }),
+        "cal_v",
+        "UTC",
+    )
+    .unwrap();
+    assert_eq!(parsed.visibility, "private");
+    assert_eq!(parsed.transparency, "transparent");
+
+    // Non-organizer cannot mutate visibility/transparency
+    let mut guest_ev = ev;
+    guest_ev.is_organizer = false;
+    guest_ev.guests_can_modify = false;
+    let blocked = plan_event_update(
+        &guest_ev,
+        None,
+        &[],
+        &UpdateEventInput {
+            event_id: "ev_vis".to_string(),
+            scope: EditScope::All,
+            instance_start: None,
+            calendar_id: None,
+            summary: None,
+            description: None,
+            location: None,
+            start_at: None,
+            end_at: None,
+            start_tz: None,
+            end_tz: None,
+            is_all_day: None,
+            color_id: None,
+            clear_color_id: None,
+            rrule: None,
+            clear_rrule: None,
+            use_default_reminders: None,
+            reminders_overrides: None,
+            attendees: None,
+            create_meet: None,
+            send_updates: None,
+            visibility: Some("public".to_string()),
+            transparency: None,
+        },
+        "2026-12-03T00:00:00Z",
+    );
+    assert!(blocked.is_err());
+}
+
+
+#[test]
+fn app_settings_patch_clears_header_title_on_explicit_null_and_empty_but_preserves_on_omit() {
+    use gcalendar_lib::models::{AppSettings, AppSettingsPatch};
+
+    let mut settings = AppSettings::default();
+    assert_eq!(settings.header_title, None);
+
+    let patch_set: AppSettingsPatch =
+        serde_json::from_str(r#"{"headerTitle":"  Tim Kerja Kami  "}"#).unwrap();
+    settings.apply_patch(patch_set);
+    assert_eq!(settings.header_title.as_deref(), Some("Tim Kerja Kami"));
+
+    let patch_omit: AppSettingsPatch = serde_json::from_str(r#"{"snoozeMinutes":15}"#).unwrap();
+    settings.apply_patch(patch_omit);
+    assert_eq!(settings.header_title.as_deref(), Some("Tim Kerja Kami"));
+    assert_eq!(settings.snooze_minutes, 15);
+
+    let patch_null: AppSettingsPatch = serde_json::from_str(r#"{"headerTitle":null}"#).unwrap();
+    settings.apply_patch(patch_null);
+    assert_eq!(settings.header_title, None);
+
+    let long_name = "A".repeat(40);
+    let patch_long: AppSettingsPatch =
+        serde_json::from_str(&format!(r#"{{"headerTitle":"{long_name}"}}"#)).unwrap();
+    settings.apply_patch(patch_long);
+    assert_eq!(settings.header_title.as_ref().map(|s| s.chars().count()), Some(32));
+
+    let patch_empty: AppSettingsPatch = serde_json::from_str(r#"{"headerTitle":"   "}"#).unwrap();
+    settings.apply_patch(patch_empty);
+    assert_eq!(settings.header_title, None);
+}
+
+#[tokio::test]
+async fn batch4_concurrent_quick_add_create_and_edit_remap_drains_without_clobber() {
+    let db = Db::open_in_memory().unwrap();
+    let mut cal = sample_calendar("cal_sync", "Primary", vec![], vec![]);
+    cal.provenance = Provenance::Google;
+    db.upsert_calendar(&cal).unwrap();
+
+    let mut initial_ev = sample_event(
+        "local_qa_1",
+        "cal_sync",
+        "Quick Title",
+        "2026-12-03T02:00:00Z",
+        "2026-12-03T03:00:00Z",
+    );
+    initial_ev.provenance = Provenance::Google;
+    initial_ev.etag = None;
+    db.upsert_event(&initial_ev).unwrap();
+
+    // Queue Create (simulating quick-add already sent/in-flight)
+    db.enqueue_sync_ops(&[NewSyncQueueOp {
+        txn_group_id: "grp_create".to_string(),
+        step_index: 0,
+        entity_type: SyncQueueEntity::Event,
+        entity_id: "local_qa_1".to_string(),
+        action: SyncQueueAction::Create,
+        payload_json: serde_json::json!({
+            "calendarId": "cal_sync",
+            "event": initial_ev,
+            "createMeet": false,
+            "sendUpdates": null,
+        })
+        .to_string(),
+    }])
+    .unwrap();
+
+    // Simulate concurrent user edit on stale local_qa_1 while Create is in flight
+    let mut edited_ev = initial_ev.clone();
+    edited_ev.summary = "Updated From Editor".to_string();
+    edited_ev.location = "Room 302".to_string();
+    edited_ev.updated_at = "2026-12-03T00:01:00Z".to_string();
+    db.upsert_event(&edited_ev).unwrap();
+    db.enqueue_sync_ops(&[NewSyncQueueOp {
+        txn_group_id: "grp_edit".to_string(),
+        step_index: 0,
+        entity_type: SyncQueueEntity::Event,
+        entity_id: "local_qa_1".to_string(),
+        action: SyncQueueAction::Patch,
+        payload_json: serde_json::json!({
+            "calendarId": "cal_sync",
+            "event": edited_ev,
+            "createMeet": false,
+            "sendUpdates": null,
+            "expectedEtag": null,
+        })
+        .to_string(),
+    }])
+    .unwrap();
+
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String, String)>::new()));
+    let calls_c = calls.clone();
+
+    let base = spawn_mock_http_server(move |method, target, body| {
+        let calls_c = calls_c.clone();
+        async move {
+            calls_c
+                .lock()
+                .unwrap()
+                .push((method.clone(), target.clone(), body.clone()));
+            if method == "POST" && target.ends_with("/calendars/cal_sync/events") {
+                return (
+                    200,
+                    serde_json::json!({
+                        "id": "g_qa_1",
+                        "etag": "\"etag_v1\"",
+                        "summary": "Quick Title",
+                        "status": "confirmed",
+                        "start": { "dateTime": "2026-12-03T02:00:00Z", "timeZone": "Asia/Jakarta" },
+                        "end": { "dateTime": "2026-12-03T03:00:00Z", "timeZone": "Asia/Jakarta" },
+                        "conferenceData": {
+                            "entryPoints": [{ "entryPointType": "video", "uri": "https://meet.google.com/qa-sync-ok" }]
+                        },
+                        "updated": "2026-12-03T00:00:30Z"
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "PATCH" && target.ends_with("/calendars/cal_sync/events/g_qa_1") {
+                return (
+                    200,
+                    serde_json::json!({
+                        "id": "g_qa_1",
+                        "etag": "\"etag_v2\"",
+                        "summary": "Updated From Editor",
+                        "location": "Room 302",
+                        "status": "confirmed",
+                        "start": { "dateTime": "2026-12-03T02:00:00Z", "timeZone": "Asia/Jakarta" },
+                        "end": { "dateTime": "2026-12-03T03:00:00Z", "timeZone": "Asia/Jakarta" },
+                        "conferenceData": {
+                            "entryPoints": [{ "entryPointType": "video", "uri": "https://meet.google.com/qa-sync-ok" }]
+                        },
+                        "updated": "2026-12-03T00:01:05Z"
+                    })
+                    .to_string(),
+                );
+            }
+            (404, "unexpected".to_string())
+        }
+    })
+    .await;
+
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: base.clone(),
+            tasks_base: base,
+            token_endpoint: "http://127.0.0.1:0/token".to_string(),
+        },
+    );
+
+    let now = Utc.with_ymd_and_hms(2026, 12, 3, 0, 2, 0).unwrap();
+    let outcome = engine.flush_queue_with_remaps("tok", now).await.unwrap();
+    assert!(outcome.executed_any);
+    assert_eq!(
+        outcome.remaps,
+        vec![EntityRemappedPayload {
+            entity_type: "event".to_string(),
+            old_id: "local_qa_1".to_string(),
+            new_id: "g_qa_1".to_string(),
+            calendar_id: Some("cal_sync".to_string()),
+        }]
+    );
+    assert_eq!(db.resolve_event_id("local_qa_1"), "g_qa_1");
+    assert_eq!(db.count_pending_sync_ops().unwrap(), 0);
+
+    let final_ev = db.get_event("g_qa_1").unwrap().unwrap();
+    assert_eq!(final_ev.summary, "Updated From Editor");
+    assert_eq!(final_ev.location, "Room 302");
+    assert_eq!(final_ev.etag.as_deref(), Some("\"etag_v2\""));
+    assert_eq!(
+        final_ev.conference_url.as_deref(),
+        Some("https://meet.google.com/qa-sync-ok")
+    );
+
+    let recorded = calls.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].0, "POST");
+    assert_eq!(recorded[1].0, "PATCH");
+    assert!(recorded[1].1.ends_with("/calendars/cal_sync/events/g_qa_1"));
+    assert!(recorded[1].2.contains("Updated From Editor"));
+}
+
+#[tokio::test]
+async fn batch4_stale_id_split_plan_duplicate_remap_and_inflight_delete_and_orphan_patch() {
+    let db = Db::open_in_memory().unwrap();
+    let mut cal = sample_calendar("cal_1", "Primary", vec![], vec![]);
+    cal.provenance = Provenance::Google;
+    db.upsert_calendar(&cal).unwrap();
+
+    // 1. Duplicate-row safety during remap_event_id and transitive resolve_event_id/task_id
+    let mut local_dup = sample_event(
+        "local_dup_1",
+        "cal_1",
+        "Local Copy",
+        "2026-12-03T04:00:00Z",
+        "2026-12-03T05:00:00Z",
+    );
+    local_dup.provenance = Provenance::Google;
+    let mut pulled_dup = local_dup.clone();
+    pulled_dup.id = "g_dup_1".to_string();
+    pulled_dup.etag = Some("\"e_dup\"".to_string());
+    db.upsert_event(&local_dup).unwrap();
+    db.upsert_event(&pulled_dup).unwrap();
+    db.insert_snoozed_reminder("local_dup_1", "2026-12-03T04:00:00Z", "2026-12-03T03:55:00Z")
+        .unwrap();
+
+    db.remap_event_id("local_dup_1", "g_dup_1").unwrap();
+    db.remap_event_id("g_dup_1", "g_dup_2").unwrap();
+    assert_eq!(db.resolve_event_id("local_dup_1"), "g_dup_2");
+    assert!(db.get_event("local_dup_1").unwrap().is_none());
+    assert!(db.get_event("g_dup_2").unwrap().is_some());
+
+    let tl = TaskListRecord {
+        id: "tl_1".to_string(),
+        title: "My Tasks".to_string(),
+        is_default: true,
+        etag: None,
+        provenance: Provenance::Google,
+        updated_at: "2026-12-03T00:00:00Z".to_string(),
+        deleted_at: None,
+    };
+    db.upsert_task_list(&tl).unwrap();
+    let mut t1 = TaskRecord {
+        id: "local_t_dup".to_string(),
+        task_list_id: "tl_1".to_string(),
+        title: "T1".to_string(),
+        notes: String::new(),
+        due_date: None,
+        status: TaskStatus::NeedsAction,
+        completed_at: None,
+        position: "001".to_string(),
+        parent_task_id: None,
+        etag: None,
+        provenance: Provenance::Google,
+        updated_at: "2026-12-03T00:00:00Z".to_string(),
+        deleted_at: None,
+    };
+    let mut t2 = t1.clone();
+    t2.id = "g_t_dup".to_string();
+    db.upsert_task(&t1).unwrap();
+    db.upsert_task(&t2).unwrap();
+    db.remap_task_id("local_t_dup", "g_t_dup").unwrap();
+    assert_eq!(db.resolve_task_id("local_t_dup"), "g_t_dup");
+    assert!(db.get_task("g_t_dup").unwrap().is_some());
+
+    // 2. apply_split_plan targeting stale local_ev_s AFTER remap adopts etag + rewrites payload
+    let mut pre_remap = sample_event(
+        "local_ev_s",
+        "cal_1",
+        "Before Remap",
+        "2026-12-04T04:00:00Z",
+        "2026-12-04T05:00:00Z",
+    );
+    pre_remap.provenance = Provenance::Google;
+    pre_remap.etag = None;
+    db.upsert_event(&pre_remap).unwrap();
+
+    // Plan computed BEFORE remap
+    let stale_plan = plan_event_update(
+        &pre_remap,
+        None,
+        &[],
+        &UpdateEventInput {
+            event_id: "local_ev_s".to_string(),
+            scope: EditScope::All,
+            instance_start: None,
+            calendar_id: None,
+            summary: Some("Edited Concurrent".to_string()),
+            description: None,
+            location: None,
+            start_at: None,
+            end_at: None,
+            start_tz: None,
+            end_tz: None,
+            is_all_day: None,
+            color_id: None,
+            clear_color_id: None,
+            rrule: None,
+            clear_rrule: None,
+            use_default_reminders: None,
+            reminders_overrides: None,
+            attendees: None,
+            create_meet: None,
+            send_updates: None,
+            visibility: None,
+            transparency: None,
+        },
+        "2026-12-03T00:05:00Z",
+    )
+    .unwrap();
+
+    // Meanwhile sync worker remaps + updates etag
+    db.remap_event_id("local_ev_s", "g_ev_s").unwrap();
+    let mut post_remap_ev = db.get_event("g_ev_s").unwrap().unwrap();
+    post_remap_ev.etag = Some("\"adopted_etag\"".to_string());
+    db.upsert_event(&post_remap_ev).unwrap();
+
+    db.apply_split_plan(&stale_plan).unwrap();
+    let final_split_ev = db.get_event("g_ev_s").unwrap().unwrap();
+    assert_eq!(final_split_ev.summary, "Edited Concurrent");
+    assert_eq!(final_split_ev.etag.as_deref(), Some("\"adopted_etag\""));
+    let pending = db.list_pending_sync_ops().unwrap();
+    let split_op = pending.iter().find(|o| o.entity_id == "g_ev_s").unwrap();
+    let split_json: serde_json::Value = serde_json::from_str(&split_op.payload_json).unwrap();
+    assert_eq!(split_json["expectedEtag"], "\"adopted_etag\"");
+    assert_eq!(split_json["event"]["id"], "g_ev_s");
+    db.delete_sync_op(&split_op.id).unwrap();
+
+    // 3. Soft-deleted local_* while Create is queued + Patch without Create recovery
+    let mut del_ev = sample_event(
+        "local_del_1",
+        "cal_1",
+        "Deleted Quick",
+        "2026-12-05T04:00:00Z",
+        "2026-12-05T05:00:00Z",
+    );
+    del_ev.provenance = Provenance::Google;
+    db.upsert_event(&del_ev).unwrap();
+    db.enqueue_sync_ops(&[NewSyncQueueOp {
+        txn_group_id: "grp_del_inflight".to_string(),
+        step_index: 0,
+        entity_type: SyncQueueEntity::Event,
+        entity_id: "local_del_1".to_string(),
+        action: SyncQueueAction::Create,
+        payload_json: serde_json::json!({
+            "calendarId": "cal_1",
+            "event": del_ev,
+            "createMeet": false,
+            "sendUpdates": null,
+        })
+        .to_string(),
+    }])
+    .unwrap();
+    db.soft_delete_event("local_del_1", "2026-12-03T01:00:00Z")
+        .unwrap();
+
+    let mut orphan_patch_ev = sample_event(
+        "local_orphan_1",
+        "cal_1",
+        "Recovered Create",
+        "2026-12-06T04:00:00Z",
+        "2026-12-06T05:00:00Z",
+    );
+    orphan_patch_ev.provenance = Provenance::Google;
+    db.upsert_event(&orphan_patch_ev).unwrap();
+    db.enqueue_sync_ops(&[NewSyncQueueOp {
+        txn_group_id: "grp_orphan_patch".to_string(),
+        step_index: 0,
+        entity_type: SyncQueueEntity::Event,
+        entity_id: "local_orphan_1".to_string(),
+        action: SyncQueueAction::Patch,
+        payload_json: serde_json::json!({
+            "calendarId": "cal_1",
+            "event": orphan_patch_ev,
+            "createMeet": false,
+            "sendUpdates": null,
+            "expectedEtag": null,
+        })
+        .to_string(),
+    }])
+    .unwrap();
+
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let calls_c = calls.clone();
+    let base = spawn_mock_http_server(move |method, target, body| {
+        let calls_c = calls_c.clone();
+        async move {
+            calls_c.lock().unwrap().push((method.clone(), target.clone()));
+            if method == "POST" && target.ends_with("/calendars/cal_1/events") {
+                if body.contains("Deleted Quick") {
+                    return (
+                        200,
+                        serde_json::json!({
+                            "id": "g_del_1",
+                            "etag": "\"ed1\"",
+                            "summary": "Deleted Quick",
+                            "status": "confirmed",
+                            "start": { "dateTime": "2026-12-05T04:00:00Z", "timeZone": "Asia/Jakarta" },
+                            "end": { "dateTime": "2026-12-05T05:00:00Z", "timeZone": "Asia/Jakarta" },
+                            "updated": "2026-12-03T01:00:00Z"
+                        })
+                        .to_string(),
+                    );
+                }
+                return (
+                    200,
+                    serde_json::json!({
+                        "id": "g_orphan_1",
+                        "etag": "\"eo1\"",
+                        "summary": "Recovered Create",
+                        "status": "confirmed",
+                        "start": { "dateTime": "2026-12-06T04:00:00Z", "timeZone": "Asia/Jakarta" },
+                        "end": { "dateTime": "2026-12-06T05:00:00Z", "timeZone": "Asia/Jakarta" },
+                        "updated": "2026-12-03T01:00:00Z"
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "DELETE" && target.ends_with("/calendars/cal_1/events/g_del_1") {
+                return (204, String::new());
+            }
+            (404, "unexpected".to_string())
+        }
+    })
+    .await;
+
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: base.clone(),
+            tasks_base: base,
+            token_endpoint: "http://127.0.0.1:0/token".to_string(),
+        },
+    );
+    let now = Utc.with_ymd_and_hms(2026, 12, 3, 2, 0, 0).unwrap();
+    let outcome = engine.flush_queue_with_remaps("tok", now).await.unwrap();
+    assert!(outcome.executed_any);
+    assert!(db.get_event("g_del_1").unwrap().is_none());
+    assert!(db.get_event("g_orphan_1").unwrap().is_some());
+
+    let log = calls.lock().unwrap();
+    assert!(log
+        .iter()
+        .any(|(m, t)| m == "DELETE" && t.ends_with("/calendars/cal_1/events/g_del_1")));
+    assert!(!log.iter().any(|(m, _)| m == "PATCH"));
+    t1.deleted_at = None;
+    let _ = t1;
+}
+
+#[tokio::test]
+async fn batch4_cross_calendar_move_allday_patch_nulls_and_deferred_patch_before_create() {
+    let db = Db::open_in_memory().unwrap();
+    let mut cal_a = sample_calendar("cal_a", "Cal A", vec![], vec![]);
+    cal_a.provenance = Provenance::Google;
+    let mut cal_b = sample_calendar("cal_b", "Cal B", vec![], vec![]);
+    cal_b.provenance = Provenance::Google;
+    db.upsert_calendar(&cal_a).unwrap();
+    db.upsert_calendar(&cal_b).unwrap();
+
+    // 1. Cross-calendar move + timed -> all-day PATCH nullification
+    let mut ev_mv = sample_event(
+        "g_mv_1",
+        "cal_a",
+        "Move & Make AllDay",
+        "2026-12-08T02:00:00Z",
+        "2026-12-08T03:00:00Z",
+    );
+    ev_mv.provenance = Provenance::Google;
+    ev_mv.etag = Some("\"old_etag\"".to_string());
+    db.upsert_event(&ev_mv).unwrap();
+
+    let move_plan = plan_event_update(
+        &ev_mv,
+        None,
+        &[],
+        &UpdateEventInput {
+            event_id: "g_mv_1".to_string(),
+            scope: EditScope::All,
+            instance_start: None,
+            calendar_id: Some("cal_b".to_string()),
+            summary: None,
+            description: None,
+            location: None,
+            start_at: Some("2026-12-08T00:00:00Z".to_string()),
+            end_at: Some("2026-12-09T00:00:00Z".to_string()),
+            start_tz: None,
+            end_tz: None,
+            is_all_day: Some(true),
+            color_id: None,
+            clear_color_id: None,
+            rrule: None,
+            clear_rrule: None,
+            use_default_reminders: None,
+            reminders_overrides: None,
+            attendees: None,
+            create_meet: None,
+            send_updates: None,
+            visibility: None,
+            transparency: None,
+        },
+        "2026-12-03T00:00:00Z",
+    )
+    .unwrap();
+
+    let updated_mv = &move_plan.upsert_events[0];
+    assert!(updated_mv.is_all_day);
+    assert_eq!(updated_mv.start_at, "2026-12-08");
+    assert_eq!(updated_mv.end_at, "2026-12-09");
+
+    let patch_allday_json = event_to_google_patch_json(updated_mv, false);
+    assert_eq!(patch_allday_json["start"]["date"], "2026-12-08");
+    assert_eq!(patch_allday_json["start"]["dateTime"], serde_json::Value::Null);
+    assert_eq!(patch_allday_json["start"]["timeZone"], serde_json::Value::Null);
+    let create_allday_json = event_to_google_json(updated_mv, false);
+    assert_eq!(create_allday_json["start"], serde_json::json!({ "date": "2026-12-08" }));
+
+    let mut timed_ev = updated_mv.clone();
+    timed_ev.is_all_day = false;
+    timed_ev.start_at = "2026-12-08T02:00:00Z".to_string();
+    timed_ev.end_at = "2026-12-08T03:00:00Z".to_string();
+    let patch_timed_json = event_to_google_patch_json(&timed_ev, false);
+    assert_eq!(patch_timed_json["start"]["date"], serde_json::Value::Null);
+    assert_eq!(patch_timed_json["start"]["dateTime"], "2026-12-08T02:00:00Z");
+
+    db.apply_split_plan(&move_plan).unwrap();
+
+    // 2. Patch inserted BEFORE Create for same local_* -> must defer Patch until Create remaps!
+    let mut ev_def = sample_event(
+        "local_def_1",
+        "cal_a",
+        "Edited Before Create Order",
+        "2026-12-09T02:00:00Z",
+        "2026-12-09T03:00:00Z",
+    );
+    ev_def.provenance = Provenance::Google;
+    db.upsert_event(&ev_def).unwrap();
+    db.enqueue_sync_ops(&[NewSyncQueueOp {
+        txn_group_id: "grp_patch_first".to_string(),
+        step_index: 0,
+        entity_type: SyncQueueEntity::Event,
+        entity_id: "local_def_1".to_string(),
+        action: SyncQueueAction::Patch,
+        payload_json: serde_json::json!({
+            "calendarId": "cal_a",
+            "event": ev_def,
+            "createMeet": false,
+            "sendUpdates": null,
+            "expectedEtag": null,
+        })
+        .to_string(),
+    }])
+    .unwrap();
+    db.enqueue_sync_ops(&[NewSyncQueueOp {
+        txn_group_id: "grp_create_second".to_string(),
+        step_index: 0,
+        entity_type: SyncQueueEntity::Event,
+        entity_id: "local_def_1".to_string(),
+        action: SyncQueueAction::Create,
+        payload_json: serde_json::json!({
+            "calendarId": "cal_a",
+            "event": ev_def,
+            "createMeet": false,
+            "sendUpdates": null,
+        })
+        .to_string(),
+    }])
+    .unwrap();
+
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let calls_c = calls.clone();
+    let base = spawn_mock_http_server(move |method, target, _body| {
+        let calls_c = calls_c.clone();
+        async move {
+            calls_c.lock().unwrap().push((method.clone(), target.clone()));
+            if method == "POST" && target.contains("/calendars/cal_a/events/g_mv_1/move") {
+                return (
+                    200,
+                    serde_json::json!({
+                        "id": "g_mv_1",
+                        "etag": "\"moved_etag\"",
+                        "summary": "Move & Make AllDay",
+                        "status": "confirmed",
+                        "start": { "dateTime": "2026-12-08T02:00:00Z", "timeZone": "Asia/Jakarta" },
+                        "end": { "dateTime": "2026-12-08T03:00:00Z", "timeZone": "Asia/Jakarta" },
+                        "updated": "2026-12-03T00:01:00Z"
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "PATCH" && target.ends_with("/calendars/cal_b/events/g_mv_1") {
+                return (
+                    200,
+                    serde_json::json!({
+                        "id": "g_mv_1",
+                        "etag": "\"final_moved_etag\"",
+                        "summary": "Move & Make AllDay",
+                        "status": "confirmed",
+                        "start": { "date": "2026-12-08" },
+                        "end": { "date": "2026-12-09" },
+                        "updated": "2026-12-03T00:02:00Z"
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "POST" && target.ends_with("/calendars/cal_a/events") {
+                return (
+                    200,
+                    serde_json::json!({
+                        "id": "g_def_1",
+                        "etag": "\"d1\"",
+                        "summary": "Edited Before Create Order",
+                        "status": "confirmed",
+                        "start": { "dateTime": "2026-12-09T02:00:00Z", "timeZone": "Asia/Jakarta" },
+                        "end": { "dateTime": "2026-12-09T03:00:00Z", "timeZone": "Asia/Jakarta" },
+                        "updated": "2026-12-03T00:01:00Z"
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "PATCH" && target.ends_with("/calendars/cal_a/events/g_def_1") {
+                return (
+                    200,
+                    serde_json::json!({
+                        "id": "g_def_1",
+                        "etag": "\"d2\"",
+                        "summary": "Edited Before Create Order",
+                        "status": "confirmed",
+                        "start": { "dateTime": "2026-12-09T02:00:00Z", "timeZone": "Asia/Jakarta" },
+                        "end": { "dateTime": "2026-12-09T03:00:00Z", "timeZone": "Asia/Jakarta" },
+                        "updated": "2026-12-03T00:02:00Z"
+                    })
+                    .to_string(),
+                );
+            }
+            (404, "unexpected".to_string())
+        }
+    })
+    .await;
+
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: base.clone(),
+            tasks_base: base,
+            token_endpoint: "http://127.0.0.1:0/token".to_string(),
+        },
+    );
+    let now = Utc.with_ymd_and_hms(2026, 12, 3, 2, 0, 0).unwrap();
+    let outcome = engine.flush_queue_with_remaps("tok", now).await.unwrap();
+    assert!(outcome.executed_any);
+    assert_eq!(db.count_pending_sync_ops().unwrap(), 0);
+    assert_eq!(db.get_event("g_mv_1").unwrap().unwrap().calendar_id, "cal_b");
+    assert!(db.get_event("g_def_1").unwrap().is_some());
+
+    let log = calls.lock().unwrap();
+    let move_pos = log
+        .iter()
+        .position(|(m, t)| m == "POST" && t.contains("/events/g_mv_1/move?destination=cal_b"))
+        .unwrap();
+    let mv_patch_pos = log
+        .iter()
+        .position(|(m, t)| m == "PATCH" && t.ends_with("/calendars/cal_b/events/g_mv_1"))
+        .unwrap();
+    assert!(move_pos < mv_patch_pos);
+
+    let def_create_pos = log
+        .iter()
+        .position(|(m, t)| m == "POST" && t.ends_with("/calendars/cal_a/events"))
+        .unwrap();
+    let def_patch_pos = log
+        .iter()
+        .position(|(m, t)| m == "PATCH" && t.ends_with("/calendars/cal_a/events/g_def_1"))
+        .unwrap();
+    assert!(def_create_pos < def_patch_pos);
+    assert!(!log.iter().any(|(_, t)| t.contains("local_def_1")));
+}
+
+#[test]
+fn batch4_full_timestamp_reminders_snooze_mixed_offsets_and_tasks_due_substr() {
+    let db = Db::open_in_memory().unwrap();
+    let cal = sample_calendar(
+        "cal_r",
+        "Work",
+        vec![ReminderRule {
+            method: ReminderMethod::Popup,
+            minutes: 10,
+        }],
+        vec![ReminderRule {
+            method: ReminderMethod::Popup,
+            minutes: 540,
+        }],
+    );
+    db.upsert_calendar(&cal).unwrap();
+
+    // 1. Timed event rejects partial / date-only strings; all-day rejects trailing garbage
+    let timed_ev = sample_event(
+        "ev_ts",
+        "cal_r",
+        "Timed",
+        "2026-12-03T10:00:00+07:00",
+        "2026-12-03T11:00:00+07:00",
+    );
+    assert!(
+        resolve_popup_triggers(&timed_ev, Some(&cal), "10:00:00", chrono_tz::Asia::Jakarta)
+            .is_empty()
+    );
+    assert!(
+        resolve_popup_triggers(&timed_ev, Some(&cal), "2026-12-03", chrono_tz::Asia::Jakarta)
+            .is_empty()
+    );
+    assert_eq!(
+        resolve_popup_triggers(
+            &timed_ev,
+            Some(&cal),
+            "2026-12-03T10:00:00+07:00",
+            chrono_tz::Asia::Jakarta
+        )
+        .len(),
+        1
+    );
+
+    let mut allday_ev = timed_ev.clone();
+    allday_ev.is_all_day = true;
+    assert!(
+        resolve_popup_triggers(&allday_ev, Some(&cal), "2026-12-03 extra", chrono_tz::Asia::Jakarta)
+            .is_empty()
+    );
+    assert_eq!(
+        resolve_popup_triggers(&allday_ev, Some(&cal), "2026-12-03", chrono_tz::Asia::Jakarta)
+            .len(),
+        1
+    );
+
+    // 2. is_trigger_due_at_epoch enforces full UTC epoch and local date on catch-up
+    let w_start = Utc.with_ymd_and_hms(2026, 12, 3, 2, 58, 0).unwrap();
+    let w_end = Utc.with_ymd_and_hms(2026, 12, 3, 3, 0, 10).unwrap();
+    let today_jkt = chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+    let same_hhmm_next_day = Utc.with_ymd_and_hms(2026, 12, 4, 3, 0, 0).unwrap();
+    assert!(!is_trigger_due_at_epoch(
+        same_hhmm_next_day,
+        w_start,
+        w_end,
+        chrono_tz::Asia::Jakarta,
+        false,
+        today_jkt
+    ));
+    assert!(!is_trigger_due_at_epoch(
+        same_hhmm_next_day,
+        w_start,
+        w_end,
+        chrono_tz::Asia::Jakarta,
+        true,
+        today_jkt
+    ));
+
+    // 3. Mixed timezone offsets in snoozed_reminders (lexical check would get BOTH backwards!)
+    db.insert_snoozed_reminder("ev_ts", "2026-12-03T10:00:00Z", "2026-12-03T15:00:00+07:00")
+        .unwrap(); // 08:00Z -> due at 09:00Z!
+    db.insert_snoozed_reminder("ev_ts", "2026-12-03T10:00:00Z", "2026-12-03T02:00:00-08:00")
+        .unwrap(); // 10:00Z -> NOT due at 09:00Z!
+    let due_snoozes = db.list_due_snoozed_reminders("2026-12-03T09:00:00Z").unwrap();
+    assert_eq!(due_snoozes.len(), 1);
+    assert_eq!(due_snoozes[0].fire_at, "2026-12-03T15:00:00+07:00");
+
+    // 4. list_tasks_due_on_or_before includes today's tasks with T00:00:00.000Z RFC 3339 suffix
+    let tl = TaskListRecord {
+        id: "tl_due".to_string(),
+        title: "Tasks".to_string(),
+        is_default: true,
+        etag: None,
+        provenance: Provenance::Local,
+        updated_at: "2026-12-03T00:00:00Z".to_string(),
+        deleted_at: None,
+    };
+    db.upsert_task_list(&tl).unwrap();
+    let due_today = TaskRecord {
+        id: "t_due_today".to_string(),
+        task_list_id: "tl_due".to_string(),
+        title: "Due Today RFC3339".to_string(),
+        notes: String::new(),
+        due_date: Some("2026-12-03T00:00:00.000Z".to_string()),
+        status: TaskStatus::NeedsAction,
+        completed_at: None,
+        position: "1".to_string(),
+        parent_task_id: None,
+        etag: None,
+        provenance: Provenance::Local,
+        updated_at: "2026-12-03T00:00:00Z".to_string(),
+        deleted_at: None,
+    };
+    let due_tomorrow = TaskRecord {
+        id: "t_due_tmr".to_string(),
+        title: "Due Tomorrow".to_string(),
+        due_date: Some("2026-12-04T00:00:00.000Z".to_string()),
+        ..due_today.clone()
+    };
+    db.upsert_task(&due_today).unwrap();
+    db.upsert_task(&due_tomorrow).unwrap();
+    let listed = db.list_tasks_due_on_or_before("2026-12-03").unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, "t_due_today");
+}
+
+#[tokio::test]
+async fn batch4_atomic_delete_event_and_task_mutations_after_remap_and_sync_fallback() {
+    let db = Db::open_in_memory().unwrap();
+    let mut cal = sample_calendar("cal_1", "Primary", vec![], vec![]);
+    cal.provenance = Provenance::Google;
+    db.upsert_calendar(&cal).unwrap();
+
+    // 1. delete_event_atomically on remapped local_* event enqueues remote Delete for g_*
+    let mut ev_remapped = sample_event(
+        "local_ev_del_remapped",
+        "cal_1",
+        "Quick Add Then Delete",
+        "2026-12-10T02:00:00Z",
+        "2026-12-10T03:00:00Z",
+    );
+    ev_remapped.provenance = Provenance::Google;
+    db.upsert_event(&ev_remapped).unwrap();
+    db.remap_event_id("local_ev_del_remapped", "g_ev_del_real")
+        .unwrap();
+
+    let del_plan = db
+        .delete_event_atomically("local_ev_del_remapped", EditScope::All, None, None)
+        .unwrap();
+    assert_eq!(del_plan.resulting_event_id, "g_ev_del_real");
+    assert_eq!(del_plan.queue_ops.len(), 1);
+    assert_eq!(del_plan.queue_ops[0].action, SyncQueueAction::Delete);
+    assert_eq!(del_plan.queue_ops[0].entity_id, "g_ev_del_real");
+    let deleted_ev = db
+        .get_event_including_deleted("g_ev_del_real")
+        .unwrap()
+        .unwrap();
+    assert!(deleted_ev.deleted_at.is_some());
+
+    // 2. delete_event_atomically BEFORE remap cleans up local_* Create queue cleanly without Delete
+    let mut ev_local = sample_event(
+        "local_ev_unpushed",
+        "cal_1",
+        "Never Synced",
+        "2026-12-11T02:00:00Z",
+        "2026-12-11T03:00:00Z",
+    );
+    ev_local.provenance = Provenance::Google;
+    db.upsert_event(&ev_local).unwrap();
+    db.enqueue_sync_ops(&[NewSyncQueueOp {
+        txn_group_id: "grp_unpushed".to_string(),
+        step_index: 0,
+        entity_type: SyncQueueEntity::Event,
+        entity_id: "local_ev_unpushed".to_string(),
+        action: SyncQueueAction::Create,
+        payload_json: serde_json::json!({ "calendarId": "cal_1", "event": ev_local }).to_string(),
+    }])
+    .unwrap();
+    let local_del_plan = db
+        .delete_event_atomically("local_ev_unpushed", EditScope::All, None, None)
+        .unwrap();
+    assert!(local_del_plan.queue_ops.is_empty());
+    assert!(!db
+        .has_pending_queue_for_entity(SyncQueueEntity::Event, "local_ev_unpushed")
+        .unwrap());
+
+    // 3. Atomic task mutations resolving remapped local_t* -> g_t* never re-insert local_t*
+    let tl = TaskListRecord {
+        id: "tl_1".to_string(),
+        title: "Tasks".to_string(),
+        is_default: true,
+        etag: None,
+        provenance: Provenance::Google,
+        updated_at: "2026-12-03T00:00:00Z".to_string(),
+        deleted_at: None,
+    };
+    db.upsert_task_list(&tl).unwrap();
+    let t_local = TaskRecord {
+        id: "local_t_race".to_string(),
+        task_list_id: "tl_1".to_string(),
+        title: "Initial Task".to_string(),
+        notes: String::new(),
+        due_date: None,
+        status: TaskStatus::NeedsAction,
+        completed_at: None,
+        position: "001".to_string(),
+        parent_task_id: None,
+        etag: None,
+        provenance: Provenance::Google,
+        updated_at: "2026-12-03T00:00:00Z".to_string(),
+        deleted_at: None,
+    };
+    db.upsert_task(&t_local).unwrap();
+    db.remap_task_id("local_t_race", "g_t_race").unwrap();
+
+    let toggled = db.toggle_task_atomically("local_t_race", true).unwrap();
+    assert_eq!(toggled.id, "g_t_race");
+    assert_eq!(toggled.status, TaskStatus::Completed);
+    assert!(db
+        .get_task_including_deleted("local_t_race")
+        .unwrap()
+        .is_none());
+
+    let updated = db
+        .update_task_atomically(&UpdateTaskInput {
+            task_id: "local_t_race".to_string(),
+            title: Some("Renamed Task".to_string()),
+            notes: Some("Updated notes".to_string()),
+            due_date: Some("2026-12-12T00:00:00.000Z".to_string()),
+            clear_due_date: None,
+            status: None,
+        })
+        .unwrap();
+    assert_eq!(updated.id, "g_t_race");
+    assert_eq!(updated.title, "Renamed Task");
+    assert!(db
+        .get_task_including_deleted("local_t_race")
+        .unwrap()
+        .is_none());
+
+    // Inject stale-entity_id Patch op (simulating in-memory op before remap resolution in SyncWorker)
+    let mut stale_ev = sample_event(
+        "local_ev_stale_patch",
+        "cal_1",
+        "Stale Patch Event",
+        "2026-12-12T02:00:00Z",
+        "2026-12-12T03:00:00Z",
+    );
+    stale_ev.provenance = Provenance::Google;
+    db.upsert_event(&stale_ev).unwrap();
+    db.remap_event_id("local_ev_stale_patch", "g_ev_stale_real")
+        .unwrap();
+    db.enqueue_sync_ops(&[NewSyncQueueOp {
+        txn_group_id: "grp_stale_ev_patch".to_string(),
+        step_index: 0,
+        entity_type: SyncQueueEntity::Event,
+        entity_id: "local_ev_stale_patch".to_string(),
+        action: SyncQueueAction::Patch,
+        payload_json: serde_json::json!({
+            "calendarId": "cal_1",
+            "event": stale_ev,
+            "expectedEtag": null,
+        })
+        .to_string(),
+    }])
+    .unwrap();
+
+    let mut stale_t = t_local.clone();
+    stale_t.id = "local_t_stale_patch".to_string();
+    stale_t.title = "Stale Patch Task".to_string();
+    db.upsert_task(&stale_t).unwrap();
+    db.remap_task_id("local_t_stale_patch", "g_t_stale_real")
+        .unwrap();
+    db.enqueue_sync_ops(&[NewSyncQueueOp {
+        txn_group_id: "grp_stale_t_patch".to_string(),
+        step_index: 0,
+        entity_type: SyncQueueEntity::Task,
+        entity_id: "local_t_stale_patch".to_string(),
+        action: SyncQueueAction::Patch,
+        payload_json: serde_json::json!({
+            "taskListId": "tl_1",
+            "task": stale_t,
+        })
+        .to_string(),
+    }])
+    .unwrap();
+
+    let deleted_task = db.delete_task_atomically("local_t_race").unwrap();
+    assert_eq!(deleted_task.id, "g_t_race");
+    assert!(db.get_task("g_t_race").unwrap().is_none());
+    assert!(db
+        .get_task_including_deleted("local_t_race")
+        .unwrap()
+        .is_none());
+
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let calls_c = calls.clone();
+    let base = spawn_mock_http_server(move |method, target, _body| {
+        let calls_c = calls_c.clone();
+        async move {
+            calls_c.lock().unwrap().push((method.clone(), target.clone()));
+            if method == "DELETE" && target.ends_with("/calendars/cal_1/events/g_ev_del_real") {
+                return (204, String::new());
+            }
+            if method == "PATCH" && target.ends_with("/calendars/cal_1/events/g_ev_stale_real") {
+                return (
+                    200,
+                    serde_json::json!({
+                        "id": "g_ev_stale_real",
+                        "etag": "\"sp1\"",
+                        "summary": "Stale Patch Event",
+                        "status": "confirmed",
+                        "start": { "dateTime": "2026-12-12T02:00:00Z", "timeZone": "Asia/Jakarta" },
+                        "end": { "dateTime": "2026-12-12T03:00:00Z", "timeZone": "Asia/Jakarta" },
+                        "updated": "2026-12-03T01:00:00Z"
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "PATCH" && target.contains("/lists/tl_1/tasks/g_t_") {
+                let id = if target.ends_with("/g_t_race") {
+                    "g_t_race"
+                } else {
+                    "g_t_stale_real"
+                };
+                return (
+                    200,
+                    serde_json::json!({
+                        "id": id,
+                        "title": "Renamed Task",
+                        "status": "completed",
+                        "etag": "\"tp1\"",
+                        "updated": "2026-12-03T01:00:00Z"
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "DELETE" && target.ends_with("/lists/tl_1/tasks/g_t_race") {
+                return (204, String::new());
+            }
+            (404, "unexpected".to_string())
+        }
+    })
+    .await;
+
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: base.clone(),
+            tasks_base: base,
+            token_endpoint: "http://127.0.0.1:0/token".to_string(),
+        },
+    );
+    let outcome = engine
+        .flush_queue_with_remaps("tok", Utc.with_ymd_and_hms(2026, 12, 3, 2, 0, 0).unwrap())
+        .await
+        .unwrap();
+    assert!(outcome.executed_any);
+    assert_eq!(db.count_pending_sync_ops().unwrap(), 0);
+
+    let log = calls.lock().unwrap();
+    assert!(!log.iter().any(|(m, _)| m == "POST"));
+    assert!(log
+        .iter()
+        .any(|(m, t)| m == "DELETE" && t.ends_with("/calendars/cal_1/events/g_ev_del_real")));
+    assert!(log
+        .iter()
+        .any(|(m, t)| m == "PATCH" && t.ends_with("/calendars/cal_1/events/g_ev_stale_real")));
+    assert!(log
+        .iter()
+        .any(|(m, t)| m == "PATCH" && t.ends_with("/lists/tl_1/tasks/g_t_stale_real")));
+    assert!(log
+        .iter()
+        .any(|(m, t)| m == "DELETE" && t.ends_with("/lists/tl_1/tasks/g_t_race")));
+}
+
+#[test]
+fn sync_priority_pull_protection_for_pending_calendar_and_idle_reconciliation() {
+    let db = Db::open_in_memory().unwrap();
+    let mut cal_primary = sample_calendar("cal_primary", "Primary", vec![], vec![]);
+    cal_primary.provenance = Provenance::Google;
+    cal_primary.is_primary = true;
+
+    let mut cal_edited = sample_calendar("cal_edited", "Local Renamed Sub", vec![], vec![]);
+    cal_edited.provenance = Provenance::Google;
+
+    let mut cal_deleted_pending = sample_calendar("cal_del_pend", "Pending Delete", vec![], vec![]);
+    cal_deleted_pending.provenance = Provenance::Google;
+    cal_deleted_pending.deleted_at = Some("2026-12-03T00:00:00Z".to_string());
+
+    let mut cal_remote_gone_busy = sample_calendar("cal_busy", "Busy Sub", vec![], vec![]);
+    cal_remote_gone_busy.provenance = Provenance::Google;
+
+    let mut cal_remote_gone_idle = sample_calendar("cal_idle_gone", "Idle Gone Sub", vec![], vec![]);
+    cal_remote_gone_idle.provenance = Provenance::Google;
+
+    let mut cal_local_unpushed = sample_calendar("local_cal_draft", "Draft Cal", vec![], vec![]);
+    cal_local_unpushed.provenance = Provenance::Google;
+
+    for c in [
+        &cal_primary,
+        &cal_edited,
+        &cal_deleted_pending,
+        &cal_remote_gone_busy,
+        &cal_remote_gone_idle,
+        &cal_local_unpushed,
+    ] {
+        db.upsert_calendar(c).unwrap();
+    }
+
+    let mut ev_in_del_cal = sample_event(
+        "ev_in_del",
+        "cal_del_pend",
+        "Local Event",
+        "2026-12-04T02:00:00Z",
+        "2026-12-04T03:00:00Z",
+    );
+    ev_in_del_cal.provenance = Provenance::Google;
+    db.upsert_event(&ev_in_del_cal).unwrap();
+
+    let mut ev_in_busy = sample_event(
+        "ev_busy",
+        "cal_busy",
+        "Busy Event",
+        "2026-12-04T04:00:00Z",
+        "2026-12-04T05:00:00Z",
+    );
+    ev_in_busy.provenance = Provenance::Google;
+    db.upsert_event(&ev_in_busy).unwrap();
+
+    let mut ev_in_idle = sample_event(
+        "ev_idle",
+        "cal_idle_gone",
+        "Idle Event",
+        "2026-12-04T06:00:00Z",
+        "2026-12-04T07:00:00Z",
+    );
+    ev_in_idle.provenance = Provenance::Google;
+    db.upsert_event(&ev_in_idle).unwrap();
+
+    db.enqueue_sync_ops(&[
+        NewSyncQueueOp {
+            txn_group_id: "grp_cal_edit".to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Calendar,
+            entity_id: "cal_edited".to_string(),
+            action: SyncQueueAction::Patch,
+            payload_json: r#"{"summary":"Local Renamed Sub"}"#.to_string(),
+        },
+        NewSyncQueueOp {
+            txn_group_id: "grp_cal_del".to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Calendar,
+            entity_id: "cal_del_pend".to_string(),
+            action: SyncQueueAction::Delete,
+            payload_json: r#"{"accessRole":"owner"}"#.to_string(),
+        },
+        NewSyncQueueOp {
+            txn_group_id: "grp_ev_busy".to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Event,
+            entity_id: "ev_busy".to_string(),
+            action: SyncQueueAction::Patch,
+            payload_json: serde_json::json!({ "calendarId": "cal_busy" }).to_string(),
+        },
+        NewSyncQueueOp {
+            txn_group_id: "grp_blocked_only".to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Event,
+            entity_id: "ev_blocked".to_string(),
+            action: SyncQueueAction::Patch,
+            payload_json: "{}".to_string(),
+        },
+    ])
+    .unwrap();
+
+    // Mark grp_blocked_only as 'blocked' and verify has_pending_queue_for_entity ignores blocked rows
+    let blocked_id: String = {
+        let conn = db.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id FROM sync_queue WHERE txn_group_id = 'grp_blocked_only'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    db.mark_sync_op_retry(&blocked_id, 5, "2026-12-03T00:00:00Z", "400", true)
+        .unwrap();
+    assert!(!db
+        .has_pending_queue_for_entity(SyncQueueEntity::Event, "ev_blocked")
+        .unwrap());
+    assert!(db
+        .has_pending_queue_for_entity(SyncQueueEntity::Calendar, "cal_edited")
+        .unwrap());
+
+    // Pull event targeting calendar with pending Calendar op -> skipped!
+    let mut remote_ev_for_del_cal = ev_in_del_cal.clone();
+    remote_ev_for_del_cal.summary = "Should Not Apply".to_string();
+    assert!(!apply_pulled_event_with_lww_check(&db, remote_ev_for_del_cal, Utc::now()).unwrap());
+    assert_eq!(db.get_event("ev_in_del").unwrap().unwrap().summary, "Local Event");
+
+    // Reconcile remote calendar list containing stale cal_edited, cal_del_pend, and missing cal_busy & cal_idle_gone
+    let mut remote_primary = cal_primary.clone();
+    remote_primary.summary = "Primary From Google".to_string();
+    let mut remote_edited = cal_edited.clone();
+    remote_edited.summary = "Stale Remote Name".to_string();
+    let mut remote_resurrect = cal_deleted_pending.clone();
+    remote_resurrect.deleted_at = None;
+
+    let changed = upsert_remote_calendars_preserving_prefs(
+        &db,
+        vec![remote_primary, remote_edited, remote_resurrect],
+    )
+    .unwrap();
+    assert!(changed);
+
+    // Primary updated; edited skipped; pending-deleted NOT resurrected; busy NOT deleted; local_cal_draft NOT deleted; idle_gone soft-deleted!
+    assert_eq!(
+        db.get_calendar("cal_primary").unwrap().unwrap().summary,
+        "Primary From Google"
+    );
+    assert_eq!(
+        db.get_calendar("cal_edited").unwrap().unwrap().summary,
+        "Local Renamed Sub"
+    );
+    assert!(db.get_calendar("cal_del_pend").unwrap().is_none());
+    assert!(db
+        .get_calendar_including_deleted("cal_del_pend")
+        .unwrap()
+        .unwrap()
+        .deleted_at
+        .is_some());
+    assert!(db.get_calendar("cal_busy").unwrap().is_some());
+    assert!(db.get_calendar("local_cal_draft").unwrap().is_some());
+    assert!(db.get_calendar("cal_idle_gone").unwrap().is_none());
+    assert!(db.get_event("ev_idle").unwrap().is_none());
+    assert_eq!(db.count_open_conflicts().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn sync_priority_409_412_force_push_for_event_calendar_and_task_with_zero_conflicts() {
+    let db = Db::open_in_memory().unwrap();
+    let mut cal = sample_calendar("cal_409", "Sub Cal", vec![], vec![]);
+    cal.provenance = Provenance::Google;
+    db.upsert_calendar(&cal).unwrap();
+
+    let tl = TaskListRecord {
+        id: "tl_409".to_string(),
+        title: "Tasks".to_string(),
+        is_default: true,
+        etag: None,
+        provenance: Provenance::Google,
+        updated_at: "2026-12-03T00:00:00Z".to_string(),
+        deleted_at: None,
+    };
+    db.upsert_task_list(&tl).unwrap();
+
+    let mut ev = sample_event(
+        "g_ev_412",
+        "cal_409",
+        "gcalendar Event",
+        "2026-12-05T02:00:00Z",
+        "2026-12-05T03:00:00Z",
+    );
+    ev.provenance = Provenance::Google;
+    ev.etag = Some("\"stale_etag\"".to_string());
+    db.upsert_event(&ev).unwrap();
+
+    let task = TaskRecord {
+        id: "g_task_409".to_string(),
+        task_list_id: "tl_409".to_string(),
+        title: "gcalendar Task".to_string(),
+        notes: String::new(),
+        due_date: None,
+        status: TaskStatus::NeedsAction,
+        completed_at: None,
+        position: "001".to_string(),
+        parent_task_id: None,
+        etag: None,
+        provenance: Provenance::Google,
+        updated_at: "2026-12-03T00:00:00Z".to_string(),
+        deleted_at: None,
+    };
+    db.upsert_task(&task).unwrap();
+
+    db.enqueue_sync_ops(&[
+        NewSyncQueueOp {
+            txn_group_id: "grp_ev".to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Event,
+            entity_id: "g_ev_412".to_string(),
+            action: SyncQueueAction::Patch,
+            payload_json: serde_json::json!({
+                "calendarId": "cal_409",
+                "event": ev,
+                "expectedEtag": "\"stale_etag\""
+            })
+            .to_string(),
+        },
+        NewSyncQueueOp {
+            txn_group_id: "grp_cal".to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Calendar,
+            entity_id: "cal_409".to_string(),
+            action: SyncQueueAction::Patch,
+            payload_json: serde_json::json!({
+                "accessRole": "owner",
+                "summary": "Sub Cal Updated"
+            })
+            .to_string(),
+        },
+        NewSyncQueueOp {
+            txn_group_id: "grp_task".to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Task,
+            entity_id: "g_task_409".to_string(),
+            action: SyncQueueAction::Patch,
+            payload_json: serde_json::json!({
+                "taskListId": "tl_409",
+                "task": task
+            })
+            .to_string(),
+        },
+    ])
+    .unwrap();
+
+    let cal_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let task_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cal_hits_c = cal_hits.clone();
+    let task_hits_c = task_hits.clone();
+
+    let base = spawn_mock_http_server_with_headers(move |method, target, _body, hdrs| {
+        let cal_hits_c = cal_hits_c.clone();
+        let task_hits_c = task_hits_c.clone();
+        async move {
+            if method == "PATCH" && target.ends_with("/calendars/cal_409/events/g_ev_412") {
+                if hdrs.to_ascii_lowercase().contains("if-match:") {
+                    return (412, r#"{"error":{"code":412}}"#.to_string());
+                }
+                return (
+                    200,
+                    serde_json::json!({
+                        "id": "g_ev_412",
+                        "etag": "\"forced_ev\"",
+                        "summary": "gcalendar Event",
+                        "status": "confirmed",
+                        "start": { "dateTime": "2026-12-05T02:00:00Z", "timeZone": "Asia/Jakarta" },
+                        "end": { "dateTime": "2026-12-05T03:00:00Z", "timeZone": "Asia/Jakarta" },
+                        "updated": "2026-12-03T01:00:00Z"
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "PATCH" && target.ends_with("/calendars/cal_409") {
+                let n = cal_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    return (409, r#"{"error":{"code":409}}"#.to_string());
+                }
+                return (
+                    200,
+                    serde_json::json!({
+                        "id": "cal_409",
+                        "summary": "Sub Cal Updated",
+                        "etag": "\"forced_cal\""
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "PATCH" && target.ends_with("/lists/tl_409/tasks/g_task_409") {
+                let n = task_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    return (409, r#"{"error":{"code":409}}"#.to_string());
+                }
+                return (
+                    200,
+                    serde_json::json!({
+                        "id": "g_task_409",
+                        "title": "gcalendar Task",
+                        "status": "needsAction",
+                        "etag": "\"forced_task\"",
+                        "updated": "2026-12-03T01:00:00Z"
+                    })
+                    .to_string(),
+                );
+            }
+            (404, "unexpected".to_string())
+        }
+    })
+    .await;
+
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: base.clone(),
+            tasks_base: base,
+            token_endpoint: "http://127.0.0.1:0/token".to_string(),
+        },
+    );
+
+    let outcome = engine.flush_queue_with_remaps("tok", Utc::now()).await.unwrap();
+    assert!(outcome.executed_any);
+    assert_eq!(db.count_pending_sync_ops().unwrap(), 0);
+    assert_eq!(db.count_open_conflicts().unwrap(), 0);
+    assert_eq!(
+        db.get_event("g_ev_412").unwrap().unwrap().etag.as_deref(),
+        Some("\"forced_ev\"")
+    );
+    assert_eq!(
+        db.get_calendar("cal_409").unwrap().unwrap().etag.as_deref(),
+        Some("\"forced_cal\"")
+    );
+    assert_eq!(
+        db.get_task("g_task_409").unwrap().unwrap().etag.as_deref(),
+        Some("\"forced_task\"")
+    );
+}
+
+#[tokio::test]
+async fn sync_priority_404_and_410_auto_recreate_and_idempotent_deletes() {
+    let db = Db::open_in_memory().unwrap();
+    let mut cal_primary = sample_calendar("cal_primary", "Primary", vec![], vec![]);
+    cal_primary.provenance = Provenance::Google;
+    cal_primary.is_primary = true;
+    db.upsert_calendar(&cal_primary).unwrap();
+
+    let mut cal_sub = sample_calendar("cal_sub_gone", "My Sub", vec![], vec![]);
+    cal_sub.provenance = Provenance::Google;
+    cal_sub.color_id = Some("16".to_string());
+    cal_sub.background_color = "#4986E7".to_string();
+    db.upsert_calendar(&cal_sub).unwrap();
+
+    let tl = TaskListRecord {
+        id: "tl_rec".to_string(),
+        title: "Tasks".to_string(),
+        is_default: true,
+        etag: None,
+        provenance: Provenance::Google,
+        updated_at: "2026-12-03T00:00:00Z".to_string(),
+        deleted_at: None,
+    };
+    db.upsert_task_list(&tl).unwrap();
+
+    let mut ev_404 = sample_event(
+        "g_ev_gone",
+        "cal_primary",
+        "Edited Locally After Remote Delete",
+        "2026-12-06T02:00:00Z",
+        "2026-12-06T03:00:00Z",
+    );
+    ev_404.provenance = Provenance::Google;
+    db.upsert_event(&ev_404).unwrap();
+
+    let mut exc_410 = sample_event(
+        "g_master_gone_20261207T020000Z",
+        "cal_primary",
+        "Standalone From Deleted Series",
+        "2026-12-07T02:00:00Z",
+        "2026-12-07T03:00:00Z",
+    );
+    exc_410.provenance = Provenance::Google;
+    exc_410.recurring_event_id = Some("g_master_gone".to_string());
+    exc_410.original_start_time = Some("2026-12-07T02:00:00Z".to_string());
+    db.upsert_event(&exc_410).unwrap();
+
+    let task_404 = TaskRecord {
+        id: "g_task_gone".to_string(),
+        task_list_id: "tl_rec".to_string(),
+        title: "Recreate Task".to_string(),
+        notes: String::new(),
+        due_date: None,
+        status: TaskStatus::NeedsAction,
+        completed_at: None,
+        position: "1".to_string(),
+        parent_task_id: None,
+        etag: None,
+        provenance: Provenance::Google,
+        updated_at: "2026-12-03T00:00:00Z".to_string(),
+        deleted_at: None,
+    };
+    db.upsert_task(&task_404).unwrap();
+
+    db.enqueue_sync_ops(&[
+        NewSyncQueueOp {
+            txn_group_id: "g1".to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Event,
+            entity_id: "g_ev_gone".to_string(),
+            action: SyncQueueAction::Patch,
+            payload_json: serde_json::json!({ "calendarId": "cal_primary", "event": ev_404 }).to_string(),
+        },
+        NewSyncQueueOp {
+            txn_group_id: "g2".to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Event,
+            entity_id: "g_master_gone_20261207T020000Z".to_string(),
+            action: SyncQueueAction::Patch,
+            payload_json: serde_json::json!({
+                "calendarId": "cal_primary",
+                "masterId": "g_master_gone",
+                "originalStartTime": "2026-12-07T02:00:00Z",
+                "event": exc_410
+            })
+            .to_string(),
+        },
+        NewSyncQueueOp {
+            txn_group_id: "g3".to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Task,
+            entity_id: "g_task_gone".to_string(),
+            action: SyncQueueAction::Patch,
+            payload_json: serde_json::json!({ "taskListId": "tl_rec", "task": task_404 }).to_string(),
+        },
+        NewSyncQueueOp {
+            txn_group_id: "g4".to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Calendar,
+            entity_id: "cal_sub_gone".to_string(),
+            action: SyncQueueAction::Patch,
+            payload_json: serde_json::json!({
+                "accessRole": "owner",
+                "summary": "My Sub Renamed"
+            })
+            .to_string(),
+        },
+        NewSyncQueueOp {
+            txn_group_id: "g5".to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Event,
+            entity_id: "g_ev_already_del".to_string(),
+            action: SyncQueueAction::Delete,
+            payload_json: serde_json::json!({ "calendarId": "cal_primary" }).to_string(),
+        },
+        NewSyncQueueOp {
+            txn_group_id: "g6".to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Task,
+            entity_id: "g_t_already_del".to_string(),
+            action: SyncQueueAction::Delete,
+            payload_json: serde_json::json!({ "taskListId": "tl_rec" }).to_string(),
+        },
+        NewSyncQueueOp {
+            txn_group_id: "g7".to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Calendar,
+            entity_id: "cal_already_del".to_string(),
+            action: SyncQueueAction::Delete,
+            payload_json: serde_json::json!({ "accessRole": "owner" }).to_string(),
+        },
+    ])
+    .unwrap();
+
+    let base = spawn_mock_http_server(move |method, target, body| async move {
+        if method == "PATCH" && target.contains("g_ev_gone") {
+            return (404, r#"{"error":{"code":404}}"#.to_string());
+        }
+        if method == "PATCH" && target.contains("g_master_gone") {
+            return (410, r#"{"error":{"code":410}}"#.to_string());
+        }
+        if method == "GET" && target.contains("/events/g_master_gone/instances") {
+            return (404, r#"{"error":{"code":404}}"#.to_string());
+        }
+        if method == "POST" && target.ends_with("/calendars/cal_primary/events") {
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+            if body.contains("Edited Locally After Remote Delete") {
+                return (
+                    200,
+                    serde_json::json!({
+                        "id": "g_ev_recreated_1",
+                        "etag": "\"rec1\"",
+                        "summary": "Edited Locally After Remote Delete",
+                        "status": "confirmed",
+                        "start": { "dateTime": "2026-12-06T02:00:00Z", "timeZone": "Asia/Jakarta" },
+                        "end": { "dateTime": "2026-12-06T03:00:00Z", "timeZone": "Asia/Jakarta" },
+                        "updated": "2026-12-03T02:00:00Z"
+                    })
+                    .to_string(),
+                );
+            }
+            assert!(
+                parsed.get("recurringEventId").is_none(),
+                "auto-recreate must clear recurringEventId when master is gone"
+            );
+            return (
+                200,
+                serde_json::json!({
+                    "id": "g_exc_recreated_2",
+                    "etag": "\"rec2\"",
+                    "summary": "Standalone From Deleted Series",
+                    "status": "confirmed",
+                    "start": { "dateTime": "2026-12-07T02:00:00Z", "timeZone": "Asia/Jakarta" },
+                    "end": { "dateTime": "2026-12-07T03:00:00Z", "timeZone": "Asia/Jakarta" },
+                    "updated": "2026-12-03T02:00:00Z"
+                })
+                .to_string(),
+            );
+        }
+        if method == "PATCH" && target.ends_with("/lists/tl_rec/tasks/g_task_gone") {
+            return (404, r#"{"error":{"code":404}}"#.to_string());
+        }
+        if method == "POST" && target.ends_with("/lists/tl_rec/tasks") {
+            return (
+                200,
+                serde_json::json!({
+                    "id": "g_task_recreated_3",
+                    "title": "Recreate Task",
+                    "status": "needsAction",
+                    "etag": "\"rect3\"",
+                    "updated": "2026-12-03T02:00:00Z"
+                })
+                .to_string(),
+            );
+        }
+        if method == "PATCH" && target.ends_with("/calendars/cal_sub_gone") {
+            return (410, r#"{"error":{"code":410}}"#.to_string());
+        }
+        if method == "POST" && target.ends_with("/calendars") {
+            return (
+                200,
+                serde_json::json!({
+                    "id": "g_cal_recreated_4",
+                    "summary": "My Sub",
+                    "timeZone": "Asia/Jakarta",
+                    "etag": "\"recc4\""
+                })
+                .to_string(),
+            );
+        }
+        if method == "PATCH" && target.ends_with("/users/me/calendarList/g_cal_recreated_4") {
+            return (
+                200,
+                serde_json::json!({
+                    "id": "g_cal_recreated_4",
+                    "colorId": "16",
+                    "etag": "\"recc4_list\""
+                })
+                .to_string(),
+            );
+        }
+        if method == "DELETE" {
+            return (410, String::new());
+        }
+        (400, format!("unexpected: {method} {target}"))
+    })
+    .await;
+
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: base.clone(),
+            tasks_base: base,
+            token_endpoint: "http://127.0.0.1:0/token".to_string(),
+        },
+    );
+
+    let outcome = engine.flush_queue_with_remaps("tok", Utc::now()).await.unwrap();
+    assert!(outcome.executed_any);
+    assert_eq!(db.count_pending_sync_ops().unwrap(), 0);
+
+    assert!(db.get_event("g_ev_recreated_1").unwrap().is_some());
+    let recreated_exc = db.get_event("g_exc_recreated_2").unwrap().unwrap();
+    assert!(recreated_exc.recurring_event_id.is_none());
+    assert!(recreated_exc.original_start_time.is_none());
+    assert!(db.get_task("g_task_recreated_3").unwrap().is_some());
+    assert!(db.get_calendar("g_cal_recreated_4").unwrap().is_some());
+    assert!(outcome.remaps.iter().any(|r| r.entity_type == "event" && r.new_id == "g_ev_recreated_1"));
+    assert!(outcome.remaps.iter().any(|r| r.entity_type == "event" && r.new_id == "g_exc_recreated_2"));
+    assert!(outcome.remaps.iter().any(|r| r.entity_type == "task" && r.new_id == "g_task_recreated_3"));
+    assert!(outcome.remaps.iter().any(|r| r.entity_type == "calendar" && r.new_id == "g_cal_recreated_4"));
+}
+
+#[tokio::test]
+async fn sub_calendars_offline_create_deferral_fk_safe_remap_patch_color_and_delete_unsubscribe() {
+    // 1. Verify all 24 official Google Calendar palette colors resolve consistently
+    assert_eq!(GOOGLE_CALENDAR_COLORS.len(), 24);
+    assert_eq!(
+        resolve_calendar_color(None, None, None),
+        (Some("16".to_string()), "#4986E7".to_string(), "#FFFFFF".to_string())
+    );
+    assert_eq!(
+        resolve_calendar_color(Some("1"), None, None),
+        (Some("1".to_string()), "#AC725E".to_string(), "#FFFFFF".to_string())
+    );
+    assert_eq!(
+        resolve_calendar_color(Some("11"), None, None),
+        (Some("11".to_string()), "#FBE983".to_string(), "#1D1D1D".to_string())
+    );
+    assert_eq!(
+        resolve_calendar_color(None, Some("#123456"), None),
+        (None, "#123456".to_string(), "#FFFFFF".to_string())
+    );
+
+    let db = Db::open_in_memory().unwrap();
+    let mut primary = sample_calendar("primary", "Primary", vec![], vec![]);
+    primary.is_primary = true;
+    primary.provenance = Provenance::Google;
+    db.upsert_calendar(&primary).unwrap();
+
+    // Primary calendar CANNOT be deleted
+    let prim_err = db.delete_calendar_atomically("primary").unwrap_err();
+    assert_eq!(prim_err.code, AppErrorCode::Forbidden);
+
+    // 2. Create offline sub-calendar local_cal_1, enqueue Event::Create & Calendar::Patch BEFORE Calendar::Create
+    let mut local_cal = sample_calendar("local_cal_1", "Kuliah", vec![], vec![]);
+    local_cal.provenance = Provenance::Google;
+    local_cal.color_id = Some("16".to_string());
+    local_cal.background_color = "#4986E7".to_string();
+    local_cal.foreground_color = "#FFFFFF".to_string();
+    db.upsert_calendar(&local_cal).unwrap();
+
+    let mut uas_ev = sample_event(
+        "local_ev_uas",
+        "local_cal_1",
+        "UAS",
+        "2026-12-15T02:00:00Z",
+        "2026-12-15T04:00:00Z",
+    );
+    uas_ev.provenance = Provenance::Google;
+    db.upsert_event(&uas_ev).unwrap();
+
+    db.enqueue_sync_ops(&[
+        NewSyncQueueOp {
+            txn_group_id: "grp_uas_ev".to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Event,
+            entity_id: "local_ev_uas".to_string(),
+            action: SyncQueueAction::Create,
+            payload_json: serde_json::json!({
+                "calendarId": "local_cal_1",
+                "event": uas_ev
+            })
+            .to_string(),
+        },
+        NewSyncQueueOp {
+            txn_group_id: "grp_cal_patch_before_create".to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Calendar,
+            entity_id: "local_cal_1".to_string(),
+            action: SyncQueueAction::Patch,
+            payload_json: serde_json::json!({
+                "accessRole": "owner",
+                "colorId": null,
+                "backgroundColor": "#2E7D32",
+                "foregroundColor": "#FFFFFF"
+            })
+            .to_string(),
+        },
+        NewSyncQueueOp {
+            txn_group_id: "grp_cal_create".to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Calendar,
+            entity_id: "local_cal_1".to_string(),
+            action: SyncQueueAction::Create,
+            payload_json: serde_json::json!({ "calendar": local_cal }).to_string(),
+        },
+    ])
+    .unwrap();
+
+    // Also test non-owner calendarList summaryOverride + unsubscribe + owner delete + local_cal_* delete cancellation
+    let mut shared_cal = sample_calendar("shared@group.calendar.google.com", "Shared", vec![], vec![]);
+    shared_cal.access_role = AccessRole::Reader;
+    shared_cal.provenance = Provenance::Google;
+    db.upsert_calendar(&shared_cal).unwrap();
+    db.enqueue_sync_ops(&[NewSyncQueueOp {
+        txn_group_id: "grp_shared_rename".to_string(),
+        step_index: 0,
+        entity_type: SyncQueueEntity::Calendar,
+        entity_id: "shared@group.calendar.google.com".to_string(),
+        action: SyncQueueAction::Patch,
+        payload_json: serde_json::json!({
+            "accessRole": "reader",
+            "summary": "Shared Override"
+        })
+        .to_string(),
+    }])
+    .unwrap();
+
+    let mut unpushed_cal = sample_calendar("local_cal_temp", "Temp", vec![], vec![]);
+    unpushed_cal.provenance = Provenance::Google;
+    db.upsert_calendar(&unpushed_cal).unwrap();
+    let mut temp_ev = sample_event(
+        "local_ev_temp",
+        "local_cal_temp",
+        "Temp Event",
+        "2026-12-16T02:00:00Z",
+        "2026-12-16T03:00:00Z",
+    );
+    temp_ev.provenance = Provenance::Google;
+    db.upsert_event(&temp_ev).unwrap();
+    db.enqueue_sync_ops(&[
+        NewSyncQueueOp {
+            txn_group_id: "grp_temp_cal".to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Calendar,
+            entity_id: "local_cal_temp".to_string(),
+            action: SyncQueueAction::Create,
+            payload_json: serde_json::json!({ "calendar": unpushed_cal }).to_string(),
+        },
+        NewSyncQueueOp {
+            txn_group_id: "grp_temp_ev".to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Event,
+            entity_id: "local_ev_temp".to_string(),
+            action: SyncQueueAction::Create,
+            payload_json: serde_json::json!({ "calendarId": "local_cal_temp", "event": temp_ev })
+                .to_string(),
+        },
+    ])
+    .unwrap();
+    db.delete_calendar_atomically("local_cal_temp").unwrap();
+    assert!(!db
+        .has_pending_queue_for_entity(SyncQueueEntity::Calendar, "local_cal_temp")
+        .unwrap());
+    assert!(!db
+        .has_pending_queue_for_entity(SyncQueueEntity::Event, "local_ev_temp")
+        .unwrap());
+
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String, String)>::new()));
+    let log_c = log.clone();
+    let base = spawn_mock_http_server(move |method, target, body| {
+        let log_c = log_c.clone();
+        async move {
+            log_c
+                .lock()
+                .unwrap()
+                .push((method.clone(), target.clone(), body.clone()));
+            if method == "POST" && target == "/calendars" {
+                return (
+                    200,
+                    serde_json::json!({
+                        "id": "abc@group.calendar.google.com",
+                        "summary": "Kuliah",
+                        "timeZone": "Asia/Jakarta",
+                        "etag": "\"c_new\""
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "PATCH" && target.starts_with("/users/me/calendarList/abc") {
+                return (
+                    200,
+                    serde_json::json!({
+                        "id": "abc@group.calendar.google.com",
+                        "etag": "\"cl_new\""
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "PATCH" && target.starts_with("/users/me/calendarList/shared") {
+                return (
+                    200,
+                    serde_json::json!({
+                        "id": "shared@group.calendar.google.com",
+                        "summaryOverride": "Shared Override",
+                        "etag": "\"sh_new\""
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "POST" && target.contains("/calendars/abc") && target.ends_with("/events")
+            {
+                return (
+                    200,
+                    serde_json::json!({
+                        "id": "g_uas_1",
+                        "etag": "\"uas_1\"",
+                        "summary": "UAS",
+                        "status": "confirmed",
+                        "start": { "dateTime": "2026-12-15T02:00:00Z", "timeZone": "Asia/Jakarta" },
+                        "end": { "dateTime": "2026-12-15T04:00:00Z", "timeZone": "Asia/Jakarta" },
+                        "updated": "2026-12-03T02:00:00Z"
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "DELETE" {
+                return (204, String::new());
+            }
+            (404, format!("unexpected: {method} {target}"))
+        }
+    })
+    .await;
+
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: base.clone(),
+            tasks_base: base,
+            token_endpoint: "http://127.0.0.1:0/token".to_string(),
+        },
+    );
+
+    let outcome = engine.flush_queue_with_remaps("tok", Utc::now()).await.unwrap();
+    assert!(outcome.executed_any);
+    assert_eq!(db.count_pending_sync_ops().unwrap(), 0);
+    assert_eq!(
+        db.resolve_calendar_id("local_cal_1"),
+        "abc@group.calendar.google.com"
+    );
+    // FK-safe remap preserved child event and updated its calendar_id!
+    let synced_uas = db.get_event("g_uas_1").unwrap().expect("UAS event must survive remap");
+    assert_eq!(synced_uas.calendar_id, "abc@group.calendar.google.com");
+
+    // Now test delete owner (via old un-remapped id local_cal_1!) and unsubscribe reader
+    db.delete_calendar_atomically("local_cal_1").unwrap();
+    db.delete_calendar_atomically("shared@group.calendar.google.com")
+        .unwrap();
+    let del_outcome = engine.flush_queue_with_remaps("tok", Utc::now()).await.unwrap();
+    assert!(del_outcome.executed_any);
+    assert_eq!(db.count_pending_sync_ops().unwrap(), 0);
+
+    let calls = log.lock().unwrap();
+    assert!(!calls.iter().any(|(_, t, _)| t.contains("local_cal_")));
+    assert!(calls.iter().any(|(m, t, b)| {
+        m == "PATCH"
+            && t.contains("colorRgbFormat=true")
+            && b.contains("\"#2E7D32\"")
+    }));
+    assert!(calls.iter().any(|(m, t, b)| {
+        m == "PATCH"
+            && t.contains("/users/me/calendarList/shared")
+            && b.contains("\"summaryOverride\":\"Shared Override\"")
+    }));
+    assert!(calls.iter().any(|(m, t, _)| {
+        m == "DELETE" && t == "/calendars/abc%40group.calendar.google.com"
+    }));
+    assert!(calls.iter().any(|(m, t, _)| {
+        m == "DELETE" && t == "/users/me/calendarList/shared%40group.calendar.google.com"
+    }));
+}
+
+#[test]
+fn google_migrate_promotes_local_subcalendars_empty_and_with_events() {
+    // 1. Empty user-created `local_cal_*` sub-calendar: auto-promotes with no migration prompt.
+    let db_empty = Db::open_in_memory().unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 2, 8, 0, 0).unwrap();
+    db_empty.ensure_demo_seed_if_empty(now).unwrap();
+
+    let empty_subcal = sample_calendar("local_cal_empty_1", "Kerja Sampingan", vec![], vec![]);
+    db_empty.upsert_calendar(&empty_subcal).unwrap();
+
+    let prompt = handle_post_signin_demo_and_migration(&db_empty, "user@gmail.com", "My Tasks").unwrap();
+    assert!(prompt.is_none(), "empty sub-calendar should auto-promote without a modal prompt");
+
+    let promoted = db_empty.get_calendar("local_cal_empty_1").unwrap().expect("empty sub-calendar preserved");
+    assert_eq!(promoted.provenance, Provenance::Google);
+    let ops = db_empty.list_pending_sync_ops().unwrap();
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].entity_type, SyncQueueEntity::Calendar);
+    assert_eq!(ops[0].entity_id, "local_cal_empty_1");
+    assert_eq!(ops[0].action, SyncQueueAction::Create);
+
+    // 2. `local_cal_*` sub-calendar with child events + local event inside demo calendar (`local_cal_migrating`)
+    let db = Db::open_in_memory().unwrap();
+    db.ensure_demo_seed_if_empty(now).unwrap();
+
+    let mut g_primary = sample_calendar("primary_google", "user@gmail.com", vec![], vec![]);
+    g_primary.provenance = Provenance::Google;
+    g_primary.is_primary = true;
+    db.upsert_calendar(&g_primary).unwrap();
+
+    let subcal = sample_calendar("local_cal_kuliah", "Kuliah", vec![], vec![]);
+    db.upsert_calendar(&subcal).unwrap();
+    let subcal_ev = sample_event(
+        "local_evt_kuliah",
+        "local_cal_kuliah",
+        "Algoritma",
+        "2026-12-03T02:00:00Z",
+        "2026-12-03T03:00:00Z",
+    );
+    db.upsert_event(&subcal_ev).unwrap();
+
+    // Local event inside a demo calendar gets moved to `local_cal_migrating` on demo wipe,
+    // which must migrate to Primary and NOT be promoted as a Google sub-calendar.
+    let demo_child_ev = sample_event(
+        "local_evt_in_demo",
+        "demo_cal_kuliah",
+        "Catatan Demo",
+        "2026-12-03T04:00:00Z",
+        "2026-12-03T05:00:00Z",
+    );
+    db.upsert_event(&demo_child_ev).unwrap();
+
+    let prompt2 = handle_post_signin_demo_and_migration(&db, "user@gmail.com", "My Tasks")
+        .unwrap()
+        .expect("local events should trigger migration prompt");
+    assert_eq!(prompt2.local_events_count, 2);
+    assert_eq!(prompt2.local_tasks_count, 0);
+
+    let res = migrate_local_to_google(&db).unwrap();
+    assert_eq!(res.migrated_events, 2);
+    assert_eq!(res.migrated_tasks, 0);
+
+    let migrated_subcal = db.get_calendar("local_cal_kuliah").unwrap().expect("sub-calendar survives migration");
+    assert_eq!(migrated_subcal.provenance, Provenance::Google);
+    assert!(db.get_calendar("local_cal_migrating").unwrap().is_none(), "synthetic migrating container must be deleted");
+
+    let migrated_subcal_ev = db.get_event("local_evt_kuliah").unwrap().unwrap();
+    assert_eq!(migrated_subcal_ev.calendar_id, "local_cal_kuliah");
+    assert_eq!(migrated_subcal_ev.provenance, Provenance::Google);
+
+    let migrated_demo_child = db.get_event("local_evt_in_demo").unwrap().unwrap();
+    assert_eq!(migrated_demo_child.calendar_id, "primary_google");
+    assert_eq!(migrated_demo_child.provenance, Provenance::Google);
+
+    let mig_ops = db.list_pending_sync_ops().unwrap();
+    assert_eq!(mig_ops.len(), 3);
+    assert!(mig_ops.iter().any(|o| o.entity_type == SyncQueueEntity::Calendar && o.entity_id == "local_cal_kuliah" && o.action == SyncQueueAction::Create));
+    assert!(!mig_ops.iter().any(|o| o.entity_id == "local_cal_migrating"));
+}
+
+#[tokio::test]
+async fn exception_ops_defer_while_local_master_has_pending_create_then_resolve_and_patch() {
+    let db = Db::open_in_memory().unwrap();
+    let mut cal = sample_calendar("primary", "Primary", vec![], vec![]);
+    cal.is_primary = true;
+    cal.provenance = Provenance::Google;
+    db.upsert_calendar(&cal).unwrap();
+
+    let mut master = sample_event(
+        "local_m1",
+        "primary",
+        "Weekly Sync",
+        "2026-12-03T02:00:00Z",
+        "2026-12-03T03:00:00Z",
+    );
+    master.provenance = Provenance::Google;
+    master.rrule = Some("FREQ=WEEKLY".to_string());
+    db.upsert_event(&master).unwrap();
+
+    let mut exc_patch = sample_event(
+        "local_exc_patch",
+        "primary",
+        "Weekly Sync Edited",
+        "2026-12-10T03:00:00Z",
+        "2026-12-10T04:00:00Z",
+    );
+    exc_patch.provenance = Provenance::Google;
+    exc_patch.recurring_event_id = Some("local_m1".to_string());
+    exc_patch.original_start_time = Some("2026-12-10T02:00:00Z".to_string());
+    db.upsert_event(&exc_patch).unwrap();
+
+    let mut exc_reparent = sample_event(
+        "local_exc_reparent",
+        "primary",
+        "Weekly Sync Reparented",
+        "2026-12-17T03:00:00Z",
+        "2026-12-17T04:00:00Z",
+    );
+    exc_reparent.provenance = Provenance::Google;
+    exc_reparent.recurring_event_id = Some("local_m1".to_string());
+    exc_reparent.original_start_time = Some("2026-12-17T02:00:00Z".to_string());
+    db.upsert_event(&exc_reparent).unwrap();
+
+    let mut exc_rsvp = sample_event(
+        "local_exc_rsvp",
+        "primary",
+        "Weekly Sync RSVP",
+        "2026-12-24T02:00:00Z",
+        "2026-12-24T03:00:00Z",
+    );
+    exc_rsvp.provenance = Provenance::Google;
+    exc_rsvp.recurring_event_id = Some("local_m1".to_string());
+    exc_rsvp.original_start_time = Some("2026-12-24T02:00:00Z".to_string());
+    db.upsert_event(&exc_rsvp).unwrap();
+
+    // Enqueue Patch, ReparentException, and Rsvp BEFORE local_m1's Create so they are attempted
+    // while `local_m1` still has a pending Create.
+    db.enqueue_sync_ops(&[
+        NewSyncQueueOp {
+            txn_group_id: "grp_patch".to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Event,
+            entity_id: exc_patch.id.clone(),
+            action: SyncQueueAction::Patch,
+            payload_json: serde_json::json!({
+                "calendarId": "primary",
+                "masterId": "local_m1",
+                "originalStartTime": "2026-12-10T02:00:00Z",
+                "event": exc_patch,
+            })
+            .to_string(),
+        },
+        NewSyncQueueOp {
+            txn_group_id: "grp_reparent".to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Event,
+            entity_id: exc_reparent.id.clone(),
+            action: SyncQueueAction::ReparentException,
+            payload_json: serde_json::json!({
+                "calendarId": "primary",
+                "masterId": "local_m1",
+                "originalStartTime": "2026-12-17T02:00:00Z",
+                "event": exc_reparent,
+            })
+            .to_string(),
+        },
+        NewSyncQueueOp {
+            txn_group_id: "grp_rsvp".to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Event,
+            entity_id: exc_rsvp.id.clone(),
+            action: SyncQueueAction::Rsvp,
+            payload_json: serde_json::json!({
+                "calendarId": "primary",
+                "masterId": "local_m1",
+                "originalStartTime": "2026-12-24T02:00:00Z",
+                "attendees": [{ "email": "me@example.com", "responseStatus": "accepted" }],
+            })
+            .to_string(),
+        },
+        NewSyncQueueOp {
+            txn_group_id: "grp_master".to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Event,
+            entity_id: "local_m1".to_string(),
+            action: SyncQueueAction::Create,
+            payload_json: serde_json::json!({
+                "calendarId": "primary",
+                "event": master,
+            })
+            .to_string(),
+        },
+    ])
+    .unwrap();
+
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String, String)>::new()));
+    let log_c = log.clone();
+    let base = spawn_mock_http_server(move |method, target, body| {
+        let log_c = log_c.clone();
+        async move {
+            log_c
+                .lock()
+                .unwrap()
+                .push((method.clone(), target.clone(), body.clone()));
+            if method == "POST" && target == "/calendars/primary/events" {
+                let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                // Must ONLY ever POST the recurring master, never a standalone recreation of an exception!
+                assert!(parsed.get("recurrence").is_some(), "unexpected standalone POST: {body}");
+                return (
+                    200,
+                    serde_json::json!({
+                        "id": "g_m1",
+                        "etag": "\"m1\"",
+                        "summary": "Weekly Sync",
+                        "status": "confirmed",
+                        "recurrence": ["RRULE:FREQ=WEEKLY"],
+                        "start": { "dateTime": "2026-12-03T02:00:00Z", "timeZone": "Asia/Jakarta" },
+                        "end": { "dateTime": "2026-12-03T03:00:00Z", "timeZone": "Asia/Jakarta" },
+                        "updated": "2026-12-03T00:00:00Z"
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "GET" && target.starts_with("/calendars/primary/events/g_m1/instances") {
+                let inst_id = if target.contains("2026-12-10") {
+                    "g_m1_20261210T020000Z"
+                } else if target.contains("2026-12-17") {
+                    "g_m1_20261217T020000Z"
+                } else {
+                    "g_m1_20261224T020000Z"
+                };
+                return (
+                    200,
+                    serde_json::json!({
+                        "items": [{ "id": inst_id }]
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "PATCH" && target.starts_with("/calendars/primary/events/g_m1_") {
+                let id = target
+                    .trim_start_matches("/calendars/primary/events/")
+                    .split('?')
+                    .next()
+                    .unwrap();
+                return (
+                    200,
+                    serde_json::json!({
+                        "id": id,
+                        "etag": "\"exc_1\"",
+                        "summary": "Weekly Sync Instance",
+                        "status": "confirmed",
+                        "recurringEventId": "g_m1",
+                        "originalStartTime": { "dateTime": "2026-12-10T02:00:00Z" },
+                        "start": { "dateTime": "2026-12-10T03:00:00Z", "timeZone": "Asia/Jakarta" },
+                        "end": { "dateTime": "2026-12-10T04:00:00Z", "timeZone": "Asia/Jakarta" },
+                        "updated": "2026-12-03T01:00:00Z"
+                    })
+                    .to_string(),
+                );
+            }
+            (404, format!("unexpected: {method} {target}"))
+        }
+    })
+    .await;
+
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: base.clone(),
+            tasks_base: base,
+            token_endpoint: "http://127.0.0.1:0/token".to_string(),
+        },
+    );
+
+    let outcome = engine.flush_queue_with_remaps("tok", Utc::now()).await.unwrap();
+    assert!(outcome.executed_any);
+    assert_eq!(db.count_pending_sync_ops().unwrap(), 0);
+    assert_eq!(db.resolve_event_id("local_m1"), "g_m1");
+
+    let calls = log.lock().unwrap();
+    let post_count = calls.iter().filter(|(m, _, _)| m == "POST").count();
+    assert_eq!(post_count, 1, "only the recurring master should be POSTed");
+    assert!(!calls.iter().any(|(_, t, _)| t.contains("local_m1")));
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|(m, t, _)| m == "PATCH" && t.contains("/events/g_m1_"))
+            .count(),
+        3
+    );
+}
+
+
+
+
+

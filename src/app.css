@@ -1,5 +1,14 @@
-/* GM3 "Operate" surface — same token values as DESIGN.md and src/ui.rs. */
+@import "tailwindcss";
+
+/* ==========================================================================
+   gcalendar Design System — Google Calendar Material 3 (GM3) + Operate Mode
+   Motion Grammar: Emil Kowalski (GPU-only, zero scale(0), no transition:all)
+   ========================================================================== */
+
 :root {
+  color-scheme: light dark;
+
+  /* Light Mode Tokens (DESIGN.md) */
   --bg-canvas: #ffffff;
   --bg-surface: #f8fafd;
   --bg-surface-hover: #eef3fc;
@@ -58,7 +67,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     --bg-canvas: #131314;
     --bg-surface: #1e1f20;
     --bg-surface-hover: #2a2c2e;
@@ -190,90 +199,624 @@
   }
 }
 
-/* time gutters, countdown badges, mini-calendar and month numerals */
-.nums,
-time,
-.gutter,
-.month-num {
+/* Base Surface & Browser Surface Polish */
+html,
+body,
+#app {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+::selection {
+  background-color: var(--accent-container);
+  color: var(--on-accent-container);
+}
+
+* {
+  box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+input,
+textarea,
+select {
+  caret-color: var(--accent);
+}
+
+.tabular-nums {
   font-variant-numeric: tabular-nums;
 }
 
-body {
-  margin: 0;
-  background: var(--bg-canvas);
-  color: var(--text-primary);
+/* High-frequency keyboard actions are strictly 0ms */
+.instant-surface,
+.instant-surface * {
+  transition-duration: 0ms !important;
+  animation-duration: 0ms !important;
 }
 
-/* D25 micro-motion canonical set — GPU-only props (transform/opacity/stroke)
-   so the existing [data-motion="off"] kill-switch zeroes their durations. */
-.gm3-press {
-  transition: transform var(--dur-press) var(--ease-out);
+/* Emil Kowalski Motion Primitives (GPU-only: transform, opacity, clip-path) */
+.gm3-pressable {
+  transition:
+    transform var(--dur-press) var(--ease-out),
+    opacity var(--dur-press) ease,
+    background-color var(--dur-press) ease,
+    border-color var(--dur-press) ease,
+    color var(--dur-press) ease;
 }
-.gm3-press:active {
+
+.gm3-pressable:active:not(:disabled) {
   transform: scale(0.97);
 }
-@keyframes gm3-check-draw {
-  from { stroke-dashoffset: 24; }
-  to { stroke-dashoffset: 0; }
-}
-.gm3-check path {
-  stroke-dasharray: 24;
-  stroke-dashoffset: 24;
-  animation: gm3-check-draw var(--dur-check) var(--ease-out) both;
-}
-@keyframes gm3-spin {
-  to { transform: rotate(360deg); }
-}
-.gm3-spin {
-  animation: gm3-spin 900ms linear infinite;
-}
-@keyframes gm3-preview-swap {
-  from { opacity: 0; transform: translateY(4px); }
-  to { opacity: 1; transform: none; }
-}
-.gm3-swap {
-  animation: gm3-preview-swap var(--dur-view) var(--ease-out) both;
+
+:root[data-motion="minimal"] .gm3-pressable:active:not(:disabled),
+:root[data-motion="off"] .gm3-pressable:active:not(:disabled) {
+  transform: none;
 }
 
-/* D25 hover micro-motion — the 5th item (press/hover/check-draw/spin/preview-swap).
-   Surface hover + event-row lift. Guarded by @media (hover:hover) so touch devices are
-   unaffected; durations come from the token set, so the [data-motion] tiers and the
-   [data-motion="off"] kill-switch apply automatically. */
-.gm3-hover-surface {
-  transition: background-color var(--dur-press) var(--ease-out),
-              transform var(--dur-press) var(--ease-out),
-              filter var(--dur-press) var(--ease-out);
-}
-@media (hover: hover) {
-  .gm3-hover-surface:hover {
+@media (hover: hover) and (pointer: fine) {
+  .gm3-hover-surface:hover:not(:disabled) {
     background-color: var(--bg-surface-hover);
+  }
+  .gm3-event-interactive:hover {
     transform: translateY(-1px);
     filter: brightness(0.98);
   }
+  :root[data-motion="minimal"] .gm3-event-interactive:hover,
+  :root[data-motion="off"] .gm3-event-interactive:hover {
+    transform: none;
+  }
 }
 
-/* D26 reveal-on-hover actions — parent row hover/focus-within reveals child action
-   buttons. Guarded by @media (hover:hover) so touch devices stay unaffected;
-   durations come from the token set so [data-motion] tiers and
-   [data-motion="off"] apply automatically. */
-.gm3-reveal-actions button.primary-action,
-.gm3-reveal-actions button.snooze-btn,
-.gm3-reveal-actions button.icon-pill,
-.gm3-reveal-actions button.row-chip {
-  opacity: 0;
-  transition: opacity var(--dur-press) var(--ease-out);
+.gm3-drawer-right {
+  transform: translateX(0);
+  opacity: 1;
+  transition:
+    transform var(--dur-drawer) var(--ease-drawer),
+    opacity var(--dur-drawer) var(--ease-out);
+  @starting-style {
+    transform: translateX(100%);
+    opacity: 0.4;
+  }
 }
-@media (hover: hover) {
-  .gm3-reveal-actions:hover button.primary-action,
-  .gm3-reveal-actions:hover button.snooze-btn,
-  .gm3-reveal-actions:hover button.icon-pill,
-  .gm3-reveal-actions:hover button.row-chip {
+
+.gm3-drawer-right[data-closing="true"] {
+  transform: translateX(100%);
+  opacity: 0;
+}
+
+:root[data-motion="minimal"] .gm3-drawer-right {
+  @starting-style {
+    transform: translateX(0);
+    opacity: 0;
+  }
+}
+
+:root[data-motion="minimal"] .gm3-drawer-right[data-closing="true"] {
+  transform: translateX(0);
+  opacity: 0;
+}
+
+.gm3-modal-surface {
+  transform-origin: center;
+  transform: scale(1);
+  opacity: 1;
+  transition:
+    transform var(--dur-modal) var(--ease-out),
+    opacity var(--dur-modal) var(--ease-out);
+  @starting-style {
+    transform: scale(0.96);
+    opacity: 0;
+  }
+}
+
+:root[data-motion="minimal"] .gm3-modal-surface {
+  @starting-style {
+    transform: scale(1);
+    opacity: 0;
+  }
+}
+
+.gm3-backdrop {
+  opacity: 1;
+  transition: opacity var(--dur-modal) var(--ease-out);
+  @starting-style {
+    opacity: 0;
+  }
+}
+
+.gm3-popover-surface {
+  transform-origin: var(--transform-origin, bottom right);
+  transform: translateY(0) scale(1);
+  opacity: 1;
+  transition:
+    transform var(--dur-popover) var(--ease-out),
+    opacity var(--dur-popover) var(--ease-out);
+  @starting-style {
+    transform: translateY(8px) scale(0.96);
+    opacity: 0;
+  }
+}
+
+:root[data-motion="minimal"] .gm3-popover-surface {
+  @starting-style {
+    transform: none;
+    opacity: 0;
+  }
+}
+
+.gm3-toast-surface {
+  transform: translateY(0);
+  opacity: 1;
+  transition:
+    transform var(--dur-popover) var(--ease-out),
+    opacity var(--dur-popover) var(--ease-out);
+  @starting-style {
+    transform: translateY(100%);
+    opacity: 0;
+  }
+}
+
+.gm3-toast-surface[data-closing="true"] {
+  transform: translateY(100%);
+  opacity: 0;
+}
+
+:root[data-motion="minimal"] .gm3-toast-surface {
+  @starting-style {
+    transform: none;
+    opacity: 0;
+  }
+}
+
+:root[data-motion="minimal"] .gm3-toast-surface[data-closing="true"] {
+  transform: none;
+  opacity: 0;
+}
+
+.gm3-view-stage {
+  opacity: 1;
+  transform: translateY(0);
+  transition: opacity var(--dur-view) var(--ease-out);
+  @starting-style {
+    opacity: 0.72;
+  }
+}
+
+/* Left Sidebar Slide / Collapse */
+.gm3-left-sidebar-wrap {
+  width: 224px;
+  overflow: hidden;
+  flex-shrink: 0;
+  opacity: 1;
+  transition:
+    width var(--dur-drawer) var(--ease-drawer),
+    opacity var(--dur-drawer) var(--ease-out);
+}
+
+.gm3-left-sidebar-wrap[data-open="false"] {
+  width: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.gm3-left-sidebar-inner {
+  width: 224px;
+  height: 100%;
+  transform: translateX(0);
+  transition: transform var(--dur-drawer) var(--ease-drawer);
+}
+
+.gm3-left-sidebar-wrap[data-open="false"] .gm3-left-sidebar-inner {
+  transform: translateX(-20px);
+}
+
+:root[data-motion="minimal"] .gm3-left-sidebar-wrap {
+  transition: opacity var(--dur-drawer) var(--ease-out);
+}
+
+:root[data-motion="minimal"] .gm3-left-sidebar-inner,
+:root[data-motion="minimal"] .gm3-left-sidebar-wrap[data-open="false"] .gm3-left-sidebar-inner {
+  transform: translateX(0);
+  transition: none;
+}
+
+/* Right Sidebar (Tasks) Slide / Collapse */
+.gm3-right-sidebar-wrap {
+  width: 264px;
+  overflow: hidden;
+  flex-shrink: 0;
+  opacity: 1;
+  transition:
+    width var(--dur-drawer) var(--ease-drawer),
+    opacity var(--dur-drawer) var(--ease-out);
+}
+
+.gm3-right-sidebar-wrap[data-open="false"] {
+  width: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.gm3-right-sidebar-inner {
+  width: 264px;
+  height: 100%;
+  transform: translateX(0);
+  transition: transform var(--dur-drawer) var(--ease-drawer);
+}
+
+.gm3-right-sidebar-wrap[data-open="false"] .gm3-right-sidebar-inner {
+  transform: translateX(20px);
+}
+
+:root[data-motion="minimal"] .gm3-right-sidebar-wrap {
+  transition: opacity var(--dur-drawer) var(--ease-out);
+}
+
+:root[data-motion="minimal"] .gm3-right-sidebar-inner,
+:root[data-motion="minimal"] .gm3-right-sidebar-wrap[data-open="false"] .gm3-right-sidebar-inner {
+  transform: translateX(0);
+  transition: none;
+}
+
+/* Date Navigation Slide Transition */
+@keyframes gm3-slide-next {
+  from {
+    opacity: 0.65;
+    transform: translateX(22px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes gm3-slide-prev {
+  from {
+    opacity: 0.65;
+    transform: translateX(-22px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes gm3-fade-soft {
+  from {
+    opacity: 0.72;
+  }
+  to {
     opacity: 1;
   }
 }
-.gm3-reveal-actions:focus-within button.primary-action,
-.gm3-reveal-actions:focus-within button.snooze-btn,
-.gm3-reveal-actions:focus-within button.icon-pill,
-.gm3-reveal-actions:focus-within button.row-chip {
+
+.gm3-date-slide-next {
+  animation: gm3-slide-next var(--dur-view) var(--ease-out) both;
+}
+
+.gm3-date-slide-prev {
+  animation: gm3-slide-prev var(--dur-view) var(--ease-out) both;
+}
+
+:root[data-motion="minimal"] .gm3-date-slide-next,
+:root[data-motion="minimal"] .gm3-date-slide-prev {
+  animation: gm3-fade-soft var(--dur-view) var(--ease-out) both;
+}
+
+/* Active Event Highlight & Floating Preview / Context Menu */
+.gm3-event-active {
+  box-shadow: 0 0 0 2px var(--accent), var(--shadow-md) !important;
+  z-index: 25;
+}
+
+.gm3-floating-preview {
+  transform-origin: top left;
+  transition:
+    transform var(--dur-popover) var(--ease-out),
+    opacity var(--dur-popover) var(--ease-out);
+  @starting-style {
+    opacity: 0;
+  }
+}
+
+.gm3-preview-swap {
+  animation: gm3-fade-soft 120ms var(--ease-out) both;
+}
+
+.gm3-context-menu {
+  transform-origin: var(--transform-origin, top left);
   opacity: 1;
+  transform: scale(1);
+  transition:
+    transform var(--dur-popover) var(--ease-out),
+    opacity var(--dur-popover) var(--ease-out);
+  @starting-style {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+}
+
+:root[data-motion="minimal"] .gm3-floating-preview {
+  transition: opacity var(--dur-popover) var(--ease-out);
+}
+
+:root[data-motion="minimal"] .gm3-context-menu {
+  @starting-style {
+    opacity: 0;
+    transform: scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root:not([data-motion-explicit="true"]):not([data-motion="off"]) .gm3-drawer-right,
+  :root:not([data-motion-explicit="true"]):not([data-motion="off"]) .gm3-modal-surface,
+  :root:not([data-motion-explicit="true"]):not([data-motion="off"]) .gm3-popover-surface,
+  :root:not([data-motion-explicit="true"]):not([data-motion="off"]) .gm3-toast-surface,
+  :root:not([data-motion-explicit="true"]):not([data-motion="off"]) .gm3-left-sidebar-inner,
+  :root:not([data-motion-explicit="true"]):not([data-motion="off"]) .gm3-right-sidebar-inner,
+  :root:not([data-motion-explicit="true"]):not([data-motion="off"]) .gm3-context-menu,
+  :root:not([data-motion-explicit="true"]):not([data-motion="off"]) .ag-dropdown-panel,
+  :root:not([data-motion-explicit="true"]):not([data-motion="off"]) .gm3-collapse-panel {
+    transform: none !important;
+  }
+  :root:not([data-motion-explicit="true"]):not([data-motion="off"]) .gm3-left-sidebar-wrap,
+  :root:not([data-motion-explicit="true"]):not([data-motion="off"]) .gm3-right-sidebar-wrap {
+    transition: opacity var(--dur-drawer) var(--ease-out);
+  }
+  :root:not([data-motion-explicit="true"]):not([data-motion="off"]) .gm3-left-sidebar-inner,
+  :root:not([data-motion-explicit="true"]):not([data-motion="off"]) .gm3-right-sidebar-inner {
+    transition: none;
+  }
+  :root:not([data-motion-explicit="true"]):not([data-motion="off"]) .gm3-floating-preview,
+  :root:not([data-motion-explicit="true"]):not([data-motion="off"]) .ag-dropdown-panel,
+  :root:not([data-motion-explicit="true"]):not([data-motion="off"]) .gm3-collapse-panel {
+    transition: opacity var(--dur-popover) var(--ease-out);
+  }
+  :root:not([data-motion-explicit="true"]):not([data-motion="off"]) .ag-dropdown-panel[data-closing="true"] {
+    transition: opacity 110ms var(--ease-out);
+  }
+  :root:not([data-motion-explicit="true"]):not([data-motion="off"]) .gm3-date-slide-next,
+  :root:not([data-motion-explicit="true"]):not([data-motion="off"]) .gm3-date-slide-prev {
+    animation: gm3-fade-soft var(--dur-view) var(--ease-out) both;
+  }
+  :root:not([data-motion-explicit="true"]):not([data-motion="off"]) .gm3-sync-spin {
+    animation: none !important;
+  }
+}
+
+/* Antigravity Floating Dropdown Panel & Items */
+.ag-dropdown-panel {
+  transform-origin: var(--transform-origin, top left);
+  opacity: 1;
+  transform: scale(1) translateY(0);
+  transition:
+    transform var(--dur-popover) var(--ease-out),
+    opacity var(--dur-popover) var(--ease-out);
+  @starting-style {
+    opacity: 0;
+    transform: scale(0.96) translateY(var(--dd-offset-y, -4px));
+  }
+}
+
+.ag-dropdown-panel[data-closing="true"] {
+  opacity: 0;
+  transform: scale(0.96) translateY(var(--dd-offset-y, -4px));
+  transition:
+    transform 110ms var(--ease-out),
+    opacity 110ms var(--ease-out);
+  pointer-events: none;
+}
+
+:root[data-motion="minimal"] .ag-dropdown-panel {
+  transition: opacity var(--dur-popover) var(--ease-out);
+  @starting-style {
+    opacity: 0;
+    transform: none;
+  }
+}
+
+:root[data-motion="minimal"] .ag-dropdown-panel[data-closing="true"] {
+  opacity: 0;
+  transform: none;
+  transition: opacity 110ms var(--ease-out);
+}
+
+:root[data-motion="off"] .ag-dropdown-panel {
+  transition: none;
+  transform: none;
+}
+
+.ag-dropdown-item {
+  border-radius: 0.5rem;
+  transition:
+    background-color var(--dur-press) ease,
+    color var(--dur-press) ease;
+}
+
+.ag-dropdown-item[data-highlighted="true"]:not(:disabled) {
+  background-color: var(--bg-dropdown-hover);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ag-dropdown-item:hover:not(:disabled) {
+    background-color: var(--bg-dropdown-hover);
+  }
+}
+
+/* Stacked Overlapping Cards, Drag/Create Draft Slot & Progressive Collapse Panel */
+.gm3-stacked-card {
+  box-shadow: 0 0 0 2px var(--bg-canvas), var(--shadow-sm);
+}
+
+.gm3-draft-slot {
+  border-style: solid;
+  border-width: 1.5px;
+  box-shadow: 0 0 0 1px var(--bg-canvas), var(--shadow-md);
+}
+
+.gm3-collapse-panel {
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    transform var(--dur-popover) var(--ease-out),
+    opacity var(--dur-popover) var(--ease-out);
+  @starting-style {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+
+:root[data-motion="minimal"] .gm3-collapse-panel {
+  transition: opacity var(--dur-popover) var(--ease-out);
+  @starting-style {
+    opacity: 0;
+    transform: none;
+  }
+}
+
+:root[data-motion="off"] .gm3-collapse-panel {
+  transition: none;
+  transform: none;
+}
+
+@keyframes gm3-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.gm3-sync-spin {
+  animation: gm3-spin 0.9s linear infinite;
+}
+
+:root[data-motion="off"] .gm3-sync-spin {
+  animation: none !important;
+}
+
+/* Task SVG Checkmark Draw */
+.task-check-path {
+  stroke-dasharray: 20;
+  stroke-dashoffset: 20;
+  transition: stroke-dashoffset var(--dur-check) var(--ease-out);
+}
+
+.task-check-path[data-checked="true"] {
+  stroke-dashoffset: 0;
+}
+
+/* Dragging elevation */
+.event-dragging {
+  z-index: 60 !important;
+  box-shadow: var(--shadow-lg);
+  opacity: 0.94;
+  cursor: grabbing;
+}
+
+/* 3-Mode Segmented Control (Clip-Path Pill Wipe + Panel Crossfade) */
+.gm3-seg-tab:focus-visible {
+  position: relative;
+  z-index: 2;
+}
+
+.gm3-seg-active-layer {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  background-color: var(--accent-container);
+  color: var(--on-accent-container);
+  border-radius: 9999px;
+  pointer-events: none;
+  user-select: none;
+  z-index: 1;
+  clip-path: inset(0 66.6667% 0 0 round 9999px);
+  transition: clip-path 220ms var(--ease-in-out);
+  will-change: clip-path;
+}
+
+.gm3-seg-active-layer[data-seg-index="1"] {
+  clip-path: inset(0 33.3333% 0 33.3333% round 9999px);
+}
+
+.gm3-seg-active-layer[data-seg-index="2"] {
+  clip-path: inset(0 0 0 66.6667% round 9999px);
+}
+
+.gm3-seg-panel {
+  opacity: 1;
+  transform: none;
+  transition:
+    opacity var(--dur-popover) var(--ease-out),
+    transform var(--dur-popover) var(--ease-out);
+  @starting-style {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+}
+
+:root[data-motion="minimal"] .gm3-seg-active-layer {
+  transition: clip-path 110ms var(--ease-out);
+}
+
+:root[data-motion="minimal"] .gm3-seg-panel {
+  transform: none;
+  transition: opacity var(--dur-popover) var(--ease-out);
+  @starting-style {
+    opacity: 0;
+    transform: none;
+  }
+}
+
+:root[data-motion="off"] .gm3-seg-active-layer,
+:root[data-motion="off"] .gm3-seg-panel {
+  transition: none !important;
+  transform: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root:not([data-motion-explicit="true"]):not([data-motion="off"]) .gm3-seg-active-layer {
+    transition: none;
+  }
+  :root:not([data-motion-explicit="true"]):not([data-motion="off"]) .gm3-seg-panel {
+    transform: none !important;
+    transition: opacity var(--dur-popover) var(--ease-out);
+    @starting-style {
+      opacity: 0;
+      transform: none;
+    }
+  }
 }

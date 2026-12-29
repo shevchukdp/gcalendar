@@ -1,10 +1,8 @@
-import { mount } from "svelte";
-import "./app.css";
-import Popover from "./Popover.svelte";
+import './app.css';
+import { mount } from 'svelte';
+import PopoverApp from './windows/PopoverApp.svelte';
 
-document.documentElement.dataset.motion = matchMedia("(prefers-reduced-motion: reduce)").matches
-  ? "off"
-  : "full";
-
-const app = mount(Popover, { target: document.getElementById("app")! });
-export default app;
+const target = document.getElementById('app');
+if (target) {
+  mount(PopoverApp, { target });
+}
