@@ -188,6 +188,22 @@ export function periodTitleForWeek(lang: Language, first: Date, last: Date): str
   }
   return `${monthShortName(lang, fm)} ${fy} – ${monthShortName(lang, lm)} ${ly}`;
 }
+export function obsidianErrorText(lang: Language, key: string): string {
+  const d = getDict(lang);
+  switch (key) {
+    case 'obsidian.err_no_path':
+      return d.obsidian.errNoPath;
+    case 'obsidian.err_not_found':
+      return d.obsidian.errNotFound;
+    case 'obsidian.err_not_dir':
+      return d.obsidian.errNotDir;
+    case 'obsidian.err_not_vault':
+      return d.obsidian.errNotVault;
+    default:
+      return key;
+  }
+}
+
 export function proxyUrlValid(url: string): boolean {
   const trimmed = url.trim();
   if (trimmed === '') return true;

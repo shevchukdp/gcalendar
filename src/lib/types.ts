@@ -146,6 +146,9 @@ export interface TaskRecord {
 export interface AppSettings {
   headerTitle: string | null;
   proxyUrl: string;
+  obsidianEnabled: boolean;
+  obsidianVaultPath: string;
+  obsidianNoteFolder: string;
   language: Language;
   theme: ThemeMode;
   density: DensityMode;
@@ -203,6 +206,48 @@ export interface SyncIssueDto {
   message: string;
   firstSeen: string;
   lastSeen: string;
+}
+
+export type ObsidianLineKind = 'heading' | 'task' | 'bullet' | 'quote' | 'plain';
+
+export interface ObsidianDailyNoteLineDto {
+  kind: ObsidianLineKind;
+  text: string;
+  level: number | null;
+  done: boolean | null;
+}
+
+export interface ObsidianDailyNoteDto {
+  date: string;
+  source: string;
+  lines: ObsidianDailyNoteLineDto[];
+}
+
+export interface ObsidianEventDto {
+  date: string;
+  title: string;
+  start: string | null;
+  source: string;
+}
+
+export interface ObsidianTaskDto {
+  title: string;
+  done: boolean;
+  due: string | null;
+  source: string;
+}
+
+export interface ObsidianSnapshotDto {
+  events: ObsidianEventDto[];
+  tasks: ObsidianTaskDto[];
+  dailyNote: ObsidianDailyNoteDto | null;
+  dailyNotesScanned: number;
+}
+
+export interface ObsidianStatusDto {
+  enabled: boolean;
+  vaultError: string | null;
+  snapshot: ObsidianSnapshotDto | null;
 }
 
 export interface MigrationPromptDto {

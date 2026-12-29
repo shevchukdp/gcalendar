@@ -23,6 +23,7 @@ use crate::google::sync_worker::{
 };
 use crate::google::proxy;
 use crate::google::tasks_api::{TasksApiClient, GOOGLE_TASKS_API_BASE};
+use crate::obsidian::{self, ObsidianStatusDto};
 use crate::models::{
     auto_contrast_foreground, normalize_transparency, normalize_visibility,
     resolve_calendar_color, AccessRole, AppError, AppSettings, AppSettingsPatch, Attendee,
@@ -817,9 +818,23 @@ pub async fn update_settings(
     patch: AppSettingsPatch,
 ) -> Result<AppSettings, AppError> {
     let taskbar_toggled = patch.taskbar_widget_enabled;
+    let obsidian_touched = patch.obsidian_enabled.is_some()
+        || patch.obsidian_vault_path.is_some()
+        || patch.obsidian_note_folder.is_some();
     let mut settings = state.db.get_settings()?;
     let prev_proxy = settings.proxy_url.clone();
     settings.apply_patch(patch);
+    let obsidian_dto = if obsidian_touched {
+        let tz: Tz = state.local_tz.parse().unwrap_or(chrono_tz::UTC);
+        Some(obsidian::apply_settings(
+            &mut settings,
+            &state.obsidian,
+            Utc::now(),
+            tz,
+        ))
+    } else {
+        None
+    };
     let proxy_changed = settings.proxy_url != prev_proxy;
     state.db.save_settings(&settings)?;
     if proxy_changed {
@@ -829,6 +844,14 @@ pub async fn update_settings(
             Some(settings.proxy_url.clone())
         });
         let _ = state.sync_tx.send(SyncSignal::ProxyChanged);
+    }
+    if let Some(dto) = obsidian_dto {
+        let _ = app.emit("gcal://obsidian-changed", &dto);
+        state.obsidian.send_reload(
+            settings.obsidian_enabled,
+            settings.obsidian_vault_path.clone(),
+            settings.obsidian_note_folder.clone(),
+        );
     }
 
     let _ = app.emit("gcal://settings-changed", &settings);
@@ -841,6 +864,24 @@ pub async fn update_settings(
             .send(DesktopSignal::TaskbarEnabledChanged(enabled));
     }
     Ok(settings)
+}
+
+#[tauri::command]
+pub async fn obsidian_status(state: State<'_, AppState>) -> Result<ObsidianStatusDto, AppError> {
+    let settings = state.db.get_settings()?;
+    Ok(state.obsidian.status(settings.obsidian_enabled))
+}
+
+#[tauri::command]
+pub async fn obsidian_rescan(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ObsidianStatusDto, AppError> {
+    let settings = state.db.get_settings()?;
+    let tz: Tz = state.local_tz.parse().unwrap_or(chrono_tz::UTC);
+    let dto = obsidian::rescan_command(&settings, &state.obsidian, Utc::now(), tz);
+    let _ = app.emit("gcal://obsidian-changed", &dto);
+    Ok(dto)
 }
 
 #[tauri::command]

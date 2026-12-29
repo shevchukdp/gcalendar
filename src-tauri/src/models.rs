@@ -566,6 +566,12 @@ pub struct AppSettings {
     pub header_title: Option<String>,
     #[serde(default)]
     pub proxy_url: String,
+    #[serde(default)]
+    pub obsidian_enabled: bool,
+    #[serde(default)]
+    pub obsidian_vault_path: String,
+    #[serde(default)]
+    pub obsidian_note_folder: String,
     pub language: Language,
     pub theme: ThemeMode,
     pub density: DensityMode,
@@ -590,6 +596,9 @@ impl Default for AppSettings {
         Self {
             header_title: None,
             proxy_url: String::new(),
+            obsidian_enabled: false,
+            obsidian_vault_path: String::new(),
+            obsidian_note_folder: String::new(),
             language: Language::En,
             theme: ThemeMode::System,
             density: DensityMode::Comfortable,
@@ -625,6 +634,9 @@ pub struct AppSettingsPatch {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub header_title: Option<Option<String>>,
     pub proxy_url: Option<String>,
+    pub obsidian_enabled: Option<bool>,
+    pub obsidian_vault_path: Option<String>,
+    pub obsidian_note_folder: Option<String>,
     pub language: Option<Language>,
     pub theme: Option<ThemeMode>,
     pub density: Option<DensityMode>,
@@ -661,6 +673,15 @@ impl AppSettings {
         }
         if let Some(v) = p.proxy_url {
             self.proxy_url = v.trim().to_string();
+        }
+        if let Some(v) = p.obsidian_enabled {
+            self.obsidian_enabled = v;
+        }
+        if let Some(v) = p.obsidian_vault_path {
+            self.obsidian_vault_path = v.trim().to_string();
+        }
+        if let Some(v) = p.obsidian_note_folder {
+            self.obsidian_note_folder = v.trim().to_string();
         }
         if let Some(v) = p.language { self.language = v; }
         if let Some(v) = p.theme { self.theme = v; }

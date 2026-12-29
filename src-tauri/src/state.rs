@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::db::Db;
+use crate::obsidian::ObsidianHandle;
 use crate::models::{
     AppSettings, MigrationPromptDto, OAuthConnectionState, OAuthStatusDto, SyncStateKind,
     SyncStatusDto, TaskbarHostMode, TaskbarHostStatus, ToastFocusPayload, WindowKind,
@@ -39,6 +40,7 @@ pub struct AppState {
     pub pending_migration: Mutex<Option<MigrationPromptDto>>,
     pub tray_quit_requested: std::sync::atomic::AtomicBool,
     pub local_tz: Arc<String>,
+    pub obsidian: ObsidianHandle,
 }
 
 impl AppState {
@@ -47,6 +49,7 @@ impl AppState {
         sync_tx: UnboundedSender<SyncSignal>,
         desktop_tx: UnboundedSender<DesktopSignal>,
         local_tz: String,
+        obsidian: ObsidianHandle,
     ) -> Self {
         Self {
             db,
@@ -78,6 +81,7 @@ impl AppState {
             pending_migration: Mutex::new(None),
             tray_quit_requested: std::sync::atomic::AtomicBool::new(false),
             local_tz: Arc::new(local_tz),
+            obsidian,
         }
     }
 }

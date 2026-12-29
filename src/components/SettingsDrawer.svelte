@@ -2,6 +2,7 @@
   import {
     AlertTriangle,
     Bell,
+    BookOpen,
     CheckCircle,
     CheckCircle2,
     Globe,
@@ -17,7 +18,7 @@
   import { fmt, i18n } from '../lib/i18n.svelte';
   import { ipc } from '../lib/ipc';
   import Dropdown from './Dropdown.svelte';
-  import { proxyUrlValid } from '../lib/locales/helpers';
+  import { obsidianErrorText, proxyUrlValid } from '../lib/locales/helpers';
   import type {
     AnimationMode,
     CalendarView,
@@ -40,11 +41,15 @@
   let headerTitleDraft = $state(appStore.settings.headerTitle ?? '');
   let proxyUrlDraft = $state(appStore.settings.proxyUrl ?? '');
   let proxyInvalid = $state(false);
+  let obsidianVaultDraft = $state(appStore.settings.obsidianVaultPath ?? '');
+  let obsidianFolderDraft = $state(appStore.settings.obsidianNoteFolder ?? '');
 
   $effect(() => {
     shortcutDraft = appStore.settings.quickAddShortcut;
     headerTitleDraft = appStore.settings.headerTitle ?? '';
     proxyUrlDraft = appStore.settings.proxyUrl ?? '';
+    obsidianVaultDraft = appStore.settings.obsidianVaultPath ?? '';
+    obsidianFolderDraft = appStore.settings.obsidianNoteFolder ?? '';
   });
 
   function commitProxyUrl(draft: string): void {
@@ -56,6 +61,20 @@
     proxyInvalid = false;
     if (trimmed !== appStore.settings.proxyUrl) {
       void appStore.updateSettings({ proxyUrl: trimmed });
+    }
+  }
+
+  function commitObsidianVaultPath(draft: string): void {
+    const trimmed = draft.trim();
+    if (trimmed !== appStore.settings.obsidianVaultPath) {
+      void appStore.updateSettings({ obsidianVaultPath: trimmed });
+    }
+  }
+
+  function commitObsidianNoteFolder(draft: string): void {
+    const trimmed = draft.trim();
+    if (trimmed !== appStore.settings.obsidianNoteFolder) {
+      void appStore.updateSettings({ obsidianNoteFolder: trimmed });
     }
   }
 
@@ -614,7 +633,88 @@
       </div>
     </section>
 
-    <!-- 6. Sync Conflict Recovery -->
+    <!-- 6. Obsidian -->
+    <section class="space-y-3 border-t pt-4" style="border-color: var(--border-grid);">
+      <h3 class="flex items-center gap-2 text-[14px] font-semibold" style="color: var(--text-primary);">
+        <BookOpen size={16} style="color: var(--accent);" />
+        <span>{d.obsidian.section}</span>
+      </h3>
+
+      <label class="flex items-center gap-2.5 text-[13px]">
+        <input
+          type="checkbox"
+          checked={appStore.settings.obsidianEnabled}
+          onchange={(e) =>
+            void appStore.updateSettings({ obsidianEnabled: e.currentTarget.checked })}
+        />
+        <span style="color: var(--text-primary);">{d.obsidian.enable}</span>
+      </label>
+
+      {#if appStore.obsidian.vaultError}
+        <p class="text-[11px]" style="color: var(--danger);">
+          {obsidianErrorText(i18n.lang, appStore.obsidian.vaultError)}
+        </p>
+      {/if}
+
+      <label class="block space-y-1">
+        <span class="block text-[12px] font-medium" style="color: var(--text-secondary);">
+          {d.obsidian.vaultPath}
+        </span>
+        <input
+          type="text"
+          bind:value={obsidianVaultDraft}
+          onblur={() => commitObsidianVaultPath(obsidianVaultDraft)}
+          onkeydown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              e.currentTarget.blur();
+            }
+          }}
+          class="h-9 w-full rounded-lg border px-2.5 text-[13px]"
+          style="background-color: var(--bg-surface); border-color: var(--border-subtle); color: var(--text-primary);"
+        />
+      </label>
+
+      <label class="block space-y-1">
+        <span class="block text-[12px] font-medium" style="color: var(--text-secondary);">
+          {d.obsidian.noteFolder}
+        </span>
+        <input
+          type="text"
+          bind:value={obsidianFolderDraft}
+          onblur={() => commitObsidianNoteFolder(obsidianFolderDraft)}
+          onkeydown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              e.currentTarget.blur();
+            }
+          }}
+          class="h-9 w-full rounded-lg border px-2.5 text-[13px]"
+          style="background-color: var(--bg-surface); border-color: var(--border-subtle); color: var(--text-primary);"
+        />
+      </label>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onclick={() => void appStore.rescanObsidian()}
+          class="gm3-pressable gm3-hover-surface rounded-full border px-3 py-1 text-[12px] font-medium"
+          style="border-color: var(--border-subtle); background-color: var(--bg-elevated); color: var(--text-secondary);"
+        >
+          {d.obsidian.rescan}
+        </button>
+        {#if appStore.obsidian.enabled && appStore.obsidian.snapshot && !appStore.obsidian.vaultError}
+          <span class="inline-flex items-center gap-1 text-[11px]" style="color: var(--success);">
+            <CheckCircle size={13} />
+            <span>{d.obsidian.scanOk}</span>
+          </span>
+        {/if}
+      </div>
+
+      <p class="text-[10px]" style="color: var(--text-muted);">{d.obsidian.readOnly}</p>
+    </section>
+
+    <!-- 7. Sync Conflict Recovery -->
     <section class="space-y-3 border-t pt-4" style="border-color: var(--border-grid);">
       <h3 class="flex items-center gap-2 text-[14px] font-semibold" style="color: var(--text-primary);">
         <ShieldAlert size={16} style="color: var(--warning);" />
@@ -689,7 +789,7 @@
       {/if}
     </section>
 
-    <!-- 7. Sync Issues -->
+    <!-- 8. Sync Issues -->
     <section class="space-y-3 border-t pt-4" style="border-color: var(--border-grid);">
       <h3 class="flex items-center gap-2 text-[14px] font-semibold" style="color: var(--text-primary);">
         <AlertTriangle size={16} style="color: var(--warning);" />

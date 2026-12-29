@@ -15,6 +15,7 @@ import {
   monthShortName,
   monthTitleName,
   periodTitleForDay,
+  obsidianErrorText,
   periodTitleForWeek,
   proxyUrlValid,
 } from './helpers';
@@ -62,6 +63,31 @@ describe('gcalendar locale dictionaries', () => {
       expect(dict.settings.languageUk).toBe('Українська');
       expect(dict.settings.languageDe).toBe('Deutsch');
     }
+  });
+});
+
+describe('Obsidian settings keys and guard error helper', () => {
+  it('all fifteen obsidian keys exist across the five dictionaries', () => {
+    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+      expect(dict.obsidian.section).toBe('Obsidian');
+      expect(dict.obsidian.badge).toBe('vault');
+      expect(dict.obsidian.vaultPath.length).toBeGreaterThan(0);
+      expect(dict.obsidian.noteFolder.length).toBeGreaterThan(0);
+      expect(dict.obsidian.dailyNote.length).toBeGreaterThan(0);
+      expect(dict.obsidian.readOnly.length).toBeGreaterThan(0);
+    }
+    expect(idLocale.obsidian.errNoPath).toBe('Masukkan jalur vault terlebih dahulu');
+    expect(ruLocale.obsidian.errNotVault).toContain('Obsidian');
+    expect(ukLocale.obsidian.errNotDir.length).toBeGreaterThan(0);
+    expect(deLocale.obsidian.scanOk.length).toBeGreaterThan(0);
+  });
+
+  it('obsidianErrorText resolves the four guard keys into localized nested strings', () => {
+    expect(obsidianErrorText('en', 'obsidian.err_no_path')).toBe('Enter a vault path first');
+    expect(obsidianErrorText('ru', 'obsidian.err_not_found')).toBe(ruLocale.obsidian.errNotFound);
+    expect(obsidianErrorText('uk', 'obsidian.err_not_dir')).toBe(ukLocale.obsidian.errNotDir);
+    expect(obsidianErrorText('de', 'obsidian.err_not_vault')).toBe(deLocale.obsidian.errNotVault);
+    expect(obsidianErrorText('en', 'unknown.key')).toBe('unknown.key');
   });
 });
 
