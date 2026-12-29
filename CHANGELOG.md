@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.41.0] - 2026-12-29
+
+### Highlights
+
+- **Google Tasks sync works again.** Syncing tasks no longer fails with a `404` HTML response from Google — the app now calls the correct Google Tasks endpoint (`users/@me/lists`), so task lists and tasks are fetched and synced normally. This also clears the misleading "possibly a proxy or middlebox" sync warning for that account.
+
+### Changed
+
+- Technical: `crates/google/src/client.rs` — `task_lists()` now requests `{tasks}/users/@me/lists` (was `users/me/lists`, which Google answers with a 404 HTML page). Updated path assertions/mocks in `crates/google/tests/http_client.rs`, `crates/sync/tests/http_e2e.rs`, `crates/sync/tests/multi_account.rs`. Gates: cargo workspace 32 suites 0 failed; vitest 105/105; svelte-check 0/0.
+
 ## [0.40.0] - 2026-12-28
 
 ### Highlights

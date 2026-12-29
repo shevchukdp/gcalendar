@@ -307,7 +307,7 @@ fn route(req: &str, method: &str, target: &str) -> (u16, String, Vec<(&'static s
             );
             return (200, body, vec![]);
         }
-        if target.starts_with("/tasks/users/me/lists") {
+        if target.starts_with("/tasks/users/@me/lists") {
             return (200, r#"{"items":[{"id":"l1","title":"Work"}]}"#.into(), vec![]);
         }
         if target.starts_with("/tasks/lists/l1/tasks") {

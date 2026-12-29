@@ -582,7 +582,7 @@ async fn task_lists_lists_items() {
     assert_eq!(lists[1].id, "tl2");
     let reqs = server.records();
     assert_eq!(reqs[0].method, "GET");
-    assert_eq!(reqs[0].path, "/tasks/users/me/lists");
+    assert_eq!(reqs[0].path, "/tasks/users/@me/lists");
     assert_eq!(reqs[0].header("authorization"), Some("Bearer test-access-token"));
 }
 
