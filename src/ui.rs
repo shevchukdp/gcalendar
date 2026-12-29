@@ -4828,9 +4828,9 @@ fn period_title(app: &GCalendarApp) -> String {
         );
     }
     if fd == td {
-        return fmt_day_year(&app.locale, fd);
+        return gcalendar_i18n::period_title_for_day(&app.locale, fd);
     }
-    format!("{} – {}", fmt_day_year(&app.locale, fd), fmt_day_year(&app.locale, td))
+    gcalendar_i18n::period_title_for_week(&app.locale, fd, td)
 }
 
 fn fmt_day(tag: &str, d: NaiveDate) -> String {
@@ -4840,12 +4840,6 @@ fn fmt_day(tag: &str, d: NaiveDate) -> String {
         .next()
         .unwrap_or_default()
         .to_string()
-}
-
-/// Day + short year for the period header (week ranges can span two years).
-/// The short date form already carries the year, so no extra suffix is added.
-fn fmt_day_year(tag: &str, d: NaiveDate) -> String {
-    fmt_day(tag, d)
 }
 
 /// P10: 0.27.0 — the agenda date badge (1st-of-month label). Uses the
@@ -9424,12 +9418,9 @@ fn month_view(ui: &mut egui::Ui, app: &mut GCalendarApp, t: &Tokens) {
                         let btn_fill = if is_today_circle { t.accent } else { Color32::TRANSPARENT };
                         let btn_text_color = if is_today_circle { t.on_accent } else if in_month { t.text } else { t.muted };
 
-                        // 1st of month shows "1 Mon" style, otherwise just day number
-                        let day_label = if is_first_of_month {
-                            format!("{} {}", d.day(), short_weekday(&app.locale, &d))
-                        } else {
-                            d.day().to_string()
-                        };
+                        // 1st of month shows "1 Dec" style (agenda badge grammar),
+                        // otherwise just the day number
+                        let day_label = agenda_badge_text(&app.locale, d);
 
                         let resp = ui
                             .allocate_rect(btn_rect, Sense::click())
@@ -19600,6 +19591,17 @@ mod tests {
         assert_eq!(sync_visual(false, 0), SyncVisual::Idle);
         assert_eq!(sync_visual(false, 2), SyncVisual::Pending);
         assert_eq!(sync_visual(true, 2), SyncVisual::Busy);
+    }
+
+    #[test]
+    fn month_cell_first_of_month_label_uses_month_name() {
+        let d = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        assert_eq!(agenda_badge_text("en", d), "1 Dec");
+        assert_eq!(agenda_badge_text("ru", d), "1 декабря");
+        assert_eq!(agenda_badge_text("uk", d), "1 грудня");
+        assert_eq!(agenda_badge_text("de", d), "1 Dezember");
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        assert_eq!(agenda_badge_text("en", d2), "2");
     }
 }
 
