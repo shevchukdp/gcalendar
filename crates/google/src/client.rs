@@ -597,7 +597,7 @@ impl GoogleApi for HttpGoogle {
         tokens: &OAuthTokens,
     ) -> Result<Vec<GTaskList>, GoogleError> {
         let resp = Self::check(
-            self.bearer(self.http.get(format!("{}/users/me/lists", self.tasks)), tokens)
+            self.bearer(self.http.get(format!("{}/users/@me/lists", self.tasks)), tokens)
                 .send()
                 .await?,
         )
