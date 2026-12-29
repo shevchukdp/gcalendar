@@ -64,6 +64,20 @@ describe('gcalendar locale dictionaries', () => {
   });
 });
 
+describe('Sync issues settings keys', () => {
+  it('exist in all five locale dictionaries', () => {
+    expect(enLocale.settings.syncIssuesSection).toBe('Sync issues');
+    expect(idLocale.settings.syncIssuesSection).toBe('Masalah sinkronisasi');
+    expect(ruLocale.settings.syncIssuesSection).toBe('Проблемы синхронизации');
+    expect(ukLocale.settings.syncIssuesSection).toBe('Проблеми синхронізації');
+    expect(deLocale.settings.syncIssuesSection).toBe('Sync-Probleme');
+    expect(enLocale.settings.noSyncIssues).toBe('No sync issues.');
+    expect(ruLocale.settings.noSyncIssues).toBe('Нет проблем синхронизации.');
+    expect(ukLocale.settings.syncIssueClear).toBe('Очистити запис проблеми');
+    expect(deLocale.settings.noSyncIssues).toBe('Keine Sync-Probleme.');
+  });
+});
+
 describe('P40/P41 localized period titles and month labels', () => {
   const dec5 = new Date(2026, 11, 5);
   const dec1 = new Date(2026, 11, 1);

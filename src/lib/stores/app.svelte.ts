@@ -15,6 +15,8 @@ import type {
   RsvpStatus,
   SendUpdates,
   SyncConflictDto,
+  SyncIssueDto,
+  SyncIssueScope,
   SyncStatusDto,
   TaskbarHostStatus,
   TaskListRecord,
@@ -182,6 +184,7 @@ class CalendarAppStore {
   events = $state<EventInstance[]>([]);
   upNextEvents = $state<EventInstance[]>([]);
   conflicts = $state<SyncConflictDto[]>([]);
+  syncIssues = $state<SyncIssueDto[]>([]);
 
   oauth = $state<OAuthStatusDto>({
     state: 'disconnected',
@@ -315,6 +318,7 @@ class CalendarAppStore {
             this.refreshUpNext(),
             this.refreshTasks(),
             this.refreshConflicts(),
+            this.refreshSyncIssues(),
           ]);
         } else if (mode === 'popover') {
           await this.refreshUpNext();
@@ -392,8 +396,11 @@ class CalendarAppStore {
 
     const un2 = await tauriEvents.onSyncStatus((status) => {
       this.sync = status;
-      if (mode === 'main' && status.openConflictsCount !== this.openConflicts.length) {
-        void this.refreshConflicts();
+      if (mode === 'main') {
+        void this.refreshSyncIssues();
+        if (status.openConflictsCount !== this.openConflicts.length) {
+          void this.refreshConflicts();
+        }
       }
     });
 
@@ -612,6 +619,15 @@ class CalendarAppStore {
     if (!isTauriRuntime()) return;
     try {
       this.conflicts = await ipc.listConflicts({ includeResolved: false });
+    } catch {
+      // non-fatal
+    }
+  }
+
+  async refreshSyncIssues(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    try {
+      this.syncIssues = await ipc.listSyncIssues();
     } catch {
       // non-fatal
     }
@@ -902,6 +918,7 @@ class CalendarAppStore {
     if (!isTauriRuntime()) return;
     try {
       this.sync = await ipc.syncNow();
+      await this.refreshSyncIssues();
     } catch (err) {
       this.errorBanner = extractErrorMessage(err, i18n.dict.errors.generic);
     }
@@ -923,6 +940,16 @@ class CalendarAppStore {
     try {
       await ipc.dismissConflict({ conflictId });
       await this.refreshConflicts();
+    } catch (err) {
+      this.errorBanner = extractErrorMessage(err, i18n.dict.errors.saveFailed);
+    }
+  }
+
+  async clearSyncIssue(scope: SyncIssueScope, targetId: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    try {
+      await ipc.clearSyncIssue({ scope, targetId });
+      await this.refreshSyncIssues();
     } catch (err) {
       this.errorBanner = extractErrorMessage(err, i18n.dict.errors.saveFailed);
     }

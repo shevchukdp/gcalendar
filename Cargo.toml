@@ -12,7 +12,7 @@ members = [
 exclude = ["src-tauri"]
 
 [workspace.package]
-version = "0.50.1"
+version = "0.50.2"
 edition = "2024"
 license = "MIT"
 

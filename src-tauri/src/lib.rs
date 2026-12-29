@@ -96,6 +96,8 @@ pub fn run() {
             commands::core::list_conflicts,
             commands::core::restore_conflict,
             commands::core::dismiss_conflict,
+            commands::core::list_sync_issues,
+            commands::core::clear_sync_issue,
             commands::core::migrate_local_to_google,
             commands::core::discard_local_data,
             commands::desktop::open_window,

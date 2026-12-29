@@ -20,8 +20,8 @@ use gcalendar_lib::models::{
     normalize_transparency, normalize_visibility, resolve_calendar_color, AccessRole, AppErrorCode,
     Attendee, AttendeeInput, CalendarRecord, ConflictEntityType, EditScope, EntityRemappedPayload,
     EventRecord, EventStatus, MeetingProvider, OAuthConnectionState, Provenance, ReminderMethod,
-    ReminderRule, RsvpStatus, SendUpdates, TaskListRecord, TaskRecord, TaskStatus,
-    UpdateEventInput, UpdateTaskInput, GOOGLE_CALENDAR_COLORS,
+    ReminderRule, RsvpStatus, SendUpdates, SyncIssueScope, TaskListRecord, TaskRecord,
+    TaskStatus, UpdateEventInput, UpdateTaskInput, GOOGLE_CALENDAR_COLORS,
 };
 use gcalendar_lib::recurrence::{
     build_event_instance, expand_events, extract_meeting_url, infer_platform_label,
@@ -101,7 +101,7 @@ fn db_migrations_create_all_tables_and_fts5() {
     let version: i32 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 1);
+    assert_eq!(version, 2);
 
     let tables: Vec<String> = {
         let mut stmt = conn
@@ -121,6 +121,7 @@ fn db_migrations_create_all_tables_and_fts5() {
         "settings",
         "snoozed_reminders",
         "sync_conflicts",
+        "sync_issues",
         "sync_queue",
         "task_lists",
         "tasks",
@@ -128,6 +129,45 @@ fn db_migrations_create_all_tables_and_fts5() {
     ] {
         assert!(tables.contains(&expected.to_string()), "missing table {expected}");
     }
+}
+
+#[test]
+fn sync_issues_roundtrip_refreshes_seen_and_clears() {
+    let db = Db::open_in_memory().unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 29, 10, 0, 0).unwrap();
+    let t1 = Utc.with_ymd_and_hms(2026, 12, 29, 11, 30, 0).unwrap();
+
+    db.record_sync_issue(
+        SyncIssueScope::Calendar,
+        "c-dead",
+        "calendar c-dead: boom",
+        t0,
+    )
+    .unwrap();
+    db.record_sync_issue(
+        SyncIssueScope::Calendar,
+        "c-dead",
+        "calendar c-dead: still boom",
+        t1,
+    )
+    .unwrap();
+    db.record_sync_issue(SyncIssueScope::Tasks, "tasks", "tasks: down", t1)
+        .unwrap();
+
+    let issues = db.list_sync_issues().unwrap();
+    assert_eq!(issues.len(), 2);
+    let cal = issues
+        .iter()
+        .find(|i| i.scope == SyncIssueScope::Calendar && i.target_id == "c-dead")
+        .unwrap();
+    assert_eq!(cal.first_seen, "2026-12-29T10:00:00Z");
+    assert_eq!(cal.last_seen, "2026-12-29T11:30:00Z");
+    assert_eq!(cal.message, "calendar c-dead: still boom");
+
+    db.clear_sync_issue(SyncIssueScope::Calendar, "c-dead").unwrap();
+    assert_eq!(db.list_sync_issues().unwrap().len(), 1);
+    db.clear_sync_issue(SyncIssueScope::Tasks, "tasks").unwrap();
+    assert!(db.list_sync_issues().unwrap().is_empty());
 }
 
 #[test]
@@ -1742,6 +1782,99 @@ async fn verifier_regression_8digit_exdate_demo_wiped_suppression_migrate_no_tas
     );
     let err = engine.pull_all("revoked_tok", None, Utc::now()).await.unwrap_err();
     assert_eq!(err.code, AppErrorCode::Auth);
+}
+
+#[tokio::test]
+async fn google_sync_records_sync_issues_and_clears_on_recovery() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::Arc;
+
+    let db = Db::open_in_memory().unwrap();
+    for (id, summary) in [("cal_ok", "Healthy"), ("cal_bad", "Broken")] {
+        let mut cal = sample_calendar(id, summary, vec![], vec![]);
+        cal.provenance = Provenance::Google;
+        cal.is_selected = true;
+        db.upsert_calendar(&cal).unwrap();
+    }
+
+    let mode = Arc::new(AtomicU8::new(0));
+    let mode_c = mode.clone();
+    let base = spawn_mock_http_server(move |method, target, _body| {
+        let mode_c = mode_c.clone();
+        async move {
+            let m = mode_c.load(Ordering::SeqCst);
+            if method == "GET" && target.contains("/calendarList") {
+                (200, r##"{"items":[{"id":"cal_ok","summary":"Healthy","timeZone":"Asia/Jakarta","accessRole":"owner","primary":false,"backgroundColor":"#3F51B5","foregroundColor":"#FFFFFF","defaultReminders":[]},{"id":"cal_bad","summary":"Broken","timeZone":"Asia/Jakarta","accessRole":"owner","primary":false,"backgroundColor":"#0B8043","foregroundColor":"#FFFFFF","defaultReminders":[]}]}"##.to_string())
+            } else if method == "GET" && target.contains("/cal/calendars/cal_bad/events") {
+                if m == 0 {
+                    (500, r#"{"error":{"code":500,"message":"calendar boom"}}"#.to_string())
+                } else {
+                    (200, r#"{"items":[],"nextSyncToken":"tok_bad"}"#.to_string())
+                }
+            } else if method == "GET" && target.contains("/cal/calendars/cal_ok/events") {
+                (200, r#"{"items":[],"nextSyncToken":"tok_ok"}"#.to_string())
+            } else if method == "GET" && target.contains("/tasks/users/@me/lists") {
+                if m == 2 {
+                    (500, r#"{"error":{"code":500,"message":"tasks down"}}"#.to_string())
+                } else {
+                    (200, r#"{"items":[{"id":"tl1","title":"Tasks"}]}"#.to_string())
+                }
+            } else if method == "GET" && target.contains("/tasks/lists/tl1/tasks") {
+                if m == 0 {
+                    (500, r#"{"error":{"code":500,"message":"list boom"}}"#.to_string())
+                } else {
+                    (200, r#"{"items":[]}"#.to_string())
+                }
+            } else {
+                (200, r#"{"items":[]}"#.to_string())
+            }
+        }
+    })
+    .await;
+
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: format!("{base}/cal"),
+            tasks_base: format!("{base}/tasks"),
+            token_endpoint: format!("{base}/token"),
+        },
+    );
+
+    // mode 0: calendar + per-task-list failures leave durable per-target records
+    engine.pull_all("tok_ok", None, Utc::now()).await.unwrap();
+    let issues = db.list_sync_issues().unwrap();
+    assert_eq!(issues.len(), 2, "{issues:?}");
+    assert!(issues.iter().any(|i| {
+        i.scope == SyncIssueScope::Calendar
+            && i.target_id == "cal_bad"
+            && i.message.contains("calendar cal_bad:")
+    }));
+    assert!(issues.iter().any(|i| {
+        i.scope == SyncIssueScope::TaskList
+            && i.target_id == "tl1"
+            && i.message.contains("tasks list tl1:")
+    }));
+
+    // mode 1: both targets recover -> records cleared
+    mode.store(1, Ordering::SeqCst);
+    engine.pull_all("tok_ok", None, Utc::now()).await.unwrap();
+    assert!(db.list_sync_issues().unwrap().is_empty());
+
+    // mode 2: Tasks API list failure records scope-level Tasks issue
+    mode.store(2, Ordering::SeqCst);
+    engine.pull_all("tok_ok", None, Utc::now()).await.unwrap();
+    let issues = db.list_sync_issues().unwrap();
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert_eq!(issues[0].scope, SyncIssueScope::Tasks);
+    assert_eq!(issues[0].target_id, "tasks");
+    assert!(issues[0].message.contains("tasks:"));
+
+    // mode 3: Tasks list recovers -> scope-level record cleared
+    mode.store(3, Ordering::SeqCst);
+    engine.pull_all("tok_ok", None, Utc::now()).await.unwrap();
+    assert!(db.list_sync_issues().unwrap().is_empty());
 }
 
 #[test]

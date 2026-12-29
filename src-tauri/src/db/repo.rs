@@ -11,7 +11,7 @@ use crate::models::{
     AccessRole, AppError, AppSettings, Attendee, CalendarRecord, ConflictEntityType,
     ConflictStatus, EditScope, EventRecord, EventStatus, FtsSearchResult, MigrationResultDto,
     Provenance, ReminderRule, RsvpStatus, SendUpdates, SnoozedReminderRecord, SyncConflictDto,
-    TaskListRecord, TaskRecord, TaskStatus, UpdateTaskInput,
+    SyncIssueDto, SyncIssueScope, TaskListRecord, TaskRecord, TaskStatus, UpdateTaskInput,
 };
 use crate::recurrence::{build_event_instance, plan_event_delete, SplitPlan};
 
@@ -1786,6 +1786,62 @@ impl Db {
             params![now_iso],
         )?;
         Ok(count)
+    }
+
+    // -------------------------------------------------------------------------
+    // Durable sync issues (pull failures per target)
+    // -------------------------------------------------------------------------
+
+    pub fn record_sync_issue(
+        &self,
+        scope: SyncIssueScope,
+        target_id: &str,
+        message: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        let now_s = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO sync_issues(scope, target_id, message, first_seen, last_seen)
+             VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT(scope, target_id) DO UPDATE SET
+               message = excluded.message,
+               last_seen = excluded.last_seen",
+            params![scope.as_str(), target_id, message, now_s],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_sync_issues(&self) -> Result<Vec<SyncIssueDto>, AppError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT scope, target_id, message, first_seen, last_seen
+             FROM sync_issues
+             ORDER BY last_seen DESC, scope, target_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(SyncIssueDto {
+                scope: SyncIssueScope::from_db(&row.get::<_, String>(0)?),
+                target_id: row.get(1)?,
+                message: row.get(2)?,
+                first_seen: row.get(3)?,
+                last_seen: row.get(4)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn clear_sync_issue(
+        &self,
+        scope: SyncIssueScope,
+        target_id: &str,
+    ) -> Result<(), AppError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM sync_issues WHERE scope=?1 AND target_id=?2",
+            params![scope.as_str(), target_id],
+        )?;
+        Ok(())
     }
 
     // -------------------------------------------------------------------------
