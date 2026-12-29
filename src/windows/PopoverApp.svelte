@@ -283,7 +283,7 @@
   const yesterdayYmd = $derived(addDaysYmd(todayYmd, -1));
 
   function triggerPrimaryAction(ev: EventInstance) {
-    const action = resolvePopoverPrimaryAction(ev, d.popover.goToEvent);
+    const action = resolvePopoverPrimaryAction(ev, d.popover.goToEvent, i18n.lang);
     if (action.url) {
       void ipc.openExternalUrl(action.url);
     } else {
@@ -630,7 +630,7 @@
             {@const eMs = Date.parse(heroEvent.endAt)}
             {@const isLive = sMs <= appStore.nowMs && appStore.nowMs < eMs}
             {@const isFocused = appStore.pendingFocus?.eventId === heroEvent.eventId}
-            {@const primaryAction = resolvePopoverPrimaryAction(heroEvent, d.popover.goToEvent)}
+            {@const primaryAction = resolvePopoverPrimaryAction(heroEvent, d.popover.goToEvent, i18n.lang)}
 
             <section
               class="rounded-2xl border p-3.5"
@@ -742,7 +742,7 @@
                   {@const eMs = Date.parse(ev.endAt)}
                   {@const isLive = sMs <= appStore.nowMs && appStore.nowMs < eMs}
                   {@const isFocused = appStore.pendingFocus?.eventId === ev.eventId}
-                  {@const primaryAction = resolvePopoverPrimaryAction(ev, d.popover.goToEvent)}
+                  {@const primaryAction = resolvePopoverPrimaryAction(ev, d.popover.goToEvent, i18n.lang)}
                   <div
                     class="flex items-stretch gap-2 rounded-xl border p-2"
                     style="background-color: var(--bg-elevated); border-color: {isFocused
@@ -965,7 +965,7 @@
                     </button>
 
                     {#if showAction}
-                      {@const rowAction = resolvePopoverPrimaryAction(ev, d.popover.goToEvent)}
+                      {@const rowAction = resolvePopoverPrimaryAction(ev, d.popover.goToEvent, i18n.lang)}
                       <button
                         type="button"
                         onclick={() => triggerPrimaryAction(ev)}

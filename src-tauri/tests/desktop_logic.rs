@@ -1284,6 +1284,18 @@ fn taskbar_multi_spotlight_transitive_cluster_overlap_and_tooltip() {
     let model_en = compute_taskbar_model(now, Jakarta, &instances, Language::En, TimeFormat::H24);
     assert_eq!(model_en.primary_text, "Live: Standup A (+2) · 45m left");
     assert!(model_en.tooltip.contains("Overlapping:"));
+
+    let model_ru = compute_taskbar_model(now, Jakarta, &instances, Language::Ru, TimeFormat::H24);
+    assert_eq!(model_ru.primary_text, "Активно: Standup A (+2) · осталось 45 мин");
+    assert!(model_ru.tooltip.contains("Перекрытия:"));
+
+    let model_uk = compute_taskbar_model(now, Jakarta, &instances, Language::Uk, TimeFormat::H24);
+    assert_eq!(model_uk.primary_text, "Активно: Standup A (+2) · залишилось 45 хв");
+    assert!(model_uk.tooltip.contains("Перекривання:"));
+
+    let model_de = compute_taskbar_model(now, Jakarta, &instances, Language::De, TimeFormat::H24);
+    assert_eq!(model_de.primary_text, "Live: Standup A (+2) · verbleibend 45 Min.");
+    assert!(model_de.tooltip.contains("Überlappungen:"));
 }
 
 #[test]

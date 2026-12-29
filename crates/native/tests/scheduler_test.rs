@@ -333,7 +333,7 @@ fn catchup_two_events_are_independent() {
 
 #[test]
 fn catchup_midnight_crossing_is_dropped() {
-    // Tempora's "same-day catch-up": due 23:50 Dec 16, now 00:10 Dec 17 —
+    // gcalendar's "same-day catch-up": due 23:50 Dec 16, now 00:10 Dec 17 —
     // different local day → never caught up, even inside a wide window.
     let now = dt(2026, 12, 17, 0, 10);
     let r = row("e_midnight", 10, dt(2026, 12, 16, 23, 50));

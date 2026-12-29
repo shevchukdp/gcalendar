@@ -102,7 +102,7 @@
   });
 
   const joinLabel = $derived(
-    inferPlatformLabel(event.meetingUrl, event.meetingProvider),
+    inferPlatformLabel(event.meetingUrl, event.meetingProvider, i18n.lang),
   );
 </script>
 

@@ -25,7 +25,7 @@
   } from '../lib/i18n.svelte';
   import { ipc } from '../lib/ipc';
   import { parseDateJump } from '../lib/nlp';
-  import type { AnimationMode, EventInstance, TaskRecord, ThemeMode } from '../lib/types';
+  import type { AnimationMode, EventInstance, Language, TaskRecord, ThemeMode } from '../lib/types';
 
   interface Props {
     query: string;
@@ -204,7 +204,8 @@
       label: d.palette.actionLanguageToggle,
       sublabel: appStore.settings.language.toUpperCase(),
       run: () => {
-        const next = appStore.settings.language === 'id' ? 'en' : 'id';
+        const order: Language[] = ['en', 'ru', 'uk', 'de', 'id'];
+        const next = order[(order.indexOf(appStore.settings.language) + 1) % order.length];
         void appStore.updateSettings({ language: next });
         onClose();
       },

@@ -79,7 +79,7 @@ function markExplicitMotionChoice(): void {
 
 export const DEFAULT_SETTINGS: AppSettings = {
   headerTitle: null,
-  language: 'id',
+  language: 'en',
   theme: 'system',
   density: 'comfortable',
   animationMode: !hasExplicitMotionChoice() && getOsPrefersReducedMotion() ? 'minimal' : 'full',

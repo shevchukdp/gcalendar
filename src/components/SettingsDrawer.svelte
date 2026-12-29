@@ -260,8 +260,11 @@
             ariaLabel={d.settings.language}
             value={appStore.settings.language}
             options={[
-              { value: 'id', label: d.settings.languageId },
               { value: 'en', label: d.settings.languageEn },
+              { value: 'ru', label: d.settings.languageRu },
+              { value: 'uk', label: d.settings.languageUk },
+              { value: 'de', label: d.settings.languageDe },
+              { value: 'id', label: d.settings.languageId },
             ]}
             onChange={(v) => void appStore.updateSettings({ language: v as Language })}
           />

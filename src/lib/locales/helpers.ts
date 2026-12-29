@@ -1,9 +1,24 @@
 import type { Language, MeetingProvider } from '../types';
 import { idLocale, type LocaleDictionary } from './id';
 import { enLocale } from './en';
+import { ruLocale } from './ru';
+import { ukLocale } from './uk';
+import { deLocale } from './de';
 
 export function getDict(lang: Language): LocaleDictionary {
-  return lang === 'en' ? enLocale : idLocale;
+  switch (lang) {
+    case 'en':
+      return enLocale;
+    case 'ru':
+      return ruLocale;
+    case 'uk':
+      return ukLocale;
+    case 'de':
+      return deLocale;
+    case 'id':
+    default:
+      return idLocale;
+  }
 }
 
 export function fmt(template: string, vars: Record<string, string | number>): string {
@@ -101,9 +116,80 @@ export function formatCountdown(targetMs: number, nowMs: number, lang: Language)
     if (mins > 0) return `${mins}m ${pad2(secs)}s`;
     return `${secs}s`;
   }
+  if (lang === 'ru') {
+    if (hours > 0) return `${hours} ч ${mins} мин`;
+    if (mins > 0) return `${mins} мин ${pad2(secs)} с`;
+    return `${secs} с`;
+  }
+  if (lang === 'uk') {
+    if (hours > 0) return `${hours} год ${mins} хв`;
+    if (mins > 0) return `${mins} хв ${pad2(secs)} с`;
+    return `${secs} с`;
+  }
+  if (lang === 'de') {
+    if (hours > 0) return `${hours} Std. ${mins} Min.`;
+    if (mins > 0) return `${mins} Min. ${pad2(secs)} Sek.`;
+    return `${secs} Sek.`;
+  }
   if (hours > 0) return `${hours}j ${mins}m`;
   if (mins > 0) return `${mins}m ${pad2(secs)}d`;
   return `${secs} dtk`;
+}
+
+// P40/P41 localized period titles and month-cell labels (mirrors crates/i18n).
+const MONTH_TITLES: Record<Language, readonly string[]> = {
+  en: ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'],
+  ru: ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь', 'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'],
+  uk: ['Січень', 'Лютий', 'Березень', 'Квітень', 'Травень', 'Червень', 'Липень', 'Серпень', 'Вересень', 'Жовтень', 'Листопад', 'Грудень'],
+  de: ['Januar', 'Februar', 'März', 'April', 'Mai', 'Juni', 'Juli', 'August', 'September', 'Oktober', 'November', 'Dezember'],
+  id: ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'],
+};
+const MONTH_COMPACT: Record<Language, readonly string[]> = {
+  en: ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'],
+  ru: MONTH_TITLES.ru,
+  uk: MONTH_TITLES.uk,
+  de: MONTH_TITLES.de,
+  id: MONTH_TITLES.id,
+};
+function clampMonth(month: number): number {
+  return Math.min(12, Math.max(1, Math.trunc(month)));
+}
+export function monthTitleName(lang: Language, month: number): string {
+  const table = MONTH_TITLES[lang] ?? MONTH_TITLES.en;
+  return table[clampMonth(month) - 1];
+}
+export function monthShortName(lang: Language, month: number): string {
+  const table = MONTH_COMPACT[lang] ?? MONTH_COMPACT.en;
+  return table[clampMonth(month) - 1];
+}
+export function monthName(lang: Language, month: number): string {
+  const d = getDict(lang);
+  return d.months.short[clampMonth(month) - 1];
+}
+export function agendaBadgeText(lang: Language, date: Date): string {
+  if (date.getDate() === 1) {
+    return `${date.getDate()} ${monthName(lang, date.getMonth() + 1)}`;
+  }
+  return String(date.getDate());
+}
+export function periodTitleForDay(lang: Language, date: Date): string {
+  return `${date.getDate()} ${monthTitleName(lang, date.getMonth() + 1)} ${date.getFullYear()}`;
+}
+export function periodTitleForWeek(lang: Language, first: Date, last: Date): string {
+  const fy = first.getFullYear();
+  const ly = last.getFullYear();
+  const fm = first.getMonth() + 1;
+  const lm = last.getMonth() + 1;
+  if (fy === ly) {
+    if (fm === lm) {
+      return `${monthTitleName(lang, fm)} ${fy}`;
+    }
+    return `${monthShortName(lang, fm)} – ${monthShortName(lang, lm)} ${fy}`;
+  }
+  return `${monthShortName(lang, fm)} ${fy} – ${monthShortName(lang, lm)} ${ly}`;
+}
+export function formatMonthTitle(lang: Language, date: Date): string {
+  return `${monthTitleName(lang, date.getMonth() + 1)} ${date.getFullYear()}`;
 }
 
 const PROVIDER_LABELS: Record<Exclude<MeetingProvider, 'other'>, string> = {
@@ -124,9 +210,11 @@ const PROVIDER_LABELS: Record<Exclude<MeetingProvider, 'other'>, string> = {
 export function inferPlatformLabel(
   url: string | null | undefined,
   provider: MeetingProvider | null | undefined,
+  lang: Language = 'en',
 ): string {
+  const d = getDict(lang);
   if (provider && provider !== 'other') {
-    return `Join ${PROVIDER_LABELS[provider]}`;
+    return fmt(d.detail.joinWith, { provider: PROVIDER_LABELS[provider] });
   }
   if (url) {
     try {
@@ -152,13 +240,13 @@ export function inferPlatformLabel(
       ) {
         const cap = clean.charAt(0).toUpperCase() + clean.slice(1);
         if (cap.length <= 14) {
-          return `Join ${cap}`;
+          return fmt(d.detail.joinWith, { provider: cap });
         }
       }
     } catch {
       // ignore invalid URL
     }
   }
-  return 'Join Meeting';
+  return d.sidebar.joinMeeting;
 }
 

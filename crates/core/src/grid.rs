@@ -666,10 +666,10 @@ mod reschedule_tests {
 }
 
 // ---------------------------------------------------------------------------
-// Stacked-cascade overlap layout (design-copy D18 / Tempora's packTimedEventsForDay)
+// Stacked-cascade overlap layout (design-copy D18 / gcalendar's packTimedEventsForDay)
 // ---------------------------------------------------------------------------
 // Pure math: minutes from day start → stacked cascade geometry (left%, width%, z-index).
-// Mirrors Tempora src/lib/layout.ts exactly: clip → sort(start asc, end desc) → connected
+// Mirrors gcalendar src/lib/layout.ts exactly: clip → sort(start asc, end desc) → connected
 // clusters → greedy columns → per-item cascade with near/far predecessor logic.
 // Constants are kept identical to the TypeScript source.
 
@@ -718,18 +718,18 @@ pub struct PackedEvent {
     pub height_pct: f32,
 }
 
-/// Pack overlapping timed events for a single day using the Tempora stacked-cascade
+/// Pack overlapping timed events for a single day using the gcalendar stacked-cascade
 /// algorithm (Google Calendar style).
 ///
 /// # Arguments
 /// * `items` — Events with clipped start/end minutes. They should be pre-sorted by the
 ///   caller or this function will sort them (start asc, end desc).
-/// * `min_display_minutes` — Minimum visual duration in minutes (default 22, matching Tempora).
+/// * `min_display_minutes` — Minimum visual duration in minutes (default 22, matching gcalendar).
 ///
 /// # Returns
 /// A vector of `PackedEvent` in the same order as the input `items` (by `id`).
 pub fn pack_timed_events(items: &[PackedInput], min_display_minutes: i64) -> Vec<PackedEvent> {
-    // Constants — exact match to Tempora src/lib/layout.ts
+    // Constants — exact match to gcalendar src/lib/layout.ts
     const STAGGER_THRESHOLD_MINUTES: i64 = 30;
     const STAGGER_STEP_PCT: f32 = 10.0;
     const MAX_STAGGER_LEFT_PCT: f32 = 42.0;
@@ -1033,12 +1033,12 @@ mod packed_layout_tests {
         // e2: near pred (starts 60 min after e1, but <30? No, 60 min >= 30, so far pred)
         // Wait: e2 starts at 1080, e1 at 1020, diff = 60 >= 30 → far pred
         // But e3 starts at 1200, e2 at 1080, diff = 120 >= 30 → far pred
-        // Let me re-check the test expectation from Tempora:
-        // Tempora test expects e2 leftPct ≈ 10, e3 leftPct ≈ 20
+        // Let me re-check the test expectation from gcalendar:
+        // gcalendar test expects e2 leftPct ≈ 10, e3 leftPct ≈ 20
         // This means they're treated as near preds? Let me check: e2.start - e1.start = 60 min.
         // The threshold is 30 min. 60 >= 30, so e2 is a FAR pred of e1.
-        // But the Tempora test expects cascade with progressive indent...
-        // Wait, let me re-read the Tempora test:
+        // But the gcalendar test expects cascade with progressive indent...
+        // Wait, let me re-read the gcalendar test:
         // e1: 17:00-21:00 (1020-1260)
         // e2: 18:00-20:10 (1080-1210) — starts 60 min after e1
         // e3: 20:00-21:00 (1200-1260) — starts 120 min after e1, 120 min after e2
@@ -1054,7 +1054,7 @@ mod packed_layout_tests {
         // near_preds empty → depth stagger: maxActiveDepth = max(0, 1) + 1 = 2
         // leftPct = min(42, 2*10) = 20, widthPct = 80
         //
-        // That matches the Tempora test expectations! So my understanding is correct.
+        // That matches the gcalendar test expectations! So my understanding is correct.
 
         assert!((p2.left_pct - 10.0).abs() < 0.01, "e2.left_pct = {}", p2.left_pct);
         assert!((p2.width_pct - 90.0).abs() < 0.01, "e2.width_pct = {}", p2.width_pct);
@@ -1175,7 +1175,7 @@ mod packed_layout_tests {
 }
 
 // ---------------------------------------------------------------------------
-// All-day span lanes (design-copy D19 / Tempora's packAllDaySpans)
+// All-day span lanes (design-copy D19 / gcalendar's packAllDaySpans)
 // ---------------------------------------------------------------------------
 // Pure math: multi-day all-day events → rows using first-free-row algorithm.
 // Each event gets a row, left/width % by column span, continuesLeft/Right flags.
@@ -1225,7 +1225,7 @@ pub struct AllDaySpanOutput {
 }
 
 /// Pack all-day spans (multi-day all-day events + timed events ≥ 24h) into rows
-/// using the first-free-row algorithm (Tempora's `packAllDaySpans`).
+/// using the first-free-row algorithm (gcalendar's `packAllDaySpans`).
 ///
 /// # Arguments
 /// * `spans` — Events with start/end day indices. They should be pre-sorted by

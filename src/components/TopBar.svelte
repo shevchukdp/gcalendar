@@ -16,7 +16,7 @@
     X,
   } from 'lucide-svelte';
   import { appStore } from '../lib/stores/app.svelte';
-  import { fmt, getWeekDates, i18n } from '../lib/i18n.svelte';
+  import { fmt, formatMonthTitle, getWeekDates, i18n, periodTitleForDay, periodTitleForWeek } from '../lib/i18n.svelte';
   import Dropdown, { type DropdownOption } from './Dropdown.svelte';
   import SearchDropdown from './SearchDropdown.svelte';
   import type { CalendarView, EventInstance } from '../lib/types';
@@ -106,24 +106,14 @@
 
   const periodTitle = $derived.by(() => {
     const anchor = appStore.selectedDate;
-    const months = d.months.long;
-    const shortMonths = d.months.short;
     if (appStore.currentView === 'day') {
-      return `${anchor.getDate()} ${months[anchor.getMonth()]} ${anchor.getFullYear()}`;
+      return periodTitleForDay(i18n.lang, anchor);
     }
     if (appStore.currentView === 'week') {
       const days = getWeekDates(anchor, appStore.settings.weekStartsOn);
-      const first = days[0];
-      const last = days[6];
-      if (first.getMonth() === last.getMonth()) {
-        return `${months[first.getMonth()]} ${first.getFullYear()}`;
-      }
-      if (first.getFullYear() === last.getFullYear()) {
-        return `${shortMonths[first.getMonth()]} – ${shortMonths[last.getMonth()]} ${first.getFullYear()}`;
-      }
-      return `${shortMonths[first.getMonth()]} ${first.getFullYear()} – ${shortMonths[last.getMonth()]} ${last.getFullYear()}`;
+      return periodTitleForWeek(i18n.lang, days[0], days[6]);
     }
-    return `${months[anchor.getMonth()]} ${anchor.getFullYear()}`;
+    return formatMonthTitle(i18n.lang, anchor);
   });
 
   const viewDropdownOptions = $derived<DropdownOption[]>([

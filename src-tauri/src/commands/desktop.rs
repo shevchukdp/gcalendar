@@ -60,7 +60,7 @@ pub async fn test_toast_notification(
         .db
         .get_settings()
         .map(|s| s.language)
-        .unwrap_or(Language::Id);
+        .unwrap_or(Language::En);
     send_test_toast(&app, lang)
 }
 

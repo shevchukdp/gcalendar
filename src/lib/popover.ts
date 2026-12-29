@@ -5,7 +5,7 @@ import {
   parseYmd,
   toLocalYmd,
 } from './locales/helpers';
-import type { EventInstance } from './types';
+import type { EventInstance, Language } from './types';
 
 export interface AgendaDayGroup {
   ymd: string;
@@ -162,12 +162,13 @@ function truncateLabel(input: string, maxChars: number): string {
 export function resolvePopoverPrimaryAction(
   ev: EventInstance,
   goToEventLabel = 'Go to Event',
+  lang: Language = 'en',
 ): PopoverPrimaryAction {
   const meetingUrl = ev.meetingUrl?.trim();
   if (meetingUrl) {
     return {
       kind: 'meeting',
-      label: inferPlatformLabel(meetingUrl, ev.meetingProvider),
+      label: inferPlatformLabel(meetingUrl, ev.meetingProvider, lang),
       url: meetingUrl,
     };
   }

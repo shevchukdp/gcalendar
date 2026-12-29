@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.50.1] - 2026-12-29
+
+### Highlights
+
+- **Russian, Ukrainian and German interface locales** are now available alongside English and Indonesian — the language picker (Settings and Command Palette cycle) offers Русский, Українська and Deutsch, and the default interface language is English.
+- **Localized date titles and month labels** (P40/P41): day/week/month headers use nominative month names in ru/uk/de (`Ноябрь`, `Грудень`, `Dezember`), cross-month/cross-year week ranges read naturally, and the first day of a month in the grid shows `1 грудня` / `1 декабря` / `1 Dezember` instead of an English month abbreviation.
+- **Full gcalendar message mirror**: all 674 gcalendar keys are present in all four catalog locales (en/ru/uk/de) and mirrored in TypeScript, including localized join-action labels and countdown units.
+
+<details>
+<summary>Technical details (0.50.1 overlay Cluster A)</summary>
+
+- Extended `Language` enum in `src-tauri/src/models.rs` and `src/lib/types.ts` with `Ru`, `Uk`, `De`; default settings language is now En (TS store + Rust defaults/fallback).
+- Added `RU_STRINGS`, `UK_STRINGS`, `DE_STRINGS` in `src-tauri/src/i18n.rs`; localized tray/taskbar/toasts, untitled-event fallbacks, lead durations, date month prefixes, overlap/all-day tooltips and taskbar render models.
+- Added generated Svelte dictionaries `src/lib/locales/{ru,uk,de}.ts` with the full Tempora key set; extended `getDict`, Settings language dropdown (5 locales), Command Palette language cycle (`en → ru → uk → de → id`), and localized `formatCountdown` + `inferPlatformLabel` templates.
+- Added P40/P41 helpers in `src/lib/locales/helpers.ts` (`monthTitleName`, `monthShortName`, `monthName`, `agendaBadgeText`, `periodTitleForDay`, `periodTitleForWeek`, `formatMonthTitle`) mirroring `crates/i18n`; wired into TopBar period titles, MonthView first-of-month cells, AgendaView headers and LeftSidebar mini-month header.
+- Restored/updated the TypeScript mirror `src/lib/i18n.ts` from `crates/i18n` (674 keys ×4 locales) with locale/plural/format helpers.
+- Tests: `src/lib/locales/locales.test.ts` (dictionary parity + P40/P41 + formatting/join localization), `src/lib/gcal-i18n.test.ts` (TS mirror parity 674×4), desktop_logic RU/UK/DE taskbar variants; comments rebranded Tempora→gcalendar.
+- Gates: vitest 53/53; svelte-check 0/0; vite build OK; crates cargo test 31 suites 0 failed; windows-target cargo check/test --no-run EXIT=0; cargo metadata --locked root/src-tauri OK.
+
+</details>
+
 ## [0.50.0] - 2026-12-29
 
 ### Highlights

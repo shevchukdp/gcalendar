@@ -7,6 +7,7 @@
     addDaysLocal,
     addDaysYmd,
     fmt,
+    formatMonthTitle,
     formatTimeStr,
     i18n,
     inferPlatformLabel,
@@ -269,7 +270,7 @@
                   class="text-[12px] font-semibold uppercase"
                   style="color: {isTodayDay ? 'var(--accent)' : 'var(--text-secondary)'};"
                 >
-                  {d.months.short[grp.date.getMonth()]} {grp.date.getFullYear()}
+                  {formatMonthTitle(i18n.lang, grp.date)}
                 </div>
                 <div class="text-[12px]" style="color: var(--text-muted);">
                   {d.weekdays.long[grp.date.getDay()]}
@@ -357,7 +358,7 @@
                         style="background-color: var(--accent-container); color: var(--on-accent-container);"
                       >
                         <Video size={12} />
-                        <span>{inferPlatformLabel(ev.meetingUrl, ev.meetingProvider)}</span>
+                        <span>{inferPlatformLabel(ev.meetingUrl, ev.meetingProvider, i18n.lang)}</span>
                       </button>
                     {/if}
                   </div>
