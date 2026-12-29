@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
-  import { Bell, Check, Lock, Pencil, Trash2 } from 'lucide-svelte';
+  import { Bell, Check, Download, Lock, Pencil, Trash2, Upload } from 'lucide-svelte';
   import { appStore } from '../lib/stores/app.svelte';
   import { i18n } from '../lib/i18n.svelte';
   import {
@@ -19,9 +19,21 @@
     onEdit: (cal: CalendarRecord) => void;
     onReminders: (cal: CalendarRecord) => void;
     onDelete: (cal: CalendarRecord) => void;
+    onImportIcs: () => void;
+    onExportIcs: () => void;
   }
 
-  let { calendar, x, y, onClose, onEdit, onReminders, onDelete }: Props = $props();
+  let {
+    calendar,
+    x,
+    y,
+    onClose,
+    onEdit,
+    onReminders,
+    onDelete,
+    onImportIcs,
+    onExportIcs,
+  }: Props = $props();
 
   const d = $derived(i18n.dict);
   const MARGIN = 8;
@@ -71,6 +83,20 @@
     const remFn = onReminders;
     closeFn();
     remFn(target);
+  }
+
+  function handleImportIcs() {
+    const closeFn = onClose;
+    const fn = onImportIcs;
+    closeFn();
+    fn();
+  }
+
+  function handleExportIcs() {
+    const closeFn = onClose;
+    const fn = onExportIcs;
+    closeFn();
+    fn();
   }
 
   function handleDelete() {
@@ -188,6 +214,30 @@
   >
     <Bell size={14} style="color: var(--text-secondary);" />
     <span>{d.calendars.menuReminders}</span>
+  </button>
+
+  <!-- ICS import -->
+  <button
+    type="button"
+    role="menuitem"
+    onclick={handleImportIcs}
+    class="gm3-hover-surface flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13px] font-medium"
+    style="color: var(--text-primary);"
+  >
+    <Upload size={14} style="color: var(--text-secondary);" />
+    <span>{d.ics.import}</span>
+  </button>
+
+  <!-- ICS export current range -->
+  <button
+    type="button"
+    role="menuitem"
+    onclick={handleExportIcs}
+    class="gm3-hover-surface flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13px] font-medium"
+    style="color: var(--text-primary);"
+  >
+    <Download size={14} style="color: var(--text-secondary);" />
+    <span>{d.ics.exportRange}</span>
   </button>
 
   <!-- 24-Color Google Calendar Swatch Grid (6x4) -->

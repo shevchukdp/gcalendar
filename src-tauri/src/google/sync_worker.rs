@@ -1495,6 +1495,42 @@ impl SyncEngine {
                 self.db.set_calendar_sync_token(&cal.id, Some(&next_token))?;
             }
             let _ = self.db.clear_sync_issue(SyncIssueScope::Calendar, &cal.id);
+
+            // Free/busy display (P35): freeBusyReader calendars pull their
+            // busy intervals via POST /freeBusy (window: now -> now + 7 days,
+            // UTC) and persist them in the settings kv row `busy:<cal.id>` as
+            // a JSON list of RFC3339 pairs. Auth errors propagate; other
+            // failures record a sync issue and continue with the next calendar.
+            if cal.access_role == AccessRole::FreeBusyReader {
+                let fb_max = now + ChronoDuration::days(7);
+                match self.cal_api.free_busy(access_token, &cal.id, now, fb_max).await {
+                    Ok(busy) => {
+                        let payload: Vec<(String, String)> = busy
+                            .iter()
+                            .map(|(s, e)| (s.to_rfc3339(), e.to_rfc3339()))
+                            .collect();
+                        let json = serde_json::json!(payload).to_string();
+                        if self
+                            .db
+                            .set_setting_raw(&format!("busy:{}", cal.id), &json)
+                            .is_ok()
+                        {
+                            any_changed = true;
+                        }
+                        let _ = self.db.clear_sync_issue(SyncIssueScope::Calendar, &cal.id);
+                    }
+                    Err(ApiError::Unauthorized(m)) => return Err(AppError::auth(m)),
+                    Err(e) => {
+                        let msg = format!("calendar {} freeBusy: {}", cal.id, e);
+                        let _ = self.db.record_sync_issue(
+                            SyncIssueScope::Calendar,
+                            &cal.id,
+                            &msg,
+                            now,
+                        );
+                    }
+                }
+            }
         }
 
         // 3. Pull Google Task Lists & Tasks (when full pull)
@@ -1559,6 +1595,40 @@ pub fn apply_pulled_event_with_lww_check(
     }
     db.upsert_event(&remote_ev)?;
     Ok(true)
+}
+
+/// Read the free/busy ranges stored by the sync engine — settings kv rows
+/// `busy:<calendar_id>` (JSON `[["ISO","ISO"], ...]`) for calendars whose
+/// access role is freeBusyReader. Non-freeBusyReader calendars are ignored;
+/// unparseable rows / entries are skipped silently.
+pub fn load_busy_ranges(
+    db: &Db,
+    calendars: &[CalendarRecord],
+) -> Vec<(String, DateTime<Utc>, DateTime<Utc>)> {
+    let mut out = Vec::new();
+    for cal in calendars {
+        if cal.access_role != AccessRole::FreeBusyReader {
+            continue;
+        }
+        let Ok(Some(raw)) = db.get_setting_raw(&format!("busy:{}", cal.id)) else {
+            continue;
+        };
+        let Ok(pairs) = serde_json::from_str::<Vec<(String, String)>>(&raw) else {
+            continue;
+        };
+        for (s, e) in pairs {
+            let s = DateTime::parse_from_rfc3339(&s)
+                .map(|d| d.with_timezone(&Utc))
+                .ok();
+            let e = DateTime::parse_from_rfc3339(&e)
+                .map(|d| d.with_timezone(&Utc))
+                .ok();
+            if let (Some(s), Some(e)) = (s, e) {
+                out.push((cal.id.clone(), s, e));
+            }
+        }
+    }
+    out
 }
 
 pub fn apply_pulled_task_with_lww_check(

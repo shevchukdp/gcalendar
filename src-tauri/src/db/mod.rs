@@ -3,7 +3,7 @@ pub mod repo;
 pub mod seed;
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use rusqlite::Connection;
 
@@ -14,6 +14,7 @@ pub use repo::{NewSyncQueueOp, SyncQueueAction, SyncQueueEntity, SyncQueueOp, Sy
 #[derive(Clone)]
 pub struct Db {
     pub conn: Arc<Mutex<Connection>>,
+    pub path: Option<PathBuf>,
     pub(crate) remapped_calendar_ids: Arc<Mutex<HashMap<String, String>>>,
     pub(crate) remapped_event_ids: Arc<Mutex<HashMap<String, String>>>,
     pub(crate) remapped_task_ids: Arc<Mutex<HashMap<String, String>>>,
@@ -25,6 +26,7 @@ impl Db {
         migrations::run_migrations(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            path: Some(path.to_path_buf()),
             remapped_calendar_ids: Arc::new(Mutex::new(HashMap::new())),
             remapped_event_ids: Arc::new(Mutex::new(HashMap::new())),
             remapped_task_ids: Arc::new(Mutex::new(HashMap::new())),
@@ -36,10 +38,15 @@ impl Db {
         migrations::run_migrations(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            path: None,
             remapped_calendar_ids: Arc::new(Mutex::new(HashMap::new())),
             remapped_event_ids: Arc::new(Mutex::new(HashMap::new())),
             remapped_task_ids: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    pub fn database_path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     pub fn ensure_demo_seed_if_empty(&self, now: chrono::DateTime<chrono::Utc>) -> Result<bool, AppError> {

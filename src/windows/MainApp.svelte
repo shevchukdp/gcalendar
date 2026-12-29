@@ -1,9 +1,18 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { AlertTriangle, Sparkles, X } from 'lucide-svelte';
-  import { appStore } from '../lib/stores/app.svelte';
+  import { getCurrentWebview } from '@tauri-apps/api/webview';
+  import { appStore, extractErrorMessage, isTauriRuntime } from '../lib/stores/app.svelte';
   import { resolveCalendarPalette } from '../lib/colors';
-  import { i18n } from '../lib/i18n.svelte';
+  import {
+    getVisibleExportRange,
+    i18n,
+    icsImportFailedText,
+    icsImportSummary,
+    icsParseErrorText,
+    toUtcRfc3339,
+  } from '../lib/i18n.svelte';
+  import { ipc } from '../lib/ipc';
   import { createHorizontalSwipeController } from '../lib/swipe';
   import TopBar from '../components/TopBar.svelte';
   import LeftSidebar from '../components/LeftSidebar.svelte';
@@ -19,6 +28,7 @@
   import EventEditorModal from '../components/EventEditorModal.svelte';
   import CalendarContextMenu from '../components/CalendarContextMenu.svelte';
   import CalendarDeleteDialog from '../components/CalendarDeleteDialog.svelte';
+  import IcsImportModal from '../components/IcsImportModal.svelte';
   import CalendarFormModal from '../components/CalendarFormModal.svelte';
   import CalendarReminderModal from '../components/CalendarReminderModal.svelte';
   import TasksSidebar from '../components/TasksSidebar.svelte';
@@ -80,6 +90,8 @@
     existing: null,
   });
   let calDeleteDialog = $state<CalendarRecord | null>(null);
+  let icsImportOpen = $state(false);
+  let icsImportPath = $state('');
   let settingsOpen = $state(false);
   let oauthWizardOpen = $state(false);
 
@@ -205,6 +217,19 @@
       cleanupStore = fn;
     });
 
+    let dragUnlisten: (() => void) | undefined;
+    if (isTauriRuntime()) {
+      void getCurrentWebview()
+        .onDragDropEvent((event) => {
+          if (event.payload.type === 'drop') {
+            void handleDroppedIcsPaths(event.payload.paths);
+          }
+        })
+        .then((unlisten) => {
+          dragUnlisten = unlisten;
+        });
+    }
+
     const onResize = () => {
       viewportWidth = window.innerWidth;
     };
@@ -263,6 +288,10 @@
 
       if (e.key === 'Escape') {
         if (e.defaultPrevented) return;
+        if (icsImportOpen) {
+          icsImportOpen = false;
+          return;
+        }
         if (calContextMenu) {
           calContextMenu = null;
           return;
@@ -333,7 +362,8 @@
         oauthWizardOpen ||
         calendarRemModal ||
         calFormModal.open ||
-        calDeleteDialog
+        calDeleteDialog ||
+        icsImportOpen
       ) {
         return;
       }
@@ -533,6 +563,7 @@
       window.removeEventListener('resize', onResize);
       window.removeEventListener('pointerdown', onPointerDown, true);
       window.removeEventListener('keydown', onKeyDown);
+      dragUnlisten?.();
       cleanupStore?.();
     };
   });
@@ -562,6 +593,72 @@
   function closeQuickCreate() {
     quickCreate = null;
     draftSlot = null;
+  }
+
+  async function submitIcsImport(rawPath: string) {
+    const path = rawPath.trim();
+    icsImportPath = rawPath;
+    icsImportOpen = false;
+    if (!path) {
+      appStore.showToast(d.ics.pathRequired);
+      return;
+    }
+    try {
+      const res = await ipc.importIcs({ path });
+      appStore.showToast(icsImportSummary(i18n.lang, res.imported, res.skipped, res.failed));
+      icsImportPath = '';
+    } catch (err) {
+      appStore.showToast(
+        icsParseErrorText(i18n.lang, extractErrorMessage(err, d.ics.parseError)),
+      );
+    }
+  }
+
+  async function handleExportIcs() {
+    try {
+      const { start, end } = getVisibleExportRange(
+        appStore.selectedDate,
+        appStore.currentView,
+        appStore.settings.weekStartsOn,
+        appStore.agendaScope,
+      );
+      const path = await ipc.exportIcs({
+        from: toUtcRfc3339(start),
+        to: toUtcRfc3339(end),
+      });
+      appStore.showToast(`${d.ics.exportRange} · ${path}`);
+    } catch (err) {
+      appStore.showToast(
+        icsImportFailedText(i18n.lang, extractErrorMessage(err, d.errors.generic)),
+      );
+    }
+  }
+
+  async function handleDroppedIcsPaths(paths: string[]) {
+    const icsPaths = paths.filter((p) => p.toLowerCase().endsWith('.ics'));
+    if (icsPaths.length === 0) return;
+    let imported = 0;
+    let skipped = 0;
+    let failed = 0;
+    let parseErr: string | null = null;
+    for (const path of icsPaths) {
+      try {
+        const res = await ipc.importIcs({ path });
+        imported += res.imported;
+        skipped += res.skipped;
+        failed += res.failed;
+      } catch (err) {
+        failed += 1;
+        parseErr = extractErrorMessage(err, d.ics.parseError);
+      }
+    }
+    if (imported === 0 && skipped === 0 && failed === 0) {
+      appStore.showToast(icsParseErrorText(i18n.lang, d.ics.noEvents));
+    } else if (imported === 0 && skipped === 0 && failed > 0) {
+      appStore.showToast(icsParseErrorText(i18n.lang, parseErr ?? ''));
+    } else {
+      appStore.showToast(icsImportSummary(i18n.lang, imported, skipped, failed));
+    }
   }
 
   async function openPreview(ev: EventInstance, anchorRect?: DOMRect) {
@@ -1031,6 +1128,10 @@
       onEdit={(cal) => (calFormModal = { open: true, existing: cal })}
       onReminders={(cal) => (calendarRemModal = cal)}
       onDelete={(cal) => (calDeleteDialog = cal)}
+      onImportIcs={() => {
+        icsImportOpen = true;
+      }}
+      onExportIcs={() => void handleExportIcs()}
     />
   {/if}
 
@@ -1109,6 +1210,14 @@
     <CalendarDeleteDialog
       calendar={calDeleteDialog}
       onClose={() => (calDeleteDialog = null)}
+    />
+  {/if}
+
+  {#if icsImportOpen}
+    <IcsImportModal
+      initialPath={icsImportPath}
+      onSubmit={(p) => void submitIcsImport(p)}
+      onClose={() => (icsImportOpen = false)}
     />
   {/if}
 

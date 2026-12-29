@@ -1392,12 +1392,13 @@ dependencies = [
 
 [[package]]
 name = "gcalendar"
-version = "0.50.4"
+version = "0.50.5"
 dependencies = [
  "base64 0.23.1",
  "chrono",
  "chrono-tz",
  "deskband11lib",
+ "gcalendar-core",
  "gcalendar-obsidian",
  "iana-time-zone",
  "keyring",
@@ -1422,8 +1423,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "gcalendar-core"
+version = "0.50.5"
+dependencies = [
+ "chrono",
+ "chrono-tz",
+ "rrule",
+ "serde",
+]
+
+[[package]]
 name = "gcalendar-obsidian"
-version = "0.50.4"
+version = "0.50.5"
 dependencies = [
  "chrono",
  "comrak",

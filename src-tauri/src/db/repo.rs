@@ -980,7 +980,14 @@ impl Db {
         let mut exceptions = Vec::new();
         {
             let mut stmt = conn.prepare(&exc_sql)?;
-            let rows = stmt.query_map(param_refs.as_slice(), map_event_row)?;
+            // Without calendar filters exc_sql only binds ?2/?3 (max index 3),
+            // so passing the unused ?4 parameter makes SQLite reject the query.
+            let exc_param_count = if calendar_ids.is_some() {
+                param_refs.len()
+            } else {
+                3
+            };
+            let rows = stmt.query_map(&param_refs[..exc_param_count], map_event_row)?;
             for row in rows {
                 exceptions.push(row?);
             }

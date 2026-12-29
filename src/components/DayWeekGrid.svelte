@@ -13,6 +13,7 @@
     toUtcRfc3339,
   } from '../lib/i18n.svelte';
   import { packAllDayEventsForSpan, packTimedEventsForDay } from '../lib/layout';
+  import { busyBlocksForDay } from '../lib/busy';
   import type { EventInstance, TaskRecord } from '../lib/types';
 
   interface DraftSlot {
@@ -90,6 +91,19 @@
   const packedByDay = $derived(
     days.map((day) => packTimedEventsForDay(appStore.events, day)),
   );
+
+  const busyByDay = $derived.by(() => {
+    const selectedIds = new Set(appStore.selectedCalendarIds);
+    return days.map((day) =>
+      busyBlocksForDay(
+        appStore.busyRanges,
+        selectedIds,
+        day,
+        hourHeight,
+        totalGridHeight,
+      ),
+    );
+  });
 
   const nowMinutesOfDay = $derived(
     today.getHours() * 60 + today.getMinutes() + today.getSeconds() / 60,
@@ -739,6 +753,23 @@
                 </div>
               </div>
             {/if}
+
+            <!-- Free/busy blocks (freeBusyReader calendars, selected only) -->
+            {#each busyByDay[colIdx] ?? [] as block}
+              <div
+                aria-hidden="true"
+                class="pointer-events-none absolute"
+                style="
+                  z-index: 1;
+                  top: {block.topPx}px;
+                  height: {block.heightPx}px;
+                  left: 2px;
+                  width: calc(100% - 4px);
+                  background-color: var(--text-muted);
+                  opacity: 0.3;
+                "
+              ></div>
+            {/each}
 
             <!-- Packed Timed Event Cards -->
             {#each packed as item (item.event.instanceKey)}

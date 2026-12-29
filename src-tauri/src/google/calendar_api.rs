@@ -292,6 +292,63 @@ impl CalendarApiClient {
         Ok(all)
     }
 
+    /// POST `/freeBusy` for one calendar — returns the busy RFC3339 pairs
+    /// inside `[time_min, time_max]` parsed as UTC. Missing calendars /
+    /// unparseable entries are skipped silently; HTTP/auth failures flow
+    /// through the same status classification as the other calls.
+    pub async fn free_busy(
+        &self,
+        access_token: &str,
+        calendar_id: &str,
+        time_min: DateTime<Utc>,
+        time_max: DateTime<Utc>,
+    ) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>, ApiError> {
+        let url = format!("{}/freeBusy", self.base_url);
+        let body = json!({
+            "timeMin": time_min.to_rfc3339(),
+            "timeMax": time_max.to_rfc3339(),
+            "items": [{ "id": calendar_id }],
+        });
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(access_token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| ApiError::Network(e.to_string()))?;
+        let status = resp.status();
+        let text = resp.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
+        if !status.is_success() {
+            return Err(classify_http_status(status, text));
+        }
+        let parsed: Value = parse_json_body(&text)?;
+        let mut out = Vec::new();
+        if let Some(busy) = parsed
+            .get("calendars")
+            .and_then(|c| c.get(calendar_id))
+            .and_then(|c| c.get("busy"))
+            .and_then(|b| b.as_array())
+        {
+            for item in busy {
+                let start = item
+                    .get("start")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|d| d.with_timezone(&Utc));
+                let end = item
+                    .get("end")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|d| d.with_timezone(&Utc));
+                if let (Some(s), Some(e)) = (start, end) {
+                    out.push((s, e));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn create_calendar(
         &self,
         access_token: &str,
