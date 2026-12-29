@@ -1,3 +1,4 @@
+import rustSource from '../../crates/i18n/src/lib.rs?raw';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -12,6 +13,41 @@ import {
   resolveLocale,
   tr,
 } from './i18n';
+
+
+function rustCatalog(fn: string): Record<string, string> {
+  const start = rustSource.indexOf(`fn ${fn}()`);
+  if (start === -1) throw new Error(`missing Rust catalog fn ${fn}`);
+  const end = rustSource.indexOf('\n}', start);
+  const chunk = rustSource.slice(start, end);
+  const out: Record<string, string> = {};
+  for (const m of chunk.matchAll(/"(?<k>[^"]+)"\s*=>\s*"((?:[^"\\]|\\[\s\S])*)"/g)) {
+    const raw = m[2];
+    out[m[1]] = raw
+      .replace(/\\n/g, '\n')
+      .replace(/\\t/g, '\t')
+      .replace(/\\r/g, '\r')
+      .replace(/\\"/g, '"')
+      .replace(/\\\\/g, '\\');
+  }
+  return out;
+}
+
+describe('gcalendar TS mirror parity with Rust source of truth', () => {
+  it('matches every Rust catalog key/value for en/ru/uk/de', () => {
+    const rust = {
+      en: rustCatalog('en'),
+      ru: rustCatalog('ru'),
+      uk: rustCatalog('uk'),
+      de: rustCatalog('de_overlay'),
+    };
+    const ts = { en: EN, ru: RU, uk: UK, de: DE };
+    for (const locale of ['en', 'ru', 'uk', 'de'] as const) {
+      expect(Object.keys(ts[locale]).sort()).toEqual(Object.keys(rust[locale]).sort());
+      expect(ts[locale]).toEqual(rust[locale]);
+    }
+  });
+});
 
 describe('gcalendar TS mirror parity', () => {
   it('mirrors all 674 Rust catalog keys in every locale', () => {
