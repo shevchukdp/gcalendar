@@ -4631,7 +4631,7 @@ dependencies = [
 
 [[package]]
 name = "gcalendar"
-version = "0.50.2"
+version = "0.50.3"
 dependencies = [
  "base64 0.23.1",
  "chrono",

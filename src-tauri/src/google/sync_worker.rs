@@ -1678,14 +1678,11 @@ async fn run_cycle_once(
 
 pub fn spawn_sync_worker(app: AppHandle, mut rx: UnboundedReceiver<SyncSignal>) {
     tauri::async_runtime::spawn(async move {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let mut http = crate::google::proxy::google_http_client();
 
         let state = app.state::<AppState>();
         let store = KeyringStore;
-        let engine = SyncEngine::new(state.db.clone(), http.clone(), SyncEndpoints::google_prod());
+        let mut engine = SyncEngine::new(state.db.clone(), http.clone(), SyncEndpoints::google_prod());
 
         let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let _ = state.db.prune_expired_conflicts(&now_iso);
@@ -1708,6 +1705,7 @@ pub fn spawn_sync_worker(app: AppHandle, mut rx: UnboundedReceiver<SyncSignal>) 
                 PushOnly,
                 Pull { force: bool, cal_id: Option<String> },
                 Disconnect,
+                ProxyChanged,
             }
 
             let trigger = tokio::select! {
@@ -1722,9 +1720,16 @@ pub fn spawn_sync_worker(app: AppHandle, mut rx: UnboundedReceiver<SyncSignal>) 
                         Trigger::Pull { force: true, cal_id: Some(cal_id) }
                     }
                     Some(SyncSignal::Disconnect) => Trigger::Disconnect,
+                    Some(SyncSignal::ProxyChanged) => Trigger::ProxyChanged,
                     None => break,
                 }
             };
+
+            if matches!(trigger, Trigger::ProxyChanged) {
+                http = crate::google::proxy::google_http_client();
+                engine = SyncEngine::new(state.db.clone(), http.clone(), SyncEndpoints::google_prod());
+                continue;
+            }
 
             if matches!(trigger, Trigger::Disconnect) {
                 if let Ok(oauth) = load_oauth_status(&store) {
@@ -1774,7 +1779,7 @@ pub fn spawn_sync_worker(app: AppHandle, mut rx: UnboundedReceiver<SyncSignal>) 
             let now = Utc::now();
             let pull_opt = match &trigger {
                 Trigger::Pull { cal_id, .. } => Some(cal_id.as_deref()),
-                Trigger::PushOnly | Trigger::Disconnect => None,
+                Trigger::PushOnly | Trigger::Disconnect | Trigger::ProxyChanged => None,
             };
 
             let mut cycle_res = run_cycle_once(&engine, &token, pull_opt, now).await;

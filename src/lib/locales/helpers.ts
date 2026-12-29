@@ -188,6 +188,22 @@ export function periodTitleForWeek(lang: Language, first: Date, last: Date): str
   }
   return `${monthShortName(lang, fm)} ${fy} – ${monthShortName(lang, lm)} ${ly}`;
 }
+export function proxyUrlValid(url: string): boolean {
+  const trimmed = url.trim();
+  if (trimmed === '') return true;
+  const lower = trimmed.toLowerCase();
+  if (!lower.startsWith('http://') && !lower.startsWith('https://')) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      parsed.hostname.length > 0 &&
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:')
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function formatMonthTitle(lang: Language, date: Date): string {
   return `${monthTitleName(lang, date.getMonth() + 1)} ${date.getFullYear()}`;
 }

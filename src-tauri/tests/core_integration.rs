@@ -1877,6 +1877,46 @@ async fn google_sync_records_sync_issues_and_clears_on_recovery() {
     assert!(db.list_sync_issues().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn google_sync_html_middlebox_body_names_proxy_hint_in_sync_issue() {
+    let db = Db::open_in_memory().unwrap();
+    let mut cal = sample_calendar("cal_html", "HTML Broken", vec![], vec![]);
+    cal.provenance = Provenance::Google;
+    cal.is_selected = true;
+    db.upsert_calendar(&cal).unwrap();
+
+    let base = spawn_mock_http_server(|method, target, _body| async move {
+        if method == "GET" && target.contains("/calendarList") {
+            (200, r##"{"items":[{"id":"cal_html","summary":"HTML Broken","timeZone":"UTC","accessRole":"owner","primary":true,"backgroundColor":"#3F51B5","foregroundColor":"#FFFFFF","defaultReminders":[]}]}"##.to_string())
+        } else if method == "GET" && target.contains("/cal/calendars/cal_html/events") {
+            (502, "<html><head><title>502 Bad Gateway</title></head><body>proxy error</body></html>".to_string())
+        } else if method == "GET" && target.contains("/tasks/users/@me/lists") {
+            (200, r#"{"items":[]}"#.to_string())
+        } else {
+            (200, r#"{"items":[]}"#.to_string())
+        }
+    })
+    .await;
+
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: format!("{base}/cal"),
+            tasks_base: format!("{base}/tasks"),
+            token_endpoint: format!("{base}/token"),
+        },
+    );
+
+    engine.pull_all("tok_ok", None, Utc::now()).await.unwrap();
+    let issues = db.list_sync_issues().unwrap();
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    let msg = &issues[0].message;
+    assert!(msg.contains("proxy or middlebox"), "{msg}");
+    assert!(msg.contains("Settings → Network proxy"), "{msg}");
+    assert!(msg.contains("unparseable response"), "{msg}");
+}
+
 #[test]
 fn batch2_visibility_and_transparency_round_trip() {
     assert_eq!(normalize_visibility(Some("public")), "public");
@@ -2033,6 +2073,36 @@ fn app_settings_patch_clears_header_title_on_explicit_null_and_empty_but_preserv
     let patch_empty: AppSettingsPatch = serde_json::from_str(r#"{"headerTitle":"   "}"#).unwrap();
     settings.apply_patch(patch_empty);
     assert_eq!(settings.header_title, None);
+}
+
+#[test]
+fn app_settings_proxy_url_default_trims_roundtrips_and_legacy_json_defaults() {
+    use gcalendar_lib::models::{AppSettings, AppSettingsPatch};
+
+    let db = Db::open_in_memory().unwrap();
+    let mut settings = db.get_settings().unwrap();
+    assert_eq!(settings.proxy_url, "");
+
+    let patch = AppSettingsPatch {
+        proxy_url: Some("  http://127.0.0.1:3128  ".into()),
+        ..Default::default()
+    };
+    settings.apply_patch(patch);
+    assert_eq!(settings.proxy_url, "http://127.0.0.1:3128");
+    db.save_settings(&settings).unwrap();
+    assert_eq!(db.get_settings().unwrap().proxy_url, "http://127.0.0.1:3128");
+
+    let patch_empty = AppSettingsPatch {
+        proxy_url: Some("   ".into()),
+        ..Default::default()
+    };
+    settings.apply_patch(patch_empty);
+    assert_eq!(settings.proxy_url, "");
+
+    let mut val = serde_json::to_value(&settings).unwrap();
+    val.as_object_mut().unwrap().remove("proxyUrl");
+    let legacy: AppSettings = serde_json::from_value(val).unwrap();
+    assert_eq!(legacy.proxy_url, "");
 }
 
 #[tokio::test]

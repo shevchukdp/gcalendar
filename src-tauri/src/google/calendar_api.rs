@@ -1,4 +1,5 @@
 use chrono::{DateTime, Utc};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -38,14 +39,63 @@ impl std::fmt::Display for ApiError {
     }
 }
 
+/// Extract the Google API `error` message when the body is JSON; otherwise
+/// return a bounded raw snippet (first 120 chars, trimmed). HTML bodies almost
+/// never come from Google's APIs — they are a proxy or middlebox answering in
+/// our place, so the diagnostic names that suspicion and points at Settings.
+pub(crate) fn error_message_from_body(body: &str) -> String {
+    match serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("error").cloned())
+    {
+        Some(e) => match e {
+            Value::Object(_) => e
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("error")
+                .to_string(),
+            Value::String(s) => s,
+            _ => "error".to_string(),
+        },
+        None => diagnostic_body(body),
+    }
+}
+
+pub(crate) fn diagnostic_body(body: &str) -> String {
+    let snippet: String = body.chars().take(120).collect();
+    let trimmed = snippet.trim();
+    let looks_like_html =
+        trimmed.starts_with('<') || trimmed.to_ascii_lowercase().contains("<html");
+    if looks_like_html {
+        format!(
+            "unparseable response ({} bytes): {} — non-JSON body: possibly a proxy or middlebox (set a proxy address in Settings → Network proxy)",
+            body.len(),
+            trimmed
+        )
+    } else {
+        format!("unparseable response ({} bytes): {}", body.len(), trimmed)
+    }
+}
+
+pub(crate) fn parse_json_body<T: DeserializeOwned>(body: &str) -> Result<T, ApiError> {
+    serde_json::from_str(body)
+        .map_err(|e| ApiError::Parse(format!("{} ({e})", diagnostic_body(body))))
+}
+
 pub(crate) fn classify_http_status(status: reqwest::StatusCode, body: String) -> ApiError {
     let code = status.as_u16();
     match code {
-        401 => ApiError::Unauthorized(body),
+        401 => ApiError::Unauthorized(error_message_from_body(&body)),
         409 | 412 => ApiError::Conflict { status: code, body },
-        410 => ApiError::Gone(body),
-        429 | 500..=599 => ApiError::Retryable { status: code, body },
-        _ => ApiError::Client { status: code, body },
+        410 => ApiError::Gone(error_message_from_body(&body)),
+        429 | 500..=599 => ApiError::Retryable {
+            status: code,
+            body: error_message_from_body(&body),
+        },
+        _ => ApiError::Client {
+            status: code,
+            body: error_message_from_body(&body),
+        },
     }
 }
 
@@ -219,7 +269,7 @@ impl CalendarApiClient {
             }
 
             let parsed: GoogleCalendarListResponse =
-                serde_json::from_str(&body).map_err(|e| ApiError::Parse(e.to_string()))?;
+                parse_json_body(&body)?;
             let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
             for entry in parsed.items {
@@ -276,7 +326,7 @@ impl CalendarApiClient {
         }
 
         let entry: GoogleCalendarEntry =
-            serde_json::from_str(&body).map_err(|e| ApiError::Parse(e.to_string()))?;
+            parse_json_body(&body)?;
         let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         Ok(parse_google_calendar_entry(entry, AccessRole::Owner, now_iso))
     }
@@ -320,7 +370,7 @@ impl CalendarApiClient {
         }
 
         let entry: GoogleCalendarEntry =
-            serde_json::from_str(&body).map_err(|e| ApiError::Parse(e.to_string()))?;
+            parse_json_body(&body)?;
         let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         Ok(parse_google_calendar_entry(entry, AccessRole::Owner, now_iso))
     }
@@ -387,7 +437,7 @@ impl CalendarApiClient {
         }
 
         let entry: GoogleCalendarEntry =
-            serde_json::from_str(&body).map_err(|e| ApiError::Parse(e.to_string()))?;
+            parse_json_body(&body)?;
         let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         Ok(parse_google_calendar_entry(entry, AccessRole::Reader, now_iso))
     }
@@ -488,7 +538,7 @@ impl CalendarApiClient {
             }
 
             let parsed: GoogleEventsListResponse =
-                serde_json::from_str(&body).map_err(|e| ApiError::Parse(e.to_string()))?;
+                parse_json_body(&body)?;
             for item in parsed.items {
                 if let Some(ev) = parse_google_event_json(&item, calendar_id, calendar_tz) {
                     all_events.push(ev);
@@ -535,7 +585,7 @@ impl CalendarApiClient {
         if !status.is_success() {
             return Err(classify_http_status(status, body));
         }
-        let val: Value = serde_json::from_str(&body).map_err(|e| ApiError::Parse(e.to_string()))?;
+        let val: Value = parse_json_body(&body)?;
         parse_google_event_json(&val, calendar_id, calendar_tz)
             .ok_or_else(|| ApiError::Parse("Missing event id in Google response".to_string()))
     }
@@ -579,7 +629,7 @@ impl CalendarApiClient {
         if !status.is_success() {
             return Err(classify_http_status(status, body));
         }
-        let val: Value = serde_json::from_str(&body).map_err(|e| ApiError::Parse(e.to_string()))?;
+        let val: Value = parse_json_body(&body)?;
         parse_google_event_json(&val, calendar_id, &event.start_tz)
             .ok_or_else(|| ApiError::Parse("Missing id in created Google event".to_string()))
     }
@@ -628,7 +678,7 @@ impl CalendarApiClient {
         if !status.is_success() {
             return Err(classify_http_status(status, body));
         }
-        let val: Value = serde_json::from_str(&body).map_err(|e| ApiError::Parse(e.to_string()))?;
+        let val: Value = parse_json_body(&body)?;
         parse_google_event_json(&val, calendar_id, calendar_tz)
             .ok_or_else(|| ApiError::Parse("Missing id in patched Google event".to_string()))
     }
@@ -668,7 +718,7 @@ impl CalendarApiClient {
         if !status.is_success() {
             return Err(classify_http_status(status, body));
         }
-        let val: Value = serde_json::from_str(&body).map_err(|e| ApiError::Parse(e.to_string()))?;
+        let val: Value = parse_json_body(&body)?;
         parse_google_event_json(&val, destination_calendar_id, destination_tz)
             .ok_or_else(|| ApiError::Parse("Missing id in moved Google event".to_string()))
     }
@@ -736,7 +786,7 @@ impl CalendarApiClient {
             return Err(classify_http_status(status, body));
         }
         let parsed: GoogleEventsListResponse =
-            serde_json::from_str(&body).map_err(|e| ApiError::Parse(e.to_string()))?;
+            parse_json_body(&body)?;
         let id = parsed
             .items
             .first()
@@ -1117,4 +1167,46 @@ pub fn parse_google_event_json(
         updated_at,
         deleted_at,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html_body_diagnostic_names_proxy_or_middlebox_and_points_at_settings() {
+        let msg = error_message_from_body(
+            "<html><head><title>502 Bad Gateway</title></head><body>proxy error</body></html>",
+        );
+        assert!(msg.contains("proxy or middlebox"), "{msg}");
+        assert!(msg.contains("Settings → Network proxy"), "{msg}");
+        assert!(msg.contains("unparseable response"), "{msg}");
+    }
+
+    #[test]
+    fn json_error_body_extracts_google_message_and_string_error() {
+        assert_eq!(
+            error_message_from_body(r#"{"error":{"code":403,"message":"insufficientPermissions"}}"#),
+            "insufficientPermissions"
+        );
+        assert_eq!(error_message_from_body(r#"{"error":"badRequest"}"#), "badRequest");
+        assert_eq!(error_message_from_body("plain text"), "unparseable response (10 bytes): plain text");
+    }
+
+    #[test]
+    fn classify_html_error_status_carries_the_proxy_hint() {
+        let err = classify_http_status(
+            reqwest::StatusCode::BAD_GATEWAY,
+            "<html><body>middlebox</body></html>".to_string(),
+        );
+        assert!(err.to_string().contains("Settings → Network proxy"), "{err}");
+    }
+
+    #[test]
+    fn parse_html_body_parse_error_carries_the_proxy_hint() {
+        let parsed = parse_json_body::<Value>("<html><body>login page</body></html>");
+        let err = parsed.unwrap_err();
+        assert!(err.to_string().contains("proxy or middlebox"), "{err}");
+        assert!(err.to_string().contains("Settings → Network proxy"), "{err}");
+    }
 }

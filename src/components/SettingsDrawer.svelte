@@ -4,6 +4,7 @@
     Bell,
     CheckCircle,
     CheckCircle2,
+    Globe,
     Monitor,
     RefreshCw,
     RotateCcw,
@@ -16,6 +17,7 @@
   import { fmt, i18n } from '../lib/i18n.svelte';
   import { ipc } from '../lib/ipc';
   import Dropdown from './Dropdown.svelte';
+  import { proxyUrlValid } from '../lib/locales/helpers';
   import type {
     AnimationMode,
     CalendarView,
@@ -36,11 +38,26 @@
   let toastTestSent = $state(false);
   let shortcutDraft = $state(appStore.settings.quickAddShortcut);
   let headerTitleDraft = $state(appStore.settings.headerTitle ?? '');
+  let proxyUrlDraft = $state(appStore.settings.proxyUrl ?? '');
+  let proxyInvalid = $state(false);
 
   $effect(() => {
     shortcutDraft = appStore.settings.quickAddShortcut;
     headerTitleDraft = appStore.settings.headerTitle ?? '';
+    proxyUrlDraft = appStore.settings.proxyUrl ?? '';
   });
+
+  function commitProxyUrl(draft: string): void {
+    const trimmed = draft.trim();
+    if (!proxyUrlValid(trimmed)) {
+      proxyInvalid = true;
+      return;
+    }
+    proxyInvalid = false;
+    if (trimmed !== appStore.settings.proxyUrl) {
+      void appStore.updateSettings({ proxyUrl: trimmed });
+    }
+  }
 
   function parseSnapshotSummary(json: string): string {
     try {
@@ -229,7 +246,41 @@
       </div>
     </section>
 
-    <!-- 2. Appearance & Language -->
+    <!-- 2. Network Proxy -->
+    <section class="space-y-3 border-t pt-4" style="border-color: var(--border-grid);">
+      <h3 class="flex items-center gap-2 text-[14px] font-semibold" style="color: var(--text-primary);">
+        <Globe size={16} style="color: var(--accent);" />
+        <span>{d.settings.proxySection}</span>
+      </h3>
+
+      <p class="text-[11px]" style="color: var(--text-muted);">{d.settings.proxyHint}</p>
+
+      <label class="block space-y-1">
+        <span class="block text-[12px] font-medium" style="color: var(--text-secondary);">
+          {d.settings.proxyLabel}
+        </span>
+        <input
+          type="text"
+          bind:value={proxyUrlDraft}
+          placeholder="http://proxy:3128"
+          onblur={() => commitProxyUrl(proxyUrlDraft)}
+          onkeydown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              e.currentTarget.blur();
+            }
+          }}
+          class="h-9 w-full rounded-lg border px-2.5 text-[13px]"
+          style="background-color: var(--bg-surface); border-color: var(--border-subtle); color: var(--text-primary);"
+        />
+      </label>
+
+      {#if proxyInvalid}
+        <p class="text-[11px]" style="color: var(--danger);">{d.settings.proxyInvalid}</p>
+      {/if}
+    </section>
+
+    <!-- 3. Appearance & Language -->
     <section class="space-y-3 border-t pt-4" style="border-color: var(--border-grid);">
       <h3 class="text-[14px] font-semibold" style="color: var(--text-primary);">
         {d.settings.appearanceSection}
@@ -318,7 +369,7 @@
       </div>
     </section>
 
-    <!-- 3. Calendar Defaults -->
+    <!-- 4. Calendar Defaults -->
     <section class="space-y-3 border-t pt-4" style="border-color: var(--border-grid);">
       <h3 class="text-[14px] font-semibold" style="color: var(--text-primary);">
         {d.settings.calendarSection}
@@ -392,7 +443,7 @@
       </label>
     </section>
 
-    <!-- 4. Windows Desktop & Notifications -->
+    <!-- 5. Windows Desktop & Notifications -->
     <section class="space-y-3 border-t pt-4" style="border-color: var(--border-grid);">
       <h3 class="flex items-center gap-2 text-[14px] font-semibold" style="color: var(--text-primary);">
         <Monitor size={16} style="color: var(--accent);" />
@@ -563,7 +614,7 @@
       </div>
     </section>
 
-    <!-- 5. Sync Conflict Recovery -->
+    <!-- 6. Sync Conflict Recovery -->
     <section class="space-y-3 border-t pt-4" style="border-color: var(--border-grid);">
       <h3 class="flex items-center gap-2 text-[14px] font-semibold" style="color: var(--text-primary);">
         <ShieldAlert size={16} style="color: var(--warning);" />
@@ -638,7 +689,7 @@
       {/if}
     </section>
 
-    <!-- 6. Sync Issues -->
+    <!-- 7. Sync Issues -->
     <section class="space-y-3 border-t pt-4" style="border-color: var(--border-grid);">
       <h3 class="flex items-center gap-2 text-[14px] font-semibold" style="color: var(--text-primary);">
         <AlertTriangle size={16} style="color: var(--warning);" />
