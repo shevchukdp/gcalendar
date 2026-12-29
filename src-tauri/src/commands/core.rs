@@ -31,7 +31,7 @@ use crate::models::{
     BootstrapStateDto, BusyRangeDto, CalendarRecord, CreateCalendarInput, CreateEventInput,
     CreateTaskInput, DataChangedPayload, DiscardResultDto, EditScope, EventInstance, EventRecord,
     EventStatus, FtsSearchResult, IcsImportResultDto, MigrationResultDto, OAuthConnectionState,
-    OAuthStatusDto, Provenance, RsvpStatus, SendUpdates, SyncConflictDto, SyncIssueDto,
+    OAuthStatusDto, Provenance, RsvpStatus, SavedSearchDto, SendUpdates, SyncConflictDto, SyncIssueDto,
     SyncIssueScope, SyncStatusDto, TaskListRecord, TaskRecord, TaskStatus, UpdateCalendarInput,
     UpdateEventInput, UpdateTaskInput,
 };
@@ -1082,6 +1082,38 @@ pub async fn clear_sync_issue(
     state.db.clear_sync_issue(scope, &target_id)?;
     emit_sync_status(&app, &state);
     Ok(())
+}
+
+#[tauri::command]
+pub async fn list_saved_searches(
+    state: State<'_, AppState>,
+) -> Result<Vec<SavedSearchDto>, AppError> {
+    state.db.list_saved_searches()
+}
+
+#[tauri::command]
+pub async fn save_saved_search(
+    state: State<'_, AppState>,
+    name: String,
+    query: String,
+    filter_json: String,
+) -> Result<String, AppError> {
+    let trimmed_query = query.trim();
+    if trimmed_query.is_empty() {
+        return Err(AppError::validation("Type a query to save"));
+    }
+    let trimmed_name = name.trim();
+    let name = if trimmed_name.is_empty() {
+        trimmed_query
+    } else {
+        trimmed_name
+    };
+    state.db.add_saved_search(name, &query, &filter_json)
+}
+
+#[tauri::command]
+pub async fn delete_saved_search(state: State<'_, AppState>, id: String) -> Result<(), AppError> {
+    state.db.delete_saved_search(&id)
 }
 
 #[tauri::command]

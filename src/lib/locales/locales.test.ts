@@ -257,3 +257,38 @@ describe('ICS import/export keys and visible export range', () => {
     expect(all.end.getFullYear() - all.start.getFullYear()).toBeGreaterThanOrEqual(10);
   });
 });
+
+describe('Cluster G+H task edit and search palette filter keys', () => {
+  it('task edit-card keys exist across all five locales', () => {
+    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+      expect(dict.tasks.editHint.length).toBeGreaterThan(0);
+      expect(dict.tasks.editCancel.length).toBeGreaterThan(0);
+      expect(dict.tasks.editSave.length).toBeGreaterThan(0);
+      expect(dict.tasks.editNotesPh.length).toBeGreaterThan(0);
+      expect(dict.tasks.editDuePh.length).toBeGreaterThan(0);
+    }
+    expect(idLocale.tasks.editCancel).toBe('Batal');
+    expect(ruLocale.tasks.editSave).toBe('Сохранить');
+    expect(ukLocale.tasks.editNotesPh).toBe('Нотатки');
+    expect(deLocale.tasks.editHint).toBe('Bearbeiten');
+  });
+
+  it('search filter/saved and color-name keys exist across all five locales', () => {
+    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+      expect(dict.palette.filterRange7d.length).toBeGreaterThan(0);
+      expect(dict.palette.filterRange30d.length).toBeGreaterThan(0);
+      expect(dict.palette.filterAll.length).toBeGreaterThan(0);
+      expect(dict.palette.filterCalendarAll.length).toBeGreaterThan(0);
+      expect(dict.palette.filterColorAll.length).toBeGreaterThan(0);
+      expect(dict.palette.savedSave.length).toBeGreaterThan(0);
+      expect(dict.palette.savedDelete.length).toBeGreaterThan(0);
+      expect(dict.palette.savedNeedQuery.length).toBeGreaterThan(0);
+      expect(dict.palette.color1.length).toBeGreaterThan(0);
+      expect(dict.palette.color11.length).toBeGreaterThan(0);
+    }
+    expect(idLocale.palette.savedEmpty).toBe('Belum ada pencarian tersimpan');
+    expect(ruLocale.palette.filterCalendarAll).toBe('Все календари');
+    expect(ukLocale.palette.filterCalendar).toBe('Календар');
+    expect(deLocale.palette.savedDelete).toContain('Gespeicherte Suche');
+  });
+});
