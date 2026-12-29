@@ -1,16 +1,19 @@
 {
-  "contentMappers": [
-    { "package": "@sveltejs/ts-content-mapper" }
-  ],
   "compilerOptions": {
     "target": "ES2022",
+    "useDefineForClassFields": true,
     "module": "ESNext",
-    "moduleResolution": "bundler",
-    "strict": true,
-    "types": ["vitest/globals"],
-    "verbatimModuleSyntax": true,
+    "moduleResolution": "Bundler",
+    "resolveJsonModule": true,
+    "allowJs": true,
+    "checkJs": true,
     "isolatedModules": true,
-    "skipLibCheck": true
+    "moduleDetection": "force",
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "skipLibCheck": true,
+    "types": ["vite/client"]
   },
   "include": ["src/**/*.ts", "src/**/*.svelte"]
 }

@@ -35,3 +35,6 @@ gh_token*
 
 # Cargo
 Cargo.lock
+
+# Tauri build-generated desktop widget DLL
+/src-tauri/resources/

@@ -1,10 +1,8 @@
-import { mount } from "svelte";
-import "./app.css";
-import App from "./App.svelte";
+import './app.css';
+import { mount } from 'svelte';
+import MainApp from './windows/MainApp.svelte';
 
-// motion tier per DESIGN.md: full | minimal | off
-const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
-document.documentElement.dataset.motion = reduced ? "off" : "full";
-
-const app = mount(App, { target: document.getElementById("app")! });
-export default app;
+const target = document.getElementById('app');
+if (target) {
+  mount(MainApp, { target });
+}

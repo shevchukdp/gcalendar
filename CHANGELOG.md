@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.50.0] - 2026-12-29
+
+### Highlights
+
+- **New Tempora-based engine.** gcalendar now runs on Tempora's architecture (Tauri 2 + Svelte 5 + Rust) with Tempora's GM3 design system preserved — taskbar widget, tray popover, Quick Add, stacked grid, reminders, sync queue and conflict recovery all come from Tempora's codebase, rebranded to gcalendar (all Tempora mentions removed from code).
+- **Next-stage foundation.** Feature overlays continue in 0.50.x (ru/uk/de locales, sync issues, proxy, Obsidian, ICS/free-busy, search filters, templates/undo, backup, log-window/OAuth, a11y/sync robustness, deskband click semantics, screenshots).
+
+<details>
+<summary>Technical details (0.50.0 Tempora base)</summary>
+
+- Imported Tempora v0.37.16 source (HEAD 756a9fd; MIT attribution retained in LICENSE): `src-tauri/src` (commands/db/desktop/google/recurrence/models/i18n/state), `src-tauri/tests`, `src` Svelte components/lib/locales, HTML shells, Vite/Tauri configs.
+- Rebranded Tempora mentions in code/config/tests/UI (package/lib names, `com.gcalendar.desktop`, `gcalendar://` scheme, `gcalendar.db`/`gcalendar.exe`, tray id, window classes, i18n strings, titles) — no Tempora tokens remain in code.
+- Root workspace reduced to crates (eframe app removed); src-tauri standalone Tempora workspace.
+- Gates: crates cargo test 31 suites 0 failed; Tempora frontend vitest 8 files 41 passed; svelte-check 0/0; vite build OK; src-tauri windows-target cargo check + test --no-run EXIT=0; cargo metadata --locked root/src-tauri OK.
+</details>
+
 ## [0.42.0] - 2026-12-29
 
 ### Highlights
