@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.50.3] - 2026-12-29
+
+### Highlights
+
+- **Network proxy setting in Settings.** You can now route Google sync and Google sign-in through an HTTP/HTTPS proxy (`http://proxy:3128`). Leave the field empty for a direct connection. The field validates your proxy URL and shows a localized inline error when the format is wrong.
+- **Clearer proxy/middlebox errors.** If Google receives an HTML page instead of JSON (typical of a proxy or middlebox answering in its place), the sync status error now says so and points you to **Settings → Network proxy** instead of showing an opaque parse error.
+- **Applied immediately.** Saving a new proxy rebuilds the sync worker's HTTP client and refreshes the OAuth client, and the Network proxy section is translated in all five interface locales.
+
+<details>
+<summary>Technical details (0.50.3 overlay Cluster C network proxy + diagnostics)</summary>
+
+- Added runtime proxy slot `src-tauri/src/google/proxy.rs`: `set_http_proxy`/`http_proxy` global slot, `proxy_url_valid` (empty/http/https only; `socks5` rejected; reqwest parse check) and `google_http_client()` (30 s timeout + recorded proxy; invalid proxy logs and falls back to direct).
+- `sync_worker::spawn_sync_worker` and `oauth_start` now use `google_http_client()`; startup seeds the slot from persisted `AppSettings.proxy_url` in `lib.rs`.
+- `AppSettings.proxy_url` (`proxyUrl`) defaults empty, trims on patch, persists via settings JSON; `update_settings` updates the global slot and sends new `SyncSignal::ProxyChanged` which rebuilds the worker HTTP client/engine and token-refresh client immediately.
+- Diagnostics: `calendar_api::error_message_from_body` extracts Google JSON `error.message`/string error or returns a bounded 120-char snippet; HTML bodies get `unparseable response (N bytes): … — non-JSON body: possibly a proxy or middlebox (set a proxy address in Settings → Network proxy)`. `parse_json_body` applies the same hint to 2xx parse failures. `classify_http_status` uses it for 401/410/429/5xx/other 4xx (Conflict body kept raw), wired through calendar/tasks clients and auth token refresh.
+- SettingsDrawer: GM3-styled **Network proxy** section right after Google Account (Globe icon, label, muted hint, rounded input placeholder `http://proxy:3128`, Enter/blur commit, localized inline `proxyInvalid`). Frontend `proxyUrlValid` helper mirrors Rust validation; `AppSettings`/`DEFAULT_SETTINGS` gained `proxyUrl`.
+- Five Tempora nested locale dictionaries gained `settings.proxySection/proxyLabel/proxyHint/proxyInvalid` with manual Indonesian translations and regenerated ru/uk/de; crates/i18n 4 catalogs + TS mirror already carry the four proxy keys.
+- Tests: runtime proxy slot/valid/build roundtrip, HTML diagnostic/classification/parse unit tests, end-to-end mock `SyncEngine` HTML 502 body records sync issue with proxy hint, AppSettings proxy_url trim/persist/legacy JSON default; frontend proxyUrlValid and 5-locale proxy key parity tests.
+- Gates: vitest 57/57; svelte-check 0/0; vite build OK; crates cargo 31 suites 0 failed; src-tauri windows-target cargo check + test --no-run EXIT=0; cargo metadata --locked root/src-tauri OK.
+
+</details>
+
 ## [0.50.2] - 2026-12-29
 
 ### Highlights

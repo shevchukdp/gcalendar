@@ -564,6 +564,8 @@ pub struct SnoozedReminderRecord {
 pub struct AppSettings {
     #[serde(default)]
     pub header_title: Option<String>,
+    #[serde(default)]
+    pub proxy_url: String,
     pub language: Language,
     pub theme: ThemeMode,
     pub density: DensityMode,
@@ -587,6 +589,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             header_title: None,
+            proxy_url: String::new(),
             language: Language::En,
             theme: ThemeMode::System,
             density: DensityMode::Comfortable,
@@ -621,6 +624,7 @@ where
 pub struct AppSettingsPatch {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub header_title: Option<Option<String>>,
+    pub proxy_url: Option<String>,
     pub language: Option<Language>,
     pub theme: Option<ThemeMode>,
     pub density: Option<DensityMode>,
@@ -654,6 +658,9 @@ impl AppSettings {
                 }
                 None => None,
             };
+        }
+        if let Some(v) = p.proxy_url {
+            self.proxy_url = v.trim().to_string();
         }
         if let Some(v) = p.language { self.language = v; }
         if let Some(v) = p.theme { self.theme = v; }

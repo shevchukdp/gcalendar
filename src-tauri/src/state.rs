@@ -13,6 +13,7 @@ pub enum SyncSignal {
     PullNow { reason: String },
     SyncCalendar(String),
     Disconnect,
+    ProxyChanged,
 }
 
 #[derive(Debug, Clone)]

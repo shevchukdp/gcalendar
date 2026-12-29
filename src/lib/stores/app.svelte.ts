@@ -81,6 +81,7 @@ function markExplicitMotionChoice(): void {
 
 export const DEFAULT_SETTINGS: AppSettings = {
   headerTitle: null,
+  proxyUrl: '',
   language: 'en',
   theme: 'system',
   density: 'comfortable',

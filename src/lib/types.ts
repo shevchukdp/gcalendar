@@ -145,6 +145,7 @@ export interface TaskRecord {
 
 export interface AppSettings {
   headerTitle: string | null;
+  proxyUrl: string;
   language: Language;
   theme: ThemeMode;
   density: DensityMode;

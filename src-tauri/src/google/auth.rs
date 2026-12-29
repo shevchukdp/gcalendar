@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+use crate::google::calendar_api::{diagnostic_body, error_message_from_body};
 use crate::models::{AppError, OAuthConnectionState, OAuthStatusDto};
 
 pub const KEYRING_SERVICE: &str = "com.gcalendar.desktop";
@@ -371,7 +372,8 @@ pub async fn force_refresh_access_token(
     .await?;
 
     if status.is_success() {
-        let parsed: TokenEndpointResponse = serde_json::from_str(&body)?;
+        let parsed: TokenEndpointResponse = serde_json::from_str(&body)
+            .map_err(|e| AppError::internal(format!("{} ({e})", diagnostic_body(&body))))?;
         let ttl = parsed.expires_in.unwrap_or(3600).max(60);
         tokens.access_token = parsed.access_token.clone();
         if let Some(rt) = parsed.refresh_token {
@@ -392,7 +394,8 @@ pub async fn force_refresh_access_token(
     }
 
     Err(AppError::auth(format!(
-        "Token refresh failed ({status}): {body}"
+        "Token refresh failed ({status}): {}",
+        error_message_from_body(&body)
     )))
 }
 

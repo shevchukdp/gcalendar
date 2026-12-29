@@ -2,7 +2,7 @@ use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::google::calendar_api::{classify_http_status, ApiError};
+use crate::google::calendar_api::{classify_http_status, parse_json_body, ApiError};
 use crate::models::{Provenance, TaskListRecord, TaskRecord, TaskStatus};
 
 pub const GOOGLE_TASKS_API_BASE: &str = "https://tasks.googleapis.com/tasks/v1";
@@ -64,7 +64,7 @@ impl TasksApiClient {
         }
 
         let parsed: GoogleTaskListsResponse =
-            serde_json::from_str(&body).map_err(|e| ApiError::Parse(e.to_string()))?;
+            parse_json_body(&body)?;
         let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
         Ok(parsed
@@ -122,7 +122,7 @@ impl TasksApiClient {
                 return Err(classify_http_status(status, body));
             }
             let parsed: GoogleTasksResponse =
-                serde_json::from_str(&body).map_err(|e| ApiError::Parse(e.to_string()))?;
+                parse_json_body(&body)?;
             for item in parsed.items {
                 if let Some(t) = parse_google_task_json(&item, task_list_id) {
                     all.push(t);
@@ -160,7 +160,7 @@ impl TasksApiClient {
         if !status.is_success() {
             return Err(classify_http_status(status, body));
         }
-        let val: Value = serde_json::from_str(&body).map_err(|e| ApiError::Parse(e.to_string()))?;
+        let val: Value = parse_json_body(&body)?;
         parse_google_task_json(&val, task_list_id)
             .ok_or_else(|| ApiError::Parse("Missing id in created Google task".to_string()))
     }
@@ -191,7 +191,7 @@ impl TasksApiClient {
         if !status.is_success() {
             return Err(classify_http_status(status, body));
         }
-        let val: Value = serde_json::from_str(&body).map_err(|e| ApiError::Parse(e.to_string()))?;
+        let val: Value = parse_json_body(&body)?;
         parse_google_task_json(&val, task_list_id)
             .ok_or_else(|| ApiError::Parse("Missing id in patched Google task".to_string()))
     }

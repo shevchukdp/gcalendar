@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use chrono_tz::Tz;
@@ -22,6 +21,7 @@ use crate::google::sync_worker::{
     dismiss_conflict as run_dismiss_conflict, refresh_sync_status_counts,
     restore_conflict as run_restore_conflict, upsert_remote_calendars_preserving_prefs,
 };
+use crate::google::proxy;
 use crate::google::tasks_api::{TasksApiClient, GOOGLE_TASKS_API_BASE};
 use crate::models::{
     auto_contrast_foreground, normalize_transparency, normalize_visibility,
@@ -818,8 +818,18 @@ pub async fn update_settings(
 ) -> Result<AppSettings, AppError> {
     let taskbar_toggled = patch.taskbar_widget_enabled;
     let mut settings = state.db.get_settings()?;
+    let prev_proxy = settings.proxy_url.clone();
     settings.apply_patch(patch);
+    let proxy_changed = settings.proxy_url != prev_proxy;
     state.db.save_settings(&settings)?;
+    if proxy_changed {
+        proxy::set_http_proxy(if settings.proxy_url.trim().is_empty() {
+            None
+        } else {
+            Some(settings.proxy_url.clone())
+        });
+        let _ = state.sync_tx.send(SyncSignal::ProxyChanged);
+    }
 
     let _ = app.emit("gcal://settings-changed", &settings);
     let _ = state
@@ -858,10 +868,7 @@ pub async fn oauth_start(
     }
     let _ = app.emit("gcal://oauth-state", &connecting);
 
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let http = proxy::google_http_client();
 
     let flow_res = run_loopback_pkce_flow(&http, &store, |auth_url| {
         app.opener()

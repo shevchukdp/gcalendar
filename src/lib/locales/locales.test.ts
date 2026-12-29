@@ -16,6 +16,7 @@ import {
   monthTitleName,
   periodTitleForDay,
   periodTitleForWeek,
+  proxyUrlValid,
 } from './helpers';
 import type { Language } from '../types';
 
@@ -61,6 +62,42 @@ describe('gcalendar locale dictionaries', () => {
       expect(dict.settings.languageUk).toBe('Українська');
       expect(dict.settings.languageDe).toBe('Deutsch');
     }
+  });
+});
+
+describe('Network proxy settings keys and URL validation', () => {
+  it('proxy dictionary keys exist across all five locales', () => {
+    expect(enLocale.settings.proxySection).toBe('Network proxy');
+    expect(idLocale.settings.proxySection).toBe('Proksi jaringan');
+    expect(ruLocale.settings.proxySection).toBe('Сетевой прокси');
+    expect(ukLocale.settings.proxySection).toBe('Мережевий проксі');
+    expect(deLocale.settings.proxySection).toBe('Netzwerk-Proxy');
+    expect(enLocale.settings.proxyInvalid).toBe(
+      'Invalid proxy URL. Use http:// or https:// (host:port).',
+    );
+    expect(ruLocale.settings.proxyInvalid).toBe(
+      'Неверный адрес прокси. Используйте http:// или https:// (host:port).',
+    );
+    expect(ukLocale.settings.proxyInvalid).toBe(
+      'Невірна адреса проксі. Використовуйте http:// або https:// (host:port).',
+    );
+    expect(deLocale.settings.proxyInvalid).toBe(
+      'Ungültige Proxy-URL. Verwenden Sie http:// oder https:// (Host:Port).',
+    );
+  });
+
+  it('proxyUrlValid accepts empty/http/https and rejects other forms', () => {
+    expect(proxyUrlValid('')).toBe(true);
+    expect(proxyUrlValid('   ')).toBe(true);
+    expect(proxyUrlValid('http://127.0.0.1:3128')).toBe(true);
+    expect(proxyUrlValid('https://proxy.example:8443')).toBe(true);
+    expect(proxyUrlValid('http://user:pass@127.0.0.1:3128')).toBe(true);
+    expect(proxyUrlValid('HTTP://127.0.0.1:3128')).toBe(true);
+    expect(proxyUrlValid('socks5://127.0.0.1:1080')).toBe(false);
+    expect(proxyUrlValid('http://')).toBe(false);
+    expect(proxyUrlValid('ftp://127.0.0.1')).toBe(false);
+    expect(proxyUrlValid('127.0.0.1:3128')).toBe(false);
+    expect(proxyUrlValid('not a url')).toBe(false);
   });
 });
 

@@ -56,6 +56,13 @@ pub fn run() {
             let db_path = app_data_dir.join("gcalendar.db");
             let db = Db::open(&db_path).map_err(|e| std::io::Error::other(e.to_string()))?;
             let _ = db.ensure_demo_seed_if_empty(chrono::Utc::now());
+            if let Ok(settings) = db.get_settings() {
+                google::proxy::set_http_proxy(if settings.proxy_url.trim().is_empty() {
+                    None
+                } else {
+                    Some(settings.proxy_url.clone())
+                });
+            }
 
             let local_tz = iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".to_string());
             let (sync_tx, sync_rx) = unbounded_channel::<SyncSignal>();
