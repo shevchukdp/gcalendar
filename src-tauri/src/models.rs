@@ -260,6 +260,9 @@ pub enum WindowKind {
 pub enum Language {
     Id,
     En,
+    Ru,
+    Uk,
+    De,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -584,7 +587,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             header_title: None,
-            language: Language::Id,
+            language: Language::En,
             theme: ThemeMode::System,
             density: DensityMode::Comfortable,
             animation_mode: AnimationMode::Full,

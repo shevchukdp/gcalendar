@@ -66,9 +66,78 @@ pub const EN_STRINGS: NativeStrings = NativeStrings {
     toast_tasks_body_fmt: "{n} incomplete tasks for today",
 };
 
+pub const RU_STRINGS: NativeStrings = NativeStrings {
+    tray_open: "Открыть gcalendar",
+    tray_quick_add: "Быстрое добавление ({shortcut})",
+    tray_sync_now: "Синхронизировать сейчас",
+    tray_quit: "Выход",
+    taskbar_live_prefix: "Активно:",
+    taskbar_left_suffix: "осталось",
+    taskbar_in_prefix: "через ",
+    taskbar_min_unit: "мин",
+    taskbar_tomorrow_prefix: "Завтра",
+    taskbar_free_today: "Сегодня свободно",
+    toast_join_meeting: "Подключиться к встрече",
+    toast_snooze_fmt: "Отложить на {n} мин",
+    toast_now: "Начинается сейчас",
+    toast_in_minutes_fmt: "Через {n} минут",
+    toast_in_progress: "Идёт сейчас",
+    toast_missed: "Пропущено",
+    toast_all_day: "Весь день",
+    toast_tasks_title: "Задачи на сегодня",
+    toast_tasks_body_fmt: "{n} незавершенных задач на сегодня",
+};
+
+pub const UK_STRINGS: NativeStrings = NativeStrings {
+    tray_open: "Відкрити gcalendar",
+    tray_quick_add: "Швидке додавання ({shortcut})",
+    tray_sync_now: "Синхронізувати зараз",
+    tray_quit: "Вихід",
+    taskbar_live_prefix: "Активно:",
+    taskbar_left_suffix: "залишилось",
+    taskbar_in_prefix: "за ",
+    taskbar_min_unit: "хв",
+    taskbar_tomorrow_prefix: "Завтра",
+    taskbar_free_today: "Сьогодні вільно",
+    toast_join_meeting: "Приєднатися до зустрічі",
+    toast_snooze_fmt: "Відкласти на {n} хв",
+    toast_now: "Починається зараз",
+    toast_in_minutes_fmt: "Через {n} хвилин",
+    toast_in_progress: "Триває зараз",
+    toast_missed: "Пропущено",
+    toast_all_day: "Весь день",
+    toast_tasks_title: "Завдання на сьогодні",
+    toast_tasks_body_fmt: "{n} незавершених завдань на сьогодні",
+};
+
+pub const DE_STRINGS: NativeStrings = NativeStrings {
+    tray_open: "gcalendar öffnen",
+    tray_quick_add: "Schnell hinzufügen ({shortcut})",
+    tray_sync_now: "Jetzt synchronisieren",
+    tray_quit: "Beenden",
+    taskbar_live_prefix: "Live:",
+    taskbar_left_suffix: "verbleibend",
+    taskbar_in_prefix: "in ",
+    taskbar_min_unit: "Min.",
+    taskbar_tomorrow_prefix: "Morgen",
+    taskbar_free_today: "Heute frei",
+    toast_join_meeting: "Meeting beitreten",
+    toast_snooze_fmt: "{n} Min. später",
+    toast_now: "Startet jetzt",
+    toast_in_minutes_fmt: "In {n} Minuten",
+    toast_in_progress: "Läuft gerade",
+    toast_missed: "Verpasst",
+    toast_all_day: "Ganztägig",
+    toast_tasks_title: "Aufgaben für heute",
+    toast_tasks_body_fmt: "{n} unvollständige Aufgaben für heute",
+};
+
 pub fn strings_for(lang: Language) -> &'static NativeStrings {
     match lang {
         Language::Id => &ID_STRINGS,
         Language::En => &EN_STRINGS,
+        Language::Ru => &RU_STRINGS,
+        Language::Uk => &UK_STRINGS,
+        Language::De => &DE_STRINGS,
     }
 }

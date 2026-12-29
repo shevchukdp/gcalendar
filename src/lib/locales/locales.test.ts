@@ -1,0 +1,131 @@
+import { describe, expect, it } from 'vitest';
+
+import { deLocale } from './de';
+import { enLocale } from './en';
+import { idLocale } from './id';
+import { ruLocale } from './ru';
+import { ukLocale } from './uk';
+import {
+  agendaBadgeText,
+  formatCountdown,
+  formatMonthTitle,
+  getDict,
+  inferPlatformLabel,
+  monthName,
+  monthShortName,
+  monthTitleName,
+  periodTitleForDay,
+  periodTitleForWeek,
+} from './helpers';
+import type { Language } from '../types';
+
+function leafPaths(value: unknown, prefix = ''): string[] {
+  if (typeof value !== 'object' || value === null) return prefix ? [prefix] : [];
+  const out: string[] = [];
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    const path = prefix ? `${prefix}.${key}` : key;
+    if (typeof child === 'object' && child !== null && !Array.isArray(child)) {
+      out.push(...leafPaths(child, path));
+    } else {
+      out.push(path);
+    }
+  }
+  return out;
+}
+
+describe('gcalendar locale dictionaries', () => {
+  it('all five locales expose the same nested key set', () => {
+    const expected = leafPaths(enLocale).sort();
+    for (const dict of [idLocale, ruLocale, ukLocale, deLocale]) {
+      expect(leafPaths(dict).sort()).toEqual(expected);
+    }
+    expect(expected.length).toBeGreaterThan(380);
+  });
+
+  it('getDict routes each language to its dictionary', () => {
+    const cases: Array<[Language, unknown]> = [
+      ['en', enLocale],
+      ['id', idLocale],
+      ['ru', ruLocale],
+      ['uk', ukLocale],
+      ['de', deLocale],
+    ];
+    for (const [lang, dict] of cases) {
+      expect(getDict(lang)).toBe(dict);
+    }
+  });
+
+  it('adds Russian, Ukrainian and German labels to the language picker', () => {
+    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+      expect(dict.settings.languageRu).toBe('Русский');
+      expect(dict.settings.languageUk).toBe('Українська');
+      expect(dict.settings.languageDe).toBe('Deutsch');
+    }
+  });
+});
+
+describe('P40/P41 localized period titles and month labels', () => {
+  const dec5 = new Date(2026, 11, 5);
+  const dec1 = new Date(2026, 11, 1);
+
+  it('day title uses nominative month names', () => {
+    expect(periodTitleForDay('en', dec5)).toBe('5 December 2026');
+    expect(periodTitleForDay('ru', dec5)).toBe('5 Декабрь 2026');
+    expect(periodTitleForDay('uk', dec5)).toBe('5 Грудень 2026');
+    expect(periodTitleForDay('de', dec5)).toBe('5 Dezember 2026');
+  });
+
+  it('week title handles same month, cross-month and cross-year forms', () => {
+    expect(periodTitleForWeek('en', new Date(2026, 10, 23), new Date(2026, 10, 29))).toBe(
+      'November 2026',
+    );
+    expect(periodTitleForWeek('ru', new Date(2026, 10, 23), new Date(2026, 10, 29))).toBe(
+      'Ноябрь 2026',
+    );
+    expect(periodTitleForWeek('uk', new Date(2026, 10, 30), new Date(2026, 11, 6))).toBe(
+      'Листопад – Грудень 2026',
+    );
+    expect(periodTitleForWeek('de', new Date(2026, 11, 28), new Date(2027, 0, 3))).toBe(
+      'Dezember 2026 – Januar 2027',
+    );
+    expect(periodTitleForWeek('en', new Date(2026, 10, 30), new Date(2026, 11, 6))).toBe(
+      'Nov – Dec 2026',
+    );
+  });
+
+  it('month cell 1st-of-month label uses localized month_name', () => {
+    expect(agendaBadgeText('en', dec1)).toBe('1 Dec');
+    expect(agendaBadgeText('ru', dec1)).toBe('1 декабря');
+    expect(agendaBadgeText('uk', dec1)).toBe('1 грудня');
+    expect(agendaBadgeText('de', dec1)).toBe('1 Dezember');
+    expect(agendaBadgeText('ru', dec5)).toBe('5');
+  });
+
+  it('month header/title helpers are nominative and clamped', () => {
+    expect(formatMonthTitle('ru', dec5)).toBe('Декабрь 2026');
+    expect(formatMonthTitle('uk', dec5)).toBe('Грудень 2026');
+    expect(monthTitleName('en', 12)).toBe('December');
+    expect(monthShortName('en', 12)).toBe('Dec');
+    expect(monthShortName('ru', 12)).toBe('Декабрь');
+    expect(monthShortName('uk', 0)).toBe('Січень');
+    expect(monthName('uk', 99)).toBe('грудня');
+  });
+});
+
+describe('formatted helpers for ru/uk/de', () => {
+  it('formatCountdown localizes units', () => {
+    const now = Date.UTC(2026, 11, 5, 10, 0, 0);
+    expect(formatCountdown(now + 90_000, now, 'ru')).toBe('1 мин 30 с');
+    expect(formatCountdown(now + 90_000, now, 'uk')).toBe('1 хв 30 с');
+    expect(formatCountdown(now + 90_000, now, 'de')).toBe('1 Min. 30 Sek.');
+  });
+
+  it('inferPlatformLabel honors locale dictionary templates', () => {
+    const url = 'https://meet.google.com/abc-defg-hij';
+    expect(inferPlatformLabel(url, 'meet')).toBe('Join Meet');
+    expect(inferPlatformLabel(url, 'meet', 'ru')).toBe('Подключиться к Meet');
+    expect(inferPlatformLabel(url, 'meet', 'uk')).toBe('Приєднатися до Meet');
+    expect(inferPlatformLabel(url, 'meet', 'de')).toBe('Meet beitreten');
+    expect(inferPlatformLabel(null, null, 'ru')).toBe('Подключиться к встрече');
+  });
+});

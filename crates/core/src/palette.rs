@@ -1,4 +1,4 @@
-//! WCAG-AA palette token generator — port of Tempora `src/lib/colors.ts`
+//! WCAG-AA palette token generator — port of gcalendar `src/lib/colors.ts`
 //! (design-copy items D2/D3 + N23: derive event/card colour pairs instead of
 //! hand-picking them).
 //!
@@ -6,7 +6,7 @@
 //!
 //! Every colour in this module — inputs, [`WcagPair`] fields, test vectors —
 //! is an opaque **hex string `#RRGGBB`, uppercase** (6-digit sRGB, no alpha).
-//! Chosen over `u32` rgba because it matches Tempora's `GoogleColorTokens`
+//! Chosen over `u32` rgba because it matches gcalendar's `GoogleColorTokens`
 //! and the CSS custom properties in `src/app.css` verbatim, which makes the
 //! golden tests and the Svelte-mirror mapping 1:1 reviewable. Alpha-carrying
 //! tokens (scrim, dark-mode status backgrounds) are *fixed* GM3 values that
@@ -14,23 +14,23 @@
 //!
 //! # Contrast tiers (exact thresholds, pinned by design-copy item #2)
 //!
-//! `tempora-design-copy.md` D3: "text ≥7.0 contrast, muted ≥4.8,
+//! `docs/DESIGN.md` D3: "text ≥7.0 contrast, muted ≥4.8,
 //! solidBg/solidText ≥4.6 with luminance-based pre-adjust" — identical to
-//! Tempora `colors.ts:337-448` (`buildAccessibleTokens`). Note the brief's
+//! gcalendar `colors.ts:337-448` (`buildAccessibleTokens`). Note the brief's
 //! parenthetical ("solid ≥7.0, soft ≥4.8") is inverted relative to the file;
 //! per instructions the file wins:
 //!
 //! * `soft`  — text on the bg-tinted (soft-fill) card surface: **≥ 7.0**
 //! * `muted` — secondary text on the same tinted surface: **≥ 4.8**
-//! * `solid` — text on the solid-fill surface: **≥ 4.6** (with Tempora's
+//! * `solid` — text on the solid-fill surface: **≥ 4.6** (with gcalendar's
 //!   luminance-based pre-adjustment of the surface itself)
-//! * borders use Tempora's weaker decorative rule: **≥ 1.8** vs white
+//! * borders use gcalendar's weaker decorative rule: **≥ 1.8** vs white
 //!   (light) / **≥ 2.2** vs the dark surface anchor `#1E1F20` (dark) —
 //!   `colors.ts:421-425,397`.
 //!
 //! # Derivation (deterministic, never panics)
 //!
-//! The *surfaces* (`bg`, `border`, `solid`) are exact Tempora formulas:
+//! The *surfaces* (`bg`, `border`, `solid`) are exact gcalendar formulas:
 //! fixed-ratio mixes of the base with white/black (`bg` = 16% base over
 //! white in light, 24% base over `#1E1F20` in dark; `solid` pre-darkened /
 //! pre-lightened by luminance, then `mix_until_contrast`-adjusted — a
@@ -40,27 +40,27 @@
 //! `{white, near-black, base-lightened, base-darkened}`:
 //!
 //! * base-lightened = `mix(base, #FFFFFF, 0.65)`, base-darkened =
-//!   `mix(base, #000000, 0.48)` (Tempora's text seeds, `colors.ts:398,426`)
+//!   `mix(base, #000000, 0.48)` (gcalendar's text seeds, `colors.ts:398,426`)
 //! * near-black anchor: `#1F1F1F` in light mode / `#141414` in dark mode
-//!   (Tempora's `solidText` fg anchors, `colors.ts:401,430`)
+//!   (gcalendar's `solidText` fg anchors, `colors.ts:401,430`)
 //! * soft/muted: candidates in a fixed mode-dependent order (hue-preserving
 //!   first, anchors last), **first candidate meeting the tier ratio wins**;
 //!   if none passes, the **highest-ratio candidate** wins (documented
 //!   nearest-ratio fallback; ties keep the earlier candidate).
 //!   Light order: `[base-darkened, #1F1F1F, base-lightened, #FFFFFF]`;
 //!   dark order: `[base-lightened, #FFFFFF, base-darkened, #141414]`.
-//! * solid: Tempora's two-candidate `{near-black, white}` **max-contrast**
+//! * solid: gcalendar's two-candidate `{near-black, white}` **max-contrast**
 //!   pick (`getContrastForeground`), with the surface adjusted toward
 //!   white/black first when both candidates fall short of 4.6.
 //!
-//! Invalid input hex falls back to `#1A73E8` (Tempora's
+//! Invalid input hex falls back to `#1A73E8` (gcalendar's
 //! `resolveEventPalette` default, `colors.ts:554`). No input can panic.
 //!
 //! # Canonical colour lists (single source)
 //!
 //! [`EVENT_HEXES`] (gcalendar slot order 1..=11, consumed by `ui.rs`'s
-//! `GOOGLE_PALETTE`) and [`CALENDAR_HEXES`] (Tempora/Google calendarList
-//! colorId order "1".."24") are the canonical tables. Tempora keeps
+//! `GOOGLE_PALETTE`) and [`CALENDAR_HEXES`] (gcalendar/Google calendarList
+//! colorId order "1".."24") are the canonical tables. gcalendar keeps
 //! hand-tuned pairs for the 11 event colours (`colors.ts:50-304`) and
 //! *generates* the 24 calendar colours (`colors.ts:473-498`); this module
 //! generates for everything (golden tests pin the generator output and the
@@ -68,7 +68,7 @@
 //! fixed GM3 hexes, not derived — they live in `src/ui.rs` (`Tokens`,
 //! design-copy item D1), so there is no `semantic()` here by design.
 
-/// Soft-fill (bg-tinted) text tier — `tempora-design-copy.md` item #2 / `colors.ts:426,398`.
+/// Soft-fill (bg-tinted) text tier — `docs/DESIGN.md` item #2 / `colors.ts:426,398`.
 pub const TEXT_SOFT_MIN_RATIO: f64 = 7.0;
 /// Muted-text tier — `colors.ts:427,399`.
 pub const MUTED_MIN_RATIO: f64 = 4.8;
@@ -81,9 +81,9 @@ pub const BORDER_MIN_RATIO_DARK: f64 = 2.2;
 
 /// The 11 Google Calendar event colours, **gcalendar slot order 1..=11**
 /// (the order of `GOOGLE_PALETTE` in `src/ui.rs`, which is derived from this
-/// table). Comments give Tempora's API `colorId` for the same hex.
+/// table). Comments give gcalendar's API `colorId` for the same hex.
 pub const EVENT_HEXES: [&str; 11] = [
-    "#D50000", // 1 Tomato    (Tempora event colorId "11")
+    "#D50000", // 1 Tomato    (gcalendar event colorId "11")
     "#E67C73", // 2 Flamingo  ("4")
     "#F4511E", // 3 Tangerine ("6")
     "#F6BF26", // 4 Banana    ("5")
@@ -96,7 +96,7 @@ pub const EVENT_HEXES: [&str; 11] = [
     "#616161", // 11 Graphite ("8")
 ];
 
-/// The 24 Google `calendarList` colours in Tempora `colorId` "1".."24" order
+/// The 24 Google `calendarList` colours in gcalendar `colorId` "1".."24" order
 /// (`colors.ts:473-498`). Consumed by the calendar form picker and the
 /// calendar swatch painting (0.25.0 P9) via [`calendar_palette`]; the event
 /// palette stays at the 11 [`EVENT_HEXES`] slots.
@@ -106,7 +106,7 @@ pub const CALENDAR_HEXES: [&str; 24] = [
     "#9A9CFF", "#B99AFF", "#C2C2C2", "#CABDBF", "#CCA6AC", "#F691B2", "#CD74E6", "#A47AE2",
 ];
 
-/// Default base for unparsable hex input (Tempora `resolveEventPalette`
+/// Default base for unparsable hex input (gcalendar `resolveEventPalette`
 /// default, `colors.ts:554`).
 pub const DEFAULT_BASE: &str = "#1A73E8";
 
@@ -215,19 +215,19 @@ pub fn calendar_palette() -> Vec<(u8, String)> {
 /// * `soft-*` / `muted-*`: `bg` = bg-tinted card surface, `text` = foreground
 ///   meeting that tier's ratio against `bg`, `border` = the base colour's
 ///   decorative border token, `solid` = the solid-fill surface token
-///   (Tempora `solidBg`; its own foreground is the `text` of the `solid-*`
+///   (gcalendar `solidBg`; its own foreground is the `text` of the `solid-*`
 ///   context).
 /// * `solid-*`: `bg` = solid-fill surface, `text` = its foreground
-///   (Tempora `solidText`, ≥ [`SOLID_MIN_RATIO`] vs `bg`).
+///   (gcalendar `solidText`, ≥ [`SOLID_MIN_RATIO`] vs `bg`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WcagPair {
     /// Surface colour (soft tint, or the solid fill for the `solid-*` tier).
     pub bg: String,
     /// Foreground guaranteed to meet the context tier's ratio against `bg`.
     pub text: String,
-    /// Decorative border token (Tempora's weaker border rule, both tiers).
+    /// Decorative border token (gcalendar's weaker border rule, both tiers).
     pub border: String,
-    /// Solid-fill surface token (Tempora `solidBg`), included for convenience.
+    /// Solid-fill surface token (gcalendar `solidBg`), included for convenience.
     pub solid: String,
 }
 
@@ -264,14 +264,14 @@ pub const fn rgb_from_hex(hex: &str) -> [u8; 3] {
 
 /// WCAG relative luminance of an sRGB colour (channels 0..=255).
 /// Standard 2.4-gamma / 0.03928-linearisation formula (WCAG 2.x; identical
-/// to Tempora `colors.ts:337-343`).
+/// to gcalendar `colors.ts:337-343`).
 pub fn relative_luminance(r: u8, g: u8, b: u8) -> f64 {
     luminance([r as f64, g as f64, b as f64])
 }
 
 /// WCAG contrast ratio between two `#RRGGBB` colours (1.0 ..= 21.0).
 /// Unparsable inputs fall back to black (`a`) / white (`b`), matching
-/// Tempora `contrastRatio` (`colors.ts:352-356`).
+/// gcalendar `contrastRatio` (`colors.ts:352-356`).
 pub fn contrast_ratio(a: &str, b: &str) -> f64 {
     let rgb = |hex: &str, fallback: Rgb| {
         parse_hex(hex).map_or(fallback, |c| [c[0] as f64, c[1] as f64, c[2] as f64])
@@ -346,12 +346,12 @@ type Rgb = [f64; 3];
 
 const WHITE: Rgb = [255.0, 255.0, 255.0];
 const BLACK: Rgb = [0.0, 0.0, 0.0];
-/// Tempora's dark-surface mixing anchor: `--bg-surface` dark `#1E1F20`
+/// gcalendar's dark-surface mixing anchor: `--bg-surface` dark `#1E1F20`
 /// (`colors.ts:396-397`).
 const DARK_CANVAS: Rgb = [30.0, 31.0, 32.0];
-/// Tempora light-mode solid text fg (`colors.ts:430`).
+/// gcalendar light-mode solid text fg (`colors.ts:430`).
 const NEAR_BLACK_LIGHT: Rgb = [31.0, 31.0, 31.0];
-/// Tempora dark-mode solid text fg (`colors.ts:401`).
+/// gcalendar dark-mode solid text fg (`colors.ts:401`).
 const NEAR_BLACK_DARK: Rgb = [20.0, 20.0, 20.0];
 
 fn luminance(rgb: Rgb) -> f64 {
@@ -371,14 +371,14 @@ fn ratio(a: Rgb, b: Rgb) -> f64 {
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
-/// Linear mix in sRGB space, `t ∈ [0,1]` toward `b` (Tempora `mixRgb`,
+/// Linear mix in sRGB space, `t ∈ [0,1]` toward `b` (gcalendar `mixRgb`,
 /// `colors.ts:367-373`); intermediate values stay unrounded.
 fn mix(a: Rgb, b: Rgb, t: f64) -> Rgb {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
 }
 
 /// 14-iteration binary search for the smallest mix toward `target` that
-/// reaches `min_ratio` against `against` (Tempora `mixUntilContrast`,
+/// reaches `min_ratio` against `against` (gcalendar `mixUntilContrast`,
 /// `colors.ts:375-388`, ported verbatim).
 fn mix_until_contrast(base: Rgb, target: Rgb, against: Rgb, min_ratio: f64) -> Rgb {
     if ratio(base, against) >= min_ratio {
@@ -442,8 +442,8 @@ struct Surfaces {
     solid_text: Rgb,
 }
 
-/// Tempora `buildAccessibleTokens` surface formulas (`colors.ts:390-448`),
-/// ported verbatim; the solid text pick is Tempora's two-candidate
+/// gcalendar `buildAccessibleTokens` surface formulas (`colors.ts:390-448`),
+/// ported verbatim; the solid text pick is gcalendar's two-candidate
 /// max-contrast rule with luminance-based surface pre-adjustment.
 fn surfaces(base: Rgb, dark: bool) -> Surfaces {
     let lum = luminance(base);
@@ -523,7 +523,7 @@ mod tests {
         // Symmetric.
         let (a, b) = ("#1A73E8", "#F8F9FA");
         assert!((contrast_ratio(a, b) - contrast_ratio(b, a)).abs() < EPS);
-        // Unparsable input falls back to black-vs-white (Tempora behaviour).
+        // Unparsable input falls back to black-vs-white (gcalendar behaviour).
         assert!((contrast_ratio("nope", "also-nope") - 21.0).abs() < 1e-6);
     }
 
@@ -540,21 +540,21 @@ mod tests {
     // ---- canonical lists -------------------------------------------------
 
     #[test]
-    fn canonical_lists_are_valid_and_match_tempora_ids() {
+    fn canonical_lists_are_valid_and_match_gcalendar_ids() {
         assert_eq!(EVENT_HEXES.len(), 11);
         assert_eq!(CALENDAR_HEXES.len(), 24);
         for hex in EVENT_HEXES.iter().chain(CALENDAR_HEXES.iter()) {
             assert!(parse_hex(hex).is_some(), "{hex}");
         }
-        // Calendar colorId anchors (Tempora colors.test.ts:20-23).
+        // Calendar colorId anchors (gcalendar colors.test.ts:20-23).
         assert_eq!(CALENDAR_HEXES[0], "#AC725E"); // "1" Cocoa
         assert_eq!(CALENDAR_HEXES[7], "#16A765"); // "8" Basil
         assert_eq!(CALENDAR_HEXES[15], "#4986E7"); // "16" Blueberry
         assert_eq!(CALENDAR_HEXES[23], "#A47AE2"); // "24" Amethyst
-        // Event slot ↔ Tempora colorId mapping (see EVENT_HEXES comments).
-        assert_eq!(EVENT_HEXES[0], "#D50000"); // slot 1 Tomato = tempora "11"
-        assert_eq!(EVENT_HEXES[8], "#7986CB"); // slot 9 Lavender = tempora "1"
-        assert_eq!(EVENT_HEXES[10], "#616161"); // slot 11 Graphite = tempora "8"
+        // Event slot ↔ gcalendar colorId mapping (see EVENT_HEXES comments).
+        assert_eq!(EVENT_HEXES[0], "#D50000"); // slot 1 Tomato = gcalendar "11"
+        assert_eq!(EVENT_HEXES[8], "#7986CB"); // slot 9 Lavender = gcalendar "1"
+        assert_eq!(EVENT_HEXES[10], "#616161"); // slot 11 Graphite = gcalendar "8"
     }
 
     // ---- threshold sweep: 11 event + 24 calendar colours, both modes ----
@@ -614,10 +614,10 @@ mod tests {
         }
     }
 
-    // ---- golden vectors: Tempora generator output (24 calendar colours
-    // are GENERATED in Tempora; values below produced by a verbatim copy of
+    // ---- golden vectors: gcalendar generator output (24 calendar colours
+    // are GENERATED in gcalendar; values below produced by a verbatim copy of
     // colors.ts:390-448 — bg/border/solid must match exactly; the soft text
-    // matches wherever the first candidate (Tempora's text seed) passes,
+    // matches wherever the first candidate (gcalendar's text seed) passes,
     // which it does for all four pinned colours). -------------------------
 
     #[test]
@@ -641,7 +641,7 @@ mod tests {
             assert_eq!(p.border, border, "{base} {ctx} border");
             assert_eq!(p.solid, solid, "{base} {ctx} solid");
             // Solid tier: bg carries solidBg, text carries solidText —
-            // Tempora's max-contrast pick between the mode's near-black
+            // gcalendar's max-contrast pick between the mode's near-black
             // anchor and white (computed off the rounded solid hex here;
             // ties go to near-black, matching `useDarkFg = dark >= white`).
             let sp = derive_pair(base, if dark { "solid-dark" } else { "solid-light" });
@@ -683,28 +683,28 @@ mod tests {
         }
     }
 
-    // ---- golden vectors: Tempora's CURATED 11 event-colour pairs
+    // ---- golden vectors: gcalendar's CURATED 11 event-colour pairs
     // (colors.ts:50-304). These are hand-tuned, NOT generator output; we
     // assert they satisfy our exact thresholds, pinning the reference the
     // generator must stay compatible with. --------------------------------
 
     #[test]
-    fn golden_tempora_curated_event_pairs_meet_thresholds() {
+    fn golden_gcalendar_curated_event_pairs_meet_thresholds() {
         // (bg, text, muted, border, solid, solidText) per mode.
         let curated = [
-            // Lavender #7986CB (Tempora event colorId "1", gcalendar slot 9)
+            // Lavender #7986CB (gcalendar event colorId "1", gcalendar slot 9)
             (
                 "#7986CB",
                 ["#E8EAF6", "#1A237E", "#283593", "#9FA8DA", "#5C6BC0", "#FFFFFF"],
                 ["#262B47", "#DCE1FF", "#BAC3FF", "#5C6BC0", "#7986CB", "#0E122B"],
             ),
-            // Tomato #D50000 (slot 1 / tempora "11")
+            // Tomato #D50000 (slot 1 / gcalendar "11")
             (
                 "#D50000",
                 ["#FCE4E4", "#6E0000", "#960A0A", "#EC8D8D", "#C62828", "#FFFFFF"],
                 ["#461515", "#FFD9D9", "#FFADAD", "#E53935", "#EF5350", "#260303"],
             ),
-            // Banana #F6BF26 (slot 4 / tempora "5")
+            // Banana #F6BF26 (slot 4 / gcalendar "5")
             (
                 "#F6BF26",
                 ["#FEF6D8", "#523B00", "#6B4E00", "#E5BA39", "#D39900", "#1F1700"],
@@ -765,7 +765,7 @@ mod tests {
         let base = [base[0] as f64, base[1] as f64, base[2] as f64];
         let bg = mix(WHITE, base, 0.16);
         let picked = pick_first_passing(bg, &candidates(base, false), MUTED_MIN_RATIO);
-        assert_eq!(to_hex(picked), "#6F0000"); // mix(#D50000, #000, 0.48), == Tempora ev11 text
+        assert_eq!(to_hex(picked), "#6F0000"); // mix(#D50000, #000, 0.48), == gcalendar ev11 text
         // At the 7.0 soft tier the same seed still passes for tomato.
         assert_eq!(to_hex(pick_first_passing(bg, &candidates(base, false), TEXT_SOFT_MIN_RATIO)), "#6F0000");
     }

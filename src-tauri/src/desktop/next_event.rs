@@ -21,6 +21,9 @@ fn event_title(inst: &EventInstance, lang: Language) -> &str {
         match lang {
             Language::Id => "(Tanpa judul)",
             Language::En => "(Untitled)",
+            Language::Ru => "(Без названия)",
+            Language::Uk => "(Без назви)",
+            Language::De => "(Ohne Titel)",
         }
     } else {
         trimmed
@@ -75,6 +78,33 @@ fn format_relative_wait(diff_secs: i64, lang: Language) -> String {
                 format!("in {mins}m")
             }
         }
+        Language::Ru => {
+            if hours > 0 && mins > 0 {
+                format!("через {hours} ч. {mins} мин.")
+            } else if hours > 0 {
+                format!("через {hours} ч.")
+            } else {
+                format!("через {mins} мин.")
+            }
+        }
+        Language::Uk => {
+            if hours > 0 && mins > 0 {
+                format!("через {hours} год. {mins} хв.")
+            } else if hours > 0 {
+                format!("через {hours} год.")
+            } else {
+                format!("через {mins} хв.")
+            }
+        }
+        Language::De => {
+            if hours > 0 && mins > 0 {
+                format!("in {hours} Std. {mins} Min.")
+            } else if hours > 0 {
+                format!("in {hours} Std.")
+            } else {
+                format!("in {mins} Min.")
+            }
+        }
     }
 }
 
@@ -89,6 +119,9 @@ fn append_all_day_tooltip(tooltip: &mut String, all_day_today: &[&EventInstance]
     let label = match lang {
         Language::Id => "Sepanjang hari",
         Language::En => "All day",
+        Language::Ru => "Весь день",
+        Language::Uk => "Весь день",
+        Language::De => "Ganztägig",
     };
     if !tooltip.is_empty() {
         tooltip.push('\n');
@@ -169,6 +202,9 @@ fn build_event_tooltip(
         let header = match lang {
             Language::Id => "Jadwal bersamaan:",
             Language::En => "Overlapping:",
+            Language::Ru => "Перекрытия:",
+            Language::Uk => "Перекривання:",
+            Language::De => "Überlappungen:",
         };
         tooltip.push('\n');
         tooltip.push_str(header);
@@ -259,6 +295,9 @@ pub fn compute_taskbar_model(
         let primary_text = match lang {
             Language::Id => format!("{title} · {mins} {}", s.taskbar_min_unit),
             Language::En => format!("{title} · {}{mins}{}", s.taskbar_in_prefix, s.taskbar_min_unit),
+            Language::Ru => format!("{title} · через {mins} мин"),
+            Language::Uk => format!("{title} · за {mins} хв"),
+            Language::De => format!("{title} · in {mins} Min."),
         };
         let secondary_text = format_time_range(soon.start, soon.end, local_tz, time_format);
         let tooltip = build_event_tooltip(
@@ -300,6 +339,18 @@ pub fn compute_taskbar_model(
             Language::En => format!(
                 "{} {title} · {mins}{} {}",
                 s.taskbar_live_prefix, s.taskbar_min_unit, s.taskbar_left_suffix
+            ),
+            Language::Ru => format!(
+                "{} {title} · {} {mins} {}",
+                s.taskbar_live_prefix, s.taskbar_left_suffix, s.taskbar_min_unit
+            ),
+            Language::Uk => format!(
+                "{} {title} · {} {mins} {}",
+                s.taskbar_live_prefix, s.taskbar_left_suffix, s.taskbar_min_unit
+            ),
+            Language::De => format!(
+                "{} {title} · {} {mins} {}",
+                s.taskbar_live_prefix, s.taskbar_left_suffix, s.taskbar_min_unit
             ),
         };
         let secondary_text = format_time_range(live.start, live.end, local_tz, time_format);

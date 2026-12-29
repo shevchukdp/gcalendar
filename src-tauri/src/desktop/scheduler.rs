@@ -136,6 +136,9 @@ where
             match settings.language {
                 Language::Id => "(Tanpa judul)".to_string(),
                 Language::En => "(Untitled)".to_string(),
+                Language::Ru => "(Без названия)".to_string(),
+                Language::Uk => "(Без назви)".to_string(),
+                Language::De => "(Ohne Titel)".to_string(),
             }
         } else {
             inst.summary.trim().to_string()
@@ -328,6 +331,18 @@ pub fn send_test_toast(app: &AppHandle, lang: Language) -> Result<(), AppError> 
             "gcalendar Test Notification",
             "Desktop reminders are active & action buttons work",
         ),
+        Language::Ru => (
+            "Тестовое уведомление gcalendar",
+            "Напоминания рабочего стола активны и кнопки действий работают",
+        ),
+        Language::Uk => (
+            "Тестове сповіщення gcalendar",
+            "Сповіщення робочого столу активні та кнопки дій працюють",
+        ),
+        Language::De => (
+            "gcalendar-Testbenachrichtigung",
+            "Desktop-Erinnerungen sind aktiv und Aktionsbuttons funktionieren",
+        ),
     };
 
     let mut target_id = "demo_evt_meet_sync".to_string();
@@ -447,6 +462,15 @@ fn format_lead_duration(mins: u32, s: &NativeStrings, lang: Language) -> String 
                     format!("In {weeks} weeks")
                 }
             }
+            Language::Ru => format!("через {weeks} нед."),
+            Language::Uk => format!("через {weeks} тиж."),
+            Language::De => {
+                if weeks == 1 {
+                    "In 1 Woche".to_string()
+                } else {
+                    format!("In {weeks} Wochen")
+                }
+            }
         };
     }
     if mins >= 1_440 {
@@ -469,6 +493,33 @@ fn format_lead_duration(mins: u32, s: &NativeStrings, lang: Language) -> String 
                     }
                 } else {
                     format!("In {days}d {rem_hours}h")
+                }
+            }
+            Language::Ru => {
+                if rem_hours == 0 {
+                    format!("через {days} дн.")
+                } else {
+                    format!("через {days} дн. {rem_hours} ч.")
+                }
+            }
+            Language::Uk => {
+                if rem_hours == 0 {
+                    format!("через {days} дн.")
+                } else {
+                    format!("через {days} дн. {rem_hours} год.")
+                }
+            }
+            Language::De => {
+                if rem_hours == 0 {
+                    if days == 1 {
+                        "In 1 Tag".to_string()
+                    } else {
+                        format!("In {days} Tage")
+                    }
+                } else if days == 1 {
+                    format!("In 1 Tag {rem_hours} Stunden")
+                } else {
+                    format!("In {days} Tage {rem_hours} Stunden")
                 }
             }
         };
@@ -494,6 +545,31 @@ fn format_lead_duration(mins: u32, s: &NativeStrings, lang: Language) -> String 
                 format!("In {hours}h {rem_mins}m")
             }
         }
+        Language::Ru => {
+            if rem_mins == 0 {
+                format!("через {hours} ч.")
+            } else {
+                format!("через {hours} ч. {rem_mins} мин.")
+            }
+        }
+        Language::Uk => {
+            if rem_mins == 0 {
+                format!("через {hours} год.")
+            } else {
+                format!("через {hours} год. {rem_mins} хв.")
+            }
+        }
+        Language::De => {
+            if rem_mins == 0 {
+                if hours == 1 {
+                    "In 1 Stunde".to_string()
+                } else {
+                    format!("In {hours} Stunden")
+                }
+            } else {
+                format!("In {hours} Std. {rem_mins} Min.")
+            }
+        }
     }
 }
 
@@ -507,10 +583,25 @@ fn format_date_prefix(date: NaiveDate, today_local: NaiveDate, lang: Language) -
     const MONTHS_EN: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
+    const MONTHS_RU: [&str; 12] = [
+        "января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября",
+        "октября", "ноября", "декабря",
+    ];
+    const MONTHS_UK: [&str; 12] = [
+        "січня", "лютого", "березня", "квітня", "травня", "червня", "липня", "серпня", "вересня",
+        "жовтня", "листопада", "грудня",
+    ];
+    const MONTHS_DE: [&str; 12] = [
+        "Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September",
+        "Oktober", "November", "Dezember",
+    ];
     let idx = date.month0() as usize;
     let base = match lang {
         Language::Id => format!("{} {}", date.day(), MONTHS_ID[idx]),
         Language::En => format!("{} {}", MONTHS_EN[idx], date.day()),
+        Language::Ru => format!("{} {}", date.day(), MONTHS_RU[idx]),
+        Language::Uk => format!("{} {}", date.day(), MONTHS_UK[idx]),
+        Language::De => format!("{} {}", date.day(), MONTHS_DE[idx]),
     };
     if date.year() != today_local.year() {
         format!("{base} {}", date.year())

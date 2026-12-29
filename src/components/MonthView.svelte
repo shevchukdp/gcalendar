@@ -3,6 +3,7 @@
   import { appStore } from '../lib/stores/app.svelte';
   import { resolveEventPalette } from '../lib/colors';
   import {
+    agendaBadgeText,
     fmt,
     formatTimeStr,
     getMonthGridDates,
@@ -117,7 +118,7 @@
               ? 'background-color: var(--accent); color: var(--on-accent); font-weight: 600;'
               : `color: ${inMonth ? 'var(--text-primary)' : 'var(--text-muted)'};`}
           >
-            {day.getDate() === 1 ? `${day.getDate()} ${d.months.short[day.getMonth()]}` : day.getDate()}
+            {agendaBadgeText(i18n.lang, day)}
           </button>
         </div>
 

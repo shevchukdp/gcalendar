@@ -4,6 +4,7 @@
   import {
     fmt,
     formatCountdown,
+    formatMonthTitle,
     formatTimeStr,
     getMonthGridDates,
     i18n,
@@ -133,7 +134,7 @@
   <section aria-label="Mini calendar">
     <div class="mb-1.5 flex items-center justify-between px-1">
       <span class="text-[13px] font-semibold" style="color: var(--text-primary);">
-        {d.months.long[miniMonthAnchor.getMonth()]} {miniMonthAnchor.getFullYear()}
+        {formatMonthTitle(i18n.lang, miniMonthAnchor)}
       </span>
       <div class="flex items-center gap-0.5">
         <button
@@ -252,7 +253,7 @@
             style="background-color: var(--accent); color: var(--on-accent);"
           >
             <Video size={13} />
-            <span>{inferPlatformLabel(ev.meetingUrl, ev.meetingProvider)}</span>
+            <span>{inferPlatformLabel(ev.meetingUrl, ev.meetingProvider, i18n.lang)}</span>
           </button>
         {/if}
       </div>
