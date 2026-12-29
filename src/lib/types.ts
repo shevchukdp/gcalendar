@@ -177,6 +177,18 @@ export interface OAuthStatusDto {
   lastError: string | null;
 }
 
+export interface BusyRangeDto {
+  calendarId: string;
+  start: string;
+  end: string;
+}
+
+export interface IcsImportResultDto {
+  imported: number;
+  skipped: number;
+  failed: number;
+}
+
 export interface SyncStatusDto {
   state: 'idle' | 'syncing' | 'offline' | 'error';
   lastSyncedAt: string | null;

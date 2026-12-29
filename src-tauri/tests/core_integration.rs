@@ -7,15 +7,18 @@ use gcalendar_lib::google::auth::{
     save_oauth_tokens, AuthTokenOutcome, MemoryCredentialStore, StoredOAuthTokens,
 };
 use gcalendar_lib::google::calendar_api::{
-    event_to_google_json, event_to_google_patch_json, parse_google_event_json,
+    event_to_google_json, event_to_google_patch_json, parse_google_event_json, ApiError,
+    CalendarApiClient,
 };
 use gcalendar_lib::google::migrate::{
     discard_local_data, handle_post_signin_demo_and_migration, migrate_local_to_google,
 };
 use gcalendar_lib::google::sync_worker::{
     apply_pulled_event_with_lww_check, apply_pulled_task_with_lww_check, dismiss_conflict,
-    restore_conflict, upsert_remote_calendars_preserving_prefs, SyncEndpoints, SyncEngine,
+    load_busy_ranges, restore_conflict, upsert_remote_calendars_preserving_prefs, SyncEndpoints,
+    SyncEngine,
 };
+use gcalendar_lib::ics::{export_ics_range, import_ics_content_to_db, import_ics_file_to_db};
 use gcalendar_lib::models::{
     normalize_transparency, normalize_visibility, resolve_calendar_color, AccessRole, AppErrorCode,
     Attendee, AttendeeInput, CalendarRecord, ConflictEntityType, EditScope, EntityRemappedPayload,
@@ -4266,3 +4269,469 @@ async fn exception_ops_defer_while_local_master_has_pending_create_then_resolve_
 
 
 
+
+// ---- 0.50.5 Cluster E+F: ICS import/export + free/busy display ----
+
+const ICS_TWO_EVENTS: &str = "\
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//gcalendar//gcalendar 0.1.0//EN
+BEGIN:VEVENT
+UID:t-ics-1
+DTSTART:20261215T100000Z
+DTEND:20261215T103000Z
+SUMMARY:Imported timed
+DESCRIPTION:with a, comma
+END:VEVENT
+BEGIN:VEVENT
+UID:t-ics-2
+DTSTART;VALUE=DATE:20261220
+SUMMARY:Imported all-day
+END:VEVENT
+BEGIN:VEVENT
+DTSTART:20261216T090000Z
+END:VEVENT
+END:VCALENDAR
+";
+
+#[test]
+fn ics_import_stores_local_rows_with_uid_dedup_and_validation() {
+    let db = Db::open_in_memory().unwrap();
+    let cal = sample_calendar("cal_ics", "ICS", vec![], vec![]);
+    db.upsert_calendar(&cal).unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
+
+    let res = import_ics_content_to_db(&db, ICS_TWO_EVENTS, now).unwrap();
+    assert_eq!(res.imported, 2, "SUMMARY-less VEVENT is a warning skip");
+    assert_eq!(res.skipped, 1);
+    assert_eq!(res.failed, 0);
+    assert_eq!(db.count_pending_sync_ops().unwrap(), 0, "local target queues no Google op");
+
+    let events = db
+        .list_events_for_expansion(
+            Utc.with_ymd_and_hms(2000, 1, 1, 0, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2100, 1, 1, 0, 0, 0).unwrap(),
+            None,
+        )
+        .unwrap()
+        .0;
+    let imported: Vec<_> = events
+        .iter()
+        .filter(|e| e.id.starts_with("local_ics_"))
+        .collect();
+    assert_eq!(imported.len(), 2);
+    for e in &imported {
+        assert_eq!(e.calendar_id, "cal_ics");
+        assert_eq!(e.provenance, Provenance::Local);
+        assert!(e.etag.is_none());
+        assert!(!e.use_default_reminders);
+    }
+    let timed = imported.iter().find(|e| e.summary == "Imported timed").unwrap();
+    assert_eq!(timed.start_at, "2026-12-15T10:00:00Z");
+    assert_eq!(timed.end_at, "2026-12-15T10:30:00Z");
+    assert_eq!(timed.description, "with a, comma");
+    assert_eq!(timed.ical_uid.as_deref(), Some("t-ics-1"));
+    assert!(!timed.is_all_day);
+    let all_day = imported
+        .iter()
+        .find(|e| e.summary == "Imported all-day")
+        .unwrap();
+    assert!(all_day.is_all_day);
+    assert_eq!(all_day.start_at, "2026-12-20");
+    assert_eq!(all_day.end_at, "2026-12-21");
+    assert_eq!(all_day.ical_uid.as_deref(), Some("t-ics-2"));
+
+    // Re-importing the same file skips both UIDs plus the warning row.
+    let again = import_ics_content_to_db(&db, ICS_TWO_EVENTS, now).unwrap();
+    assert_eq!(again.imported, 0);
+    assert_eq!(again.skipped, 3);
+    assert_eq!(again.failed, 0);
+
+    // Invalid range draft is counted as failed and not stored.
+    let backwards = "\
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//gcalendar//gcalendar 0.1.0//EN
+BEGIN:VEVENT
+UID:bad-1
+DTSTART:20261215T100000Z
+DTEND:20261215T090000Z
+SUMMARY:Backwards
+END:VEVENT
+END:VCALENDAR
+";
+    let bad = import_ics_content_to_db(&db, backwards, now).unwrap();
+    assert_eq!(bad.imported, 0);
+    assert_eq!(bad.failed, 1);
+}
+
+#[test]
+fn ics_import_queues_google_outbox_for_google_calendar() {
+    let db = Db::open_in_memory().unwrap();
+    let mut cal = sample_calendar("cal_google", "Google ICS", vec![], vec![]);
+    cal.provenance = Provenance::Google;
+    db.upsert_calendar(&cal).unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
+    let res = import_ics_content_to_db(&db, ICS_TWO_EVENTS, now).unwrap();
+    assert_eq!(res.imported, 2);
+    assert_eq!(res.skipped, 1);
+
+    let ops = db.list_pending_sync_ops().unwrap();
+    assert_eq!(ops.len(), 2);
+    assert_eq!(ops[0].entity_type, SyncQueueEntity::Event);
+    assert_eq!(ops[0].action, SyncQueueAction::Create);
+    assert!(ops[0].entity_id.starts_with("local_ics_"));
+    let events = db
+        .list_events_for_expansion(
+            Utc.with_ymd_and_hms(2000, 1, 1, 0, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2100, 1, 1, 0, 0, 0).unwrap(),
+            None,
+        )
+        .unwrap()
+        .0;
+    let imported: Vec<_> = events
+        .iter()
+        .filter(|e| e.id.starts_with("local_ics_"))
+        .collect();
+    assert_eq!(imported.len(), 2);
+    assert_eq!(imported[0].provenance, Provenance::Google);
+}
+
+#[test]
+fn ics_import_file_and_errors_fail_cleanly() {
+    let db_empty = Db::open_in_memory().unwrap();
+    let p = std::env::temp_dir().join(format!("gcal-ics-{}.ics", uuid::Uuid::new_v4()));
+    std::fs::write(&p, ICS_TWO_EVENTS).unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
+
+    assert!(
+        import_ics_file_to_db(&db_empty, &p.to_string_lossy(), now).is_err(),
+        "no calendar → import fails cleanly"
+    );
+    assert!(
+        import_ics_file_to_db(&db_empty, "   ", now).is_err(),
+        "blank path is rejected"
+    );
+
+    let db = Db::open_in_memory().unwrap();
+    let cal = sample_calendar("cal_ics", "ICS", vec![], vec![]);
+    db.upsert_calendar(&cal).unwrap();
+    assert!(import_ics_file_to_db(&db, &p.to_string_lossy(), now).unwrap().imported == 2);
+    assert!(
+        import_ics_file_to_db(
+            &db,
+            &std::env::temp_dir()
+                .join(format!("missing-ics-{}.ics", uuid::Uuid::new_v4()))
+                .to_string_lossy(),
+            now,
+        )
+        .is_err()
+    );
+    let bad = "\
+BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+DTSTART:not-a-date
+SUMMARY:Broken DTSTART
+END:VEVENT
+END:VCALENDAR
+";
+    assert!(import_ics_content_to_db(&db, bad, now).is_err());
+    let _ = std::fs::remove_file(&p);
+}
+
+#[test]
+fn ics_export_writes_expanded_range_with_palette_color() {
+    let db = Db::open_in_memory().unwrap();
+    let cal = sample_calendar("cal_exp", "Export", vec![], vec![]);
+    db.upsert_calendar(&cal).unwrap();
+    let mut ev = sample_event(
+        "e1",
+        "cal_exp",
+        "Export me",
+        "2026-12-15T10:00:00Z",
+        "2026-12-15T10:30:00Z",
+    );
+    ev.description = "Line one\nLine two".to_string();
+    ev.location = "Kyiv".to_string();
+    ev.color_id = Some("7".to_string());
+    db.upsert_event(&ev).unwrap();
+
+    let dir = std::env::temp_dir().join(format!("gcal-ics-export-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let from = Utc.with_ymd_and_hms(2026, 12, 15, 0, 0, 0).unwrap();
+    let to = Utc.with_ymd_and_hms(2026, 12, 16, 0, 0, 0).unwrap();
+    let (doc, path) = export_ics_range(&db, "UTC", from, to, Some(&dir.to_string_lossy())).unwrap();
+    assert!(path.ends_with("gcalendar-2026-12-15.ics"), "{path}");
+    assert!(doc.contains("BEGIN:VCALENDAR"));
+    assert!(doc.contains("BEGIN:VEVENT"));
+    assert!(doc.contains("UID:e1"));
+    assert!(doc.contains("SUMMARY:Export me"));
+    assert!(doc.contains("LOCATION:Kyiv"));
+    assert!(doc.contains("COLOR:#039BE5"));
+    assert!(!doc.contains("RRULE"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), doc);
+
+    // Empty range still yields a valid empty calendar document.
+    let after = Utc.with_ymd_and_hms(2026, 12, 20, 0, 0, 0).unwrap();
+    let (empty_doc, _) = export_ics_range(&db, "UTC", after, after + chrono::Duration::days(1), Some(&dir.to_string_lossy())).unwrap();
+    assert!(empty_doc.contains("BEGIN:VCALENDAR"));
+    assert!(!empty_doc.contains("BEGIN:VEVENT"));
+
+    assert!(
+        export_ics_range(&db, "UTC", from, to, Some("/definitely/not/a/dir")).is_err()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_busy_ranges_reads_freebusy_reader_settings_only() {
+    let db = Db::open_in_memory().unwrap();
+    let mut cal_fb = sample_calendar("cal-fb", "FB", vec![], vec![]);
+    cal_fb.access_role = AccessRole::FreeBusyReader;
+    cal_fb.is_primary = false;
+    cal_fb.is_selected = true;
+    db.upsert_calendar(&cal_fb).unwrap();
+    db.set_setting_raw(
+        "busy:cal-fb",
+        r#"[["2026-12-16T07:30:00+00:00","2026-12-16T09:00:00+00:00"],["bad","x"]]"#,
+    )
+    .unwrap();
+    let out = load_busy_ranges(&db, &[cal_fb.clone()]);
+    assert_eq!(out.len(), 1, "unparseable entry skipped");
+    assert_eq!(out[0].0, "cal-fb");
+    assert_eq!(
+        out[0].1,
+        Utc.with_ymd_and_hms(2026, 12, 16, 7, 30, 0).unwrap()
+    );
+    assert_eq!(
+        out[0].2,
+        Utc.with_ymd_and_hms(2026, 12, 16, 9, 0, 0).unwrap()
+    );
+
+    // Owner calendar: its busy row is ignored by the role gate.
+    let mut cal_owner = sample_calendar("cal-owner", "Own", vec![], vec![]);
+    cal_owner.access_role = AccessRole::Owner;
+    cal_owner.is_primary = true;
+    db.upsert_calendar(&cal_owner).unwrap();
+    db.set_setting_raw(
+        "busy:cal-owner",
+        r#"[["2026-12-16T07:30:00+00:00","2026-12-16T09:00:00+00:00"]]"#,
+    )
+    .unwrap();
+    assert!(load_busy_ranges(&db, &[cal_owner]).is_empty());
+}
+
+#[tokio::test]
+async fn free_busy_client_parses_ranges_skips_invalid_and_requests_window() {
+    let from = Utc.with_ymd_and_hms(2026, 12, 16, 0, 0, 0).unwrap();
+    let to = from + chrono::Duration::days(7);
+    let body_log = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let body_log_c = body_log.clone();
+    let base = spawn_mock_http_server(move |method, target, body| {
+        let body_log_c = body_log_c.clone();
+        async move {
+            if method == "POST" && target.ends_with("/freeBusy") {
+                body_log_c.lock().unwrap().push_str(&body);
+                (
+                    200,
+                    r#"{"calendars":{"fb@group":{"busy":[{"start":"2026-12-16T07:30:00Z","end":"2026-12-16T09:00:00Z"},{"start":"bad","end":"2026-12-16T10:00:00Z"},{"start":"2026-12-16T11:00:00Z","end":"2026-12-16T12:00:00Z"}]}}}"#.to_string(),
+                )
+            } else {
+                (404, "unexpected".to_string())
+            }
+        }
+    })
+    .await;
+    let client = CalendarApiClient::new(reqwest::Client::new(), format!("{base}/cal"));
+    let busy = client
+        .free_busy("tok", "fb@group", from, to)
+        .await
+        .unwrap();
+    assert_eq!(busy.len(), 2, "invalid item skipped");
+    assert_eq!(busy[0].0, Utc.with_ymd_and_hms(2026, 12, 16, 7, 30, 0).unwrap());
+    assert_eq!(busy[1].0, Utc.with_ymd_and_hms(2026, 12, 16, 11, 0, 0).unwrap());
+    let body = body_log.lock().unwrap().clone();
+    assert!(body.contains(&from.to_rfc3339()), "{body}");
+    assert!(body.contains(&to.to_rfc3339()), "{body}");
+    assert!(body.contains("\"items\":[{\"id\":\"fb@group\"}]"), "{body}");
+}
+
+#[tokio::test]
+async fn free_busy_client_maps_auth_and_server_errors() {
+    let base = spawn_mock_http_server(|method, target, _body| async move {
+        if method == "POST" && target.ends_with("/freeBusy") {
+            (401, r#"{"error":{"message":"token expired"}}"#.to_string())
+        } else {
+            (404, "unexpected".to_string())
+        }
+    })
+    .await;
+    let client = CalendarApiClient::new(reqwest::Client::new(), format!("{base}/cal"));
+    let from = Utc.with_ymd_and_hms(2026, 12, 16, 0, 0, 0).unwrap();
+    let err = client
+        .free_busy("tok", "fb@group", from, from + chrono::Duration::days(7))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ApiError::Unauthorized(ref m) if m.contains("token expired")), "{err}");
+
+    let base500 = spawn_mock_http_server(|method, target, _body| async move {
+        if method == "POST" && target.ends_with("/freeBusy") {
+            (500, r#"{"error":{"message":"backend boom"}}"#.to_string())
+        } else {
+            (404, "unexpected".to_string())
+        }
+    })
+    .await;
+    let client500 = CalendarApiClient::new(reqwest::Client::new(), format!("{base500}/cal"));
+    let err500 = client500
+        .free_busy("tok", "fb@group", from, from + chrono::Duration::days(7))
+        .await
+        .unwrap_err();
+    assert!(matches!(err500, ApiError::Retryable { .. }), "{err500}");
+}
+
+#[tokio::test]
+async fn pull_free_busy_reader_calendar_stores_busy_ranges() {
+    let db = Db::open_in_memory().unwrap();
+    let body_log = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let body_log_c = body_log.clone();
+    let base = spawn_mock_http_server(move |method, target, body| {
+        let body_log_c = body_log_c.clone();
+        async move {
+            if method == "GET" && target.contains("/calendarList") {
+                (200, r#"{"items":[{"id":"fb@group","summary":"FB","timeZone":"UTC","accessRole":"freeBusyReader","primary":true}]}"#.to_string())
+            } else if method == "GET" && target.contains("/events") {
+                (200, r#"{"items":[],"nextSyncToken":"tok_ok"}"#.to_string())
+            } else if method == "POST" && target.ends_with("/freeBusy") {
+                body_log_c.lock().unwrap().push_str(&body);
+                (200, r#"{"calendars":{"fb@group":{"busy":[{"start":"2026-12-16T07:30:00Z","end":"2026-12-16T09:00:00Z"}]}}}"#.to_string())
+            } else if method == "GET" && target.contains("/users/@me/lists") {
+                (200, r#"{"items":[]}"#.to_string())
+            } else {
+                (200, r#"{"items":[]}"#.to_string())
+            }
+        }
+    })
+    .await;
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: format!("{base}/cal"),
+            tasks_base: format!("{base}/tasks"),
+            token_endpoint: format!("{base}/token"),
+        },
+    );
+    let now = Utc.with_ymd_and_hms(2026, 12, 16, 0, 0, 0).unwrap();
+    engine.pull_all("tok_ok", None, now).await.unwrap();
+    let cals = db.list_calendars().unwrap();
+    assert_eq!(cals[0].access_role, AccessRole::FreeBusyReader);
+    let raw = db
+        .get_setting_raw("busy:fb@group")
+        .unwrap()
+        .expect("busy row stored");
+    let pairs: Vec<(String, String)> = serde_json::from_str(&raw).unwrap();
+    assert_eq!(pairs.len(), 1);
+    assert_eq!(pairs[0].0, Utc.with_ymd_and_hms(2026, 12, 16, 7, 30, 0).unwrap().to_rfc3339());
+    assert_eq!(pairs[0].1, Utc.with_ymd_and_hms(2026, 12, 16, 9, 0, 0).unwrap().to_rfc3339());
+    let body = body_log.lock().unwrap().clone();
+    assert!(body.contains(&now.to_rfc3339()), "{body}");
+    assert!(body.contains(&(now + chrono::Duration::days(7)).to_rfc3339()), "{body}");
+    assert!(db.list_sync_issues().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn pull_owner_calendar_skips_free_busy() {
+    let db = Db::open_in_memory().unwrap();
+    let freebusy_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let freebusy_called_c = freebusy_called.clone();
+    let base = spawn_mock_http_server(move |method, target, _body| {
+        let freebusy_called_c = freebusy_called_c.clone();
+        async move {
+            if method == "GET" && target.contains("/calendarList") {
+                (200, r#"{"items":[{"id":"owner@group","summary":"Owner","timeZone":"UTC","accessRole":"owner","primary":true}]}"#.to_string())
+            } else if method == "GET" && target.contains("/events") {
+                (200, r#"{"items":[],"nextSyncToken":"tok_ok"}"#.to_string())
+            } else if method == "POST" && target.ends_with("/freeBusy") {
+                freebusy_called_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                (200, r#"{"calendars":{}}"#.to_string())
+            } else if method == "GET" && target.contains("/users/@me/lists") {
+                (200, r#"{"items":[]}"#.to_string())
+            } else {
+                (200, r#"{"items":[]}"#.to_string())
+            }
+        }
+    })
+    .await;
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: format!("{base}/cal"),
+            tasks_base: format!("{base}/tasks"),
+            token_endpoint: format!("{base}/token"),
+        },
+    );
+    engine
+        .pull_all(
+            "tok_ok",
+            None,
+            Utc.with_ymd_and_hms(2026, 12, 16, 0, 0, 0).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(!freebusy_called.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(db.get_setting_raw("busy:owner@group").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn pull_free_busy_error_is_isolated_and_recorded() {
+    let db = Db::open_in_memory().unwrap();
+    let mode = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let mode_c = mode.clone();
+    let base = spawn_mock_http_server(move |method, target, _body| {
+        let mode_c = mode_c.clone();
+        async move {
+            if method == "GET" && target.contains("/calendarList") {
+                (200, r#"{"items":[{"id":"fb@group","summary":"FB","timeZone":"UTC","accessRole":"freeBusyReader","primary":true}]}"#.to_string())
+            } else if method == "GET" && target.contains("/events") {
+                (200, r#"{"items":[],"nextSyncToken":"tok_ok"}"#.to_string())
+            } else if method == "POST" && target.ends_with("/freeBusy") {
+                if mode_c.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                    (500, r#"{"error":{"message":"freeBusy boom"}}"#.to_string())
+                } else {
+                    (200, r#"{"calendars":{"fb@group":{"busy":[{"start":"2026-12-16T07:30:00Z","end":"2026-12-16T09:00:00Z"}]}}}"#.to_string())
+                }
+            } else if method == "GET" && target.contains("/users/@me/lists") {
+                (200, r#"{"items":[]}"#.to_string())
+            } else {
+                (200, r#"{"items":[]}"#.to_string())
+            }
+        }
+    })
+    .await;
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: format!("{base}/cal"),
+            tasks_base: format!("{base}/tasks"),
+            token_endpoint: format!("{base}/token"),
+        },
+    );
+    let now = Utc.with_ymd_and_hms(2026, 12, 16, 0, 0, 0).unwrap();
+    let res = engine.pull_all("tok_ok", None, now).await;
+    assert!(res.is_ok(), "freeBusy failure must not fail the whole pull: {res:?}");
+    let issues = db.list_sync_issues().unwrap();
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert_eq!(issues[0].scope, SyncIssueScope::Calendar);
+    assert_eq!(issues[0].target_id, "fb@group");
+    assert!(issues[0].message.contains("freeBusy"), "{}", issues[0].message);
+
+    // Recovery clears the recorded freeBusy issue and stores the ranges.
+    mode.store(1, std::sync::atomic::Ordering::SeqCst);
+    engine.pull_all("tok_ok", None, now).await.unwrap();
+    assert!(db.list_sync_issues().unwrap().is_empty());
+    assert!(db.get_setting_raw("busy:fb@group").unwrap().is_some());
+}

@@ -3,6 +3,7 @@ import type {
   AnimationMode,
   AppError,
   AppSettings,
+  BusyRangeDto,
   CalendarRecord,
   CalendarView,
   CreateCalendarInput,
@@ -191,6 +192,7 @@ class CalendarAppStore {
   conflicts = $state<SyncConflictDto[]>([]);
   syncIssues = $state<SyncIssueDto[]>([]);
   obsidian = $state<ObsidianStatusDto>({ enabled: false, vaultError: null, snapshot: null });
+  busyRanges = $state<BusyRangeDto[]>([]);
 
   oauth = $state<OAuthStatusDto>({
     state: 'disconnected',
@@ -326,6 +328,7 @@ class CalendarAppStore {
             this.refreshConflicts(),
             this.refreshSyncIssues(),
             this.refreshObsidian(),
+            this.refreshBusyRanges(),
           ]);
         } else if (mode === 'popover') {
           await this.refreshUpNext();
@@ -398,6 +401,9 @@ class CalendarAppStore {
       }
       if (mode === 'main') {
         await this.refreshConflicts();
+        if (all || scopes.includes('calendars') || scopes.includes('events')) {
+          void this.refreshBusyRanges();
+        }
       }
     });
 
@@ -405,6 +411,7 @@ class CalendarAppStore {
       this.sync = status;
       if (mode === 'main') {
         void this.refreshSyncIssues();
+        void this.refreshBusyRanges();
         if (status.openConflictsCount !== this.openConflicts.length) {
           void this.refreshConflicts();
         }
@@ -650,6 +657,15 @@ class CalendarAppStore {
     if (!isTauriRuntime()) return;
     try {
       this.obsidian = await ipc.obsidianStatus();
+    } catch {
+      // non-fatal
+    }
+  }
+
+  async refreshBusyRanges(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    try {
+      this.busyRanges = await ipc.getBusyRanges();
     } catch {
       // non-fatal
     }

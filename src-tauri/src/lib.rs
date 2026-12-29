@@ -3,6 +3,7 @@ pub mod db;
 pub mod desktop;
 pub mod google;
 pub mod i18n;
+pub mod ics;
 pub mod models;
 pub mod obsidian;
 pub mod recurrence;
@@ -137,6 +138,9 @@ pub fn run() {
             commands::core::dismiss_conflict,
             commands::core::list_sync_issues,
             commands::core::clear_sync_issue,
+            commands::core::import_ics,
+            commands::core::export_ics,
+            commands::core::get_busy_ranges,
             commands::core::migrate_local_to_google,
             commands::core::discard_local_data,
             commands::desktop::open_window,

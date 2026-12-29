@@ -1,4 +1,4 @@
-import type { Language, MeetingProvider } from '../types';
+import type { CalendarView, Language, MeetingProvider } from '../types';
 import { idLocale, type LocaleDictionary } from './id';
 import { enLocale } from './en';
 import { ruLocale } from './ru';
@@ -280,5 +280,79 @@ export function inferPlatformLabel(
     }
   }
   return d.sidebar.joinMeeting;
+}
+
+export function icsImportSummary(
+  lang: Language,
+  imported: number,
+  skipped: number,
+  failed: number,
+): string {
+  const d = getDict(lang);
+  const parts: string[] = [];
+  if (imported > 0) parts.push(fmt(d.ics.imported, { n: imported }));
+  if (skipped > 0) parts.push(fmt(d.ics.skipped, { n: skipped }));
+  if (failed > 0) parts.push(fmt(d.ics.failed, { n: failed }));
+  if (parts.length === 0) return fmt(d.ics.parseError, { err: d.ics.noEvents });
+  return parts.join(' · ');
+}
+
+export function icsParseErrorText(lang: Language, err: string): string {
+  return fmt(getDict(lang).ics.parseError, { err });
+}
+
+export function icsImportFailedText(lang: Language, err: string): string {
+  return fmt(getDict(lang).ics.importFailed, { err });
+}
+
+function localMidnight(date: Date): Date {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate(), 0, 0, 0, 0);
+}
+
+function nextLocalMidnight(date: Date): Date {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1, 0, 0, 0, 0);
+}
+
+/** Visible export span (the old `ui::range`): local-midnight bounds of the
+ * displayed period. Agenda scope range is anchor..anchor+20; all is ±5 years. */
+export function getVisibleExportRange(
+  anchor: Date,
+  view: CalendarView,
+  weekStartsOn: 0 | 1 | 6,
+  agendaScope: 'range' | 'all',
+): { start: Date; end: Date } {
+  if (view === 'day') {
+    return {
+      start: localMidnight(anchor),
+      end: nextLocalMidnight(anchor),
+    };
+  }
+  if (view === 'week') {
+    const start = startOfWeekLocal(anchor, weekStartsOn);
+    const end = new Date(
+      start.getFullYear(),
+      start.getMonth(),
+      start.getDate() + 7,
+      0,
+      0,
+      0,
+      0,
+    );
+    return { start, end };
+  }
+  if (view === 'month') {
+    const grid = getMonthGridDates(anchor, weekStartsOn);
+    const start = localMidnight(grid[0]);
+    const end = nextLocalMidnight(grid[grid.length - 1]);
+    return { start, end };
+  }
+  if (agendaScope === 'all') {
+    const first = new Date(anchor.getFullYear() - 5, anchor.getMonth(), anchor.getDate(), 0, 0, 0, 0);
+    const last = new Date(anchor.getFullYear() + 5, anchor.getMonth(), anchor.getDate(), 0, 0, 0, 0);
+    return { start: first, end: nextLocalMidnight(last) };
+  }
+  const start = localMidnight(anchor);
+  const last = new Date(anchor.getFullYear(), anchor.getMonth(), anchor.getDate() + 20, 0, 0, 0, 0);
+  return { start, end: nextLocalMidnight(last) };
 }
 

@@ -8,6 +8,10 @@ import { ukLocale } from './uk';
 import {
   agendaBadgeText,
   formatCountdown,
+  getVisibleExportRange,
+  icsImportFailedText,
+  icsImportSummary,
+  icsParseErrorText,
   formatMonthTitle,
   getDict,
   inferPlatformLabel,
@@ -204,5 +208,52 @@ describe('formatted helpers for ru/uk/de', () => {
     expect(inferPlatformLabel(url, 'meet', 'uk')).toBe('Приєднатися до Meet');
     expect(inferPlatformLabel(url, 'meet', 'de')).toBe('Meet beitreten');
     expect(inferPlatformLabel(null, null, 'ru')).toBe('Подключиться к встрече');
+  });
+});
+
+describe('ICS import/export keys and visible export range', () => {
+  it('twelve ics keys exist across the five dictionaries', () => {
+    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+      expect(dict.ics.title.length).toBeGreaterThan(0);
+      expect(dict.ics.pathHint.length).toBeGreaterThan(0);
+      expect(dict.ics.pathRequired.length).toBeGreaterThan(0);
+      expect(dict.ics.parseError).toContain('{err}');
+      expect(dict.ics.imported).toContain('{n}');
+      expect(dict.ics.skipped).toContain('{n}');
+      expect(dict.ics.failed).toContain('{n}');
+      expect(dict.ics.exportRange.length).toBeGreaterThan(0);
+      expect(dict.ics.importFailed).toContain('{err}');
+    }
+    expect(idLocale.ics.title).toBe('Impor .ics');
+    expect(ruLocale.ics.noEvents.length).toBeGreaterThan(0);
+    expect(ukLocale.ics.cancel.length).toBeGreaterThan(0);
+    expect(deLocale.ics.import.length).toBeGreaterThan(0);
+  });
+
+  it('icsImportSummary joins imported/skipped/failed parts and handles empty', () => {
+    expect(icsImportSummary('en', 2, 1, 0)).toBe('2 imported · 1 skipped');
+    expect(icsImportSummary('ru', 2, 0, 1)).toBe('импортировано: 2 · ошибок: 1');
+    expect(icsImportSummary('uk', 0, 0, 0)).toBe(icsParseErrorText('uk', ukLocale.ics.noEvents));
+    expect(icsImportSummary('de', 1, 0, 0)).toBe('1 importiert');
+  });
+
+  it('icsParseErrorText and icsImportFailedText substitute {err}', () => {
+    expect(icsParseErrorText('en', 'bad')).toContain('bad');
+    expect(icsImportFailedText('de', 'boom')).toContain('boom');
+  });
+
+  it('getVisibleExportRange covers day/week/month/agenda/all bounds', () => {
+    const anchor = new Date(2026, 11, 5, 15, 30, 0);
+    const day = getVisibleExportRange(anchor, 'day', 0, 'range');
+    expect(day.start.toDateString()).toBe(new Date(2026, 11, 5).toDateString());
+    expect(day.end.toDateString()).toBe(new Date(2026, 11, 6).toDateString());
+    const week = getVisibleExportRange(anchor, 'week', 1, 'range');
+    expect(week.end.getTime() - week.start.getTime()).toBe(7 * 86400000);
+    const month = getVisibleExportRange(anchor, 'month', 6, 'range');
+    expect(month.end.getTime() - month.start.getTime()).toBeGreaterThan(28 * 86400000);
+    const agenda = getVisibleExportRange(anchor, 'agenda', 0, 'range');
+    expect(agenda.end.getTime() - agenda.start.getTime()).toBe(21 * 86400000);
+    const all = getVisibleExportRange(anchor, 'agenda', 0, 'all');
+    expect(all.end.getFullYear() - all.start.getFullYear()).toBeGreaterThanOrEqual(10);
   });
 });

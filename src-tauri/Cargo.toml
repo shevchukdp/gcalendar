@@ -1,6 +1,6 @@
 [package]
 name = "gcalendar"
-version = "0.50.4"
+version = "0.50.5"
 description = "Standalone Windows 11 Google Calendar desktop app"
 authors = ["gcalendar contributors"]
 edition = "2024"
@@ -37,6 +37,7 @@ base64 = "0.23.1"
 url = "2.5.9"
 rand = "0.10.4"
 gcalendar-obsidian = { path = "../crates/obsidian" }
+gcalendar-core = { path = "../crates/core" }
 
 [target.'cfg(windows)'.dependencies]
 deskband11lib = "1.6.1"

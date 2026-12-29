@@ -18,21 +18,22 @@ use crate::google::migrate::{
     migrate_local_to_google as run_migrate_local,
 };
 use crate::google::sync_worker::{
-    dismiss_conflict as run_dismiss_conflict, refresh_sync_status_counts,
+    dismiss_conflict as run_dismiss_conflict, load_busy_ranges, refresh_sync_status_counts,
     restore_conflict as run_restore_conflict, upsert_remote_calendars_preserving_prefs,
 };
 use crate::google::proxy;
 use crate::google::tasks_api::{TasksApiClient, GOOGLE_TASKS_API_BASE};
+use crate::ics;
 use crate::obsidian::{self, ObsidianStatusDto};
 use crate::models::{
     auto_contrast_foreground, normalize_transparency, normalize_visibility,
     resolve_calendar_color, AccessRole, AppError, AppSettings, AppSettingsPatch, Attendee,
-    BootstrapStateDto, CalendarRecord, CreateCalendarInput, CreateEventInput, CreateTaskInput,
-    DataChangedPayload, DiscardResultDto, EditScope, EventInstance, EventRecord, EventStatus,
-    FtsSearchResult, MigrationResultDto, OAuthConnectionState, OAuthStatusDto, Provenance,
-    RsvpStatus, SendUpdates, SyncConflictDto, SyncIssueDto, SyncIssueScope, SyncStatusDto,
-    TaskListRecord, TaskRecord, TaskStatus, UpdateCalendarInput, UpdateEventInput,
-    UpdateTaskInput,
+    BootstrapStateDto, BusyRangeDto, CalendarRecord, CreateCalendarInput, CreateEventInput,
+    CreateTaskInput, DataChangedPayload, DiscardResultDto, EditScope, EventInstance, EventRecord,
+    EventStatus, FtsSearchResult, IcsImportResultDto, MigrationResultDto, OAuthConnectionState,
+    OAuthStatusDto, Provenance, RsvpStatus, SendUpdates, SyncConflictDto, SyncIssueDto,
+    SyncIssueScope, SyncStatusDto, TaskListRecord, TaskRecord, TaskStatus, UpdateCalendarInput,
+    UpdateEventInput, UpdateTaskInput,
 };
 use crate::recurrence::expander::canonical_start_key;
 use crate::recurrence::{
@@ -1081,6 +1082,59 @@ pub async fn clear_sync_issue(
     state.db.clear_sync_issue(scope, &target_id)?;
     emit_sync_status(&app, &state);
     Ok(())
+}
+
+#[tauri::command]
+pub async fn import_ics(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<IcsImportResultDto, AppError> {
+    let result = ics::import_ics_file_to_db(&state.db, &path, Utc::now())?;
+    if result.imported > 0 {
+        emit_data_changed(&app, &["events"], "import_ics");
+        let _ = state
+            .desktop_tx
+            .send(DesktopSignal::RefreshTaskbarAndReminders);
+        if state.db.count_pending_sync_ops().unwrap_or(0) > 0 {
+            emit_sync_status(&app, &state);
+            let _ = state.sync_tx.send(SyncSignal::PushNow);
+        }
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn export_ics(
+    state: State<'_, AppState>,
+    from: String,
+    to: String,
+    dir: Option<String>,
+) -> Result<String, AppError> {
+    let from_dt = ics::parse_range_bound(&from, false)?;
+    let to_dt = ics::parse_range_bound(&to, true)?;
+    let (_, path) = ics::export_ics_range(
+        &state.db,
+        state.local_tz.as_str(),
+        from_dt,
+        to_dt,
+        dir.as_deref(),
+    )?;
+    Ok(path)
+}
+
+#[tauri::command]
+pub async fn get_busy_ranges(state: State<'_, AppState>) -> Result<Vec<BusyRangeDto>, AppError> {
+    let calendars = state.db.list_calendars()?;
+    let ranges = load_busy_ranges(&state.db, &calendars);
+    Ok(ranges
+        .into_iter()
+        .map(|(calendar_id, start, end)| BusyRangeDto {
+            calendar_id,
+            start: start.to_rfc3339(),
+            end: end.to_rfc3339(),
+        })
+        .collect())
 }
 
 #[tauri::command]

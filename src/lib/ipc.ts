@@ -4,6 +4,7 @@ import { openUrl } from '@tauri-apps/plugin-opener';
 import type {
   AppSettings,
   BootstrapStateDto,
+  BusyRangeDto,
   CalendarRecord,
   CreateCalendarInput,
   CreateEventInput,
@@ -14,6 +15,7 @@ import type {
   EntityRemappedPayload,
   EventInstance,
   FtsSearchResult,
+  IcsImportResultDto,
   MigrationPromptDto,
   MigrationResultDto,
   ObsidianStatusDto,
@@ -126,6 +128,14 @@ export const ipc = {
 
   clearSyncIssue: (params: { scope: SyncIssueScope; targetId: string }) =>
     invoke<void>('clear_sync_issue', params),
+
+  importIcs: (params: { path: string }) =>
+    invoke<IcsImportResultDto>('import_ics', params),
+
+  exportIcs: (params: { from: string; to: string; dir?: string }) =>
+    invoke<string>('export_ics', params),
+
+  getBusyRanges: () => invoke<BusyRangeDto[]>('get_busy_ranges'),
 
   migrateLocalToGoogle: () =>
     invoke<MigrationResultDto>('migrate_local_to_google'),
