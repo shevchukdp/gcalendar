@@ -11,6 +11,7 @@ import type {
   EditScope,
   EventInstance,
   MigrationPromptDto,
+  ObsidianStatusDto,
   OAuthStatusDto,
   RsvpStatus,
   SendUpdates,
@@ -82,6 +83,9 @@ function markExplicitMotionChoice(): void {
 export const DEFAULT_SETTINGS: AppSettings = {
   headerTitle: null,
   proxyUrl: '',
+  obsidianEnabled: false,
+  obsidianVaultPath: '',
+  obsidianNoteFolder: '',
   language: 'en',
   theme: 'system',
   density: 'comfortable',
@@ -186,6 +190,7 @@ class CalendarAppStore {
   upNextEvents = $state<EventInstance[]>([]);
   conflicts = $state<SyncConflictDto[]>([]);
   syncIssues = $state<SyncIssueDto[]>([]);
+  obsidian = $state<ObsidianStatusDto>({ enabled: false, vaultError: null, snapshot: null });
 
   oauth = $state<OAuthStatusDto>({
     state: 'disconnected',
@@ -320,6 +325,7 @@ class CalendarAppStore {
             this.refreshTasks(),
             this.refreshConflicts(),
             this.refreshSyncIssues(),
+            this.refreshObsidian(),
           ]);
         } else if (mode === 'popover') {
           await this.refreshUpNext();
@@ -425,6 +431,12 @@ class CalendarAppStore {
       }
     });
 
+    const un8 = await tauriEvents.onObsidianChanged((status) => {
+      if (mode === 'main') {
+        this.obsidian = status;
+      }
+    });
+
     const un7 = await tauriEvents.onEntityRemapped(({ entityType, oldId, newId }) => {
       if (!oldId || !newId || oldId === newId) return;
       if (entityType === 'calendar') {
@@ -492,7 +504,7 @@ class CalendarAppStore {
       this.remapRevision += 1;
     });
 
-    this.unlisteners.push(un1, un2, un3, un4, un5, un6, un7);
+    this.unlisteners.push(un1, un2, un3, un4, un5, un6, un7, un8);
   }
 
   private hydrateFromBootstrap(
@@ -634,6 +646,24 @@ class CalendarAppStore {
     }
   }
 
+  async refreshObsidian(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    try {
+      this.obsidian = await ipc.obsidianStatus();
+    } catch {
+      // non-fatal
+    }
+  }
+
+  async rescanObsidian(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    try {
+      this.obsidian = await ipc.obsidianRescan();
+    } catch (err) {
+      this.errorBanner = extractErrorMessage(err, i18n.dict.errors.saveFailed);
+    }
+  }
+
   async refreshTaskbarHostStatus(): Promise<void> {
     if (!isTauriRuntime()) return;
     try {
@@ -720,6 +750,13 @@ class CalendarAppStore {
       this.applyDocumentAttributes();
       if (patch.taskbarWidgetEnabled !== undefined || patch.taskbarPlacement !== undefined) {
         setTimeout(() => void this.refreshTaskbarHostStatus(), 250);
+      }
+      if (
+        patch.obsidianEnabled !== undefined ||
+        patch.obsidianVaultPath !== undefined ||
+        patch.obsidianNoteFolder !== undefined
+      ) {
+        await this.refreshObsidian();
       }
     } catch (err) {
       this.settings = prev;

@@ -7,16 +7,33 @@
     addDaysLocal,
     addDaysYmd,
     fmt,
+    formatFullDate,
     formatMonthTitle,
     formatTimeStr,
     i18n,
     inferPlatformLabel,
     isSameLocalDay,
+    obsidianErrorText,
     parseYmd,
     toLocalYmd,
   } from '../lib/i18n.svelte';
   import { ipc } from '../lib/ipc';
-  import type { EventInstance } from '../lib/types';
+  import type {
+    EventInstance,
+    ObsidianDailyNoteDto,
+    ObsidianEventDto,
+    ObsidianTaskDto,
+  } from '../lib/types';
+
+  type AgendaRow =
+    | { kind: 'event'; ev: EventInstance; isAllDay: boolean; minute: number }
+    | { kind: 'vault'; vault: ObsidianEventDto; minute: number };
+
+  interface AgendaGroup {
+    date: Date;
+    ymd: string;
+    rows: AgendaRow[];
+  }
 
   interface Props {
     selectedEventKey?: string | null;
@@ -38,35 +55,81 @@
   let scrollEl: HTMLDivElement | undefined = $state();
   let didAutoScrollAll = false;
 
-  function sortDayEvents(list: EventInstance[]): EventInstance[] {
-    return list.sort((a, b) => {
-      if (a.isAllDay !== b.isAllDay) return a.isAllDay ? -1 : 1;
-      const diff = Date.parse(a.startAt) - Date.parse(b.startAt);
-      if (diff !== 0) return diff;
-      return a.summary.localeCompare(b.summary);
+  function minuteFromHm(hm: string | null): number {
+    if (!hm) return -1;
+    const parts = hm.split(':');
+    const h = Number.parseInt(parts[0] ?? '', 10);
+    const m = Number.parseInt(parts[1] ?? '', 10);
+    if (!Number.isFinite(h) || !Number.isFinite(m)) return -1;
+    return h * 60 + m;
+  }
+
+  function minuteFromDate(iso: string): number {
+    const dt = new Date(iso);
+    if (!Number.isFinite(dt.getTime())) return 0;
+    return dt.getHours() * 60 + dt.getMinutes();
+  }
+
+  function sortAgendaRows(rows: AgendaRow[]): AgendaRow[] {
+    return rows.sort((a, b) => {
+      const aAllDay = a.kind === 'event' && a.ev.isAllDay;
+      const bAllDay = b.kind === 'event' && b.ev.isAllDay;
+      if (aAllDay !== bAllDay) return aAllDay ? -1 : 1;
+      if (a.kind === 'event' && b.kind === 'event') {
+        if (!aAllDay) {
+          const diff = Date.parse(a.ev.startAt) - Date.parse(b.ev.startAt);
+          if (diff !== 0) return diff;
+        }
+        return a.ev.summary.localeCompare(b.ev.summary);
+      }
+      if (a.minute !== b.minute) return a.minute - b.minute;
+      const aLabel = a.kind === 'event' ? a.ev.summary : a.vault.title;
+      const bLabel = b.kind === 'event' ? b.ev.summary : b.vault.title;
+      return aLabel.localeCompare(bLabel);
     });
   }
 
+  const obsEnabled = $derived(appStore.obsidian.enabled);
+  const obsSnapshot = $derived(appStore.obsidian.snapshot);
+  const obsDailyNote: ObsidianDailyNoteDto | null = $derived(obsSnapshot?.dailyNote ?? null);
+
+  const vaultEventsByYmd = $derived.by(() => {
+    const map = new Map<string, ObsidianEventDto[]>();
+    if (!obsEnabled || !obsSnapshot) return map;
+    for (const vault of obsSnapshot.events) {
+      const list = map.get(vault.date);
+      if (list) list.push(vault);
+      else map.set(vault.date, [vault]);
+    }
+    return map;
+  });
+
   const groupedDays = $derived.by(() => {
     if (appStore.agendaScope === 'all') {
-      const map = new Map<string, EventInstance[]>();
-      const pushDay = (ymd: string, ev: EventInstance) => {
+      const map = new Map<string, AgendaRow[]>();
+      const pushDay = (ymd: string, row: AgendaRow) => {
         const list = map.get(ymd);
-        if (list) list.push(ev);
-        else map.set(ymd, [ev]);
+        if (list) list.push(row);
+        else map.set(ymd, [row]);
       };
 
       for (const ev of appStore.events) {
+        const evRow: AgendaRow = {
+          kind: 'event',
+          ev,
+          isAllDay: ev.isAllDay,
+          minute: minuteFromDate(ev.startAt),
+        };
         if (ev.isAllDay) {
           const startYmd = ev.startAt.slice(0, 10);
           const endYmd = ev.endAt.slice(0, 10);
           if (!startYmd) continue;
           if (endYmd <= startYmd) {
-            pushDay(startYmd, ev);
+            pushDay(startYmd, evRow);
           } else {
             let cur = startYmd;
             for (let step = 0; step < 60 && cur < endYmd; step++) {
-              pushDay(cur, ev);
+              pushDay(cur, evRow);
               cur = addDaysYmd(cur, 1);
             }
           }
@@ -78,18 +141,28 @@
           const endYmd = toLocalYmd(new Date(Math.max(sMs, eMs - 1)));
           let cur = startYmd;
           for (let step = 0; step < 31 && cur <= endYmd; step++) {
-            pushDay(cur, ev);
+            pushDay(cur, evRow);
             cur = addDaysYmd(cur, 1);
           }
         }
       }
 
+      if (obsEnabled && obsSnapshot) {
+        for (const vault of obsSnapshot.events) {
+          pushDay(vault.date, {
+            kind: 'vault',
+            vault,
+            minute: minuteFromHm(vault.start),
+          });
+        }
+      }
+
       return Array.from(map.entries())
         .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-        .map(([ymd, list]) => ({
+        .map(([ymd, rows]) => ({
           date: parseYmd(ymd),
           ymd,
-          events: sortDayEvents(list),
+          rows: sortAgendaRows(rows),
         }));
     }
 
@@ -102,25 +175,44 @@
       0,
       0,
     );
-    const groups: { date: Date; ymd: string; events: EventInstance[] }[] = [];
+    const groups: AgendaGroup[] = [];
 
     for (let i = 0; i < 21; i++) {
       const day = addDaysLocal(start, i);
       const ymd = toLocalYmd(day);
       const dayStartMs = day.getTime();
       const dayEndMs = dayStartMs + 86_400_000;
+      const dayRows: AgendaRow[] = [];
 
-      const dayEvents = appStore.events.filter((ev) => {
+      for (const ev of appStore.events) {
+        let inDay = false;
         if (ev.isAllDay) {
-          return ev.startAt.slice(0, 10) <= ymd && ymd < ev.endAt.slice(0, 10);
+          inDay = ev.startAt.slice(0, 10) <= ymd && ymd < ev.endAt.slice(0, 10);
+        } else {
+          const sMs = Date.parse(ev.startAt);
+          const eMs = Date.parse(ev.endAt);
+          inDay =
+            Number.isFinite(sMs) && Number.isFinite(eMs) && eMs > dayStartMs && sMs < dayEndMs;
         }
-        const sMs = Date.parse(ev.startAt);
-        const eMs = Date.parse(ev.endAt);
-        return eMs > dayStartMs && sMs < dayEndMs;
-      });
+        if (inDay) {
+          dayRows.push({
+            kind: 'event',
+            ev,
+            isAllDay: ev.isAllDay,
+            minute: minuteFromDate(ev.startAt),
+          });
+        }
+      }
+      for (const vault of vaultEventsByYmd.get(ymd) ?? []) {
+        dayRows.push({
+          kind: 'vault',
+          vault,
+          minute: minuteFromHm(vault.start),
+        });
+      }
 
-      if (dayEvents.length > 0) {
-        groups.push({ date: day, ymd, events: sortDayEvents(dayEvents) });
+      if (dayRows.length > 0) {
+        groups.push({ date: day, ymd, rows: sortAgendaRows(dayRows) });
       }
     }
     return groups;
@@ -129,11 +221,25 @@
   const visibleEventCount = $derived.by(() => {
     const keys = new Set<string>();
     for (const grp of groupedDays) {
-      for (const ev of grp.events) {
-        keys.add(ev.instanceKey);
+      for (const row of grp.rows) {
+        if (row.kind === 'event') keys.add(row.ev.instanceKey);
       }
     }
     return keys.size;
+  });
+
+  const vaultTasksInWindow: ObsidianTaskDto[] = $derived.by(() => {
+    if (!obsEnabled || !obsSnapshot) return [];
+    const todayYmd = toLocalYmd(new Date(appStore.nowMs));
+    const isAll = appStore.agendaScope === 'all';
+    const startYmd = toLocalYmd(appStore.selectedDate);
+    const endYmd = addDaysYmd(startYmd, 20);
+    return obsSnapshot.tasks.filter((tk) => {
+      if (tk.done || !tk.due) return false;
+      if (isAll) return true;
+      if (tk.due >= startYmd && tk.due <= endYmd) return true;
+      return tk.due < todayYmd;
+    });
   });
 
   async function scrollToTodayOrUpcoming() {
@@ -280,94 +386,234 @@
 
             <!-- Event Rows -->
             <div class="flex flex-1 flex-col gap-1.5">
-              {#each grp.events as ev (ev.instanceKey)}
-                {@const pal = resolveEventPalette(ev.colorId, ev.effectiveColorHex, appStore.isDark)}
-                {@const isDeclined = ev.selfRsvp === 'declined'}
-                {@const isActive = selectedEventKey === ev.instanceKey}
-                <div
-                  data-event-card
-                  data-event-key={ev.instanceKey}
-                  role="button"
-                  tabindex="0"
-                  onclick={(e) =>
-                    onSelectEvent(ev, (e.currentTarget as HTMLElement).getBoundingClientRect())}
-                  oncontextmenu={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    onContextEvent(ev, e.clientX, e.clientY);
-                  }}
-                  onkeydown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
+              {#each grp.rows as row, idx (idx)}
+                {#if row.kind === 'event'}
+                  {@const ev = row.ev}
+                  {@const pal = resolveEventPalette(ev.colorId, ev.effectiveColorHex, appStore.isDark)}
+                  {@const isDeclined = ev.selfRsvp === 'declined'}
+                  {@const isActive = selectedEventKey === ev.instanceKey}
+                  <div
+                    data-event-card
+                    data-event-key={ev.instanceKey}
+                    role="button"
+                    tabindex="0"
+                    onclick={(e) =>
+                      onSelectEvent(ev, (e.currentTarget as HTMLElement).getBoundingClientRect())}
+                    oncontextmenu={(e) => {
                       e.preventDefault();
-                      onSelectEvent(ev, (e.currentTarget as HTMLElement).getBoundingClientRect());
-                    }
-                  }}
-                  class="gm3-hover-surface gm3-pressable flex cursor-pointer items-center justify-between gap-3 rounded-xl px-3 py-2 {isActive
-                    ? 'gm3-event-active'
-                    : ''}"
-                >
-                  <div class="flex min-w-0 items-center gap-3">
-                    <span
-                      class="h-3 w-3 shrink-0 rounded-full"
-                      style="background-color: {pal.solidBg};"
-                    ></span>
-                    <span
-                      class="tabular-nums w-28 shrink-0 text-[12px]"
-                      style="color: var(--text-secondary);"
-                    >
-                      {#if ev.isAllDay}
-                        {d.common.allDay}
-                      {:else}
-                        {formatTimeStr(new Date(ev.startAt), appStore.settings.timeFormat)} – {formatTimeStr(
-                          new Date(ev.endAt),
-                          appStore.settings.timeFormat,
-                        )}
-                      {/if}
-                    </span>
-                    <div class="min-w-0">
-                      <div
-                        class="truncate text-[13px] font-medium {isDeclined ? 'line-through opacity-60' : ''}"
-                        style="color: var(--text-primary);"
+                      e.stopPropagation();
+                      onContextEvent(ev, e.clientX, e.clientY);
+                    }}
+                    onkeydown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onSelectEvent(ev, (e.currentTarget as HTMLElement).getBoundingClientRect());
+                      }
+                    }}
+                    class="gm3-hover-surface gm3-pressable flex cursor-pointer items-center justify-between gap-3 rounded-xl px-3 py-2 {isActive
+                      ? 'gm3-event-active'
+                      : ''}"
+                  >
+                    <div class="flex min-w-0 items-center gap-3">
+                      <span
+                        class="h-3 w-3 shrink-0 rounded-full"
+                        style="background-color: {pal.solidBg};"
+                      ></span>
+                      <span
+                        class="tabular-nums w-28 shrink-0 text-[12px]"
+                        style="color: var(--text-secondary);"
                       >
-                        {ev.summary || d.common.untitledEvent}
-                      </div>
-                      {#if ev.location}
+                        {#if ev.isAllDay}
+                          {d.common.allDay}
+                        {:else}
+                          {formatTimeStr(new Date(ev.startAt), appStore.settings.timeFormat)} – {formatTimeStr(
+                            new Date(ev.endAt),
+                            appStore.settings.timeFormat,
+                          )}
+                        {/if}
+                      </span>
+                      <div class="min-w-0">
                         <div
-                          class="mt-0.5 flex items-center gap-1 truncate text-[12px]"
-                          style="color: var(--text-muted);"
+                          class="truncate text-[13px] font-medium {isDeclined ? 'line-through opacity-60' : ''}"
+                          style="color: var(--text-primary);"
                         >
-                          <MapPin size={11} />
-                          <span class="truncate">{ev.location}</span>
+                          {ev.summary || d.common.untitledEvent}
                         </div>
+                        {#if ev.location}
+                          <div
+                            class="mt-0.5 flex items-center gap-1 truncate text-[12px]"
+                            style="color: var(--text-muted);"
+                          >
+                            <MapPin size={11} />
+                            <span class="truncate">{ev.location}</span>
+                          </div>
+                        {/if}
+                      </div>
+                    </div>
+
+                    <div class="flex shrink-0 items-center gap-2">
+                      {#if ev.isRecurring}
+                        <Repeat size={13} style="color: var(--text-muted);" />
+                      {/if}
+                      {#if ev.meetingUrl}
+                        <button
+                          type="button"
+                          onclick={(e) => {
+                            e.stopPropagation();
+                            if (ev.meetingUrl) void ipc.openExternalUrl(ev.meetingUrl);
+                          }}
+                          class="gm3-pressable inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
+                          style="background-color: var(--accent-container); color: var(--on-accent-container);"
+                        >
+                          <Video size={12} />
+                          <span>{inferPlatformLabel(ev.meetingUrl, ev.meetingProvider, i18n.lang)}</span>
+                        </button>
                       {/if}
                     </div>
                   </div>
-
-                  <div class="flex shrink-0 items-center gap-2">
-                    {#if ev.isRecurring}
-                      <Repeat size={13} style="color: var(--text-muted);" />
-                    {/if}
-                    {#if ev.meetingUrl}
-                      <button
-                        type="button"
-                        onclick={(e) => {
-                          e.stopPropagation();
-                          if (ev.meetingUrl) void ipc.openExternalUrl(ev.meetingUrl);
-                        }}
-                        class="gm3-pressable inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
-                        style="background-color: var(--accent-container); color: var(--on-accent-container);"
+                {:else}
+                  {@const vault = row.vault}
+                  <div
+                    data-vault-card
+                    data-vault-source={vault.source}
+                    title={vault.source}
+                    class="gm3-hover-surface flex items-center justify-between gap-3 rounded-xl border px-3 py-2"
+                    style="background-color: var(--bg-surface); border-color: var(--border-grid);"
+                  >
+                    <div class="flex min-w-0 items-center gap-3">
+                      <span
+                        class="h-3 w-3 shrink-0 rounded-full"
+                        style="background-color: var(--accent);"
+                      ></span>
+                      <span
+                        class="tabular-nums w-28 shrink-0 text-[12px]"
+                        style="color: var(--text-secondary);"
                       >
-                        <Video size={12} />
-                        <span>{inferPlatformLabel(ev.meetingUrl, ev.meetingProvider, i18n.lang)}</span>
-                      </button>
-                    {/if}
+                        {vault.start ?? d.common.allDay}
+                      </span>
+                      <div
+                        class="min-w-0 truncate text-[13px] font-medium"
+                        style="color: var(--text-primary);"
+                      >
+                        {vault.title}
+                      </div>
+                    </div>
+                    <span
+                      class="rounded-full px-1.5 py-0.2 text-[10px] font-medium"
+                      style="background-color: var(--accent-container); color: var(--on-accent-container);"
+                    >
+                      {d.obsidian.badge}
+                    </span>
                   </div>
-                </div>
+                {/if}
               {/each}
             </div>
           </div>
         {/each}
       </div>
+
+      {#if obsEnabled && vaultTasksInWindow.length > 0}
+        <div class="mt-6 border-t pt-4" style="border-color: var(--border-grid);">
+          <h3 class="flex items-center gap-2 text-[12px] font-semibold" style="color: var(--accent);">
+            <span>{d.tasks.title}</span>
+            <span
+              class="rounded-full px-1.5 py-0.2 text-[10px] font-medium"
+              style="background-color: var(--accent-container); color: var(--on-accent-container);"
+            >
+              {d.obsidian.badge}
+            </span>
+          </h3>
+          <div class="space-y-1.5">
+            {#each vaultTasksInWindow as tk (tk.source + tk.title + (tk.due ?? ''))}
+              <div
+                class="gm3-hover-surface flex items-center justify-between gap-2 rounded-xl border px-2 py-1.5"
+                style="background-color: var(--bg-surface); border-color: var(--border-grid);"
+              >
+                <span class="min-w-0 flex-1 truncate text-[12px]" style="color: var(--text-primary);">
+                  ☐ {tk.title}
+                </span>
+                {#if tk.due}
+                  <span class="tabular-nums shrink-0 text-[11px]" style="color: var(--text-muted);">
+                    {tk.due}
+                  </span>
+                {/if}
+                <span
+                  class="rounded-full px-1.5 py-0.2 text-[10px] font-medium"
+                  style="background-color: var(--accent-container); color: var(--on-accent-container);"
+                >
+                  {d.obsidian.badge}
+                </span>
+              </div>
+            {/each}
+          </div>
+        </div>
+      {/if}
+
+      {#if obsEnabled}
+        {@const obsError = appStore.obsidian.vaultError}
+        <div class="mt-6 border-t pt-4 space-y-2.5" style="border-color: var(--border-grid);">
+          <div class="flex items-center gap-2">
+            <span class="text-[12px] font-semibold" style="color: var(--accent);">
+              {d.obsidian.dailyNote}
+            </span>
+            <span
+              class="rounded-full px-1.5 py-0.2 text-[10px] font-medium"
+              style="background-color: var(--accent-container); color: var(--on-accent-container);"
+            >
+              {d.obsidian.badge}
+            </span>
+          </div>
+
+          {#if obsError}
+            <div
+              class="rounded-xl border px-2.5 py-1.5 text-[11px]"
+              style="background-color: var(--danger-bg); border-color: var(--danger-border); color: var(--danger);"
+            >
+              {obsidianErrorText(i18n.lang, obsError)}
+            </div>
+          {:else if obsDailyNote}
+            {@const note = obsDailyNote}
+            <div
+              class="space-y-2 rounded-xl border p-3 text-[12px]"
+              style="background-color: var(--bg-surface); border-color: var(--border-grid);"
+            >
+              <div class="tabular-nums" style="color: var(--text-muted);">
+                {formatFullDate(parseYmd(note.date), i18n.lang)}
+              </div>
+              <div class="space-y-1">
+                {#each note.lines as line, lineIdx (lineIdx)}
+                  {#if line.kind === 'heading'}
+                    <p class="font-semibold text-[13px]" style="color: var(--text-primary);">
+                      {line.text}
+                    </p>
+                  {:else if line.kind === 'task'}
+                    <p
+                      class="text-[12px]"
+                      style="color: {line.done ? 'var(--text-muted)' : 'var(--text-secondary)'};"
+                    >
+                      <span>{line.done ? '☑' : '☐'}</span> {line.text}
+                    </p>
+                  {:else if line.kind === 'bullet'}
+                    <p class="text-[12px]" style="color: var(--text-secondary);">• {line.text}</p>
+                  {:else if line.kind === 'quote'}
+                    <p class="text-[12px]" style="color: var(--text-muted);">│ {line.text}</p>
+                  {:else}
+                    <p class="text-[12px]" style="color: var(--text-primary);">{line.text}</p>
+                  {/if}
+                {/each}
+              </div>
+            </div>
+          {:else if obsSnapshot && obsSnapshot.dailyNotesScanned === 0}
+            <p class="text-[12px]" style="color: var(--text-muted);">{d.obsidian.noDailyNotes}</p>
+          {:else}
+            <p class="text-[12px]" style="color: var(--text-muted);">
+              {d.obsidian.dailyNoteMissing}
+            </p>
+          {/if}
+
+          <p class="text-[10px]" style="color: var(--text-muted);">{d.obsidian.readOnly}</p>
+        </div>
+      {/if}
     {/if}
   </div>
 </div>

@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.50.4] - 2026-12-29
+
+### Highlights
+
+- **Obsidian vault connector (Phase 1, read-only).** Settings now has an **Obsidian** section where you can enable the vault, enter the vault path (must contain a `.obsidian` folder) and optionally a note folder such as `Daily`. Invalid paths stay inline-safe and keep the connector off until fixed. **Rescan** rereads the vault and shows a localized connected status.
+- **Vault notes are visible in Agenda.** Daily-note events merge into the Agenda timeline by date/time with a rounded **vault** badge, open vault tasks appear below the days with their due date and the same badge, and today's **Daily note** panel renders headings, tasks, bullets, quotes and cleaned wiki/markdown links, with the read-only privacy hint. Wiki/markdown links are cleaned for display; gcalendar never writes to the vault.
+- **Automatic refresh.** A debounced filesystem watcher rescans on markdown changes and refreshes the Agenda without restarting. The Obsidian section, daily-note panel and guard errors are localized in all five interface locales.
+
+<details>
+<summary>Technical details (0.50.4 overlay Cluster D Obsidian Phase 1)</summary>
+
+- `src-tauri/Cargo.toml` links workspace crate `gcalendar-obsidian` (parser/vault/watch); lock updated with pure-Rust comrak/notify/walkdir/serde_yaml (Windows-target cross compile OK).
+- `src-tauri/src/obsidian.rs`: cloneable `ObsidianHandle` (snapshot + guard error shared state, reload signal channel); validation gate `apply_settings` reverts `obsidian_enabled=false` with guard keys `obsidian.err_no_path/not_found/not_dir/not_vault` and scans via `scan_vault` local-date rule; manual `rescan_command`; `spawn_obsidian_worker` thread owns `VaultWatcher` on note folder/vault root, drains ticks, debounces 400 ms then rescans and emits `gcal://obsidian-changed`; DTOs `ObsidianStatusDto/SnapshotDto/EventDto/TaskDto/DailyNoteDto/DailyNoteLineDto` with server-side `clean_inline_links` and line classification (heading/task/bullet/quote/plain).
+- `AppSettings` gains serde-defaulted `obsidian_enabled/obsidian_vault_path/obsidian_note_folder` (`obsidianEnabled/obsidianVaultPath/obsidianNoteFolder`), patch trims paths; `update_settings` runs validation gate on obsidian-touched patches, emits status, reloads watcher; startup boot applies gate + seeds worker reload; commands `obsidian_status` and `obsidian_rescan`.
+- Frontend: IPC `obsidianStatus/obsidianRescan` + `onObsidianChanged`; appStore `obsidian` state refreshed on init, settings updates and watcher event; `rescanObsidian`; SettingsDrawer GM3 Obsidian section (BookOpen icon, checkbox gate, vault path/note folder inputs, Rescan pill, connected check, inline localized guard error, read-only hint) placed between Desktop and Conflicts; AgendaView merges vault events into the existing date groups (accent dot, time or all-day, rounded-xl hover row, vault badge pill), renders open vault tasks (due/overdue window rule) and daily-note panel (formatFullDate, classified lines, error/missing/no-notes states, read-only hint) without altering Tempora GM3 tokens/layout grammar.
+- Nested locale dictionaries: 15 `obsidian.*` keys added to en/id (manual Indonesian) and regenerated ru/uk/de; helper `obsidianErrorText` maps guard keys to nested strings; crates/i18n catalogs + TS mirror already carry the 15 keys ×4.
+- Tests: root crates cargo 31 suites 0 failed including existing watcher stability tests (`watcher_reports_markdown_changes_and_drains`, 10 obsidian crate tests); src-tauri obsidian unit tests guard keys, invalid revert gate, valid vault scan + DTO classification; frontend locale parity (5 dictionaries) + obsidianErrorText tests (vitest 59/59); svelte-check 0/0; vite build OK; windows-target cargo check + test --no-run EXIT=0; cargo metadata --locked root/src-tauri OK.
+
+</details>
+
 ## [0.50.3] - 2026-12-29
 
 ### Highlights

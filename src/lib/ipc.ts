@@ -16,6 +16,7 @@ import type {
   FtsSearchResult,
   MigrationPromptDto,
   MigrationResultDto,
+  ObsidianStatusDto,
   OAuthStatusDto,
   PopoverShownPayload,
   RsvpStatus,
@@ -117,6 +118,10 @@ export const ipc = {
   dismissConflict: (params: { conflictId: string }) =>
     invoke<void>('dismiss_conflict', params),
 
+  obsidianStatus: () => invoke<ObsidianStatusDto>('obsidian_status'),
+
+  obsidianRescan: () => invoke<ObsidianStatusDto>('obsidian_rescan'),
+
   listSyncIssues: () => invoke<SyncIssueDto[]>('list_sync_issues'),
 
   clearSyncIssue: (params: { scope: SyncIssueScope; targetId: string }) =>
@@ -155,6 +160,9 @@ export const events = {
 
   onSyncStatus: (cb: (payload: SyncStatusDto) => void): Promise<UnlistenFn> =>
     listen<SyncStatusDto>('gcal://sync-status', (e) => cb(e.payload)),
+
+  onObsidianChanged: (cb: (payload: ObsidianStatusDto) => void): Promise<UnlistenFn> =>
+    listen<ObsidianStatusDto>('gcal://obsidian-changed', (e) => cb(e.payload)),
 
   onToastFocus: (cb: (payload: ToastFocusPayload) => void): Promise<UnlistenFn> =>
     listen<ToastFocusPayload>('gcal://toast-focus', (e) => cb(e.payload)),

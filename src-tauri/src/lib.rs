@@ -4,6 +4,7 @@ pub mod desktop;
 pub mod google;
 pub mod i18n;
 pub mod models;
+pub mod obsidian;
 pub mod recurrence;
 pub mod state;
 
@@ -56,22 +57,51 @@ pub fn run() {
             let db_path = app_data_dir.join("gcalendar.db");
             let db = Db::open(&db_path).map_err(|e| std::io::Error::other(e.to_string()))?;
             let _ = db.ensure_demo_seed_if_empty(chrono::Utc::now());
-            if let Ok(settings) = db.get_settings() {
-                google::proxy::set_http_proxy(if settings.proxy_url.trim().is_empty() {
-                    None
-                } else {
-                    Some(settings.proxy_url.clone())
-                });
-            }
+            let mut settings = db.get_settings().unwrap_or_default();
+            google::proxy::set_http_proxy(if settings.proxy_url.trim().is_empty() {
+                None
+            } else {
+                Some(settings.proxy_url.clone())
+            });
 
             let local_tz = iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".to_string());
+            let obsidian_tz: chrono_tz::Tz = local_tz.parse().unwrap_or(chrono_tz::UTC);
+            let (obsidian, obsidian_rx) = obsidian::ObsidianHandle::new();
+            let obsidian_enabled_before = settings.obsidian_enabled;
+            let _ = obsidian::apply_settings(
+                &mut settings,
+                &obsidian,
+                chrono::Utc::now(),
+                obsidian_tz,
+            );
+            if settings.obsidian_enabled != obsidian_enabled_before {
+                let _ = db.save_settings(&settings);
+            }
+
             let (sync_tx, sync_rx) = unbounded_channel::<SyncSignal>();
             let (desktop_tx, desktop_rx) = unbounded_channel::<DesktopSignal>();
 
-            let state = AppState::new(db, sync_tx, desktop_tx, local_tz);
+            let state = AppState::new(
+                db,
+                sync_tx,
+                desktop_tx,
+                local_tz.clone(),
+                obsidian.clone(),
+            );
             app.manage(state);
 
             google::spawn_sync_worker(app.handle().clone(), sync_rx);
+            obsidian::spawn_obsidian_worker(
+                app.handle().clone(),
+                obsidian.clone(),
+                obsidian_rx,
+                local_tz,
+            );
+            obsidian.send_reload(
+                settings.obsidian_enabled,
+                settings.obsidian_vault_path.clone(),
+                settings.obsidian_note_folder.clone(),
+            );
             desktop::init_desktop(app.handle(), desktop_rx)
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
             Ok(())
@@ -95,6 +125,8 @@ pub fn run() {
             commands::core::delete_task,
             commands::core::get_settings,
             commands::core::update_settings,
+            commands::core::obsidian_status,
+            commands::core::obsidian_rescan,
             commands::core::oauth_start,
             commands::core::oauth_status,
             commands::core::oauth_disconnect,
