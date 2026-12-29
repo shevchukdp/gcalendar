@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Highlights
 
-- **Taskbar klick opens the pill popover.** On Windows 11, clicking the gcalendar taskbar deskband now shows/focuses the keep-alive pill popover window (same path as tray/hotkey open, including clearing stale notification focus). Previously the click only logged a TODO placeholder.
+- **Taskbar click opens the pill popover.** On Windows 11, clicking the gcalendar taskbar deskband now shows/focuses the keep-alive pill popover window (same path as tray/hotkey open, including clearing stale notification focus). Previously the click only logged a TODO placeholder.
 
 ### Changed
 
