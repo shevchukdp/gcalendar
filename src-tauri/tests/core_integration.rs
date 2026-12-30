@@ -6,8 +6,8 @@ use gcalendar_lib::db::{sanitize_fts_query, Db, NewSyncQueueOp, SyncQueueAction,
 use gcalendar_lib::google::auth::{
     ensure_valid_access_token, generate_pkce_pair, load_client_credentials, load_oauth_status,
     resolve_client_credentials, save_client_credentials, save_oauth_tokens, AuthTokenOutcome,
-    GoogleClientCredentials, MemoryCredentialStore, StoredOAuthTokens, KEY_CLIENT_CREDS,
-    LEGACY_CLIENT_CREDS_KEY,
+    CredentialStore, GoogleClientCredentials, MemoryCredentialStore, StoredOAuthTokens,
+    KEY_CLIENT_CREDS, LEGACY_CLIENT_CREDS_KEY,
 };
 use gcalendar_lib::google::calendar_api::{
     event_to_google_json, event_to_google_patch_json, parse_google_event_json, ApiError,
