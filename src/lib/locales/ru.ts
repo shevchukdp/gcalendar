@@ -411,6 +411,15 @@ export const ruLocale = {
     conflictRestored: "Локальная версия восстановлена и поставлена в очередь синхронизации.",
     logWindowLabel: "Окно журнала синхронизации",
     logWindowHint: "Показывать плавающую панель с подробными строками синхронизации и проблемами",
+    syncDiagnosticsHeading: "Диагностика синхронизации",
+    syncDiagnosticsPending: "{n} ожидают отправки",
+    syncDiagnosticsConflicts: "{n} открытых конфликтов",
+    syncDiagnosticsIssues: "{n} записанных проблем синхронизации",
+    syncDiagnosticsLastSynced: "Последняя синхронизация",
+    syncDiagnosticsNever: "Никогда не синхронизировано",
+    syncRetryHint: "Google попросил повторить после {seconds}s — синхронизация подождёт перед повторной попыткой.",
+    syncProxyHint: "Ответ похож на прокси или middlewarebox — проверьте Настройки → Сетевой прокси.",
+    syncGoneHint: "Выбранный календарь исчез в Google — он удалён локально, синхронизация продолжается.",
   },
   oauth: {
     title: "Настройка Google OAuth (3 минуты)",
@@ -534,6 +543,7 @@ export const ruLocale = {
     recent: "Последние",
     issues: "Проблемы",
     empty: "Строк синхронизации пока нет — запустите синхронизацию",
+    diagnosticsHeading: "Диагностика",
   },
   login: {
     needsCreds:

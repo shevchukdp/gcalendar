@@ -16,7 +16,7 @@
     X,
   } from 'lucide-svelte';
   import { appStore } from '../lib/stores/app.svelte';
-  import { fmt, formatMonthTitle, getWeekDates, i18n, periodTitleForDay, periodTitleForWeek } from '../lib/i18n.svelte';
+  import { fmt, formatMonthTitle, getWeekDates, i18n, periodTitleForDay, periodTitleForWeek, syncErrorHintText } from '../lib/i18n.svelte';
   import Dropdown, { type DropdownOption } from './Dropdown.svelte';
   import SearchDropdown from './SearchDropdown.svelte';
   import type { CalendarView, EventInstance } from '../lib/types';
@@ -345,7 +345,7 @@
         ? d.topbar.syncSyncing
         : appStore.sync.state === 'error'
           ? appStore.sync.lastError
-            ? `${d.topbar.syncError}: ${appStore.sync.lastError}`
+            ? `${d.topbar.syncError}: ${syncErrorHintText(i18n.lang, appStore.sync.lastError)}`
             : d.topbar.syncError
           : appStore.sync.state === 'offline'
             ? d.topbar.syncOffline

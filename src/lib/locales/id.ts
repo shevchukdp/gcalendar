@@ -424,6 +424,15 @@ export const idLocale = {
     conflictRestored: 'Versi lokal dipulihkan dan masuk antrean sync.',
     logWindowLabel: 'Jendela log sinkronisasi',
     logWindowHint: 'Tampilkan panel melayang berisi baris sinkronisasi terperinci dan masalahnya',
+    syncDiagnosticsHeading: 'Diagnostik sinkronisasi',
+    syncDiagnosticsPending: '{n} perubahan dalam antrean',
+    syncDiagnosticsConflicts: '{n} konflik terbuka',
+    syncDiagnosticsIssues: '{n} masalah sinkronisasi tercatat',
+    syncDiagnosticsLastSynced: 'Sinkron terakhir',
+    syncDiagnosticsNever: 'Belum pernah sinkron',
+    syncRetryHint: 'Google meminta mencoba lagi setelah {seconds} dtk — sinkronisasi menunggu sebelum mencoba lagi.',
+    syncProxyHint: 'Respons ampak dari proksi atau middlebox — periksa Pengaturan → Proksi jaringan.',
+    syncGoneHint: 'Kalender terpilih sudah hilang di Google — kalender dihapus lokal dan sinkronisasi diteruskan.',
   },
   oauth: {
     title: 'Setup Google OAuth (3 Menit)',
@@ -549,6 +558,7 @@ export const idLocale = {
     recent: 'Terakhir',
     issues: 'Masalah',
     empty: 'Belum ada baris sinkronisasi — jalankan sinkronisasi untuk mengisi log',
+    diagnosticsHeading: 'Diagnostik',
   },
   login: {
     needsCreds:

@@ -411,6 +411,15 @@ export const deLocale = {
     conflictRestored: "Lokale Version wiederhergestellt und für die Synchronisierung eingereiht.",
     logWindowLabel: "Sync-Log-Fenster",
     logWindowHint: "Ein schwebendes Panel mit detaillierten Sync-Zeilen und Problemen anzeigen",
+    syncDiagnosticsHeading: "Synchronisationsdiagnose",
+    syncDiagnosticsPending: "{n} ausstehende Änderungen",
+    syncDiagnosticsConflicts: "{n} offene Konflikte",
+    syncDiagnosticsIssues: "{n} protokollierte Sync-Probleme",
+    syncDiagnosticsLastSynced: "Zuletzt synchronisiert",
+    syncDiagnosticsNever: "Nie synchronisiert",
+    syncRetryHint: "Google verlangt einen neuen Versuch nach {seconds} Sekunden — die Synchronisierung wartet vor dem Wiederholungsversuch.",
+    syncProxyHint: "Die Antwort sieht aus wie ein Proxy oder ein Mittelbox — prüfen Sie die Einstellungen → Netzwerk-Proxy.",
+    syncGoneHint: "Ein ausgewählter Kalender ist bei Google verschwunden — er wurde lokal entfernt und die Synchronisierung geht weiter.",
   },
   oauth: {
     title: "Google OAuth einrichten (3 Minuten)",
@@ -534,6 +543,7 @@ export const deLocale = {
     recent: "Letzte",
     issues: "Probleme",
     empty: "Noch keine Sync-Zeilen — starte eine Sync, um das Log zu füllen",
+    diagnosticsHeading: "Diagnose",
   },
   login: {
     needsCreds:
