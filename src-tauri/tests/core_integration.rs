@@ -6188,6 +6188,15 @@ async fn pull_holiday_calendar_percent_encodes_hash_and_at_in_path() {
 #[tokio::test]
 async fn pull_dead_gone_calendar_is_dropped_while_healthy_calendar_keeps_syncing() {
     let db = Db::open_in_memory().unwrap();
+    let mut dead_cal = sample_calendar(
+        "dead@group.calendar.google.com",
+        "Dead Shared",
+        vec![],
+        vec![],
+    );
+    dead_cal.provenance = Provenance::Google;
+    dead_cal.is_selected = true;
+    db.upsert_calendar(&dead_cal).unwrap();
     let base = spawn_mock_http_server(|method, target, _body| async move {
         if method == "GET" && target.contains("/calendarList") {
             (200, r##"{"items":[{"id":"ok@group.calendar.google.com","summary":"Healthy","timeZone":"Asia/Jakarta","accessRole":"owner","primary":true,"backgroundColor":"#3F51B5","foregroundColor":"#FFFFFF","defaultReminders":[]},{"id":"dead@group.calendar.google.com","summary":"Dead Shared","timeZone":"Asia/Jakarta","accessRole":"owner","primary":false,"backgroundColor":"#0B8043","foregroundColor":"#FFFFFF","defaultReminders":[]}]}"##.to_string())
@@ -6287,7 +6296,7 @@ async fn flush_queue_honors_retry_after_header_for_429() {
         .lock()
         .unwrap()
         .query_row(
-            "SELECT retry_count, retry_after, error FROM sync_queue WHERE entity_id='g_ev_retry'",
+            "SELECT retry_count, retry_after, last_error FROM sync_queue WHERE entity_id='g_ev_retry'",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
