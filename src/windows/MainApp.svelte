@@ -36,7 +36,9 @@
   import OAuthWizardModal from '../components/OAuthWizardModal.svelte';
   import MigrationModal from '../components/MigrationModal.svelte';
   import ScopeDialog from '../components/ScopeDialog.svelte';
+  import MakeOneOffDialog from '../components/MakeOneOffDialog.svelte';
   import UndoToast from '../components/UndoToast.svelte';
+  import { eventOccurrenceStart } from '../lib/eventOps';
   import type {
     CalendarRecord,
     EditScope,
@@ -96,6 +98,7 @@
   let oauthWizardOpen = $state(false);
 
   let pendingDeleteEvent = $state<EventInstance | null>(null);
+  let pendingMakeOneOff = $state<EventInstance | null>(null);
   let pendingReschedule = $state<{
     ev: EventInstance;
     newStartAt: string;
@@ -146,6 +149,10 @@
     if (pendingDeleteEvent) {
       const next = syncRemappedEvent(pendingDeleteEvent);
       if (next) pendingDeleteEvent = next;
+    }
+    if (pendingMakeOneOff) {
+      const next = syncRemappedEvent(pendingMakeOneOff);
+      if (next) pendingMakeOneOff = next;
     }
     if (pendingReschedule) {
       const next = syncRemappedEvent(pendingReschedule.ev);
@@ -310,6 +317,10 @@
         }
         if (pendingDeleteEvent) {
           pendingDeleteEvent = null;
+          return;
+        }
+        if (pendingMakeOneOff) {
+          pendingMakeOneOff = null;
           return;
         }
         if (pendingReschedule) {
@@ -491,6 +502,7 @@
         calContextMenu ||
         contextMenu ||
         pendingDeleteEvent ||
+        pendingMakeOneOff ||
         pendingReschedule ||
         appStore.pendingMigration
       ) {
@@ -843,9 +855,15 @@
       if (previewEvent?.eventId === ev.eventId) closePreview();
       if (editorOpen && editorExisting?.eventId === ev.eventId) editorOpen = false;
       appStore.showToast(
-        d.detail.eventDeleted,
-        !ev.isRecurring
+        ev.isRecurring ? d.events.seriesDeletedUndo : d.detail.eventDeleted,
+        ev.isRecurring
           ? async () => {
+              await appStore.restoreDeletedEvent({
+                eventId: ev.eventId,
+                scope,
+              });
+            }
+          : async () => {
               await appStore.createEvent({
                 calendarId: ev.calendarId,
                 summary: ev.summary,
@@ -865,8 +883,7 @@
                 visibility: ev.visibility,
                 transparency: ev.transparency,
               });
-            }
-          : undefined,
+            },
       );
     }
   }
@@ -880,6 +897,72 @@
       return;
     }
     void executeDelete(ev, 'all');
+  }
+
+  async function executeDuplicate(ev: EventInstance) {
+    closeQuickCreate();
+    closePreview();
+    contextMenu = null;
+    const copied = await appStore.duplicateEvent({
+      eventId: ev.eventId,
+      titleSuffix: d.detail.duplicateSuffix,
+    });
+    if (copied) {
+      clearDetailCloseTimer();
+      detailClosing = false;
+      selectedEvent = copied;
+    }
+  }
+
+  async function executeSkipOccurrence(ev: EventInstance) {
+    closeQuickCreate();
+    closePreview();
+    contextMenu = null;
+    const updated = await appStore.skipEventOccurrence({
+      eventId: ev.eventId,
+      instanceStart: eventOccurrenceStart(ev),
+    });
+    if (updated) {
+      clearDetailCloseTimer();
+      detailClosing = false;
+      selectedEvent = null;
+    }
+  }
+
+  async function executeEndSeries(ev: EventInstance) {
+    closeQuickCreate();
+    closePreview();
+    contextMenu = null;
+    const updated = await appStore.endSeriesEvent({
+      eventId: ev.eventId,
+      instanceStart: eventOccurrenceStart(ev),
+    });
+    if (updated) {
+      clearDetailCloseTimer();
+      detailClosing = false;
+      selectedEvent = null;
+    }
+  }
+
+  function handleMakeOneOffRequest(ev: EventInstance) {
+    closeQuickCreate();
+    closePreview();
+    contextMenu = null;
+    pendingMakeOneOff = ev;
+  }
+
+  async function executeMakeOneOff(ev: EventInstance): Promise<boolean> {
+    closeQuickCreate();
+    closePreview();
+    contextMenu = null;
+    const updated = await appStore.makeOneOffEvent({ eventId: ev.eventId });
+    if (updated) {
+      clearDetailCloseTimer();
+      detailClosing = false;
+      selectedEvent = updated;
+      return true;
+    }
+    return false;
   }
 
   async function handleRsvp(ev: EventInstance, response: RsvpStatus) {
@@ -1168,6 +1251,10 @@
       onEdit={openEditModal}
       onDelete={handleDeleteRequest}
       onRsvp={handleRsvp}
+      onDuplicate={(ev) => void executeDuplicate(ev)}
+      onSkipOccurrence={(ev) => void executeSkipOccurrence(ev)}
+      onEndSeries={(ev) => void executeEndSeries(ev)}
+      onMakeOneOff={handleMakeOneOffRequest}
     />
   {/if}
 
@@ -1251,6 +1338,14 @@
         void executeDelete(ev, scope);
       }}
       onCancel={() => (pendingDeleteEvent = null)}
+    />
+  {/if}
+
+  {#if pendingMakeOneOff}
+    <MakeOneOffDialog
+      event={pendingMakeOneOff}
+      onConfirm={executeMakeOneOff}
+      onClose={() => (pendingMakeOneOff = null)}
     />
   {/if}
 

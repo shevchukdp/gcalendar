@@ -133,6 +133,14 @@ export const deLocale = {
     eventMoved: "Termin verschoben",
     eventResized: "Termindauer aktualisiert",
     eventDeleted: "Termin gelöscht",
+    duplicate: "Duplizieren",
+    duplicateSuffix: "(Kopie)",
+    skipOccurrence: "Diesen Termin überspringen",
+    endSeries: "Wiederkehrend beenden (diesen und folgende)",
+    makeOneOff: "Nur einmalig",
+    makeOneOffTitle: "Serie stoppen?",
+    makeOneOffConfirm:
+      "Bei dieser Serie wurden Wiederholungen übersprungen. Die Wiederholung aufzuheben entfernt sie. Fortfahren?",
     viewFullDetails: "Volle Details anzeigen",
   },
   editor: {
@@ -484,6 +492,22 @@ export const deLocale = {
     failed: "{n} fehlgeschlagen",
     exportRange: "Aktuellen Zeitraum (.ics) exportieren",
     importFailed: "Import fehlgeschlagen: {err}",
+  },
+  templates: {
+    title: "Vorlagen",
+    save: "Als Vorlage speichern",
+    apply: "Anwenden",
+    empty: "Noch keine Vorlagen",
+    namePrompt: "Name der Vorlage",
+    delete: "Löschen",
+    deleteTitle: "Vorlage löschen",
+    deleteConfirm: "Vorlage „{name}“ löschen? Dies kann nicht rückgängig gemacht werden.",
+    saved: "Als Vorlage gespeichert",
+    saveEvent: "Termin als Vorlage speichern",
+    deletedUndo: "Vorlage gelöscht",
+  },
+  events: {
+    seriesDeletedUndo: "Wiederkehrende Serie gelöscht",
   },
   errors: {
     generic: "Etwas ist schiefgelaufen. Bitte versuchen Sie es erneut.",

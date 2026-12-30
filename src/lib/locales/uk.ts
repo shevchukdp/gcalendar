@@ -133,6 +133,14 @@ export const ukLocale = {
     eventMoved: "Подію переміщено",
     eventResized: "Тривалість події оновлена",
     eventDeleted: "Подію видалено",
+    duplicate: "Дублювати",
+    duplicateSuffix: "(копія)",
+    skipOccurrence: "Пропустити це",
+    endSeries: "Завершити серію (це та наступні)",
+    makeOneOff: "Зробити одноразовим",
+    makeOneOffTitle: "Зупинити серію?",
+    makeOneOffConfirm:
+      "В цій серії є пропущені появи - при вимкненні повторення їх буде видалено. Продовжити?",
     viewFullDetails: "Переглянути повні відомості",
   },
   editor: {
@@ -484,6 +492,22 @@ export const ukLocale = {
     failed: "помилок: {n}",
     exportRange: "Експорт поточного діапазону (.ics)",
     importFailed: "Помилка імпорту: {err}",
+  },
+  templates: {
+    title: "Шаблони",
+    save: "Зберегти як шаблон",
+    apply: "Застосувати",
+    empty: "Поки немає шаблонів",
+    namePrompt: "Назва шаблону",
+    delete: "Видалити",
+    deleteTitle: "Видалити шаблон",
+    deleteConfirm: "Видалити шаблон «{name}»? Цю дію не можна скасувати.",
+    saved: "Збережено як шаблон",
+    saveEvent: "Зберегти подію як шаблон",
+    deletedUndo: "Шаблон видалено",
+  },
+  events: {
+    seriesDeletedUndo: "Повторювану серію видалено",
   },
   errors: {
     generic: "Щось пішло не так. Спробуйте ще раз.",

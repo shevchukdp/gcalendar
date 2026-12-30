@@ -11,10 +11,12 @@ import type {
   CreateTaskInput,
   EditScope,
   EventInstance,
+  EventTemplateDto,
   MigrationPromptDto,
   ObsidianStatusDto,
   OAuthStatusDto,
   RsvpStatus,
+  SaveEventTemplateInput,
   SendUpdates,
   SyncConflictDto,
   SyncIssueDto,
@@ -191,6 +193,7 @@ class CalendarAppStore {
   upNextEvents = $state<EventInstance[]>([]);
   conflicts = $state<SyncConflictDto[]>([]);
   syncIssues = $state<SyncIssueDto[]>([]);
+  eventTemplates = $state<EventTemplateDto[]>([]);
   obsidian = $state<ObsidianStatusDto>({ enabled: false, vaultError: null, snapshot: null });
   busyRanges = $state<BusyRangeDto[]>([]);
 
@@ -332,6 +335,8 @@ class CalendarAppStore {
           ]);
         } else if (mode === 'popover') {
           await this.refreshUpNext();
+        } else if (mode === 'quickadd') {
+          await this.refreshEventTemplates();
         }
       } catch (err) {
         this.errorBanner = extractErrorMessage(err, i18n.dict.errors.loadFailed);
@@ -671,6 +676,18 @@ class CalendarAppStore {
     }
   }
 
+  async refreshEventTemplates(): Promise<void> {
+    if (!isTauriRuntime()) {
+      this.eventTemplates = [];
+      return;
+    }
+    try {
+      this.eventTemplates = await ipc.listEventTemplates();
+    } catch {
+      this.eventTemplates = [];
+    }
+  }
+
   async rescanObsidian(): Promise<void> {
     if (!isTauriRuntime()) return;
     try {
@@ -891,6 +908,21 @@ class CalendarAppStore {
     }
   }
 
+  async restoreDeletedEvent(params: { eventId: string; scope: EditScope }): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    try {
+      await ipc.restoreDeletedEvent({
+        eventId: this.resolveEventId(params.eventId),
+        scope: params.scope,
+      });
+      await Promise.all([this.refreshEvents(), this.refreshUpNext()]);
+      return true;
+    } catch (err) {
+      this.errorBanner = extractErrorMessage(err, i18n.dict.errors.saveFailed);
+      return false;
+    }
+  }
+
   async rsvpEvent(params: {
     eventId: string;
     instanceStart?: string;
@@ -900,6 +932,80 @@ class CalendarAppStore {
     if (!isTauriRuntime()) return null;
     try {
       const updated = await ipc.rsvpEvent({
+        ...params,
+        eventId: this.resolveEventId(params.eventId),
+      });
+      await Promise.all([this.refreshEvents(), this.refreshUpNext()]);
+      return updated;
+    } catch (err) {
+      this.errorBanner = extractErrorMessage(err, i18n.dict.errors.saveFailed);
+      return null;
+    }
+  }
+
+  async duplicateEvent(params: {
+    eventId: string;
+    titleSuffix: string;
+  }): Promise<EventInstance | null> {
+    if (!isTauriRuntime()) return null;
+    try {
+      const copied = await ipc.duplicateEvent({
+        ...params,
+        eventId: this.resolveEventId(params.eventId),
+      });
+      await Promise.all([this.refreshEvents(), this.refreshUpNext()]);
+      return copied;
+    } catch (err) {
+      this.errorBanner = extractErrorMessage(err, i18n.dict.errors.saveFailed);
+      return null;
+    }
+  }
+
+  async makeOneOffEvent(params: {
+    eventId: string;
+    sendUpdates?: SendUpdates;
+  }): Promise<EventInstance | null> {
+    if (!isTauriRuntime()) return null;
+    try {
+      const updated = await ipc.makeOneOffEvent({
+        ...params,
+        eventId: this.resolveEventId(params.eventId),
+      });
+      await Promise.all([this.refreshEvents(), this.refreshUpNext()]);
+      return updated;
+    } catch (err) {
+      this.errorBanner = extractErrorMessage(err, i18n.dict.errors.saveFailed);
+      return null;
+    }
+  }
+
+  async skipEventOccurrence(params: {
+    eventId: string;
+    instanceStart: string;
+    sendUpdates?: SendUpdates;
+  }): Promise<EventInstance | null> {
+    if (!isTauriRuntime()) return null;
+    try {
+      const updated = await ipc.skipEventOccurrence({
+        ...params,
+        eventId: this.resolveEventId(params.eventId),
+      });
+      await Promise.all([this.refreshEvents(), this.refreshUpNext()]);
+      return updated;
+    } catch (err) {
+      this.errorBanner = extractErrorMessage(err, i18n.dict.errors.saveFailed);
+      return null;
+    }
+  }
+
+  async endSeriesEvent(params: {
+    eventId: string;
+    instanceStart: string;
+    sendUpdates?: SendUpdates;
+  }): Promise<EventInstance | null> {
+    if (!isTauriRuntime()) return null;
+    try {
+      const updated = await ipc.endSeriesEvent({
         ...params,
         eventId: this.resolveEventId(params.eventId),
       });
@@ -965,6 +1071,39 @@ class CalendarAppStore {
       await this.refreshTasks();
     } catch (err) {
       this.errorBanner = extractErrorMessage(err, i18n.dict.errors.saveFailed);
+    }
+  }
+
+  async saveEventTemplate(input: SaveEventTemplateInput): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    try {
+      const id = await ipc.saveEventTemplate(input);
+      await this.refreshEventTemplates();
+      return id;
+    } catch (err) {
+      this.errorBanner = extractErrorMessage(err, i18n.dict.errors.saveFailed);
+      return null;
+    }
+  }
+
+  async deleteEventTemplate(template: EventTemplateDto): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    const snapshot: EventTemplateDto = { ...template };
+    try {
+      await ipc.deleteEventTemplate({ id: template.id });
+      await this.refreshEventTemplates();
+      this.showToast(i18n.dict.templates.deletedUndo, async () => {
+        try {
+          await ipc.restoreEventTemplate({ template: snapshot });
+          await this.refreshEventTemplates();
+        } catch (err) {
+          this.errorBanner = extractErrorMessage(err, i18n.dict.errors.saveFailed);
+        }
+      });
+      return true;
+    } catch (err) {
+      this.errorBanner = extractErrorMessage(err, i18n.dict.errors.saveFailed);
+      return false;
     }
   }
 

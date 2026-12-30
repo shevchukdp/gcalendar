@@ -133,6 +133,14 @@ export const ruLocale = {
     eventMoved: "Событие перемещено",
     eventResized: "Длительность события обновлена",
     eventDeleted: "Событие удалено",
+    duplicate: "Дублировать",
+    duplicateSuffix: "(копия)",
+    skipOccurrence: "Пропустить это",
+    endSeries: "Завершить серию (это и следующие)",
+    makeOneOff: "Сделать одноразовым",
+    makeOneOffTitle: "Остановить серию?",
+    makeOneOffConfirm:
+      "В этой серии есть пропущенные появления - при отключении повторения они будут удалены. Продолжить?",
     viewFullDetails: "Показать полные сведения",
   },
   editor: {
@@ -484,6 +492,22 @@ export const ruLocale = {
     failed: "ошибок: {n}",
     exportRange: "Экспорт текущего диапазона (.ics)",
     importFailed: "Ошибка импорта: {err}",
+  },
+  templates: {
+    title: "Шаблоны",
+    save: "Сохранить как шаблон",
+    apply: "Применить",
+    empty: "Пока нет шаблонов",
+    namePrompt: "Название шаблона",
+    delete: "Удалить",
+    deleteTitle: "Удалить шаблон",
+    deleteConfirm: "Удалить шаблон «{name}»? Это действие нельзя отменить.",
+    saved: "Сохранено как шаблон",
+    saveEvent: "Сохранить событие как шаблон",
+    deletedUndo: "Шаблон удалён",
+  },
+  events: {
+    seriesDeletedUndo: "Повторяющаяся серия удалена",
   },
   errors: {
     generic: "Что-то пошло не так. Попробуйте ещё раз.",

@@ -8,6 +8,7 @@
     CheckCircle2,
     MapPin,
     Sparkles,
+    Trash2,
     X,
   } from 'lucide-svelte';
   import { appStore, isTauriRuntime } from '../lib/stores/app.svelte';
@@ -21,7 +22,15 @@
     toUtcRfc3339,
   } from '../lib/i18n.svelte';
   import { ipc } from '../lib/ipc';
+  import {
+    applyTemplateToQuickAdd,
+    durationMinutesBetweenTimes,
+    templateSnapshotFromQuickAdd,
+  } from '../lib/templates';
+  import type { EventTemplateDto } from '../lib/types';
   import Dropdown, { type DropdownOption } from '../components/Dropdown.svelte';
+  import TemplateDeleteDialog from '../components/TemplateDeleteDialog.svelte';
+  import UndoToast from '../components/UndoToast.svelte';
 
   const d = $derived(i18n.dict);
 
@@ -40,8 +49,12 @@
   let taskDueDate = $state('');
   let selectedTaskListId = $state('');
   let taskNotes = $state('');
+  let templateName = $state('');
+  let selectedTemplateId = $state('');
+  let pendingDeleteTemplate = $state<EventTemplateDto | null>(null);
   let formError = $state<string | null>(null);
   let saving = $state(false);
+  let templateSaving = $state(false);
 
   let inputEl: HTMLInputElement | undefined = $state();
   let step2TitleEl: HTMLInputElement | undefined = $state();
@@ -87,6 +100,13 @@
     })),
   );
 
+  const templateOptions = $derived<DropdownOption[]>(
+    appStore.eventTemplates.map((template) => ({
+      value: template.id,
+      label: template.name,
+    })),
+  );
+
   const segIndex = $derived<0 | 1 | 2>(
     mode === 'timed' ? 0 : mode === 'allday' ? 1 : 2,
   );
@@ -112,6 +132,15 @@
     }
   });
 
+  $effect(() => {
+    if (
+      selectedTemplateId &&
+      !appStore.eventTemplates.some((template) => template.id === selectedTemplateId)
+    ) {
+      selectedTemplateId = '';
+    }
+  });
+
   onMount(() => {
     inputEl?.focus({ preventScroll: true });
     let cleanupStore: (() => void) | undefined;
@@ -126,6 +155,10 @@
       if (e.key === 'Escape') {
         if (e.defaultPrevented) return;
         e.preventDefault();
+        if (pendingDeleteTemplate) {
+          pendingDeleteTemplate = null;
+          return;
+        }
         if (step === 2) {
           step = 1;
           formError = null;
@@ -170,6 +203,7 @@
     endTime = `${pad2(endDt.getHours())}:00`;
     selectedCalendarId = resolveValidCalendarId(selectedCalendarId);
     location = '';
+    templateName = quickTitle.trim();
     taskDueDate = toLocalYmd(now);
     selectedTaskListId = resolveValidTaskListId(selectedTaskListId);
     taskNotes = '';
@@ -221,9 +255,11 @@
     const s = parseYmd(startDate);
     s.setHours(sh || 0, sm || 0, 0, 0);
     const endDay =
-      endTime === '00:00' && startTime !== '00:00'
-        ? addDaysYmd(startDate, 1)
-        : startDate;
+      endDate && endDate !== startDate
+        ? endDate
+        : endTime === '00:00' && startTime !== '00:00'
+          ? addDaysYmd(startDate, 1)
+          : startDate;
     const e = parseYmd(endDay);
     e.setHours(eh || 0, em || 0, 0, 0);
     if (e <= s) return null;
@@ -231,6 +267,85 @@
       startAt: toUtcRfc3339(s),
       endAt: toUtcRfc3339(e),
     };
+  }
+
+  function currentDurationMinutes(): number {
+    if (mode === 'timed') {
+      return durationMinutesBetweenTimes(startTime, endTime);
+    }
+    if (mode === 'allday') {
+      if (!startDate) return 0;
+      const effEnd = endDate && endDate >= startDate ? endDate : startDate;
+      const start = parseYmd(startDate);
+      const end = parseYmd(effEnd);
+      const days = Math.max(
+        0,
+        Math.round((end.getTime() - start.getTime()) / 86_400_000) + 1,
+      );
+      return days * 24 * 60;
+    }
+    return 0;
+  }
+
+  function applyTemplate(template: EventTemplateDto) {
+    const prefill = applyTemplateToQuickAdd(template, startTime);
+    quickTitle = prefill.title || template.name;
+    location = prefill.location;
+    if (prefill.calendarId && writableCalendars.some((c) => c.id === prefill.calendarId)) {
+      selectedCalendarId = prefill.calendarId;
+    } else {
+      selectedCalendarId = resolveValidCalendarId(selectedCalendarId);
+    }
+    mode = 'timed';
+    selectedTemplateId = template.id;
+    formError = null;
+    const baseDate = startDate || toLocalYmd(new Date());
+    startDate = baseDate;
+    if (prefill.endTime) {
+      endTime = prefill.endTime;
+      endDate = prefill.crossesMidnight ? addDaysYmd(baseDate, 1) : baseDate;
+    } else {
+      endDate = baseDate;
+    }
+    requestAnimationFrame(() => step2TitleEl?.focus({ preventScroll: true }));
+  }
+
+  function applyTemplateById(id: string) {
+    const template = appStore.eventTemplates.find((t) => t.id === id);
+    if (template) applyTemplate(template);
+  }
+
+  function openDeleteDialog(template: EventTemplateDto) {
+    pendingDeleteTemplate = { ...template };
+  }
+
+  async function handleSaveTemplate() {
+    if (templateSaving || mode === 'task' || !templateName.trim() || !quickTitle.trim()) return;
+    const snapshot = templateSnapshotFromQuickAdd({
+      name: templateName,
+      title: quickTitle,
+      location,
+      durationMinutes: currentDurationMinutes(),
+      calendarId: selectedCalendarId || null,
+    });
+    if (!snapshot) {
+      formError = d.templates.namePrompt;
+      return;
+    }
+    if (!isTauriRuntime()) return;
+    templateSaving = true;
+    formError = null;
+    try {
+      const id = await appStore.saveEventTemplate(snapshot);
+      if (id) {
+        templateName = '';
+        appStore.showToast(d.templates.saved);
+      } else {
+        formError = appStore.errorBanner ?? d.errors.saveFailed;
+      }
+    } finally {
+      templateSaving = false;
+    }
   }
 
   async function handleSubmit(e: SubmitEvent) {
@@ -590,6 +705,88 @@
           </div>
         {/key}
 
+        <!-- Templates row: save current form, pick a prefilled template, delete with confirm -->
+        <div
+          class="rounded-lg border px-2 py-1.5 text-[11px]"
+          style="background-color: var(--bg-surface); border-color: var(--border-subtle);"
+        >
+          <div class="flex items-center gap-1.5 font-semibold" style="color: var(--text-secondary);">
+            <Sparkles size={12} class="shrink-0" />
+            <span>{d.templates.title}</span>
+          </div>
+
+          {#if appStore.eventTemplates.length === 0}
+            <p class="mt-1 text-[11px]" style="color: var(--text-muted);">
+              {d.templates.empty}
+            </p>
+          {:else}
+            <div class="mt-1">
+              <Dropdown
+                size="sm"
+                fullWidth={true}
+                ariaLabel={d.templates.title}
+                placeholder={d.templates.title}
+                value={selectedTemplateId}
+                options={templateOptions}
+                onChange={(v) => {
+                  selectedTemplateId = v;
+                  applyTemplateById(v);
+                }}
+              />
+            </div>
+
+            <div class="mt-1 space-y-1">
+              {#each appStore.eventTemplates as template (template.id)}
+                <div
+                  class="gm3-hover-surface flex items-center justify-between gap-2 rounded-xl px-2 py-1"
+                >
+                  <button
+                    type="button"
+                    onclick={() => applyTemplate(template)}
+                    aria-label={template.name}
+                    class="gm3-pressable gm3-hover-surface min-w-0 flex-1 trunc rounded-lg px-2 py-0.5 text-left text-[12px] font-medium"
+                    style="color: var(--text-primary);"
+                  >
+                    {template.name}
+                  </button>
+                  <button
+                    type="button"
+                    onclick={() => openDeleteDialog(template)}
+                    aria-label={d.templates.delete}
+                    title={d.templates.delete}
+                    class="gm3-pressable gm3-hover-surface flex h-6 w-6 shrink-0 items-center justify-center rounded-full"
+                    style="color: var(--text-muted);"
+                  >
+                    <Trash2 size={11} />
+                  </button>
+                </div>
+              {/each}
+            </div>
+          {/if}
+
+          <div class="mt-1 flex items-center gap-1.5">
+            <input
+              bind:value={templateName}
+              type="text"
+              placeholder={d.templates.namePrompt}
+              aria-label={d.templates.namePrompt}
+              class="min-w-0 flex-1 rounded-lg border bg-transparent px-2 text-[11px]"
+              style="border-color: var(--border-subtle); color: var(--text-primary);"
+            />
+            <button
+              type="button"
+              onclick={handleSaveTemplate}
+              disabled={mode === 'task' || templateSaving || !templateName.trim() || !quickTitle.trim()}
+              aria-label={d.templates.save}
+              title={d.templates.save}
+              class="gm3-pressable gm3-hover-surface rounded-full px-2 py-1 text-[11px] font-medium disabled:opacity-45"
+              style="color: var(--accent);"
+            >
+              {templateSaving ? d.common.loading : d.templates.save}
+            </button>
+          </div>
+        </div>
+
         {#if formError}
           <p class="text-[11px] font-medium" style="color: var(--danger);">{formError}</p>
         {/if}
@@ -615,3 +812,13 @@
     {/if}
   </form>
 </div>
+
+{#if pendingDeleteTemplate}
+  {@const templateToDelete = pendingDeleteTemplate}
+  <TemplateDeleteDialog
+    template={templateToDelete}
+    onClose={() => (pendingDeleteTemplate = null)}
+  />
+{/if}
+
+<UndoToast />

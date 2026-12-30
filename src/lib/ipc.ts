@@ -14,6 +14,7 @@ import type {
   EditScope,
   EntityRemappedPayload,
   EventInstance,
+  EventTemplateDto,
   FtsSearchResult,
   IcsImportResultDto,
   MigrationPromptDto,
@@ -58,6 +59,29 @@ export const ipc = {
   deleteSavedSearch: (params: { id: string }) =>
     invoke<void>('delete_saved_search', params),
 
+  listEventTemplates: () => invoke<EventTemplateDto[]>('list_event_templates'),
+
+  saveEventTemplate: (params: {
+    name: string;
+    title: string;
+    description?: string;
+    location?: string;
+    durationMinutes?: number;
+    colorId?: string | null;
+    calendarId?: string | null;
+    recurrence?: string | null;
+    remindersJson?: string | null;
+  }) => invoke<string>('save_event_template', params),
+
+  deleteEventTemplate: (params: { id: string }) =>
+    invoke<void>('delete_event_template', params),
+
+  restoreEventTemplate: (params: { template: EventTemplateDto }) =>
+    invoke<void>('restore_event_template', params),
+
+  restoreDeletedEvent: (params: { eventId: string; scope: EditScope }) =>
+    invoke<void>('restore_deleted_event', params),
+
   createEvent: (input: CreateEventInput) =>
     invoke<EventInstance>('create_event', { input }),
 
@@ -77,6 +101,24 @@ export const ipc = {
     response: RsvpStatus;
     scope?: EditScope;
   }) => invoke<EventInstance>('rsvp_event', params),
+
+  duplicateEvent: (params: { eventId: string; titleSuffix: string }) =>
+    invoke<EventInstance>('duplicate_event', params),
+
+  makeOneOffEvent: (params: { eventId: string; sendUpdates?: SendUpdates }) =>
+    invoke<EventInstance>('make_one_off_event', params),
+
+  skipEventOccurrence: (params: {
+    eventId: string;
+    instanceStart: string;
+    sendUpdates?: SendUpdates;
+  }) => invoke<EventInstance>('skip_event_occurrence', params),
+
+  endSeriesEvent: (params: {
+    eventId: string;
+    instanceStart: string;
+    sendUpdates?: SendUpdates;
+  }) => invoke<EventInstance>('end_series_event', params),
 
   createCalendar: (input: CreateCalendarInput) =>
     invoke<CalendarRecord>('create_calendar', { input }),

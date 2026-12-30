@@ -324,6 +324,32 @@ export interface SavedSearchDto {
   createdAt: string;
 }
 
+export interface EventTemplateDto {
+  id: string;
+  name: string;
+  title: string;
+  description: string;
+  location: string;
+  durationMinutes: number;
+  colorId: string | null;
+  calendarId: string | null;
+  recurrence: string | null;
+  remindersJson: string | null;
+  createdAt: string;
+}
+
+export interface SaveEventTemplateInput {
+  name: string;
+  title: string;
+  description?: string;
+  location?: string;
+  durationMinutes?: number;
+  colorId?: string | null;
+  calendarId?: string | null;
+  recurrence?: string | null;
+  remindersJson?: string | null;
+}
+
 export interface DataChangedPayload {
   scopes: ('calendars' | 'events' | 'tasks' | 'all')[];
   reason: string;

@@ -148,6 +148,14 @@ export const enLocale: LocaleDictionary = {
     eventMoved: 'Event moved',
     eventResized: 'Event duration updated',
     eventDeleted: 'Event deleted',
+    duplicate: 'Duplicate',
+    duplicateSuffix: '(copy)',
+    skipOccurrence: 'Skip this occurrence',
+    endSeries: 'End recurring (this and following)',
+    makeOneOff: 'Make it one-off',
+    makeOneOffTitle: 'Stop this series?',
+    makeOneOffConfirm:
+      'This series has skipped occurrences - clearing the repeat will drop them. Continue?',
     viewFullDetails: 'View full details',
   },
   editor: {
@@ -499,6 +507,22 @@ export const enLocale: LocaleDictionary = {
     failed: '{n} failed',
     exportRange: 'Export current range (.ics)',
     importFailed: 'Import failed: {err}',
+  },
+  templates: {
+    title: 'Templates',
+    save: 'Save as template',
+    apply: 'Apply',
+    empty: 'No templates yet',
+    namePrompt: 'Template name',
+    delete: 'Delete',
+    deleteTitle: 'Delete template',
+    deleteConfirm: 'Delete template “{name}”? This can’t be undone.',
+    saved: 'Saved as template',
+    saveEvent: 'Save event as template',
+    deletedUndo: 'Template deleted',
+  },
+  events: {
+    seriesDeletedUndo: 'Recurring series deleted',
   },
   errors: {
     generic: 'Something went wrong. Please try again.',
