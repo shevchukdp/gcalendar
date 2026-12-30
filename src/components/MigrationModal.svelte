@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Calendar, CheckSquare, UploadCloud } from 'lucide-svelte';
+  import { Calendar, CheckSquare, UploadCloud, X } from 'lucide-svelte';
   import { appStore, extractErrorMessage, isTauriRuntime } from '../lib/stores/app.svelte';
   import { fmt, i18n } from '../lib/i18n.svelte';
   import { ipc } from '../lib/ipc';
@@ -60,16 +60,27 @@
     class="gm3-modal-surface w-full max-w-md rounded-2xl border p-5"
     style="background-color: var(--bg-elevated); border-color: var(--border-subtle); box-shadow: var(--shadow-lg);"
   >
-    <div class="flex items-center gap-3">
-      <span
-        class="flex h-10 w-10 items-center justify-center rounded-full"
-        style="background-color: var(--accent-container); color: var(--on-accent-container);"
+    <div class="flex items-center justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <span
+          class="flex h-10 w-10 items-center justify-center rounded-full"
+          style="background-color: var(--accent-container); color: var(--on-accent-container);"
+        >
+          <UploadCloud size={20} />
+        </span>
+        <h2 id="migration-title" class="text-[18px] font-semibold" style="color: var(--text-primary);">
+          {d.migration.title}
+        </h2>
+      </div>
+      <button
+        type="button"
+        onclick={onDone}
+        aria-label={d.common.close}
+        class="gm3-pressable gm3-hover-surface flex h-8 w-8 items-center justify-center rounded-full"
+        style="color: var(--text-secondary);"
       >
-        <UploadCloud size={20} />
-      </span>
-      <h2 id="migration-title" class="text-[18px] font-semibold" style="color: var(--text-primary);">
-        {d.migration.title}
-      </h2>
+        <X size={17} />
+      </button>
     </div>
 
     <p class="mt-3 text-[13px]" style="color: var(--text-secondary);">

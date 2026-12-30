@@ -334,6 +334,10 @@
           pendingReschedule = null;
           return;
         }
+        if (appStore.pendingMigration) {
+          appStore.pendingMigration = null;
+          return;
+        }
         if (oauthWizardOpen) {
           oauthWizardOpen = false;
           return;
@@ -382,7 +386,11 @@
         calFormModal.open ||
         calDeleteDialog ||
         icsImportOpen ||
-        pendingBackupRestore
+        pendingDeleteEvent ||
+        pendingMakeOneOff ||
+        pendingBackupRestore ||
+        pendingReschedule ||
+        appStore.pendingMigration
       ) {
         return;
       }

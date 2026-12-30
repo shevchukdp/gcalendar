@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
+  import { X } from 'lucide-svelte';
   import { i18n } from '../lib/i18n.svelte';
   import type { EditScope } from '../lib/types';
 
@@ -13,6 +15,19 @@
 
   const d = $derived(i18n.dict);
   let chosen = $state<EditScope>('single');
+
+  onMount(() => {
+    // Nested scope dialogs (e.g. inside EventEditorModal) must close before the
+    // outer modal in the Esc cascade; capture prevents the window bubble handler
+    // from closing the parent editor in the same press.
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      e.preventDefault();
+      onCancel();
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  });
 
   const options = $derived(
     [
@@ -36,13 +51,24 @@
     class="gm3-modal-surface w-full max-w-sm rounded-2xl border p-5"
     style="background-color: var(--bg-elevated); border-color: var(--border-subtle); box-shadow: var(--shadow-lg);"
   >
-    <h2
-      id="scope-dialog-title"
-      class="text-[18px] font-semibold"
-      style="color: var(--text-primary);"
-    >
-      {mode === 'delete' ? d.scope.deleteTitle : d.scope.editTitle}
-    </h2>
+    <div class="flex items-center justify-between gap-2">
+      <h2
+        id="scope-dialog-title"
+        class="text-[18px] font-semibold"
+        style="color: var(--text-primary);"
+      >
+        {mode === 'delete' ? d.scope.deleteTitle : d.scope.editTitle}
+      </h2>
+      <button
+        type="button"
+        onclick={onCancel}
+        aria-label={d.common.close}
+        class="gm3-pressable gm3-hover-surface flex h-8 w-8 items-center justify-center rounded-full"
+        style="color: var(--text-secondary);"
+      >
+        <X size={17} />
+      </button>
+    </div>
 
     <div class="mt-4 space-y-2.5 text-[13px]">
       {#each options as opt (opt.id)}

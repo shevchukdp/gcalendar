@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Upload, X } from 'lucide-svelte';
   import { i18n } from '../lib/i18n.svelte';
+  import { modalBackdropClickOnBackdrop } from '../lib/modal';
 
   interface Props {
     initialPath: string;
@@ -22,8 +23,23 @@
 </script>
 
 <div
+  role="presentation"
   class="gm3-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
   style="background-color: var(--bg-scrim);"
+  onclick={(e) => {
+    if (modalBackdropClickOnBackdrop(e.target === e.currentTarget, true)) {
+      onClose();
+    }
+  }}
+  onkeydown={(e) => {
+    if (
+      (e.key === 'Enter' || e.key === ' ') &&
+      modalBackdropClickOnBackdrop(e.target === e.currentTarget, true)
+    ) {
+      e.preventDefault();
+      onClose();
+    }
+  }}
 >
   <div
     role="dialog"

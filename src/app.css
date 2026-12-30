@@ -1,5 +1,14 @@
 @import "tailwindcss";
 
+/* Bundled OFL Inter font (packaging/fonts/Inter-Regular.ttf, SIL OFL 1.1) */
+@font-face {
+  font-family: 'Inter';
+  src: url('../packaging/fonts/Inter-Regular.ttf') format('truetype');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
 /* ==========================================================================
    gcalendar Design System — Google Calendar Material 3 (GM3) + Operate Mode
    Motion Grammar: Emil Kowalski (GPU-only, zero scale(0), no transition:all)
