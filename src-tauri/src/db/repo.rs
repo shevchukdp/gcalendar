@@ -9,10 +9,10 @@ use uuid::Uuid;
 use crate::db::{sanitize_fts_query, Db};
 use crate::models::{
     AccessRole, AppError, AppSettings, Attendee, CalendarRecord, ConflictEntityType,
-    ConflictStatus, EditScope, EventRecord, EventStatus, FtsSearchResult, MigrationResultDto,
-    Provenance, ReminderRule, RsvpStatus, SavedSearchDto, SendUpdates, SnoozedReminderRecord,
-    SyncConflictDto, SyncIssueDto, SyncIssueScope, TaskListRecord, TaskRecord, TaskStatus,
-    UpdateTaskInput,
+    ConflictStatus, EditScope, EventRecord, EventStatus, EventTemplateDto, FtsSearchResult,
+    MigrationResultDto, Provenance, ReminderRule, RsvpStatus, SavedSearchDto, SendUpdates,
+    SnoozedReminderRecord, SyncConflictDto, SyncIssueDto, SyncIssueScope, TaskListRecord,
+    TaskRecord, TaskStatus, UpdateTaskInput,
 };
 use crate::recurrence::{build_event_instance, plan_event_delete, SplitPlan};
 
@@ -810,6 +810,110 @@ impl Db {
 
         tx.commit()?;
         Ok(plan)
+    }
+
+    /// Undo path for the delete/undo toast: clear the tombstone on the deleted
+    /// event (and, for a series delete, on its tombstoned exceptions), cancel
+    /// the queued Google `delete` ops so the next sync does not erase the
+    /// restored rows remotely, and re-queue the restored rows' own `patch` op
+    /// (the same outbox shape as undoing a one-off delete).
+    pub fn restore_deleted_event(
+        &self,
+        event_id: &str,
+        scope: EditScope,
+    ) -> Result<Vec<EventRecord>, AppError> {
+        let mut conn = self.lock_conn()?;
+        let remap_snapshot = self
+            .remapped_event_ids
+            .lock()
+            .map_err(|_| AppError::db("Event remap mutex poisoned"))?
+            .clone();
+        let resolved_id = resolve_id_in_map(&remap_snapshot, event_id);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let target = tx
+            .query_row(
+                "SELECT * FROM events WHERE id = ?1 AND deleted_at IS NOT NULL",
+                params![&resolved_id],
+                map_event_row,
+            )
+            .optional()?
+            .ok_or_else(|| AppError::not_found("Deleted event not found"))?;
+
+        let mut restore_rows: Vec<EventRecord> = vec![target.clone()];
+        if scope == EditScope::All {
+            let master_id = target
+                .recurring_event_id
+                .clone()
+                .unwrap_or_else(|| target.id.clone());
+            if master_id != target.id {
+                if let Some(master_tomb) = tx
+                    .query_row(
+                        "SELECT * FROM events WHERE id = ?1 AND deleted_at IS NOT NULL",
+                        params![&master_id],
+                        map_event_row,
+                    )
+                    .optional()?
+                {
+                    restore_rows.push(master_tomb);
+                }
+            }
+            let mut stmt = tx.prepare(
+                "SELECT * FROM events
+                 WHERE recurring_event_id = ?1 AND deleted_at IS NOT NULL
+                 ORDER BY original_start_time ASC",
+            )?;
+            let rows = stmt.query_map(params![&master_id], map_event_row)?;
+            for row in rows {
+                restore_rows.push(row?);
+            }
+        }
+
+        let mut seen = HashSet::new();
+        restore_rows.retain(|e| seen.insert(e.id.clone()));
+
+        let now = now_utc_iso();
+        let mut restored = Vec::with_capacity(restore_rows.len());
+        for mut ev in restore_rows {
+            ev.deleted_at = None;
+            ev.status = EventStatus::Confirmed;
+            ev.updated_at = now.clone();
+            upsert_event_conn(&tx, &ev)?;
+
+            // Drop the queued delete op(s) for this entity: otherwise the next
+            // sync would delete the restored row from Google again.
+            tx.execute(
+                "DELETE FROM sync_queue
+                 WHERE entity_type = 'event' AND entity_id = ?1 AND action = 'delete'",
+                params![&ev.id],
+            )?;
+
+            if ev.provenance == Provenance::Google {
+                let payload = serde_json::json!({
+                    "calendarId": ev.calendar_id,
+                    "event": ev,
+                    "createMeet": ev.pending_meet,
+                    "sendUpdates": ev.pending_send_updates.map(|s| s.as_str()),
+                    "expectedEtag": ev.etag,
+                })
+                .to_string();
+                insert_sync_op_conn(
+                    &tx,
+                    &NewSyncQueueOp {
+                        txn_group_id: Uuid::new_v4().to_string(),
+                        step_index: 0,
+                        entity_type: SyncQueueEntity::Event,
+                        entity_id: ev.id.clone(),
+                        action: SyncQueueAction::Patch,
+                        payload_json: payload,
+                    },
+                    &now,
+                )?;
+            }
+            restored.push(ev);
+        }
+        tx.commit()?;
+        Ok(restored)
     }
 
     pub fn merge_remote_event_metadata(&self, remote_ev: &EventRecord) -> Result<(), AppError> {
@@ -2364,6 +2468,104 @@ impl Db {
     pub fn delete_saved_search(&self, id: &str) -> Result<(), AppError> {
         let conn = self.lock_conn()?;
         conn.execute("DELETE FROM saved_searches WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // ---------- event templates ----------
+
+    /// All event templates, oldest first (creation order).
+    pub fn list_event_templates(&self) -> Result<Vec<EventTemplateDto>, AppError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, title, description, location, duration_minutes,
+                    color_id, calendar_id, recurrence, reminders_json, created_at
+             FROM event_templates ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(EventTemplateDto {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                title: r.get(2)?,
+                description: r.get(3)?,
+                location: r.get(4)?,
+                duration_minutes: r.get(5)?,
+                color_id: r.get(6)?,
+                calendar_id: r.get(7)?,
+                recurrence: r.get(8)?,
+                reminders_json: r.get(9)?,
+                created_at: r.get(10)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Persist a new template (the store mints its `et-<ms>` id) and return
+    /// that id so the caller can target the delete/undo toast.
+    pub fn add_event_template(&self, t: &EventTemplateDto) -> Result<String, AppError> {
+        let now = Utc::now();
+        let id = format!("et-{}", now.timestamp_millis());
+        let created_at = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO event_templates(id, name, title, description, location,
+             duration_minutes, color_id, calendar_id, recurrence, reminders_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                id,
+                t.name,
+                t.title,
+                t.description,
+                t.location,
+                t.duration_minutes,
+                t.color_id,
+                t.calendar_id,
+                t.recurrence,
+                t.reminders_json,
+                created_at,
+            ],
+        )?;
+        Ok(id)
+    }
+
+    /// Undo path for the template-delete toast: re-insert the snapshot under
+    /// its *existing* id so the restored row is byte-identical to the removed
+    /// one (`INSERT OR REPLACE`, preserving the captured `created_at` so
+    /// list order does not change; a missing timestamp falls back to now).
+    pub fn upsert_event_template(&self, t: &EventTemplateDto) -> Result<(), AppError> {
+        if t.id.trim().is_empty() {
+            return Err(AppError::validation("Template id is required"));
+        }
+        let created_at = if t.created_at.trim().is_empty() {
+            Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        } else {
+            t.created_at.clone()
+        };
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO event_templates(id, name, title, description, location,
+             duration_minutes, color_id, calendar_id, recurrence, reminders_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                t.id,
+                t.name,
+                t.title,
+                t.description,
+                t.location,
+                t.duration_minutes,
+                t.color_id,
+                t.calendar_id,
+                t.recurrence,
+                t.reminders_json,
+                created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Delete a template by id (no-op when the id is unknown).
+    pub fn delete_event_template(&self, id: &str) -> Result<(), AppError> {
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM event_templates WHERE id = ?1", params![id])?;
         Ok(())
     }
 }

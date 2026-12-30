@@ -22,9 +22,9 @@ use gcalendar_lib::ics::{export_ics_range, import_ics_content_to_db, import_ics_
 use gcalendar_lib::models::{
     normalize_transparency, normalize_visibility, resolve_calendar_color, AccessRole, AppErrorCode,
     Attendee, AttendeeInput, CalendarRecord, ConflictEntityType, EditScope, EntityRemappedPayload,
-    EventRecord, EventStatus, MeetingProvider, OAuthConnectionState, Provenance, ReminderMethod,
-    ReminderRule, RsvpStatus, SendUpdates, SyncIssueScope, TaskListRecord, TaskRecord,
-    TaskStatus, UpdateEventInput, UpdateTaskInput, GOOGLE_CALENDAR_COLORS,
+    EventRecord, EventStatus, EventTemplateDto, MeetingProvider, OAuthConnectionState, Provenance,
+    ReminderMethod, ReminderRule, RsvpStatus, SendUpdates, SyncIssueScope, TaskListRecord,
+    TaskRecord, TaskStatus, UpdateEventInput, UpdateTaskInput, GOOGLE_CALENDAR_COLORS,
 };
 use gcalendar_lib::recurrence::{
     build_event_instance, expand_events, extract_meeting_url, infer_platform_label,
@@ -104,7 +104,7 @@ fn db_migrations_create_all_tables_and_fts5() {
     let version: i32 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
 
     let tables: Vec<String> = {
         let mut stmt = conn
@@ -118,6 +118,7 @@ fn db_migrations_create_all_tables_and_fts5() {
 
     for expected in [
         "calendars",
+        "event_templates",
         "events",
         "events_fts",
         "fired_reminders",
@@ -199,6 +200,228 @@ fn saved_searches_roundtrip_and_delete_noops_unknown_id() {
     db.delete_saved_search(&id).unwrap();
     assert!(db.list_saved_searches().unwrap().is_empty());
     db.delete_saved_search("unknown-id").unwrap();
+}
+
+#[test]
+fn event_templates_roundtrip_and_undo_reinserts_exact_snapshot() {
+    let db = Db::open_in_memory().unwrap();
+    assert!(db.list_event_templates().unwrap().is_empty());
+
+    let template = EventTemplateDto {
+        id: String::new(),
+        name: "standup".into(),
+        title: "Daily standup".into(),
+        description: "Agenda + blockers".into(),
+        location: "Room 4".into(),
+        duration_minutes: 45,
+        color_id: Some("9".into()),
+        calendar_id: Some("cal_1".into()),
+        recurrence: Some("RRULE:FREQ=DAILY".into()),
+        reminders_json: Some(r#"[{"method":"popup","minutes":10}]"#.into()),
+        created_at: String::new(),
+    };
+    let id = db.add_event_template(&template).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let sparse = EventTemplateDto {
+        id: String::new(),
+        name: "focus".into(),
+        title: "Deep focus".into(),
+        description: String::new(),
+        location: String::new(),
+        duration_minutes: 0,
+        color_id: None,
+        calendar_id: None,
+        recurrence: None,
+        reminders_json: None,
+        created_at: String::new(),
+    };
+    let sparse_id = db.add_event_template(&sparse).unwrap();
+
+    let rows = db.list_event_templates().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, id);
+    assert_eq!(rows[0].name, "standup");
+    assert_eq!(rows[0].title, "Daily standup");
+    assert_eq!(rows[0].description, "Agenda + blockers");
+    assert_eq!(rows[0].location, "Room 4");
+    assert_eq!(rows[0].duration_minutes, 45);
+    assert_eq!(rows[0].color_id.as_deref(), Some("9"));
+    assert_eq!(rows[0].calendar_id.as_deref(), Some("cal_1"));
+    assert_eq!(rows[0].recurrence.as_deref(), Some("RRULE:FREQ=DAILY"));
+    assert_eq!(
+        rows[0].reminders_json.as_deref(),
+        Some(r#"[{"method":"popup","minutes":10}]"#)
+    );
+    assert_eq!(rows[1].id, sparse_id);
+    assert!(rows[1].color_id.is_none());
+    assert!(rows[1].calendar_id.is_none());
+    assert!(rows[1].recurrence.is_none());
+    assert!(rows[1].reminders_json.is_none());
+
+    // Undo toast path: delete then upsert restores the identical row/id.
+    let captured = rows[0].clone();
+    db.delete_event_template(&id).unwrap();
+    assert_eq!(db.list_event_templates().unwrap().len(), 1);
+    db.delete_event_template("unknown-id").unwrap();
+    db.upsert_event_template(&captured).unwrap();
+    let again = db
+        .list_event_templates()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == id)
+        .expect("restored template");
+    assert_eq!(again.name, captured.name);
+    assert_eq!(again.title, captured.title);
+    assert_eq!(again.description, captured.description);
+    assert_eq!(again.location, captured.location);
+    assert_eq!(again.duration_minutes, captured.duration_minutes);
+    assert_eq!(again.color_id, captured.color_id);
+    assert_eq!(again.calendar_id, captured.calendar_id);
+    assert_eq!(again.recurrence, captured.recurrence);
+    assert_eq!(again.reminders_json, captured.reminders_json);
+    assert_eq!(again.created_at, captured.created_at);
+
+    let blank = EventTemplateDto { id: "  ".into(), ..captured.clone() };
+    assert_eq!(
+        db.upsert_event_template(&blank).unwrap_err().code,
+        AppErrorCode::Validation
+    );
+}
+
+#[test]
+fn restore_deleted_event_cancels_delete_op_and_requeues_patch() {
+    let db = Db::open_in_memory().unwrap();
+    let mut cal = sample_calendar("cal_google", "Primary", vec![], vec![]);
+    cal.provenance = Provenance::Google;
+    db.upsert_calendar(&cal).unwrap();
+
+    let mut series = sample_event(
+        "g_series",
+        "cal_google",
+        "Weekly sync",
+        "2026-12-10T02:00:00Z",
+        "2026-12-10T03:00:00Z",
+    );
+    series.provenance = Provenance::Google;
+    series.rrule = Some("RRULE:FREQ=WEEKLY;BYDAY=MO".into());
+    db.upsert_event(&series).unwrap();
+
+    let mut oneoff = sample_event(
+        "g_oneoff",
+        "cal_google",
+        "One-off",
+        "2026-12-11T02:00:00Z",
+        "2026-12-11T03:00:00Z",
+    );
+    oneoff.provenance = Provenance::Google;
+    db.upsert_event(&oneoff).unwrap();
+
+    db.delete_event_atomically("g_series", EditScope::All, None, None)
+        .unwrap();
+    db.delete_event_atomically("g_oneoff", EditScope::All, None, None)
+        .unwrap();
+    assert!(db
+        .list_pending_sync_ops()
+        .unwrap()
+        .iter()
+        .any(|op| op.entity_id == "g_series" && op.action == SyncQueueAction::Delete));
+
+    let restored_series = db
+        .restore_deleted_event("g_series", EditScope::All)
+        .unwrap();
+    assert_eq!(restored_series.len(), 1);
+    assert_eq!(restored_series[0].id, "g_series");
+    assert!(restored_series[0].deleted_at.is_none());
+    assert_eq!(restored_series[0].status, EventStatus::Confirmed);
+    assert_eq!(
+        restored_series[0].rrule.as_deref(),
+        Some("RRULE:FREQ=WEEKLY;BYDAY=MO")
+    );
+
+    let restored_oneoff = db
+        .restore_deleted_event("g_oneoff", EditScope::All)
+        .unwrap();
+    assert_eq!(restored_oneoff.len(), 1);
+    assert!(restored_oneoff[0].deleted_at.is_none());
+
+    let all_ops = db.list_pending_sync_ops().unwrap();
+    assert_eq!(all_ops.len(), 2, "delete ops cancelled, one patch per restored row");
+    assert!(all_ops
+        .iter()
+        .all(|op| op.action == SyncQueueAction::Patch));
+    let series_ops: Vec<_> = all_ops
+        .iter()
+        .filter(|op| op.entity_id == "g_series")
+        .collect();
+    let oneoff_ops: Vec<_> = all_ops
+        .iter()
+        .filter(|op| op.entity_id == "g_oneoff")
+        .collect();
+    assert_eq!(series_ops.len(), 1);
+    assert_eq!(oneoff_ops.len(), 1);
+    assert_eq!(series_ops[0].action, oneoff_ops[0].action);
+    assert!(db.get_event("g_series").unwrap().unwrap().deleted_at.is_none());
+    assert!(db.get_event("g_oneoff").unwrap().unwrap().deleted_at.is_none());
+
+    assert_eq!(
+        db.restore_deleted_event("g_never_deleted", EditScope::All)
+            .unwrap_err()
+            .code,
+        AppErrorCode::NotFound
+    );
+}
+
+#[test]
+fn restore_series_delete_restores_tombstoned_exceptions_too() {
+    let db = Db::open_in_memory().unwrap();
+    let mut cal = sample_calendar("cal_google", "Primary", vec![], vec![]);
+    cal.provenance = Provenance::Google;
+    db.upsert_calendar(&cal).unwrap();
+
+    let mut master = sample_event(
+        "g_series",
+        "cal_google",
+        "Weekly sync",
+        "2026-12-10T02:00:00Z",
+        "2026-12-10T03:00:00Z",
+    );
+    master.provenance = Provenance::Google;
+    master.rrule = Some("RRULE:FREQ=WEEKLY".into());
+    db.upsert_event(&master).unwrap();
+
+    let mut exception = sample_event(
+        "g_series_exc",
+        "cal_google",
+        "Weekly sync moved",
+        "2026-12-17T04:00:00Z",
+        "2026-12-17T05:00:00Z",
+    );
+    exception.provenance = Provenance::Google;
+    exception.recurring_event_id = Some("g_series".into());
+    exception.original_start_time = Some("2026-12-17T02:00:00Z".into());
+    db.upsert_event(&exception).unwrap();
+
+    let plan = db
+        .delete_event_atomically("g_series", EditScope::All, None, None)
+        .unwrap();
+    assert_eq!(plan.soft_delete_event_ids.len(), 2);
+    assert!(db.get_event("g_series").unwrap().is_none());
+    assert!(db.get_event("g_series_exc").unwrap().is_none());
+
+    let restored = db
+        .restore_deleted_event("g_series", EditScope::All)
+        .unwrap();
+    let ids: Vec<&str> = restored.iter().map(|e| e.id.as_str()).collect();
+    assert!(ids.contains(&"g_series"));
+    assert!(ids.contains(&"g_series_exc"));
+    assert_eq!(restored.len(), 2);
+    assert!(db.get_event("g_series").unwrap().is_some());
+    assert!(db.get_event("g_series_exc").unwrap().is_some());
+    assert!(db
+        .list_pending_sync_ops()
+        .unwrap()
+        .iter()
+        .all(|op| op.action == SyncQueueAction::Patch));
 }
 
 #[test]

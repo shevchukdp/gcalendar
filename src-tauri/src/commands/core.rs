@@ -30,10 +30,10 @@ use crate::models::{
     resolve_calendar_color, AccessRole, AppError, AppSettings, AppSettingsPatch, Attendee,
     BootstrapStateDto, BusyRangeDto, CalendarRecord, CreateCalendarInput, CreateEventInput,
     CreateTaskInput, DataChangedPayload, DiscardResultDto, EditScope, EventInstance, EventRecord,
-    EventStatus, FtsSearchResult, IcsImportResultDto, MigrationResultDto, OAuthConnectionState,
-    OAuthStatusDto, Provenance, RsvpStatus, SavedSearchDto, SendUpdates, SyncConflictDto, SyncIssueDto,
-    SyncIssueScope, SyncStatusDto, TaskListRecord, TaskRecord, TaskStatus, UpdateCalendarInput,
-    UpdateEventInput, UpdateTaskInput,
+    EventStatus, EventTemplateDto, FtsSearchResult, IcsImportResultDto, MigrationResultDto,
+    OAuthConnectionState, OAuthStatusDto, Provenance, RsvpStatus, SavedSearchDto, SendUpdates,
+    SyncConflictDto, SyncIssueDto, SyncIssueScope, SyncStatusDto, TaskListRecord, TaskRecord,
+    TaskStatus, UpdateCalendarInput, UpdateEventInput, UpdateTaskInput,
 };
 use crate::recurrence::expander::canonical_start_key;
 use crate::recurrence::{
@@ -1114,6 +1114,80 @@ pub async fn save_saved_search(
 #[tauri::command]
 pub async fn delete_saved_search(state: State<'_, AppState>, id: String) -> Result<(), AppError> {
     state.db.delete_saved_search(&id)
+}
+
+#[tauri::command]
+pub async fn list_event_templates(
+    state: State<'_, AppState>,
+) -> Result<Vec<EventTemplateDto>, AppError> {
+    state.db.list_event_templates()
+}
+
+#[tauri::command]
+pub async fn save_event_template(
+    state: State<'_, AppState>,
+    name: String,
+    title: String,
+    description: Option<String>,
+    location: Option<String>,
+    duration_minutes: Option<i64>,
+    color_id: Option<String>,
+    calendar_id: Option<String>,
+    recurrence: Option<String>,
+    reminders_json: Option<String>,
+) -> Result<String, AppError> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
+        return Err(AppError::validation("Template name is required"));
+    }
+    let template = EventTemplateDto {
+        id: String::new(),
+        name: trimmed_name.to_string(),
+        title,
+        description: description.unwrap_or_default(),
+        location: location.unwrap_or_default(),
+        duration_minutes: duration_minutes.unwrap_or(30).max(0),
+        color_id,
+        calendar_id,
+        recurrence,
+        reminders_json,
+        created_at: String::new(),
+    };
+    state.db.add_event_template(&template)
+}
+
+#[tauri::command]
+pub async fn delete_event_template(state: State<'_, AppState>, id: String) -> Result<(), AppError> {
+    state.db.delete_event_template(&id)
+}
+
+/// Undo the template-delete toast: re-insert the captured snapshot under its
+/// original `id`.
+#[tauri::command]
+pub async fn restore_event_template(
+    state: State<'_, AppState>,
+    template: EventTemplateDto,
+) -> Result<(), AppError> {
+    state.db.upsert_event_template(&template)
+}
+
+/// Undo a deleted event/series from the undo toast: restore tombstoned rows,
+/// cancel queued delete ops and re-queue the restored rows' patch op.
+#[tauri::command]
+pub async fn restore_deleted_event(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    event_id: String,
+    scope: EditScope,
+) -> Result<(), AppError> {
+    let restored = state.db.restore_deleted_event(&event_id, scope)?;
+    emit_data_changed(&app, &["events"], "restore_deleted_event");
+    let _ = state.desktop_tx.send(DesktopSignal::RefreshTaskbarAndReminders);
+    emit_sync_status(&app, &state);
+    if restored.iter().any(|e| e.provenance == Provenance::Google) {
+        let _ = state.sync_tx.send(SyncSignal::PushNow);
+    }
+    Ok(())
 }
 
 #[tauri::command]

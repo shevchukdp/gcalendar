@@ -915,6 +915,23 @@ pub struct SavedSearchDto {
     pub created_at: String,
 }
 
+/// Saved Quick Add form snapshot (persisted in the `event_templates` table).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventTemplateDto {
+    pub id: String,
+    pub name: String,
+    pub title: String,
+    pub description: String,
+    pub location: String,
+    pub duration_minutes: i64,
+    pub color_id: Option<String>,
+    pub calendar_id: Option<String>,
+    pub recurrence: Option<String>,
+    pub reminders_json: Option<String>,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DataChangedPayload {
