@@ -14,7 +14,10 @@ use crate::models::{
     SnoozedReminderRecord, SyncConflictDto, SyncIssueDto, SyncIssueScope, TaskListRecord,
     TaskRecord, TaskStatus, UpdateTaskInput,
 };
-use crate::recurrence::{build_event_instance, plan_event_delete, SplitPlan};
+use crate::recurrence::{
+    build_event_instance, plan_event_delete, plan_event_duplicate, plan_event_end_series,
+    plan_event_make_one_off, plan_event_skip_occurrence, SplitPlan,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -808,6 +811,254 @@ impl Db {
             }
         }
 
+        tx.commit()?;
+        Ok(plan)
+    }
+
+    /// 0.10.0/0.16.0 overlay: duplicate an event atomically under the next
+    /// free `local-dup-{n}` id, preserving reminders, RRULE/EXDATE/RDATE and
+    /// conference data, and queue its Google create op when applicable.
+    pub fn duplicate_event_atomically(
+        &self,
+        event_id: &str,
+        title_suffix: &str,
+    ) -> Result<SplitPlan, AppError> {
+        let mut conn = self.lock_conn()?;
+        let remap_snapshot = self
+            .remapped_event_ids
+            .lock()
+            .map_err(|_| AppError::db("Event remap mutex poisoned"))?
+            .clone();
+        let cal_remap_snapshot = self
+            .remapped_calendar_ids
+            .lock()
+            .map_err(|_| AppError::db("Calendar remap mutex poisoned"))?
+            .clone();
+        let resolved_id = resolve_id_in_map(&remap_snapshot, event_id);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let target = tx
+            .query_row(
+                "SELECT * FROM events WHERE id = ?1 AND deleted_at IS NULL",
+                params![&resolved_id],
+                map_event_row,
+            )
+            .optional()?
+            .ok_or_else(|| AppError::not_found("Event not found"))?;
+        check_event_calendar_writable_in_tx(
+            &tx,
+            &target.calendar_id,
+            "Cannot create events on a read-only calendar",
+        )?;
+
+        let taken: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT id FROM events")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row?);
+            }
+            ids
+        };
+        let new_id = gcalendar_core::models::next_local_dup_id(&taken);
+        let now = now_utc_iso();
+        let plan = plan_event_duplicate(&target, &new_id, title_suffix, &now)?;
+        apply_split_plan_in_tx(&tx, &remap_snapshot, &cal_remap_snapshot, &plan, &now)?;
+        tx.commit()?;
+        Ok(plan)
+    }
+
+    /// 0.16.0 overlay: turn a recurring series into a plain one-off atomically.
+    pub fn make_one_off_event_atomically(
+        &self,
+        event_id: &str,
+        send_updates: Option<SendUpdates>,
+    ) -> Result<SplitPlan, AppError> {
+        let mut conn = self.lock_conn()?;
+        let remap_snapshot = self
+            .remapped_event_ids
+            .lock()
+            .map_err(|_| AppError::db("Event remap mutex poisoned"))?
+            .clone();
+        let cal_remap_snapshot = self
+            .remapped_calendar_ids
+            .lock()
+            .map_err(|_| AppError::db("Calendar remap mutex poisoned"))?
+            .clone();
+        let resolved_id = resolve_id_in_map(&remap_snapshot, event_id);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let target = tx
+            .query_row(
+                "SELECT * FROM events WHERE id = ?1 AND deleted_at IS NULL",
+                params![&resolved_id],
+                map_event_row,
+            )
+            .optional()?
+            .ok_or_else(|| AppError::not_found("Event not found"))?;
+        let maybe_master = match &target.recurring_event_id {
+            Some(mid) => {
+                let resolved_mid = resolve_id_in_map(&remap_snapshot, mid);
+                tx.query_row(
+                    "SELECT * FROM events WHERE id = ?1 AND deleted_at IS NULL",
+                    params![resolved_mid],
+                    map_event_row,
+                )
+                .optional()?
+            }
+            None => None,
+        };
+        let master_ref = maybe_master.as_ref().unwrap_or(&target);
+        check_event_calendar_writable_in_tx(
+            &tx,
+            &master_ref.calendar_id,
+            "Cannot modify events on a read-only calendar",
+        )?;
+        let master_id = target
+            .recurring_event_id
+            .as_deref()
+            .map(|mid| resolve_id_in_map(&remap_snapshot, mid))
+            .unwrap_or_else(|| target.id.clone());
+        let all_exceptions = load_active_exceptions_in_tx(&tx, &master_id)?;
+
+        let now = now_utc_iso();
+        let plan = plan_event_make_one_off(
+            &target,
+            maybe_master.as_ref(),
+            &all_exceptions,
+            send_updates,
+            &now,
+        )?;
+        apply_split_plan_in_tx(&tx, &remap_snapshot, &cal_remap_snapshot, &plan, &now)?;
+        tx.commit()?;
+        Ok(plan)
+    }
+
+    /// 0.9.0 overlay: skip a single occurrence atomically (EXDATE append).
+    pub fn skip_event_occurrence_atomically(
+        &self,
+        event_id: &str,
+        instance_start: &str,
+        send_updates: Option<SendUpdates>,
+    ) -> Result<SplitPlan, AppError> {
+        let mut conn = self.lock_conn()?;
+        let remap_snapshot = self
+            .remapped_event_ids
+            .lock()
+            .map_err(|_| AppError::db("Event remap mutex poisoned"))?
+            .clone();
+        let cal_remap_snapshot = self
+            .remapped_calendar_ids
+            .lock()
+            .map_err(|_| AppError::db("Calendar remap mutex poisoned"))?
+            .clone();
+        let resolved_id = resolve_id_in_map(&remap_snapshot, event_id);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let target = tx
+            .query_row(
+                "SELECT * FROM events WHERE id = ?1 AND deleted_at IS NULL",
+                params![&resolved_id],
+                map_event_row,
+            )
+            .optional()?
+            .ok_or_else(|| AppError::not_found("Event not found"))?;
+        let maybe_master = match &target.recurring_event_id {
+            Some(mid) => {
+                let resolved_mid = resolve_id_in_map(&remap_snapshot, mid);
+                tx.query_row(
+                    "SELECT * FROM events WHERE id = ?1 AND deleted_at IS NULL",
+                    params![resolved_mid],
+                    map_event_row,
+                )
+                .optional()?
+            }
+            None => None,
+        };
+        let master_ref = maybe_master.as_ref().unwrap_or(&target);
+        check_event_calendar_writable_in_tx(
+            &tx,
+            &master_ref.calendar_id,
+            "Cannot modify events on a read-only calendar",
+        )?;
+
+        let now = now_utc_iso();
+        let plan = plan_event_skip_occurrence(
+            &target,
+            maybe_master.as_ref(),
+            Some(instance_start),
+            send_updates,
+            &now,
+        )?;
+        apply_split_plan_in_tx(&tx, &remap_snapshot, &cal_remap_snapshot, &plan, &now)?;
+        tx.commit()?;
+        Ok(plan)
+    }
+
+    /// 0.9.0 overlay: end a recurring series from an occurrence atomically.
+    pub fn end_series_event_atomically(
+        &self,
+        event_id: &str,
+        instance_start: &str,
+        send_updates: Option<SendUpdates>,
+    ) -> Result<SplitPlan, AppError> {
+        let mut conn = self.lock_conn()?;
+        let remap_snapshot = self
+            .remapped_event_ids
+            .lock()
+            .map_err(|_| AppError::db("Event remap mutex poisoned"))?
+            .clone();
+        let cal_remap_snapshot = self
+            .remapped_calendar_ids
+            .lock()
+            .map_err(|_| AppError::db("Calendar remap mutex poisoned"))?
+            .clone();
+        let resolved_id = resolve_id_in_map(&remap_snapshot, event_id);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let target = tx
+            .query_row(
+                "SELECT * FROM events WHERE id = ?1 AND deleted_at IS NULL",
+                params![&resolved_id],
+                map_event_row,
+            )
+            .optional()?
+            .ok_or_else(|| AppError::not_found("Event not found"))?;
+        let maybe_master = match &target.recurring_event_id {
+            Some(mid) => {
+                let resolved_mid = resolve_id_in_map(&remap_snapshot, mid);
+                tx.query_row(
+                    "SELECT * FROM events WHERE id = ?1 AND deleted_at IS NULL",
+                    params![resolved_mid],
+                    map_event_row,
+                )
+                .optional()?
+            }
+            None => None,
+        };
+        let master_ref = maybe_master.as_ref().unwrap_or(&target);
+        check_event_calendar_writable_in_tx(
+            &tx,
+            &master_ref.calendar_id,
+            "Cannot modify events on a read-only calendar",
+        )?;
+        let master_id = target
+            .recurring_event_id
+            .as_deref()
+            .map(|mid| resolve_id_in_map(&remap_snapshot, mid))
+            .unwrap_or_else(|| target.id.clone());
+        let all_exceptions = load_active_exceptions_in_tx(&tx, &master_id)?;
+
+        let now = now_utc_iso();
+        let plan = plan_event_end_series(
+            &target,
+            maybe_master.as_ref(),
+            &all_exceptions,
+            Some(instance_start),
+            send_updates,
+            &now,
+        )?;
+        apply_split_plan_in_tx(&tx, &remap_snapshot, &cal_remap_snapshot, &plan, &now)?;
         tx.commit()?;
         Ok(plan)
     }
@@ -2675,6 +2926,46 @@ fn upsert_calendar_conn(conn: &rusqlite::Connection, cal: &CalendarRecord) -> Re
         ],
     )?;
     Ok(())
+}
+
+fn check_event_calendar_writable_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    calendar_id: &str,
+    read_only_message: &str,
+) -> Result<(), AppError> {
+    if let Some(cal) = tx
+        .query_row(
+            "SELECT * FROM calendars WHERE id = ?1 AND deleted_at IS NULL",
+            params![calendar_id],
+            map_calendar_row,
+        )
+        .optional()?
+    {
+        if matches!(
+            cal.access_role,
+            AccessRole::Reader | AccessRole::FreeBusyReader
+        ) {
+            return Err(AppError::forbidden(read_only_message));
+        }
+    }
+    Ok(())
+}
+
+fn load_active_exceptions_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    master_id: &str,
+) -> Result<Vec<EventRecord>, AppError> {
+    let mut stmt = tx.prepare(
+        "SELECT * FROM events
+         WHERE recurring_event_id = ?1 AND deleted_at IS NULL
+         ORDER BY original_start_time ASC",
+    )?;
+    let rows = stmt.query_map(params![master_id], map_event_row)?;
+    let mut exceptions = Vec::new();
+    for row in rows {
+        exceptions.push(row?);
+    }
+    Ok(exceptions)
 }
 
 fn apply_split_plan_in_tx(

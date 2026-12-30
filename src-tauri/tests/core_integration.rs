@@ -425,6 +425,757 @@ fn restore_series_delete_restores_tombstoned_exceptions_too() {
 }
 
 #[test]
+fn duplicate_event_atomically_mints_unique_ids_preserves_fields_and_queues_create() {
+    let db = Db::open_in_memory().unwrap();
+    let mut cal = sample_calendar("cal_google", "Primary", vec![], vec![]);
+    cal.provenance = Provenance::Google;
+    db.upsert_calendar(&cal).unwrap();
+
+    let mut src = sample_event(
+        "g_src",
+        "cal_google",
+        "Weekly sync",
+        "2026-12-10T02:00:00Z",
+        "2026-12-10T03:30:00Z",
+    );
+    src.provenance = Provenance::Google;
+    src.start_tz = "UTC".into();
+    src.end_tz = "UTC".into();
+    src.rrule = Some("FREQ=WEEKLY;BYDAY=MO".into());
+    src.exdate = vec!["20261217T020000Z".into()];
+    src.rdate = vec!["20261224T020000Z".into()];
+    src.use_default_reminders = false;
+    src.reminders_overrides = vec![ReminderRule {
+        method: ReminderMethod::Popup,
+        minutes: 15,
+    }];
+    src.ical_uid = Some("uid-src".into());
+    src.etag = Some("etag-src".into());
+    src.conference_url = Some("https://meet.google.com/abc-defg-hij".into());
+    src.attendees = vec![Attendee {
+        email: "guest@example.com".into(),
+        display_name: Some("Guest".into()),
+        response_status: RsvpStatus::Accepted,
+        organizer: false,
+        is_self: false,
+        optional: false,
+    }];
+    db.upsert_event(&src).unwrap();
+
+    let first = db.duplicate_event_atomically("g_src", "(copy)").unwrap();
+    assert_eq!(first.resulting_event_id, "local-dup-1");
+    assert_eq!(first.queue_ops.len(), 1);
+    assert_eq!(first.queue_ops[0].entity_id, "local-dup-1");
+    assert_eq!(first.queue_ops[0].action, SyncQueueAction::Create);
+
+    let dup = db.get_event("local-dup-1").unwrap().unwrap();
+    assert_eq!(dup.summary, "Weekly sync (copy)");
+    assert_eq!(dup.start_at, "2026-12-17T02:00:00Z");
+    assert_eq!(dup.end_at, "2026-12-17T03:30:00Z");
+    assert_eq!(dup.rrule.as_deref(), Some("FREQ=WEEKLY;BYDAY=MO"));
+    assert_eq!(dup.exdate, vec!["20261217T020000Z".to_string()]);
+    assert_eq!(dup.rdate, vec!["20261224T020000Z".to_string()]);
+    assert!(!dup.use_default_reminders);
+    assert_eq!(dup.reminders_overrides, src.reminders_overrides);
+    assert_eq!(dup.attendees.len(), 1);
+    assert_eq!(dup.attendees[0].email, "guest@example.com");
+    assert_eq!(dup.conference_url.as_deref(), src.conference_url.as_deref());
+    assert_eq!(dup.provenance, Provenance::Google);
+    assert!(dup.ical_uid.is_none());
+    assert!(dup.etag.is_none());
+    assert!(dup.recurring_event_id.is_none());
+    assert!(dup.original_start_time.is_none());
+    assert!(dup.deleted_at.is_none());
+
+    let payload: serde_json::Value =
+        serde_json::from_str(&first.queue_ops[0].payload_json).unwrap();
+    assert_eq!(payload["calendarId"], "cal_google");
+    assert_eq!(payload["event"]["id"], "local-dup-1");
+    assert_eq!(
+        payload["event"]["exdate"],
+        serde_json::json!(["20261217T020000Z"])
+    );
+    assert_eq!(
+        payload["event"]["rdate"],
+        serde_json::json!(["20261224T020000Z"])
+    );
+    assert_eq!(
+        payload["event"]["remindersOverrides"],
+        serde_json::json!([{"method": "popup", "minutes": 15}])
+    );
+
+    let original = db.get_event("g_src").unwrap().unwrap();
+    assert_eq!(original.summary, "Weekly sync");
+    assert_eq!(original.start_at, "2026-12-10T02:00:00Z");
+    assert_eq!(original.ical_uid.as_deref(), Some("uid-src"));
+    assert_eq!(original.etag.as_deref(), Some("etag-src"));
+
+    let second = db.duplicate_event_atomically("g_src", "(copy)").unwrap();
+    assert_eq!(second.resulting_event_id, "local-dup-2");
+    let ops = db.list_pending_sync_ops().unwrap();
+    assert_eq!(ops.len(), 2);
+    assert!(ops.iter().all(|op| op.action == SyncQueueAction::Create));
+    assert!(ops.iter().any(|op| op.entity_id == "local-dup-1"));
+    assert!(ops.iter().any(|op| op.entity_id == "local-dup-2"));
+}
+
+#[test]
+fn duplicate_event_all_day_shift_clamps_month_and_preserves_span() {
+    let db = Db::open_in_memory().unwrap();
+    db.upsert_calendar(&sample_calendar("cal_local", "Local", vec![], vec![]))
+        .unwrap();
+
+    let mut all_day = sample_event(
+        "g_ad",
+        "cal_local",
+        "All-day",
+        "2026-01-01",
+        "2026-01-03",
+    );
+    all_day.is_all_day = true;
+    all_day.rrule = Some("FREQ=DAILY".into());
+    db.upsert_event(&all_day).unwrap();
+
+    let plan = db.duplicate_event_atomically("g_ad", "(copy)").unwrap();
+    assert_eq!(plan.resulting_event_id, "local-dup-1");
+    assert!(plan.queue_ops.is_empty());
+    let dup = db.get_event("local-dup-1").unwrap().unwrap();
+    assert_eq!(dup.start_at, "2026-01-02");
+    assert_eq!(dup.end_at, "2026-01-04");
+    assert!(dup.is_all_day);
+    assert_eq!(dup.rrule.as_deref(), Some("FREQ=DAILY"));
+
+    let mut monthly = sample_event(
+        "g_month",
+        "cal_local",
+        "Monthly",
+        "2027-01-31T09:00:00Z",
+        "2027-01-31T10:00:00Z",
+    );
+    monthly.rrule = Some("FREQ=MONTHLY".into());
+    db.upsert_event(&monthly).unwrap();
+    let mplan = db.duplicate_event_atomically("g_month", "(copy)").unwrap();
+    assert_eq!(mplan.resulting_event_id, "local-dup-2");
+    let mdup = db.get_event("local-dup-2").unwrap().unwrap();
+    assert_eq!(mdup.start_at, "2027-02-28T09:00:00Z");
+    assert_eq!(mdup.end_at, "2027-02-28T10:00:00Z");
+
+    let blank = sample_event(
+        "g_blank",
+        "cal_local",
+        "   ",
+        "2026-06-01T09:00:00Z",
+        "2026-06-01T10:00:00Z",
+    );
+    db.upsert_event(&blank).unwrap();
+    let bplan = db.duplicate_event_atomically("g_blank", "(copy)").unwrap();
+    assert_eq!(bplan.resulting_event_id, "local-dup-3");
+    let bdup = db.get_event("local-dup-3").unwrap().unwrap();
+    assert_eq!(bdup.summary, "(copy)");
+}
+
+#[test]
+fn make_one_off_event_clears_repeat_exdates_tombstones_exceptions_and_queues_patch() {
+    let db = Db::open_in_memory().unwrap();
+    let mut cal = sample_calendar("cal_google", "Primary", vec![], vec![]);
+    cal.provenance = Provenance::Google;
+    db.upsert_calendar(&cal).unwrap();
+
+    let mut master = sample_event(
+        "g_master",
+        "cal_google",
+        "Weekly sync",
+        "2026-12-13T09:00:00Z",
+        "2026-12-13T10:00:00Z",
+    );
+    master.provenance = Provenance::Google;
+    master.start_tz = "UTC".into();
+    master.end_tz = "UTC".into();
+    master.rrule = Some("FREQ=WEEKLY;BYDAY=SU;COUNT=4".into());
+    master.exdate = vec!["20261220T090000Z".into()];
+    master.rdate = vec!["20261221T090000Z".into()];
+    master.use_default_reminders = false;
+    master.reminders_overrides = vec![ReminderRule {
+        method: ReminderMethod::Popup,
+        minutes: 10,
+    }];
+    db.upsert_event(&master).unwrap();
+
+    let mut old_exc = master.clone();
+    old_exc.id = "g_exc_old".into();
+    old_exc.rrule = None;
+    old_exc.exdate.clear();
+    old_exc.rdate.clear();
+    old_exc.recurring_event_id = Some("g_master".into());
+    old_exc.original_start_time = Some("2026-12-13T09:00:00Z".into());
+    db.upsert_event(&old_exc).unwrap();
+
+    let mut future_exc = master.clone();
+    future_exc.id = "g_exc_future".into();
+    future_exc.rrule = None;
+    future_exc.exdate.clear();
+    future_exc.rdate.clear();
+    future_exc.start_at = "2026-12-27T09:00:00Z".into();
+    future_exc.end_at = "2026-12-27T10:00:00Z".into();
+    future_exc.recurring_event_id = Some("g_master".into());
+    future_exc.original_start_time = Some("2026-12-27T09:00:00Z".into());
+    db.upsert_event(&future_exc).unwrap();
+
+    // Acting on an exception resolves to the master series.
+    let plan = db
+        .make_one_off_event_atomically("g_exc_future", Some(SendUpdates::None))
+        .unwrap();
+    assert_eq!(plan.resulting_event_id, "g_master");
+    assert_eq!(plan.upsert_events.len(), 1);
+    assert_eq!(plan.soft_delete_event_ids.len(), 2);
+
+    let updated = db.get_event("g_master").unwrap().unwrap();
+    assert_eq!(updated.summary, "Weekly sync");
+    assert_eq!(updated.rrule, None);
+    assert!(updated.exdate.is_empty());
+    assert!(updated.rdate.is_empty());
+    assert_eq!(updated.recurring_event_id, None);
+    assert_eq!(updated.original_start_time, None);
+    assert!(!updated.use_default_reminders);
+    assert_eq!(updated.reminders_overrides, master.reminders_overrides);
+    assert_eq!(updated.start_at, "2026-12-13T09:00:00Z");
+    assert_eq!(updated.end_at, "2026-12-13T10:00:00Z");
+    assert_eq!(updated.status, EventStatus::Confirmed);
+    assert_eq!(updated.pending_send_updates, Some(SendUpdates::None));
+
+    assert!(db.get_event("g_exc_old").unwrap().is_none());
+    assert!(db.get_event("g_exc_future").unwrap().is_none());
+    let old_tomb = db.get_event_including_deleted("g_exc_old").unwrap().unwrap();
+    assert_eq!(old_tomb.status, EventStatus::Cancelled);
+    assert!(old_tomb.deleted_at.is_some());
+
+    let ops = db.list_pending_sync_ops().unwrap();
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].entity_id, "g_master");
+    assert_eq!(ops[0].action, SyncQueueAction::Patch);
+    let payload: serde_json::Value = serde_json::from_str(&ops[0].payload_json).unwrap();
+    assert!(payload["event"]["rrule"].is_null());
+    assert_eq!(payload["event"]["exdate"], serde_json::json!([]));
+    assert_eq!(payload["event"]["rdate"], serde_json::json!([]));
+    assert!(payload["event"]["recurringEventId"].is_null());
+    assert_eq!(payload["sendUpdates"], "none");
+}
+
+#[test]
+fn skip_event_occurrence_appends_timed_exdate_idempotently_and_queues_patch() {
+    let db = Db::open_in_memory().unwrap();
+    let mut cal = sample_calendar("cal_google", "Primary", vec![], vec![]);
+    cal.provenance = Provenance::Google;
+    db.upsert_calendar(&cal).unwrap();
+    let mut cal_map = HashMap::new();
+    cal_map.insert(cal.id.clone(), cal.clone());
+
+    let mut master = sample_event(
+        "g_skip",
+        "cal_google",
+        "Weekly sync",
+        "2026-12-13T09:00:00Z",
+        "2026-12-13T10:00:00Z",
+    );
+    master.provenance = Provenance::Google;
+    master.start_tz = "UTC".into();
+    master.end_tz = "UTC".into();
+    master.rrule = Some("FREQ=WEEKLY;BYDAY=SU".into());
+    master.use_default_reminders = false;
+    master.reminders_overrides = vec![ReminderRule {
+        method: ReminderMethod::Popup,
+        minutes: 15,
+    }];
+    db.upsert_event(&master).unwrap();
+
+    let from = Utc.with_ymd_and_hms(2026, 12, 12, 0, 0, 0).unwrap();
+    let to = Utc.with_ymd_and_hms(2026, 12, 28, 0, 0, 0).unwrap();
+    let before = expand_events(&[master.clone()], &[], &cal_map, from, to, chrono_tz::UTC);
+    assert_eq!(before.len(), 3);
+
+    let first = db
+        .skip_event_occurrence_atomically("g_skip", "2026-12-20T09:00:00Z", None)
+        .unwrap();
+    assert_eq!(first.resulting_event_id, "g_skip");
+    assert_eq!(first.upsert_events.len(), 1);
+    assert_eq!(first.queue_ops.len(), 1);
+
+    let updated = db.get_event("g_skip").unwrap().unwrap();
+    assert_eq!(updated.exdate, vec!["20261220T090000Z".to_string()]);
+    assert_eq!(updated.rrule.as_deref(), Some("FREQ=WEEKLY;BYDAY=SU"));
+    assert!(!updated.use_default_reminders);
+    assert_eq!(updated.reminders_overrides, master.reminders_overrides);
+
+    let ops = db.list_pending_sync_ops().unwrap();
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].entity_id, "g_skip");
+    assert_eq!(ops[0].action, SyncQueueAction::Patch);
+    let payload: serde_json::Value = serde_json::from_str(&ops[0].payload_json).unwrap();
+    assert_eq!(
+        payload["event"]["exdate"],
+        serde_json::json!(["20261220T090000Z"])
+    );
+    assert_eq!(payload["event"]["rrule"], "FREQ=WEEKLY;BYDAY=SU");
+
+    let after = expand_events(&[updated.clone()], &[], &cal_map, from, to, chrono_tz::UTC);
+    let starts: Vec<&str> = after.iter().map(|i| i.start_at.as_str()).collect();
+    assert_eq!(
+        starts,
+        vec!["2026-12-13T09:00:00Z", "2026-12-27T09:00:00Z"]
+    );
+    assert!(!starts.contains(&"2026-12-20T09:00:00Z"));
+
+    // A duplicate skip is a no-op and must not queue another patch.
+    let duplicate = db
+        .skip_event_occurrence_atomically("g_skip", "2026-12-20T09:00:00Z", None)
+        .unwrap();
+    assert!(duplicate.upsert_events.is_empty());
+    assert!(duplicate.queue_ops.is_empty());
+    assert_eq!(db.list_pending_sync_ops().unwrap().len(), 1);
+
+    // A differently spelled EXDATE spelling is recognised as the same instant.
+    let mut spelled = master.clone();
+    spelled.id = "g_spelled".into();
+    spelled.exdate = vec!["2026-12-20T09:00:00Z".into()];
+    db.upsert_event(&spelled).unwrap();
+    let noop = db
+        .skip_event_occurrence_atomically("g_spelled", "2026-12-20T09:00:00Z", Some(SendUpdates::All))
+        .unwrap();
+    assert!(noop.upsert_events.is_empty());
+    assert!(noop.queue_ops.is_empty());
+}
+
+#[test]
+fn skip_event_occurrence_all_day_writes_date_token_and_hides_only_that_date() {
+    let db = Db::open_in_memory().unwrap();
+    let mut cal = sample_calendar("cal_google", "Primary", vec![], vec![]);
+    cal.provenance = Provenance::Google;
+    db.upsert_calendar(&cal).unwrap();
+    let mut cal_map = HashMap::new();
+    cal_map.insert(cal.id.clone(), cal.clone());
+
+    let mut master = sample_event(
+        "g_ad_skip",
+        "cal_google",
+        "Monthly all-day",
+        "2026-01-15",
+        "2026-01-16",
+    );
+    master.provenance = Provenance::Google;
+    master.is_all_day = true;
+    master.start_tz = "UTC".into();
+    master.end_tz = "UTC".into();
+    master.rrule = Some("FREQ=MONTHLY;BYMONTHDAY=15".into());
+    db.upsert_event(&master).unwrap();
+
+    let from = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let to = Utc.with_ymd_and_hms(2026, 4, 30, 0, 0, 0).unwrap();
+    let before = expand_events(&[master.clone()], &[], &cal_map, from, to, chrono_tz::UTC);
+    assert_eq!(before.len(), 4);
+
+    let plan = db
+        .skip_event_occurrence_atomically("g_ad_skip", "2026-03-15", None)
+        .unwrap();
+    assert_eq!(plan.upsert_events.len(), 1);
+    assert_eq!(plan.queue_ops.len(), 1);
+    let updated = db.get_event("g_ad_skip").unwrap().unwrap();
+    assert_eq!(updated.exdate, vec!["20260315".to_string()]);
+    assert_eq!(updated.rrule.as_deref(), Some("FREQ=MONTHLY;BYMONTHDAY=15"));
+    let payload: serde_json::Value =
+        serde_json::from_str(&plan.queue_ops[0].payload_json).unwrap();
+    assert_eq!(payload["event"]["exdate"], serde_json::json!(["20260315"]));
+
+    let after = expand_events(&[updated.clone()], &[], &cal_map, from, to, chrono_tz::UTC);
+    let starts: Vec<&str> = after.iter().map(|i| i.start_at.as_str()).collect();
+    assert_eq!(
+        starts,
+        vec!["2026-01-15", "2026-02-15", "2026-04-15"]
+    );
+
+    let duplicate = db
+        .skip_event_occurrence_atomically("g_ad_skip", "2026-03-15", None)
+        .unwrap();
+    assert!(duplicate.upsert_events.is_empty());
+    assert!(duplicate.queue_ops.is_empty());
+}
+
+#[test]
+fn end_series_from_occurrence_truncates_rrule_filters_exdates_and_tombstones_future_exceptions() {
+    let db = Db::open_in_memory().unwrap();
+    let mut cal = sample_calendar("cal_google", "Primary", vec![], vec![]);
+    cal.provenance = Provenance::Google;
+    db.upsert_calendar(&cal).unwrap();
+    let mut cal_map = HashMap::new();
+    cal_map.insert(cal.id.clone(), cal.clone());
+
+    let mut master = sample_event(
+        "g_end",
+        "cal_google",
+        "Bi-weekly sync",
+        "2026-12-13T09:00:00Z",
+        "2026-12-13T10:00:00Z",
+    );
+    master.provenance = Provenance::Google;
+    master.start_tz = "UTC".into();
+    master.end_tz = "UTC".into();
+    master.rrule = Some("FREQ=WEEKLY;INTERVAL=2;BYDAY=SU;UNTIL=20261231T000000Z".into());
+    master.exdate = vec![
+        "2026-12-19T09:00:00Z".into(),
+        "2026-12-27T09:00:00Z".into(),
+    ];
+    master.rdate = vec![
+        "2026-12-14T09:00:00Z".into(),
+        "2027-01-10T09:00:00Z".into(),
+    ];
+    db.upsert_event(&master).unwrap();
+
+    let mut old_exc = master.clone();
+    old_exc.id = "g_end_exc_old".into();
+    old_exc.rrule = None;
+    old_exc.exdate.clear();
+    old_exc.rdate.clear();
+    old_exc.recurring_event_id = Some("g_end".into());
+    old_exc.original_start_time = Some("2026-12-13T09:00:00Z".into());
+    db.upsert_event(&old_exc).unwrap();
+
+    let mut future_exc = old_exc.clone();
+    future_exc.id = "g_end_exc_future".into();
+    future_exc.start_at = "2026-12-27T09:00:00Z".into();
+    future_exc.end_at = "2026-12-27T10:00:00Z".into();
+    future_exc.original_start_time = Some("2026-12-27T09:00:00Z".into());
+    db.upsert_event(&future_exc).unwrap();
+
+    let plan = db
+        .end_series_event_atomically("g_end", "2026-12-20T09:00:00Z", None)
+        .unwrap();
+    assert_eq!(plan.resulting_event_id, "g_end");
+    assert_eq!(plan.upsert_events.len(), 1);
+    assert_eq!(plan.soft_delete_event_ids, vec!["g_end_exc_future".to_string()]);
+
+    let updated = db.get_event("g_end").unwrap().unwrap();
+    assert_eq!(
+        updated.rrule.as_deref(),
+        Some("FREQ=WEEKLY;INTERVAL=2;BYDAY=SU;UNTIL=20261220T085959Z")
+    );
+    assert_eq!(updated.exdate, vec!["2026-12-19T09:00:00Z".to_string()]);
+    assert_eq!(updated.rdate, vec!["2026-12-14T09:00:00Z".to_string()]);
+
+    assert!(db.get_event("g_end_exc_old").unwrap().is_some());
+    assert!(db.get_event("g_end_exc_future").unwrap().is_none());
+    let tomb = db
+        .get_event_including_deleted("g_end_exc_future")
+        .unwrap()
+        .unwrap();
+    assert_eq!(tomb.status, EventStatus::Cancelled);
+    assert!(tomb.deleted_at.is_some());
+
+    let ops = db.list_pending_sync_ops().unwrap();
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].entity_id, "g_end");
+    assert_eq!(ops[0].action, SyncQueueAction::Patch);
+    let payload: serde_json::Value = serde_json::from_str(&ops[0].payload_json).unwrap();
+    assert_eq!(
+        payload["event"]["rrule"],
+        "FREQ=WEEKLY;INTERVAL=2;BYDAY=SU;UNTIL=20261220T085959Z"
+    );
+    assert_eq!(
+        payload["event"]["exdate"],
+        serde_json::json!(["2026-12-19T09:00:00Z"])
+    );
+    assert_eq!(
+        payload["event"]["rdate"],
+        serde_json::json!(["2026-12-14T09:00:00Z"])
+    );
+
+    let from = Utc.with_ymd_and_hms(2026, 12, 12, 0, 0, 0).unwrap();
+    let to = Utc.with_ymd_and_hms(2026, 12, 31, 0, 0, 0).unwrap();
+    let after = expand_events(&[updated.clone()], &[], &cal_map, from, to, chrono_tz::UTC);
+    let starts: Vec<&str> = after.iter().map(|i| i.start_at.as_str()).collect();
+    assert!(starts.contains(&"2026-12-13T09:00:00Z"));
+    assert!(starts.contains(&"2026-12-14T09:00:00Z"));
+    assert!(starts.iter().all(|s| *s < "2026-12-20T09:00:00Z"));
+}
+
+#[test]
+fn end_series_preserves_count_and_interval_tokens() {
+    let db = Db::open_in_memory().unwrap();
+    db.upsert_calendar(&sample_calendar("cal_local", "Local", vec![], vec![]))
+        .unwrap();
+    let mut master = sample_event(
+        "g_count",
+        "cal_local",
+        "Counted daily",
+        "2026-12-13T09:00:00Z",
+        "2026-12-13T10:00:00Z",
+    );
+    master.start_tz = "UTC".into();
+    master.end_tz = "UTC".into();
+    master.rrule = Some("FREQ=DAILY;COUNT=5".into());
+    db.upsert_event(&master).unwrap();
+
+    let plan = db
+        .end_series_event_atomically("g_count", "2026-12-14T09:00:00Z", None)
+        .unwrap();
+    let updated = db.get_event("g_count").unwrap().unwrap();
+    assert_eq!(
+        updated.rrule.as_deref(),
+        Some("FREQ=DAILY;COUNT=5;UNTIL=20261214T085959Z")
+    );
+    assert!(plan.queue_ops.is_empty());
+}
+
+#[test]
+fn end_series_all_day_writes_date_until_and_filters_date_exdates() {
+    let db = Db::open_in_memory().unwrap();
+    let mut cal = sample_calendar("cal_google", "Primary", vec![], vec![]);
+    cal.provenance = Provenance::Google;
+    db.upsert_calendar(&cal).unwrap();
+    let mut cal_map = HashMap::new();
+    cal_map.insert(cal.id.clone(), cal.clone());
+
+    let mut master = sample_event(
+        "g_ad_end",
+        "cal_google",
+        "Monthly all-day",
+        "2026-01-15",
+        "2026-01-16",
+    );
+    master.provenance = Provenance::Google;
+    master.is_all_day = true;
+    master.start_tz = "UTC".into();
+    master.end_tz = "UTC".into();
+    master.rrule = Some("FREQ=MONTHLY;BYMONTHDAY=15;UNTIL=20261215".into());
+    master.exdate = vec!["2026-03-15".into(), "20260415".into()];
+    master.rdate = vec!["20260220".into(), "20260520".into()];
+    db.upsert_event(&master).unwrap();
+
+    let plan = db
+        .end_series_event_atomically("g_ad_end", "2026-04-15", None)
+        .unwrap();
+    let updated = db.get_event("g_ad_end").unwrap().unwrap();
+    assert_eq!(
+        updated.rrule.as_deref(),
+        Some("FREQ=MONTHLY;BYMONTHDAY=15;UNTIL=20260414")
+    );
+    assert_eq!(updated.exdate, vec!["2026-03-15".to_string()]);
+    assert_eq!(updated.rdate, vec!["20260220".to_string()]);
+    let payload: serde_json::Value =
+        serde_json::from_str(&plan.queue_ops[0].payload_json).unwrap();
+    assert_eq!(payload["event"]["exdate"], serde_json::json!(["2026-03-15"]));
+    assert_eq!(payload["event"]["rdate"], serde_json::json!(["20260220"]));
+
+    let from = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let to = Utc.with_ymd_and_hms(2026, 12, 31, 0, 0, 0).unwrap();
+    let after = expand_events(&[updated.clone()], &[], &cal_map, from, to, chrono_tz::UTC);
+    let starts: Vec<&str> = after.iter().map(|i| i.start_at.as_str()).collect();
+    assert_eq!(starts, vec!["2026-01-15", "2026-02-15", "2026-02-20"]);
+    assert!(starts.iter().all(|s| *s < "2026-04-15"));
+}
+
+#[test]
+fn event_ops_validate_occurrence_suffix_nonrecurring_permissions_and_readonly() {
+    let db = Db::open_in_memory().unwrap();
+    let mut cal = sample_calendar("cal_main", "Main", vec![], vec![]);
+    cal.provenance = Provenance::Google;
+    db.upsert_calendar(&cal).unwrap();
+    let mut ro = sample_calendar("cal_ro", "Read-only", vec![], vec![]);
+    ro.provenance = Provenance::Google;
+    ro.access_role = AccessRole::Reader;
+    db.upsert_calendar(&ro).unwrap();
+
+    let mut master = sample_event(
+        "g_master",
+        "cal_main",
+        "Series",
+        "2026-12-13T09:00:00Z",
+        "2026-12-13T10:00:00Z",
+    );
+    master.provenance = Provenance::Google;
+    master.start_tz = "UTC".into();
+    master.end_tz = "UTC".into();
+    master.rrule = Some("FREQ=DAILY;COUNT=3".into());
+    db.upsert_event(&master).unwrap();
+
+    let mut oneoff = sample_event(
+        "g_oneoff",
+        "cal_main",
+        "One-off",
+        "2026-12-13T09:00:00Z",
+        "2026-12-13T10:00:00Z",
+    );
+    oneoff.provenance = Provenance::Google;
+    db.upsert_event(&oneoff).unwrap();
+
+    let mut ro_ev = sample_event(
+        "g_ro",
+        "cal_ro",
+        "Read only",
+        "2026-12-13T09:00:00Z",
+        "2026-12-13T10:00:00Z",
+    );
+    ro_ev.provenance = Provenance::Google;
+    ro_ev.start_tz = "UTC".into();
+    ro_ev.rrule = Some("FREQ=DAILY".into());
+    db.upsert_event(&ro_ev).unwrap();
+
+    assert_eq!(
+        db.duplicate_event_atomically("g_master", "  ").unwrap_err().code,
+        AppErrorCode::Validation
+    );
+    assert_eq!(
+        db.duplicate_event_atomically("missing", "(copy)").unwrap_err().code,
+        AppErrorCode::NotFound
+    );
+    assert_eq!(
+        db.duplicate_event_atomically("g_ro", "(copy)").unwrap_err().code,
+        AppErrorCode::Forbidden
+    );
+
+    assert_eq!(
+        db.make_one_off_event_atomically("g_oneoff", None).unwrap_err().code,
+        AppErrorCode::Validation
+    );
+    assert_eq!(
+        db.skip_event_occurrence_atomically("g_oneoff", "2026-12-13T09:00:00Z", None)
+            .unwrap_err()
+            .code,
+        AppErrorCode::Validation
+    );
+    assert_eq!(
+        db.end_series_event_atomically("g_oneoff", "2026-12-13T09:00:00Z", None)
+            .unwrap_err()
+            .code,
+        AppErrorCode::Validation
+    );
+
+    assert_eq!(
+        db.skip_event_occurrence_atomically("g_master", "   ", None).unwrap_err().code,
+        AppErrorCode::Validation
+    );
+    assert_eq!(
+        db.skip_event_occurrence_atomically("g_master", "not-a-timestamp", None)
+            .unwrap_err()
+            .code,
+        AppErrorCode::Validation
+    );
+    assert_eq!(
+        db.skip_event_occurrence_atomically("g_master", "2026-12-12T09:00:00Z", None)
+            .unwrap_err()
+            .code,
+        AppErrorCode::Validation
+    );
+    assert_eq!(
+        db.end_series_event_atomically("g_master", "not-a-timestamp", None)
+            .unwrap_err()
+            .code,
+        AppErrorCode::Validation
+    );
+    assert_eq!(
+        db.end_series_event_atomically("g_master", "2026-12-12T09:00:00Z", None)
+            .unwrap_err()
+            .code,
+        AppErrorCode::Validation
+    );
+
+    assert_eq!(
+        db.skip_event_occurrence_atomically("g_ro", "2026-12-14T09:00:00Z", None)
+            .unwrap_err()
+            .code,
+        AppErrorCode::Forbidden
+    );
+    assert_eq!(
+        db.end_series_event_atomically("g_ro", "2026-12-14T09:00:00Z", None)
+            .unwrap_err()
+            .code,
+        AppErrorCode::Forbidden
+    );
+    assert_eq!(
+        db.make_one_off_event_atomically("g_ro", None).unwrap_err().code,
+        AppErrorCode::Forbidden
+    );
+
+    assert_eq!(
+        db.skip_event_occurrence_atomically("missing", "2026-12-13T09:00:00Z", None)
+            .unwrap_err()
+            .code,
+        AppErrorCode::NotFound
+    );
+    assert_eq!(
+        db.end_series_event_atomically("missing", "2026-12-13T09:00:00Z", None)
+            .unwrap_err()
+            .code,
+        AppErrorCode::NotFound
+    );
+    assert_eq!(
+        db.make_one_off_event_atomically("missing", None).unwrap_err().code,
+        AppErrorCode::NotFound
+    );
+
+    let mut guest = sample_event(
+        "g_guest",
+        "cal_main",
+        "Invited",
+        "2026-12-13T09:00:00Z",
+        "2026-12-13T10:00:00Z",
+    );
+    guest.provenance = Provenance::Google;
+    guest.start_tz = "UTC".into();
+    guest.end_tz = "UTC".into();
+    guest.rrule = Some("FREQ=DAILY".into());
+    guest.is_organizer = false;
+    guest.guests_can_modify = false;
+    db.upsert_event(&guest).unwrap();
+    assert_eq!(
+        db.skip_event_occurrence_atomically("g_guest", "2026-12-14T09:00:00Z", None)
+            .unwrap_err()
+            .code,
+        AppErrorCode::Forbidden
+    );
+    assert_eq!(
+        db.end_series_event_atomically("g_guest", "2026-12-14T09:00:00Z", None)
+            .unwrap_err()
+            .code,
+        AppErrorCode::Forbidden
+    );
+    assert_eq!(
+        db.make_one_off_event_atomically("g_guest", None).unwrap_err().code,
+        AppErrorCode::Forbidden
+    );
+
+    let mut ad = sample_event(
+        "g_ad_invalid",
+        "cal_main",
+        "All day",
+        "2026-01-15",
+        "2026-01-16",
+    );
+    ad.provenance = Provenance::Google;
+    ad.is_all_day = true;
+    ad.start_tz = "UTC".into();
+    ad.end_tz = "UTC".into();
+    ad.rrule = Some("FREQ=MONTHLY;BYMONTHDAY=15".into());
+    db.upsert_event(&ad).unwrap();
+    assert_eq!(
+        db.skip_event_occurrence_atomically("g_ad_invalid", "not-a-date", None)
+            .unwrap_err()
+            .code,
+        AppErrorCode::Validation
+    );
+    assert_eq!(
+        db.skip_event_occurrence_atomically("g_ad_invalid", "2025-01-15", None)
+            .unwrap_err()
+            .code,
+        AppErrorCode::Validation
+    );
+    assert_eq!(
+        db.end_series_event_atomically("g_ad_invalid", "not-a-date", None)
+            .unwrap_err()
+            .code,
+        AppErrorCode::Validation
+    );
+}
+
+#[test]
 fn db_demo_seed_is_bilingual_with_expected_calendars_and_idempotent() {
     let db = Db::open_in_memory().expect("open db");
     let now = Utc.with_ymd_and_hms(2026, 12, 2, 7, 0, 0).unwrap();

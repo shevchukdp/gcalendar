@@ -1,4 +1,4 @@
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Duration, LocalResult, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use serde_json::json;
 use uuid::Uuid;
@@ -350,6 +350,438 @@ fn event_to_sync_payload_with_source(ev: &EventRecord, source_calendar_id: Optio
 
 fn event_to_sync_payload(ev: &EventRecord) -> String {
     event_to_sync_payload_with_source(ev, None)
+}
+
+fn ensure_schedule_edit_permission(master: &EventRecord) -> Result<(), AppError> {
+    if master.is_organizer || master.guests_can_modify {
+        Ok(())
+    } else {
+        Err(AppError::forbidden(
+            "Only organizer can modify schedule or details of this event",
+        ))
+    }
+}
+
+fn resolve_series_master<'a>(
+    target: &'a EventRecord,
+    maybe_master: Option<&'a EventRecord>,
+) -> Result<&'a EventRecord, AppError> {
+    if target.recurring_event_id.is_some() {
+        maybe_master.ok_or_else(|| AppError::not_found("Recurring master not found"))
+    } else {
+        Ok(target)
+    }
+}
+
+fn parse_exdate_token(raw: &str, ev_tz: Tz) -> Option<DateTime<Utc>> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(t) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if t.len() == 16 && t.ends_with('Z') {
+        let naive = NaiveDateTime::parse_from_str(&t[..15], "%Y%m%dT%H%M%S").ok()?;
+        return Some(naive.and_utc());
+    }
+    if t.len() == 15 {
+        let naive = NaiveDateTime::parse_from_str(t, "%Y%m%dT%H%M%S").ok()?;
+        let local = match ev_tz.from_local_datetime(&naive) {
+            LocalResult::Single(d) => d,
+            LocalResult::Ambiguous(early, _) => early,
+            LocalResult::None => return None,
+        };
+        return Some(local.with_timezone(&Utc));
+    }
+    if t.len() == 8 && t.chars().all(|c| c.is_ascii_digit()) {
+        let date = NaiveDate::parse_from_str(t, "%Y%m%d").ok()?;
+        return Some(date.and_hms_opt(0, 0, 0)?.and_utc());
+    }
+    if t.len() == 10 {
+        let date = NaiveDate::parse_from_str(t, "%Y-%m-%d").ok()?;
+        return Some(date.and_hms_opt(0, 0, 0)?.and_utc());
+    }
+    None
+}
+
+fn canonical_occurrence_start(
+    instance_start: Option<&str>,
+    target: &EventRecord,
+    master: &EventRecord,
+) -> Result<String, AppError> {
+    let raw = match instance_start {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(AppError::validation("instanceStart is required"));
+            }
+            trimmed
+        }
+        None => target
+            .original_start_time
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AppError::validation("instanceStart is required"))?,
+    };
+    if master.is_all_day {
+        let date_raw = raw.get(..10).unwrap_or(raw);
+        let date = NaiveDate::parse_from_str(date_raw, "%Y-%m-%d")
+            .map_err(|_| AppError::validation("Invalid all-day occurrence date"))?;
+        let master_start = NaiveDate::parse_from_str(
+            master.start_at.get(..10).unwrap_or(&master.start_at),
+            "%Y-%m-%d",
+        )
+        .map_err(|_| AppError::validation("Invalid all-day series start"))?;
+        if date < master_start {
+            return Err(AppError::validation("Occurrence is before series start"));
+        }
+        Ok(date.format("%Y-%m-%d").to_string())
+    } else {
+        let dt = parse_rfc3339_utc(raw)
+            .ok_or_else(|| AppError::validation("Invalid RFC 3339 occurrence timestamp"))?;
+        let master_start = parse_rfc3339_utc(&master.start_at)
+            .ok_or_else(|| AppError::validation("Invalid series start timestamp"))?;
+        if dt < master_start {
+            return Err(AppError::validation("Occurrence is before series start"));
+        }
+        Ok(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+    }
+}
+
+fn close_rrule_until_preserving_tokens(rrule: &str, cutoff_until: &str) -> String {
+    let cleaned = strip_rrule_prefix(rrule);
+    let mut parts: Vec<String> = cleaned
+        .split(';')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !s.to_ascii_uppercase().starts_with("UNTIL="))
+        .map(str::to_string)
+        .collect();
+    parts.push(format!("UNTIL={cutoff_until}"));
+    parts.join(";")
+}
+
+fn token_is_before_cut(raw: &str, occ_key: &str, master: &EventRecord, ev_tz: Tz) -> bool {
+    if master.is_all_day {
+        match parse_exdate_token(raw, chrono_tz::UTC) {
+            Some(dt) => dt.format("%Y-%m-%d").to_string().as_str() < occ_key,
+            None => true,
+        }
+    } else {
+        let Some(cut) = parse_rfc3339_utc(occ_key) else {
+            return true;
+        };
+        match parse_exdate_token(raw, ev_tz) {
+            Some(dt) => dt < cut,
+            None => true,
+        }
+    }
+}
+
+fn duplicate_event_start_end(target: &EventRecord) -> Result<(String, String), AppError> {
+    if target.is_all_day {
+        let start_raw = target.start_at.get(..10).unwrap_or(&target.start_at);
+        let end_raw = target.end_at.get(..10).unwrap_or(&target.end_at);
+        let start_date = NaiveDate::parse_from_str(start_raw, "%Y-%m-%d")
+            .map_err(|_| AppError::validation("Invalid all-day event start"))?;
+        let end_date = NaiveDate::parse_from_str(end_raw, "%Y-%m-%d")
+            .map_err(|_| AppError::validation("Invalid all-day event end"))?;
+        let shifted = gcalendar_core::recurrence::duplicate_shift(
+            start_date.and_hms_opt(0, 0, 0).expect("valid midnight").and_utc(),
+            target.rrule.as_deref(),
+        );
+        let shifted_date = shifted.date_naive();
+        let span_days = (end_date - start_date).num_days().max(0);
+        let shifted_end = shifted_date + Duration::days(span_days);
+        Ok((
+            shifted_date.format("%Y-%m-%d").to_string(),
+            shifted_end.format("%Y-%m-%d").to_string(),
+        ))
+    } else {
+        let start = parse_rfc3339_utc(&target.start_at)
+            .ok_or_else(|| AppError::validation("Invalid event start timestamp"))?;
+        let end = parse_rfc3339_utc(&target.end_at)
+            .ok_or_else(|| AppError::validation("Invalid event end timestamp"))?;
+        let shifted = gcalendar_core::recurrence::duplicate_shift(start, target.rrule.as_deref());
+        let duration = (end - start).max(Duration::zero());
+        let shifted_end = shifted + duration;
+        Ok((
+            shifted.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            shifted_end.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        ))
+    }
+}
+
+/// 0.10.0/0.16.0 overlay: duplicate an event under a fresh unique id. Copies
+/// every field (reminders, attendees, RRULE/EXDATE/RDATE and conference data)
+/// while resetting identity, shifts the start by one recurrence unit and
+/// preserves the duration; Google-provenance copies queue a full-fidelity
+/// `create` outbox op.
+pub fn plan_event_duplicate(
+    target: &EventRecord,
+    new_id: &str,
+    title_suffix: &str,
+    now_iso: &str,
+) -> Result<SplitPlan, AppError> {
+    let suffix = title_suffix.trim();
+    if suffix.is_empty() {
+        return Err(AppError::validation("titleSuffix is required"));
+    }
+    if new_id.trim().is_empty() {
+        return Err(AppError::validation("Duplicate event id is required"));
+    }
+    if new_id == target.id {
+        return Err(AppError::validation("Duplicate event id must be unique"));
+    }
+    let (start_at, end_at) = duplicate_event_start_end(target)?;
+    let summary = if target.summary.trim().is_empty() {
+        suffix.to_string()
+    } else {
+        format!("{} {}", target.summary, suffix)
+    };
+    let mut copy = target.clone();
+    copy.id = new_id.to_string();
+    copy.summary = summary;
+    copy.start_at = start_at;
+    copy.end_at = end_at;
+    copy.ical_uid = None;
+    copy.etag = None;
+    copy.recurring_event_id = None;
+    copy.original_start_time = None;
+    copy.deleted_at = None;
+    copy.updated_at = now_iso.to_string();
+
+    let mut queue_ops = Vec::new();
+    if copy.provenance == Provenance::Google {
+        queue_ops.push(NewSyncQueueOp {
+            txn_group_id: Uuid::new_v4().to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Event,
+            entity_id: copy.id.clone(),
+            action: SyncQueueAction::Create,
+            payload_json: event_to_sync_payload(&copy),
+        });
+    }
+    Ok(SplitPlan {
+        upsert_events: vec![copy],
+        soft_delete_event_ids: Vec::new(),
+        queue_ops,
+        resulting_event_id: new_id.to_string(),
+    })
+}
+
+/// 0.16.0 overlay: convert a series master (or any series occurrence) into a
+/// plain one-off — clears RRULE, EXDATE/RDATE and series identity, keeps every
+/// other field, tombstones linked exception rows and queues a full-fidelity
+/// patch for Google-provenance masters.
+pub fn plan_event_make_one_off(
+    target: &EventRecord,
+    maybe_master: Option<&EventRecord>,
+    all_exceptions: &[EventRecord],
+    send_updates: Option<SendUpdates>,
+    now_iso: &str,
+) -> Result<SplitPlan, AppError> {
+    let master = resolve_series_master(target, maybe_master)?;
+    ensure_schedule_edit_permission(master)?;
+    if master.rrule.is_none() {
+        return Err(AppError::validation("Event is not recurring"));
+    }
+    let mut updated = master.clone();
+    updated.rrule = None;
+    updated.exdate.clear();
+    updated.rdate.clear();
+    updated.recurring_event_id = None;
+    updated.original_start_time = None;
+    if let Some(su) = send_updates {
+        updated.pending_send_updates = Some(su);
+    }
+    updated.updated_at = now_iso.to_string();
+
+    let soft_delete_event_ids = all_exceptions
+        .iter()
+        .filter(|ex| ex.deleted_at.is_none())
+        .map(|ex| ex.id.clone())
+        .collect::<Vec<_>>();
+    let queue_ops = if updated.provenance == Provenance::Google {
+        vec![NewSyncQueueOp {
+            txn_group_id: Uuid::new_v4().to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Event,
+            entity_id: updated.id.clone(),
+            action: SyncQueueAction::Patch,
+            payload_json: event_to_sync_payload(&updated),
+        }]
+    } else {
+        Vec::new()
+    };
+    let resulting_event_id = updated.id.clone();
+    Ok(SplitPlan {
+        upsert_events: vec![updated],
+        soft_delete_event_ids,
+        queue_ops,
+        resulting_event_id,
+    })
+}
+
+/// 0.9.0 overlay: skip a single occurrence by appending its EXDATE token
+/// (DATE for all-day, UTC DATE-TIME for timed). Idempotent across accepted
+/// EXDATE spellings; an already-excluded instant returns an empty plan.
+pub fn plan_event_skip_occurrence(
+    target: &EventRecord,
+    maybe_master: Option<&EventRecord>,
+    instance_start: Option<&str>,
+    send_updates: Option<SendUpdates>,
+    now_iso: &str,
+) -> Result<SplitPlan, AppError> {
+    let master = resolve_series_master(target, maybe_master)?;
+    ensure_schedule_edit_permission(master)?;
+    if master.rrule.is_none() {
+        return Err(AppError::validation("Event is not recurring"));
+    }
+    let occ_key = canonical_occurrence_start(instance_start, target, master)?;
+    let ev_tz: Tz = if master.is_all_day {
+        chrono_tz::UTC
+    } else {
+        master.start_tz.parse().unwrap_or(chrono_tz::UTC)
+    };
+    let occ_utc = parse_rfc3339_utc(&occ_key);
+    let already_excluded = master.exdate.iter().any(|raw| {
+        if master.is_all_day {
+            parse_exdate_token(raw, chrono_tz::UTC)
+                .map(|dt| dt.format("%Y-%m-%d").to_string() == occ_key)
+                .unwrap_or(false)
+        } else {
+            occ_utc
+                .and_then(|occ| parse_exdate_token(raw, ev_tz).map(|dt| dt == occ))
+                .unwrap_or(false)
+        }
+    });
+    if already_excluded {
+        return Ok(SplitPlan {
+            upsert_events: Vec::new(),
+            soft_delete_event_ids: Vec::new(),
+            queue_ops: Vec::new(),
+            resulting_event_id: master.id.clone(),
+        });
+    }
+    let token = if master.is_all_day {
+        NaiveDate::parse_from_str(&occ_key, "%Y-%m-%d")
+            .expect("validated all-day date")
+            .format("%Y%m%d")
+            .to_string()
+    } else {
+        parse_rfc3339_utc(&occ_key)
+            .expect("validated RFC 3339 timestamp")
+            .format("%Y%m%dT%H%M%SZ")
+            .to_string()
+    };
+    let mut updated = master.clone();
+    updated.exdate.push(token);
+    if let Some(su) = send_updates {
+        updated.pending_send_updates = Some(su);
+    }
+    updated.updated_at = now_iso.to_string();
+
+    let queue_ops = if updated.provenance == Provenance::Google {
+        vec![NewSyncQueueOp {
+            txn_group_id: Uuid::new_v4().to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Event,
+            entity_id: updated.id.clone(),
+            action: SyncQueueAction::Patch,
+            payload_json: event_to_sync_payload(&updated),
+        }]
+    } else {
+        Vec::new()
+    };
+    let resulting_event_id = updated.id.clone();
+    Ok(SplitPlan {
+        upsert_events: vec![updated],
+        soft_delete_event_ids: Vec::new(),
+        queue_ops,
+        resulting_event_id,
+    })
+}
+
+/// 0.9.0 overlay: close the series exclusively before `instance_start`
+/// (timed UNTIL = cut - 1s, all-day DATE UNTIL = cut date - 1 day), preserve
+/// other RRULE tokens, drop EXDATE/RDATE on or after the cut and tombstone
+/// exceptions on or after the cut.
+pub fn plan_event_end_series(
+    target: &EventRecord,
+    maybe_master: Option<&EventRecord>,
+    all_exceptions: &[EventRecord],
+    instance_start: Option<&str>,
+    send_updates: Option<SendUpdates>,
+    now_iso: &str,
+) -> Result<SplitPlan, AppError> {
+    let master = resolve_series_master(target, maybe_master)?;
+    ensure_schedule_edit_permission(master)?;
+    let rrule_raw = master
+        .rrule
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::validation("Event is not recurring"))?;
+    let occ_key = canonical_occurrence_start(instance_start, target, master)?;
+    let cutoff_until = compute_cutoff_until(&occ_key, master.is_all_day)?;
+    let ev_tz: Tz = if master.is_all_day {
+        chrono_tz::UTC
+    } else {
+        master.start_tz.parse().unwrap_or(chrono_tz::UTC)
+    };
+
+    let mut updated = master.clone();
+    updated.rrule = Some(close_rrule_until_preserving_tokens(rrule_raw, &cutoff_until));
+    updated.exdate = master
+        .exdate
+        .iter()
+        .filter(|raw| token_is_before_cut(raw, &occ_key, master, ev_tz))
+        .cloned()
+        .collect();
+    updated.rdate = master
+        .rdate
+        .iter()
+        .filter(|raw| token_is_before_cut(raw, &occ_key, master, ev_tz))
+        .cloned()
+        .collect();
+    if let Some(su) = send_updates {
+        updated.pending_send_updates = Some(su);
+    }
+    updated.updated_at = now_iso.to_string();
+
+    let mut soft_delete_event_ids = Vec::new();
+    for ex in all_exceptions {
+        if ex.deleted_at.is_none()
+            && ex
+                .original_start_time
+                .as_deref()
+                .is_some_and(|o| is_on_or_after(o, &occ_key, master.is_all_day))
+        {
+            soft_delete_event_ids.push(ex.id.clone());
+        }
+    }
+
+    let queue_ops = if updated.provenance == Provenance::Google {
+        vec![NewSyncQueueOp {
+            txn_group_id: Uuid::new_v4().to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Event,
+            entity_id: updated.id.clone(),
+            action: SyncQueueAction::Patch,
+            payload_json: event_to_sync_payload(&updated),
+        }]
+    } else {
+        Vec::new()
+    };
+    let resulting_event_id = updated.id.clone();
+    Ok(SplitPlan {
+        upsert_events: vec![updated],
+        soft_delete_event_ids,
+        queue_ops,
+        resulting_event_id,
+    })
 }
 
 pub fn plan_event_update(

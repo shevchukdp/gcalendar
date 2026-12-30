@@ -10,6 +10,7 @@ pub use reminders::{
     validate_reminders, PopupTrigger, MAX_REMINDERS_PER_ENTITY, MAX_REMINDER_MINUTES,
 };
 pub use splitter::{
-    google_instance_id, plan_event_delete, plan_event_rsvp, plan_event_update,
+    google_instance_id, plan_event_delete, plan_event_duplicate, plan_event_end_series,
+    plan_event_make_one_off, plan_event_rsvp, plan_event_skip_occurrence, plan_event_update,
     truncate_rrule_until, SplitPlan,
 };

@@ -407,6 +407,146 @@ pub async fn delete_event(
 }
 
 #[tauri::command]
+pub async fn duplicate_event(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    event_id: String,
+    title_suffix: String,
+) -> Result<EventInstance, AppError> {
+    let plan = state.db.duplicate_event_atomically(&event_id, &title_suffix)?;
+
+    emit_data_changed(&app, &["events"], "duplicate_event");
+    let _ = state.desktop_tx.send(DesktopSignal::RefreshTaskbarAndReminders);
+    if !plan.queue_ops.is_empty() {
+        emit_sync_status(&app, &state);
+        let _ = state.sync_tx.send(SyncSignal::PushNow);
+    }
+
+    let resulting_id = state.db.resolve_event_id(&plan.resulting_event_id);
+    let dup = state
+        .db
+        .get_event(&resulting_id)?
+        .ok_or_else(|| AppError::internal("Duplicated event missing after save"))?;
+    let cal = state.db.get_calendar(&dup.calendar_id)?;
+    let is_recurring = dup.rrule.is_some() || dup.recurring_event_id.is_some();
+    let is_exception = dup.recurring_event_id.is_some();
+    Ok(build_event_instance(
+        &dup,
+        cal.as_ref(),
+        is_recurring,
+        is_exception,
+    ))
+}
+
+#[tauri::command]
+pub async fn make_one_off_event(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    event_id: String,
+    send_updates: Option<SendUpdates>,
+) -> Result<EventInstance, AppError> {
+    let plan = state.db.make_one_off_event_atomically(&event_id, send_updates)?;
+
+    emit_data_changed(&app, &["events"], "make_one_off_event");
+    let _ = state.desktop_tx.send(DesktopSignal::RefreshTaskbarAndReminders);
+    if !plan.queue_ops.is_empty() {
+        emit_sync_status(&app, &state);
+        let _ = state.sync_tx.send(SyncSignal::PushNow);
+    }
+
+    let resulting_id = state.db.resolve_event_id(&plan.resulting_event_id);
+    let updated = state
+        .db
+        .get_event(&resulting_id)?
+        .ok_or_else(|| AppError::internal("Updated event missing after make-one-off"))?;
+    let cal = state.db.get_calendar(&updated.calendar_id)?;
+    let is_recurring = updated.rrule.is_some() || updated.recurring_event_id.is_some();
+    let is_exception = updated.recurring_event_id.is_some();
+    Ok(build_event_instance(
+        &updated,
+        cal.as_ref(),
+        is_recurring,
+        is_exception,
+    ))
+}
+
+#[tauri::command]
+pub async fn skip_event_occurrence(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    event_id: String,
+    instance_start: String,
+    send_updates: Option<SendUpdates>,
+) -> Result<EventInstance, AppError> {
+    let plan = state.db.skip_event_occurrence_atomically(
+        &event_id,
+        &instance_start,
+        send_updates,
+    )?;
+
+    if !plan.upsert_events.is_empty() {
+        emit_data_changed(&app, &["events"], "skip_event_occurrence");
+        let _ = state.desktop_tx.send(DesktopSignal::RefreshTaskbarAndReminders);
+    }
+    if !plan.queue_ops.is_empty() {
+        emit_sync_status(&app, &state);
+        let _ = state.sync_tx.send(SyncSignal::PushNow);
+    }
+
+    let resulting_id = state.db.resolve_event_id(&plan.resulting_event_id);
+    let event = state
+        .db
+        .get_event(&resulting_id)?
+        .ok_or_else(|| AppError::internal("Event missing after skip"))?;
+    let cal = state.db.get_calendar(&event.calendar_id)?;
+    let is_recurring = event.rrule.is_some() || event.recurring_event_id.is_some();
+    let is_exception = event.recurring_event_id.is_some();
+    Ok(build_event_instance(
+        &event,
+        cal.as_ref(),
+        is_recurring,
+        is_exception,
+    ))
+}
+
+#[tauri::command]
+pub async fn end_series_event(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    event_id: String,
+    instance_start: String,
+    send_updates: Option<SendUpdates>,
+) -> Result<EventInstance, AppError> {
+    let plan = state.db.end_series_event_atomically(
+        &event_id,
+        &instance_start,
+        send_updates,
+    )?;
+
+    emit_data_changed(&app, &["events"], "end_series_event");
+    let _ = state.desktop_tx.send(DesktopSignal::RefreshTaskbarAndReminders);
+    if !plan.queue_ops.is_empty() {
+        emit_sync_status(&app, &state);
+        let _ = state.sync_tx.send(SyncSignal::PushNow);
+    }
+
+    let resulting_id = state.db.resolve_event_id(&plan.resulting_event_id);
+    let updated = state
+        .db
+        .get_event(&resulting_id)?
+        .ok_or_else(|| AppError::internal("Event missing after end-series"))?;
+    let cal = state.db.get_calendar(&updated.calendar_id)?;
+    let is_recurring = updated.rrule.is_some() || updated.recurring_event_id.is_some();
+    let is_exception = updated.recurring_event_id.is_some();
+    Ok(build_event_instance(
+        &updated,
+        cal.as_ref(),
+        is_recurring,
+        is_exception,
+    ))
+}
+
+#[tauri::command]
 pub async fn rsvp_event(
     app: AppHandle,
     state: State<'_, AppState>,
