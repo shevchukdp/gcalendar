@@ -1,4 +1,11 @@
-import type { CalendarView, Language, MeetingProvider } from '../types';
+import type {
+  BackupInspect,
+  BackupSummary,
+  CalendarView,
+  Language,
+  MeetingProvider,
+  RestoreSummary,
+} from '../types';
 import { idLocale, type LocaleDictionary } from './id';
 import { enLocale } from './en';
 import { ruLocale } from './ru';
@@ -354,5 +361,68 @@ export function getVisibleExportRange(
   const start = localMidnight(anchor);
   const last = new Date(anchor.getFullYear(), anchor.getMonth(), anchor.getDate() + 20, 0, 0, 0, 0);
   return { start, end: nextLocalMidnight(last) };
+}
+
+export function backupPathValid(raw: string): boolean {
+  return raw.trim().length > 0;
+}
+
+function backupRowsTotal(tables: Record<string, number>): number {
+  return Object.values(tables).reduce(
+    (sum, count) => sum + Math.max(0, Math.trunc(count)),
+    0,
+  );
+}
+
+export function backupExportSummary(lang: Language, summary: BackupSummary): string {
+  return fmt(getDict(lang).backup.exportedToast, {
+    rows: backupRowsTotal(summary.tables),
+    tables: Object.keys(summary.tables).length,
+    version: summary.version,
+  });
+}
+
+export function backupInspectSummary(lang: Language, inspect: BackupInspect): string {
+  return fmt(getDict(lang).backup.inspectedToast, {
+    rows: Math.max(0, Math.trunc(inspect.rowTotal)),
+    tables: Object.keys(inspect.tables).length,
+    unknown: inspect.unknownTables,
+    version: inspect.version,
+  });
+}
+
+export function backupRestoreSummary(lang: Language, summary: RestoreSummary): string {
+  return fmt(getDict(lang).backup.restoredToast, {
+    rows: backupRowsTotal(summary.tables),
+    tables: Object.keys(summary.tables).length,
+    skipped: summary.skippedUnknownTables,
+    version: summary.version,
+  });
+}
+
+export function backupRestoreConfirm(lang: Language, rawPath: string): string {
+  return fmt(getDict(lang).backup.confirmBody, { path: rawPath.trim() });
+}
+
+/** Localized OAuth failure hint (corporate/Workspace access_denied remediation
+ * and missing client credentials). Unknown raw errors pass through unchanged. */
+export function oauthErrorText(lang: Language, raw: string): string {
+  const d = getDict(lang);
+  const trimmed = raw.trim();
+  if (trimmed.includes('access_denied')) {
+    return d.login.accessDenied;
+  }
+  if (
+    trimmed.includes('Google OAuth Client ID') ||
+    trimmed.includes('GOOGLE_CLIENT_ID') ||
+    trimmed.includes('Client ID and Client Secret are required')
+  ) {
+    return d.login.needsCreds;
+  }
+  const match = trimmed.match(/Google OAuth error:\s*(.+)$/);
+  if (match) {
+    return fmt(d.login.oauthError, { err: match[1].trim() });
+  }
+  return trimmed;
 }
 

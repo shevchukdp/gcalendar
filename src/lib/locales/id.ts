@@ -422,6 +422,8 @@ export const idLocale = {
     conflictRemote: 'Versi Google',
     restoreLocal: 'Pulihkan versi lokal',
     conflictRestored: 'Versi lokal dipulihkan dan masuk antrean sync.',
+    logWindowLabel: 'Jendela log sinkronisasi',
+    logWindowHint: 'Tampilkan panel melayang berisi baris sinkronisasi terperinci dan masalahnya',
   },
   oauth: {
     title: 'Setup Google OAuth (3 Menit)',
@@ -521,6 +523,40 @@ export const idLocale = {
   },
   events: {
     seriesDeletedUndo: 'Rangkaian berulang dihapus',
+  },
+  backup: {
+    section: 'Cadangan & Pemulihan',
+    hint: 'Ekspor semua data lokal ke snapshot JSON, atau pulihkan snapshot sebelumnya. Pemulihan mengganti setiap tabel.',
+    pathLabel: 'Jalur berkas cadangan',
+    pathPlaceholder: 'gcalendar-backup-YYYYMMDD-HHMMSS.json',
+    pathRequired: 'Masukkan jalur berkas cadangan terlebih dahulu.',
+    defaultPath: 'Jalur bawaan',
+    exportButton: 'Ekspor cadangan',
+    inspectButton: 'Periksa berkas',
+    restoreButton: 'Pulihkan cadangan',
+    confirmTitle: 'Pulihkan cadangan?',
+    confirmBody:
+      'Pulihkan “{path}”? Semua kalender, acara, tugas, template, pencarian tersimpan, pengaturan, dan catatan sinkronisasi akan diganti.',
+    confirmAction: 'Pulihkan',
+    exportedToast: 'Cadangan diekspor: {rows} baris di {tables} tabel (skema v{version}).',
+    inspectedToast:
+      'Skema berkas cadangan v{version}: {rows} baris di {tables} tabel, {unknown} tabel tidak dikenal.',
+    restoredToast:
+      'Cadangan dipulihkan: {rows} baris di {tables} tabel (skema v{version}), {skipped} tabel tidak dikenal dilewati.',
+  },
+  synclog: {
+    title: 'Log sinkronisasi',
+    recent: 'Terakhir',
+    issues: 'Masalah',
+    empty: 'Belum ada baris sinkronisasi — jalankan sinkronisasi untuk mengisi log',
+  },
+  login: {
+    needsCreds:
+      'Proses masuk membutuhkan GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET di variabel lingkungan atau kredensial klien yang diisi di atas.',
+    accessDenied:
+      'Google menolak proses masuk (access_denied). 1) Jika layar persetujuan berstatus Testing, tambahkan akun yang Anda pakai untuk masuk sebagai pengguna uji (Test user) — Google Cloud Console → APIs & Services → OAuth consent screen → Authorized users. 2) Untuk akun korporasi/Workspace, admin organisasi dapat memblokir aplikasi yang belum terverifikasi — minta admin mengizinkan aplikasi ini, atau ubah layar persetujuan ke jenis Internal (untuk pengguna Workspace) maupun selesaikan verifikasi Google (External). 3) Lalu ulangi proses masuk.',
+    oauthError:
+      'Google menolak permintaan masuk ({err}). Periksa redirect URI klien OAuth (desktop app, http://localhost) di Google Cloud Console, lalu ulangi proses masuk.',
   },
   errors: {
     generic: 'Terjadi kesalahan. Silakan coba lagi.',

@@ -28,12 +28,13 @@ use crate::obsidian::{self, ObsidianStatusDto};
 use crate::models::{
     auto_contrast_foreground, normalize_transparency, normalize_visibility,
     resolve_calendar_color, AccessRole, AppError, AppSettings, AppSettingsPatch, Attendee,
-    BootstrapStateDto, BusyRangeDto, CalendarRecord, CreateCalendarInput, CreateEventInput,
-    CreateTaskInput, DataChangedPayload, DiscardResultDto, EditScope, EventInstance, EventRecord,
-    EventStatus, EventTemplateDto, FtsSearchResult, IcsImportResultDto, MigrationResultDto,
-    OAuthConnectionState, OAuthStatusDto, Provenance, RsvpStatus, SavedSearchDto, SendUpdates,
-    SyncConflictDto, SyncIssueDto, SyncIssueScope, SyncStatusDto, TaskListRecord, TaskRecord,
-    TaskStatus, UpdateCalendarInput, UpdateEventInput, UpdateTaskInput,
+    BackupInspect, BackupSummary, BootstrapStateDto, BusyRangeDto, CalendarRecord,
+    CreateCalendarInput, CreateEventInput, CreateTaskInput, DataChangedPayload, DiscardResultDto,
+    EditScope, EventInstance, EventRecord, EventStatus, EventTemplateDto, FtsSearchResult,
+    IcsImportResultDto, MigrationResultDto, OAuthConnectionState, OAuthStatusDto, Provenance,
+    RestoreSummary, RsvpStatus, SavedSearchDto, SendUpdates, SyncConflictDto, SyncIssueDto,
+    SyncIssueScope, SyncLogLineDto, SyncStatusDto, TaskListRecord, TaskRecord, TaskStatus,
+    UpdateCalendarInput, UpdateEventInput, UpdateTaskInput,
 };
 use crate::recurrence::expander::canonical_start_key;
 use crate::recurrence::{
@@ -1033,9 +1034,10 @@ pub async fn oauth_start(
     client_secret: Option<String>,
 ) -> Result<OAuthStatusDto, AppError> {
     let store = KeyringStore;
-    if let (Some(cid), Some(csec)) = (client_id, client_secret) {
-        if !cid.trim().is_empty() && !csec.trim().is_empty() {
-            save_client_credentials(&store, &cid, &csec)?;
+    if let Some(cid) = client_id.as_deref() {
+        let trimmed = cid.trim();
+        if !trimmed.is_empty() {
+            save_client_credentials(&store, trimmed, client_secret.as_deref().unwrap_or(""))?;
         }
     }
 
@@ -1225,6 +1227,18 @@ pub async fn clear_sync_issue(
 }
 
 #[tauri::command]
+pub async fn list_sync_log_lines(
+    state: State<'_, AppState>,
+) -> Result<Vec<SyncLogLineDto>, AppError> {
+    state.db.list_sync_log_lines()
+}
+
+#[tauri::command]
+pub async fn clear_sync_log_lines(state: State<'_, AppState>) -> Result<usize, AppError> {
+    state.db.clear_sync_log_lines()
+}
+
+#[tauri::command]
 pub async fn list_saved_searches(
     state: State<'_, AppState>,
 ) -> Result<Vec<SavedSearchDto>, AppError> {
@@ -1328,6 +1342,83 @@ pub async fn restore_deleted_event(
         let _ = state.sync_tx.send(SyncSignal::PushNow);
     }
     Ok(())
+}
+
+fn trimmed_backup_path(path: &str) -> Result<&str, AppError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::validation("Backup path is required"));
+    }
+    Ok(trimmed)
+}
+
+#[tauri::command]
+pub async fn default_backup_path(state: State<'_, AppState>) -> Result<String, AppError> {
+    let name = format!(
+        "gcalendar-backup-{}.json",
+        Utc::now().format("%Y%m%d-%H%M%S")
+    );
+    let dir = state
+        .db
+        .database_path()
+        .and_then(|p| p.parent())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(std::env::temp_dir);
+    Ok(dir.join(name).to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn export_backup(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<BackupSummary, AppError> {
+    let path = trimmed_backup_path(&path)?;
+    state.db.backup_to(path)
+}
+
+#[tauri::command]
+pub async fn inspect_backup(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<BackupInspect, AppError> {
+    let path = trimmed_backup_path(&path)?;
+    state.db.inspect_backup(path)
+}
+
+#[tauri::command]
+pub async fn restore_backup(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<RestoreSummary, AppError> {
+    let path = trimmed_backup_path(&path)?;
+    let prev_proxy = state.db.get_settings().map(|s| s.proxy_url).unwrap_or_default();
+    let summary = state.db.restore_from(path)?;
+    let settings = state.db.get_settings().unwrap_or_default();
+    if settings.proxy_url != prev_proxy {
+        proxy::set_http_proxy(if settings.proxy_url.trim().is_empty() {
+            None
+        } else {
+            Some(settings.proxy_url.clone())
+        });
+        let _ = state.sync_tx.send(SyncSignal::ProxyChanged);
+    }
+    state.obsidian.send_reload(
+        settings.obsidian_enabled,
+        settings.obsidian_vault_path.clone(),
+        settings.obsidian_note_folder.clone(),
+    );
+    emit_data_changed(&app, &["all"], "restore_backup");
+    emit_sync_status(&app, &state);
+    let _ = app.emit("gcal://settings-changed", &settings);
+    let _ = state
+        .desktop_tx
+        .send(DesktopSignal::SettingsChanged(settings));
+    let _ = state.desktop_tx.send(DesktopSignal::RefreshTaskbarAndReminders);
+    if state.db.count_pending_sync_ops().unwrap_or(0) > 0 {
+        let _ = state.sync_tx.send(SyncSignal::PushNow);
+    }
+    Ok(summary)
 }
 
 #[tauri::command]

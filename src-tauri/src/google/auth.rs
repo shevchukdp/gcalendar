@@ -16,16 +16,27 @@ use crate::models::{AppError, OAuthConnectionState, OAuthStatusDto};
 
 pub const KEYRING_SERVICE: &str = "com.gcalendar.desktop";
 pub const LEGACY_KEYRING_SERVICE: &str = "com.gcalender.desktop";
-pub const KEY_CLIENT_CREDS: &str = "google_oauth_client";
+/// Install-wide OAuth client credentials (shared with the eframe shell).
+pub const KEY_CLIENT_CREDS: &str = "oauth_client";
+/// Pre-overlay wizard key (camelCase JSON), migrated on first read.
+pub const LEGACY_CLIENT_CREDS_KEY: &str = "google_oauth_client";
 pub const KEY_OAUTH_TOKENS: &str = "google_oauth_tokens";
 pub const GOOGLE_AUTH_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 pub const GOOGLE_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
 pub const GOOGLE_USERINFO_ENDPOINT: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 
+/// Environment fallback names pinned by docs/LIVE-OAUTH.md + SECURITY.md.
+pub const ENV_CLIENT_ID: &str = "GOOGLE_CLIENT_ID";
+pub const ENV_CLIENT_SECRET: &str = "GOOGLE_CLIENT_SECRET";
+/// Placeholder sentinels substituted by pre-wizard shells count as unconfigured.
+pub const CLIENT_ID_PLACEHOLDER: &str = "GCAL_CLIENT_ID";
+pub const CLIENT_SECRET_PLACEHOLDER: &str = "GCAL_CLIENT_SECRET";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct GoogleClientCredentials {
+    #[serde(alias = "clientId")]
     pub client_id: String,
+    #[serde(alias = "clientSecret")]
     pub client_secret: String,
 }
 
@@ -207,12 +218,13 @@ pub fn save_client_credentials(
     client_secret: &str,
 ) -> Result<(), AppError> {
     let id = client_id.trim();
-    let secret = client_secret.trim();
-    if id.is_empty() || secret.is_empty() {
+    if id.is_empty() {
         return Err(AppError::validation(
-            "Google OAuth Client ID and Client Secret are required",
+            "Google OAuth Client ID is required — enter it in Settings or set GOOGLE_CLIENT_ID",
         ));
     }
+    // Public clients carry no secret (SECURITY.md); only the client id gates sign-in.
+    let secret = client_secret.trim();
     let json = serde_json::to_string(&GoogleClientCredentials {
         client_id: id.to_string(),
         client_secret: secret.to_string(),
@@ -225,8 +237,60 @@ pub fn load_client_credentials(
 ) -> Result<Option<GoogleClientCredentials>, AppError> {
     match store.get_secret(KEY_CLIENT_CREDS)? {
         Some(raw) => Ok(Some(serde_json::from_str(&raw)?)),
-        None => Ok(None),
+        None => match store.get_secret(LEGACY_CLIENT_CREDS_KEY)? {
+            Some(raw) => {
+                let creds: GoogleClientCredentials = serde_json::from_str(&raw)?;
+                if let Ok(canonical) = serde_json::to_string(&creds) {
+                    let _ = store.set_secret(KEY_CLIENT_CREDS, &canonical);
+                }
+                Ok(Some(creds))
+            }
+            None => Ok(None),
+        },
     }
+}
+
+/// Pure precedence resolution — keyring first, then environment.
+/// Keyring entry with a non-blank client id wins; blank keyring id falls through
+/// to env; env placeholder/blank id counts as unconfigured; placeholder secret
+/// is treated as blank (public client); env id is trimmed and secret kept verbatim.
+pub fn resolve_client_credentials(
+    keyring: Option<GoogleClientCredentials>,
+    env_id: Option<String>,
+    env_secret: Option<String>,
+) -> Option<GoogleClientCredentials> {
+    if let Some(c) = keyring
+        && !c.client_id.trim().is_empty()
+    {
+        return Some(c);
+    }
+    let id = env_id.unwrap_or_default();
+    let id = id.trim();
+    if id.is_empty() || id == CLIENT_ID_PLACEHOLDER {
+        return None;
+    }
+    let secret = env_secret.unwrap_or_default();
+    let secret = if secret.trim() == CLIENT_SECRET_PLACEHOLDER {
+        String::new()
+    } else {
+        secret
+    };
+    Some(GoogleClientCredentials {
+        client_id: id.to_string(),
+        client_secret: secret,
+    })
+}
+
+/// Install client credentials with overlay precedence: keyring `oauth_client`
+/// entry first (migrating the legacy wizard key if present), then the
+/// `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` environment fallback.
+pub fn client_credentials(store: &dyn CredentialStore) -> Option<GoogleClientCredentials> {
+    let keyring = load_client_credentials(store).ok().flatten();
+    resolve_client_credentials(
+        keyring,
+        std::env::var(ENV_CLIENT_ID).ok(),
+        std::env::var(ENV_CLIENT_SECRET).ok(),
+    )
 }
 
 pub fn save_oauth_tokens(
@@ -251,7 +315,7 @@ pub fn clear_oauth_tokens(store: &dyn CredentialStore) -> Result<(), AppError> {
 }
 
 pub fn load_oauth_status(store: &dyn CredentialStore) -> Result<OAuthStatusDto, AppError> {
-    let creds = load_client_credentials(store)?;
+    let creds = client_credentials(store);
     let tokens = load_oauth_tokens(store)?;
 
     let (state, account_email, account_name) = match tokens {
@@ -356,7 +420,7 @@ pub async fn force_refresh_access_token(
         ));
     };
 
-    let creds = load_client_credentials(store)?
+    let creds = client_credentials(store)
         .ok_or_else(|| AppError::auth("Missing Google OAuth client credentials"))?;
 
     let (status, body) = post_form_urlencoded(
@@ -430,8 +494,10 @@ pub async fn run_loopback_pkce_flow<F>(
 where
     F: FnOnce(&str) -> Result<(), AppError>,
 {
-    let creds = load_client_credentials(store)?.ok_or_else(|| {
-        AppError::validation("Google OAuth Client ID and Client Secret are required")
+    let creds = client_credentials(store).ok_or_else(|| {
+        AppError::validation(
+            "Google OAuth Client ID is required — enter it in Settings or set GOOGLE_CLIENT_ID",
+        )
     })?;
 
     let listener = TcpListener::bind("127.0.0.1:0")

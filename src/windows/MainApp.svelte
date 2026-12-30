@@ -33,10 +33,12 @@
   import CalendarReminderModal from '../components/CalendarReminderModal.svelte';
   import TasksSidebar from '../components/TasksSidebar.svelte';
   import SettingsDrawer from '../components/SettingsDrawer.svelte';
+  import SyncLogPanel from '../components/SyncLogPanel.svelte';
   import OAuthWizardModal from '../components/OAuthWizardModal.svelte';
   import MigrationModal from '../components/MigrationModal.svelte';
   import ScopeDialog from '../components/ScopeDialog.svelte';
   import MakeOneOffDialog from '../components/MakeOneOffDialog.svelte';
+  import BackupRestoreDialog from '../components/BackupRestoreDialog.svelte';
   import UndoToast from '../components/UndoToast.svelte';
   import { eventOccurrenceStart } from '../lib/eventOps';
   import type {
@@ -99,6 +101,7 @@
 
   let pendingDeleteEvent = $state<EventInstance | null>(null);
   let pendingMakeOneOff = $state<EventInstance | null>(null);
+  let pendingBackupRestore = $state<string | null>(null);
   let pendingReschedule = $state<{
     ev: EventInstance;
     newStartAt: string;
@@ -323,6 +326,10 @@
           pendingMakeOneOff = null;
           return;
         }
+        if (pendingBackupRestore) {
+          pendingBackupRestore = null;
+          return;
+        }
         if (pendingReschedule) {
           pendingReschedule = null;
           return;
@@ -374,7 +381,8 @@
         calendarRemModal ||
         calFormModal.open ||
         calDeleteDialog ||
-        icsImportOpen
+        icsImportOpen ||
+        pendingBackupRestore
       ) {
         return;
       }
@@ -503,6 +511,7 @@
         contextMenu ||
         pendingDeleteEvent ||
         pendingMakeOneOff ||
+        pendingBackupRestore ||
         pendingReschedule ||
         appStore.pendingMigration
       ) {
@@ -965,6 +974,11 @@
     return false;
   }
 
+  async function executeRestoreBackup(rawPath: string): Promise<boolean> {
+    const summary = await appStore.restoreBackup(rawPath);
+    return summary !== null;
+  }
+
   async function handleRsvp(ev: EventInstance, response: RsvpStatus) {
     const updated = await appStore.rsvpEvent({
       eventId: ev.eventId,
@@ -1312,7 +1326,12 @@
     <SettingsDrawer
       onClose={() => (settingsOpen = false)}
       onOpenOAuth={() => (oauthWizardOpen = true)}
+      onRestoreBackup={(path) => (pendingBackupRestore = path.trim())}
     />
+  {/if}
+
+  {#if appStore.settings.logWindow}
+    <SyncLogPanel settingsOpen={settingsOpen} />
   {/if}
 
   {#if oauthWizardOpen}
@@ -1359,6 +1378,14 @@
         void executeReschedule(req.ev, req.newStartAt, req.newEndAt, scope, req.kind);
       }}
       onCancel={() => (pendingReschedule = null)}
+    />
+  {/if}
+
+  {#if pendingBackupRestore}
+    <BackupRestoreDialog
+      path={pendingBackupRestore}
+      onConfirm={executeRestoreBackup}
+      onClose={() => (pendingBackupRestore = null)}
     />
   {/if}
 

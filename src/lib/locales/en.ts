@@ -424,6 +424,8 @@ export const enLocale: LocaleDictionary = {
     conflictRemote: 'Google Version',
     restoreLocal: 'Restore local version',
     conflictRestored: 'Local version restored and queued for sync.',
+    logWindowLabel: 'Sync log window',
+    logWindowHint: 'Show a floating panel with detailed sync lines and issues',
   },
   oauth: {
     title: 'Google OAuth Setup (3 Minutes)',
@@ -523,6 +525,40 @@ export const enLocale: LocaleDictionary = {
   },
   events: {
     seriesDeletedUndo: 'Recurring series deleted',
+  },
+  backup: {
+    section: 'Backup & Restore',
+    hint: 'Export all local data to a JSON snapshot, or restore a previous snapshot. Restoring replaces every table.',
+    pathLabel: 'Backup file path',
+    pathPlaceholder: 'gcalendar-backup-YYYYMMDD-HHMMSS.json',
+    pathRequired: 'Enter a backup file path first.',
+    defaultPath: 'Default path',
+    exportButton: 'Export backup',
+    inspectButton: 'Inspect file',
+    restoreButton: 'Restore backup',
+    confirmTitle: 'Restore backup?',
+    confirmBody:
+      'Restore “{path}”? Every calendar, event, task, template, saved search, setting and sync record will be replaced.',
+    confirmAction: 'Restore',
+    exportedToast: 'Backup exported: {rows} rows across {tables} tables (schema v{version}).',
+    inspectedToast:
+      'Backup file schema v{version}: {rows} rows across {tables} tables, {unknown} unknown tables.',
+    restoredToast:
+      'Backup restored: {rows} rows across {tables} tables (schema v{version}), {skipped} unknown tables skipped.',
+  },
+  synclog: {
+    title: 'Sync log',
+    recent: 'Recent',
+    issues: 'Issues',
+    empty: 'No sync lines yet — run a sync to fill the log',
+  },
+  login: {
+    needsCreds:
+      'Sign-in needs GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET in the environment or client credentials entered above.',
+    accessDenied:
+      'Google rejected the sign-in (access_denied). 1) Testing consent screen: add the signed-in account as a Test user — Google Cloud Console → APIs & Services → OAuth consent screen → Authorized users. 2) Corporate/Workspace accounts: your organization admin may block unverified apps — allow the app there, or set the consent screen to Internal (Workspace) / complete Google verification (External). 3) Retry sign-in.',
+    oauthError:
+      'Google rejected the sign-in request ({err}). Check the OAuth client’s redirect URIs (desktop app, http://localhost) in the Google Cloud Console, then sign in again.',
   },
   errors: {
     generic: 'Something went wrong. Please try again.',

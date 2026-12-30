@@ -409,6 +409,8 @@ export const ruLocale = {
     conflictRemote: "Версия Google",
     restoreLocal: "Восстановить локальную версию",
     conflictRestored: "Локальная версия восстановлена и поставлена в очередь синхронизации.",
+    logWindowLabel: "Окно журнала синхронизации",
+    logWindowHint: "Показывать плавающую панель с подробными строками синхронизации и проблемами",
   },
   oauth: {
     title: "Настройка Google OAuth (3 минуты)",
@@ -508,6 +510,38 @@ export const ruLocale = {
   },
   events: {
     seriesDeletedUndo: "Повторяющаяся серия удалена",
+  },
+  backup: {
+    section: "Резервная копия и восстановление",
+    hint: "Экспортировать все локальные данные в JSON-снимок или восстановить предыдущий снимок. Восстановление заменяет каждую таблицу.",
+    pathLabel: "Путь к файлу резервной копии",
+    pathPlaceholder: "gcalendar-backup-YYYYMMDD-HHMMSS.json",
+    pathRequired: "Сначала введите путь к файлу резервной копии.",
+    defaultPath: "Путь по умолчанию",
+    exportButton: "Экспортировать резервную копию",
+    inspectButton: "Проверить файл",
+    restoreButton: "Восстановить резервную копию",
+    confirmTitle: "Восстановить резервную копию?",
+    confirmBody:
+      "Восстановить «{path}»? Все календари, события, задачи, шаблоны, сохранённые поиски, настройки и записи синхронизации будут заменены.",
+    confirmAction: "Восстановить",
+    exportedToast: "Резервная копия экспортирована: {rows} строк в {tables} таблицах (схема v{version}).",
+    inspectedToast: "Схема файла резервной копии v{version}: {rows} строк в {tables} таблицах, неизвестных таблиц: {unknown}.",
+    restoredToast: "Резервная копия восстановлена: {rows} строк в {tables} таблицах (схема v{version}), пропущенных неизвестных таблиц: {skipped}.",
+  },
+  synclog: {
+    title: "Журнал синхронизации",
+    recent: "Последние",
+    issues: "Проблемы",
+    empty: "Строк синхронизации пока нет — запустите синхронизацию",
+  },
+  login: {
+    needsCreds:
+      "Для входа нужны GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET в переменных окружения или данные клиента, введённые выше.",
+    accessDenied:
+      "Google отклонил вход (access_denied). 1) Если экран согласия в статусе Testing, добавьте аккаунт, под которым вы вошли, как тестовый пользователь (Test user) — Google Cloud Console → APIs & Services → OAuth consent screen → Authorized users. 2) Для корпоративных/Workspace аккаунтов администратор организации может заблокировать непроверенные приложения — попросите администратора разрешить это приложение либо разработчик может переключить экран согласия на внутренний тип (Internal для пользователей Workspace) или пройти верификацию Google (External). 3) Затем повторите вход.",
+    oauthError:
+      "Google отклонил запрос на вход ({err}). Проверьте redirect URIs OAuth-клиента (desktop app, http://localhost) в Google Cloud Console, затем повторите вход.",
   },
   errors: {
     generic: "Что-то пошло не так. Попробуйте ещё раз.",

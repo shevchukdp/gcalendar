@@ -166,6 +166,7 @@ export interface AppSettings {
   showTasksInAllDay: boolean;
   leftSidebarOpen: boolean;
   rightSidebarOpen: boolean;
+  logWindow: boolean;
 }
 
 export interface OAuthStatusDto {
@@ -195,6 +196,11 @@ export interface SyncStatusDto {
   pendingQueueCount: number;
   openConflictsCount: number;
   lastError: string | null;
+}
+
+export interface SyncLogLineDto {
+  loggedAt: string;
+  line: string;
 }
 
 export interface SyncConflictDto {
@@ -348,6 +354,24 @@ export interface SaveEventTemplateInput {
   calendarId?: string | null;
   recurrence?: string | null;
   remindersJson?: string | null;
+}
+
+export interface BackupSummary {
+  version: number;
+  tables: Record<string, number>;
+}
+
+export interface RestoreSummary {
+  version: number;
+  tables: Record<string, number>;
+  skippedUnknownTables: number;
+}
+
+export interface BackupInspect {
+  version: number;
+  tables: Record<string, number>;
+  unknownTables: number;
+  rowTotal: number;
 }
 
 export interface DataChangedPayload {

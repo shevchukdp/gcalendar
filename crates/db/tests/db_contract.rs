@@ -897,6 +897,49 @@ fn backup_to_of_in_memory_store_is_valid_json_snapshot() {
 }
 
 #[test]
+fn backup_covers_saved_searches_event_templates_and_reminder_notifications() {
+    let db = seeded_db();
+    db.add_saved_search("standup", "standup", "{}").unwrap();
+    let template = gcalendar_core::templates::EventTemplate {
+        id: String::new(),
+        name: "standup-template".into(),
+        title: "Daily standup".into(),
+        description: String::new(),
+        location: String::new(),
+        duration_minutes: 15,
+        color_id: None,
+        calendar_id: None,
+        recurrence: None,
+        reminders_json: None,
+    };
+    db.add_event_template(&template).unwrap();
+    db.mark_notification_shown("rk1", day(9, 0)).unwrap();
+
+    let dst =
+        std::env::temp_dir().join(format!("gcal-db-contract-backup-tables-{}.json", std::process::id()));
+    let dst_str = dst.to_string_lossy().to_string();
+    let _ = std::fs::remove_file(&dst);
+    let sum = db.backup_to(&dst_str).unwrap();
+    assert_eq!(sum.version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(sum.tables.len(), BACKUP_TABLES.len());
+    assert_eq!(sum.tables["saved_searches"], 1);
+    assert_eq!(sum.tables["event_templates"], 1);
+    assert_eq!(sum.tables["reminder_notifications"], 1);
+    assert_eq!(sum.tables["settings"], 1);
+
+    let mut copy = Db::open_in_memory().unwrap();
+    let rs = copy.restore_from(&dst_str).unwrap();
+    assert_eq!(rs.skipped_unknown_tables, 0);
+    assert_eq!(rs.tables["saved_searches"], 1);
+    assert_eq!(rs.tables["event_templates"], 1);
+    assert_eq!(rs.tables["reminder_notifications"], 1);
+    assert_eq!(copy.list_saved_searches().unwrap().len(), 1);
+    assert_eq!(copy.list_event_templates().unwrap()[0].name, "standup-template");
+    assert_eq!(copy.reminder_notification_state().unwrap().len(), 1);
+    let _ = std::fs::remove_file(&dst);
+}
+
+#[test]
 fn backup_to_of_file_store_restores_into_a_fresh_store() {
     let dir = std::env::temp_dir().join(format!("gcal-db-contract-backup-file-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

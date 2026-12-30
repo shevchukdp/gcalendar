@@ -589,6 +589,9 @@ pub struct AppSettings {
     pub show_tasks_in_all_day: bool,
     pub left_sidebar_open: bool,
     pub right_sidebar_open: bool,
+    /// 0.24.0 overlay: floating sync log window mode (default off).
+    #[serde(default)]
+    pub log_window: bool,
 }
 
 impl Default for AppSettings {
@@ -616,6 +619,7 @@ impl Default for AppSettings {
             show_tasks_in_all_day: true,
             left_sidebar_open: true,
             right_sidebar_open: false,
+            log_window: false,
         }
     }
 }
@@ -654,6 +658,7 @@ pub struct AppSettingsPatch {
     pub show_tasks_in_all_day: Option<bool>,
     pub left_sidebar_open: Option<bool>,
     pub right_sidebar_open: Option<bool>,
+    pub log_window: Option<bool>,
 }
 
 impl AppSettings {
@@ -700,6 +705,7 @@ impl AppSettings {
         if let Some(v) = p.show_tasks_in_all_day { self.show_tasks_in_all_day = v; }
         if let Some(v) = p.left_sidebar_open { self.left_sidebar_open = v; }
         if let Some(v) = p.right_sidebar_open { self.right_sidebar_open = v; }
+        if let Some(v) = p.log_window { self.log_window = v; }
     }
 }
 
@@ -807,6 +813,50 @@ pub struct SyncIssueDto {
     pub message: String,
     pub first_seen: String,
     pub last_seen: String,
+}
+
+/// 0.5.3 overlay: per-table row counts of a written backup snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupSummary {
+    /// Schema version of the store the backup was taken from.
+    pub version: i32,
+    /// Per-table row counts (every Tempora real table, zero counts kept).
+    pub tables: std::collections::BTreeMap<String, usize>,
+}
+
+/// 0.5.3 overlay: what a restore actually wrote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreSummary {
+    /// Schema version the backup file carried (<= 1 step from current).
+    pub version: i32,
+    /// Rows inserted per known table (0 when the file carried none).
+    pub tables: std::collections::BTreeMap<String, usize>,
+    /// Tables the file carried that the current schema does not know.
+    pub skipped_unknown_tables: usize,
+}
+
+/// 0.5.3 overlay: read-only inspection of a backup file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupInspect {
+    /// The `version` field the file carries.
+    pub version: i32,
+    /// Per-table row counts as carried by the file.
+    pub tables: std::collections::BTreeMap<String, usize>,
+    /// Tables in the file the current schema does not know.
+    pub unknown_tables: usize,
+    /// Total rows across every table in the file.
+    pub row_total: usize,
+}
+
+/// 0.24.0 overlay: one persisted sync-log line for the log window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncLogLineDto {
+    pub logged_at: String,
+    pub line: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
