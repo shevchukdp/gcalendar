@@ -133,6 +133,14 @@ export const ruLocale = {
     eventMoved: "Событие перемещено",
     eventResized: "Длительность события обновлена",
     eventDeleted: "Событие удалено",
+    duplicate: "Дублировать",
+    duplicateSuffix: "(копия)",
+    skipOccurrence: "Пропустить это",
+    endSeries: "Завершить серию (это и следующие)",
+    makeOneOff: "Сделать одноразовым",
+    makeOneOffTitle: "Остановить серию?",
+    makeOneOffConfirm:
+      "В этой серии есть пропущенные появления - при отключении повторения они будут удалены. Продолжить?",
     viewFullDetails: "Показать полные сведения",
   },
   editor: {

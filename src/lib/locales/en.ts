@@ -148,6 +148,14 @@ export const enLocale: LocaleDictionary = {
     eventMoved: 'Event moved',
     eventResized: 'Event duration updated',
     eventDeleted: 'Event deleted',
+    duplicate: 'Duplicate',
+    duplicateSuffix: '(copy)',
+    skipOccurrence: 'Skip this occurrence',
+    endSeries: 'End recurring (this and following)',
+    makeOneOff: 'Make it one-off',
+    makeOneOffTitle: 'Stop this series?',
+    makeOneOffConfirm:
+      'This series has skipped occurrences - clearing the repeat will drop them. Continue?',
     viewFullDetails: 'View full details',
   },
   editor: {

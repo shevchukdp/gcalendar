@@ -146,6 +146,14 @@ export const idLocale = {
     eventMoved: 'Acara dipindahkan',
     eventResized: 'Durasi acara diperbarui',
     eventDeleted: 'Acara dihapus',
+    duplicate: 'Duplikat',
+    duplicateSuffix: '(salinan)',
+    skipOccurrence: 'Lewati kemunculan ini',
+    endSeries: 'Hentikan rangkaian (ini dan berikutnya)',
+    makeOneOff: 'Jadikan sekali saja',
+    makeOneOffTitle: 'Hentikan rangkaian ini?',
+    makeOneOffConfirm:
+      'Rangkaian ini memiliki kemunculan yang dilewati - menghapus pengulangan akan menghapusnya. Lanjutkan?',
     viewFullDetails: 'Lihat detail lengkap',
   },
   editor: {

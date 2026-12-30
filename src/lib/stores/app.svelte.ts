@@ -943,6 +943,80 @@ class CalendarAppStore {
     }
   }
 
+  async duplicateEvent(params: {
+    eventId: string;
+    titleSuffix: string;
+  }): Promise<EventInstance | null> {
+    if (!isTauriRuntime()) return null;
+    try {
+      const copied = await ipc.duplicateEvent({
+        ...params,
+        eventId: this.resolveEventId(params.eventId),
+      });
+      await Promise.all([this.refreshEvents(), this.refreshUpNext()]);
+      return copied;
+    } catch (err) {
+      this.errorBanner = extractErrorMessage(err, i18n.dict.errors.saveFailed);
+      return null;
+    }
+  }
+
+  async makeOneOffEvent(params: {
+    eventId: string;
+    sendUpdates?: SendUpdates;
+  }): Promise<EventInstance | null> {
+    if (!isTauriRuntime()) return null;
+    try {
+      const updated = await ipc.makeOneOffEvent({
+        ...params,
+        eventId: this.resolveEventId(params.eventId),
+      });
+      await Promise.all([this.refreshEvents(), this.refreshUpNext()]);
+      return updated;
+    } catch (err) {
+      this.errorBanner = extractErrorMessage(err, i18n.dict.errors.saveFailed);
+      return null;
+    }
+  }
+
+  async skipEventOccurrence(params: {
+    eventId: string;
+    instanceStart: string;
+    sendUpdates?: SendUpdates;
+  }): Promise<EventInstance | null> {
+    if (!isTauriRuntime()) return null;
+    try {
+      const updated = await ipc.skipEventOccurrence({
+        ...params,
+        eventId: this.resolveEventId(params.eventId),
+      });
+      await Promise.all([this.refreshEvents(), this.refreshUpNext()]);
+      return updated;
+    } catch (err) {
+      this.errorBanner = extractErrorMessage(err, i18n.dict.errors.saveFailed);
+      return null;
+    }
+  }
+
+  async endSeriesEvent(params: {
+    eventId: string;
+    instanceStart: string;
+    sendUpdates?: SendUpdates;
+  }): Promise<EventInstance | null> {
+    if (!isTauriRuntime()) return null;
+    try {
+      const updated = await ipc.endSeriesEvent({
+        ...params,
+        eventId: this.resolveEventId(params.eventId),
+      });
+      await Promise.all([this.refreshEvents(), this.refreshUpNext()]);
+      return updated;
+    } catch (err) {
+      this.errorBanner = extractErrorMessage(err, i18n.dict.errors.saveFailed);
+      return null;
+    }
+  }
+
   async createTask(input: CreateTaskInput): Promise<TaskRecord | null> {
     if (!isTauriRuntime()) return null;
     try {

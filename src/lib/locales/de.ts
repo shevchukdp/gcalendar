@@ -133,6 +133,14 @@ export const deLocale = {
     eventMoved: "Termin verschoben",
     eventResized: "Termindauer aktualisiert",
     eventDeleted: "Termin gelöscht",
+    duplicate: "Duplizieren",
+    duplicateSuffix: "(Kopie)",
+    skipOccurrence: "Diesen Termin überspringen",
+    endSeries: "Wiederkehrend beenden (diesen und folgende)",
+    makeOneOff: "Nur einmalig",
+    makeOneOffTitle: "Serie stoppen?",
+    makeOneOffConfirm:
+      "Bei dieser Serie wurden Wiederholungen übersprungen. Die Wiederholung aufzuheben entfernt sie. Fortfahren?",
     viewFullDetails: "Volle Details anzeigen",
   },
   editor: {

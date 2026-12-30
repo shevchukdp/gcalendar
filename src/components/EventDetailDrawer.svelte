@@ -29,12 +29,30 @@
     onEdit: (ev: EventInstance) => void;
     onDelete: (ev: EventInstance) => void;
     onRsvp: (ev: EventInstance, status: RsvpStatus) => void;
+    onDuplicate: (ev: EventInstance) => void;
+    onSkipOccurrence: (ev: EventInstance) => void;
+    onEndSeries: (ev: EventInstance) => void;
+    onMakeOneOff: (ev: EventInstance) => void;
   }
 
-  let { event, closing = false, onClose, onEdit, onDelete, onRsvp }: Props = $props();
+  let {
+    event,
+    closing = false,
+    onClose,
+    onEdit,
+    onDelete,
+    onRsvp,
+    onDuplicate,
+    onSkipOccurrence,
+    onEndSeries,
+    onMakeOneOff,
+  }: Props = $props();
 
   const d = $derived(i18n.dict);
   const calendar = $derived(appStore.calendars.find((c) => c.id === event.calendarId));
+  const calendarWritable = $derived(
+    !calendar || calendar.accessRole === 'owner' || calendar.accessRole === 'writer',
+  );
   const palette = $derived(
     resolveEventPalette(event.colorId, event.effectiveColorHex, appStore.isDark),
   );
@@ -112,6 +130,20 @@
         style="color: var(--text-secondary);"
       >
         <Pencil size={16} />
+      </button>
+      <button
+        type="button"
+        disabled={!calendarWritable}
+        onclick={() => {
+          if (!calendarWritable) return;
+          onDuplicate(event);
+        }}
+        title={d.detail.duplicate}
+        aria-label={d.detail.duplicate}
+        class="gm3-pressable gm3-hover-surface flex h-8 w-8 items-center justify-center rounded-full disabled:cursor-not-allowed disabled:opacity-45"
+        style="color: var(--text-secondary);"
+      >
+        <Copy size={16} />
       </button>
       {#if event.canEditSchedule}
         <button
@@ -231,6 +263,53 @@
               event.isAllDay ? parseYmd(event.startAt) : new Date(event.startAt),
             )}
           </span>
+        </div>
+      {/if}
+
+      {#if event.isRecurring}
+        <div class="mt-2 flex flex-wrap gap-1.5">
+          <button
+            type="button"
+            disabled={!event.canEditSchedule}
+            onclick={() => {
+              if (!event.canEditSchedule) return;
+              onSkipOccurrence(event);
+            }}
+            title={d.detail.skipOccurrence}
+            aria-label={d.detail.skipOccurrence}
+            class="gm3-pressable gm3-hover-surface rounded-full border px-3 py-1 text-[12px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
+            style="background-color: var(--bg-elevated); border-color: var(--border-subtle); color: var(--text-secondary);"
+          >
+            <span>{d.detail.skipOccurrence}</span>
+          </button>
+          <button
+            type="button"
+            disabled={!event.canEditSchedule}
+            onclick={() => {
+              if (!event.canEditSchedule) return;
+              onEndSeries(event);
+            }}
+            title={d.detail.endSeries}
+            aria-label={d.detail.endSeries}
+            class="gm3-pressable gm3-hover-surface rounded-full border px-3 py-1 text-[12px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
+            style="background-color: var(--bg-elevated); border-color: var(--border-subtle); color: var(--text-secondary);"
+          >
+            <span>{d.detail.endSeries}</span>
+          </button>
+          <button
+            type="button"
+            disabled={!event.canEditSchedule}
+            onclick={() => {
+              if (!event.canEditSchedule) return;
+              onMakeOneOff(event);
+            }}
+            title={d.detail.makeOneOff}
+            aria-label={d.detail.makeOneOff}
+            class="gm3-pressable gm3-hover-surface rounded-full border px-3 py-1 text-[12px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
+            style="background-color: var(--bg-elevated); border-color: var(--border-subtle); color: var(--text-secondary);"
+          >
+            <span>{d.detail.makeOneOff}</span>
+          </button>
         </div>
       {/if}
 

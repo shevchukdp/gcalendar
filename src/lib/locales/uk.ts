@@ -133,6 +133,14 @@ export const ukLocale = {
     eventMoved: "Подію переміщено",
     eventResized: "Тривалість події оновлена",
     eventDeleted: "Подію видалено",
+    duplicate: "Дублювати",
+    duplicateSuffix: "(копія)",
+    skipOccurrence: "Пропустити це",
+    endSeries: "Завершити серію (це та наступні)",
+    makeOneOff: "Зробити одноразовим",
+    makeOneOffTitle: "Зупинити серію?",
+    makeOneOffConfirm:
+      "В цій серії є пропущені появи - при вимкненні повторення їх буде видалено. Продовжити?",
     viewFullDetails: "Переглянути повні відомості",
   },
   editor: {

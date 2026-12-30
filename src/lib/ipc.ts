@@ -102,6 +102,24 @@ export const ipc = {
     scope?: EditScope;
   }) => invoke<EventInstance>('rsvp_event', params),
 
+  duplicateEvent: (params: { eventId: string; titleSuffix: string }) =>
+    invoke<EventInstance>('duplicate_event', params),
+
+  makeOneOffEvent: (params: { eventId: string; sendUpdates?: SendUpdates }) =>
+    invoke<EventInstance>('make_one_off_event', params),
+
+  skipEventOccurrence: (params: {
+    eventId: string;
+    instanceStart: string;
+    sendUpdates?: SendUpdates;
+  }) => invoke<EventInstance>('skip_event_occurrence', params),
+
+  endSeriesEvent: (params: {
+    eventId: string;
+    instanceStart: string;
+    sendUpdates?: SendUpdates;
+  }) => invoke<EventInstance>('end_series_event', params),
+
   createCalendar: (input: CreateCalendarInput) =>
     invoke<CalendarRecord>('create_calendar', { input }),
 

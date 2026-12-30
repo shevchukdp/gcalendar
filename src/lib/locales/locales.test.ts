@@ -332,3 +332,35 @@ describe('Cluster I templates row and undo toast locale keys', () => {
     );
   });
 });
+
+describe('Cluster J event ops detail locale keys', () => {
+  it('duplicate/series action labels exist across all five locales', () => {
+    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+      expect(dict.detail.duplicate.length).toBeGreaterThan(0);
+      expect(dict.detail.duplicateSuffix.length).toBeGreaterThan(0);
+      expect(dict.detail.skipOccurrence.length).toBeGreaterThan(0);
+      expect(dict.detail.endSeries.length).toBeGreaterThan(0);
+      expect(dict.detail.makeOneOff.length).toBeGreaterThan(0);
+      expect(dict.detail.makeOneOffTitle.length).toBeGreaterThan(0);
+      expect(dict.detail.makeOneOffConfirm.length).toBeGreaterThan(0);
+    }
+    expect(idLocale.detail.duplicate).toBe('Duplikat');
+    expect(idLocale.detail.skipOccurrence).toBe('Lewati kemunculan ini');
+    expect(idLocale.detail.makeOneOffTitle).toBe('Hentikan rangkaian ini?');
+    expect(ruLocale.detail.skipOccurrence).toBe('Пропустить это');
+    expect(ukLocale.detail.endSeries).toContain('серію');
+    expect(deLocale.detail.makeOneOffTitle).toBe('Serie stoppen?');
+  });
+
+  it('duplicate suffix wraps titles consistently in parentheses', () => {
+    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+      expect(dict.detail.duplicateSuffix.startsWith('(')).toBe(true);
+      expect(dict.detail.duplicateSuffix.endsWith(')')).toBe(true);
+    }
+    expect(enLocale.detail.duplicateSuffix).toBe('(copy)');
+    expect(idLocale.detail.duplicateSuffix).toBe('(salinan)');
+    expect(ruLocale.detail.duplicateSuffix).toBe('(копия)');
+    expect(ukLocale.detail.duplicateSuffix).toBe('(копія)');
+    expect(deLocale.detail.duplicateSuffix).toBe('(Kopie)');
+  });
+});
