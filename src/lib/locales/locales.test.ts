@@ -29,6 +29,7 @@ import {
   oauthErrorText,
   periodTitleForWeek,
   proxyUrlValid,
+  syncErrorHintText,
 } from './helpers';
 import type { Language } from '../types';
 
@@ -506,5 +507,44 @@ describe('Cluster M log-window and OAuth locale keys', () => {
       oauthErrorText('id', 'Google OAuth error: invalid_request'),
     ).toBe(fmt(idLocale.login.oauthError, { err: 'invalid_request' }));
     expect(oauthErrorText('de', 'network failed')).toBe('network failed');
+  });
+});
+
+describe('Cluster N sync diagnostics locale keys', () => {
+  it('sync diagnostic status and hint keys exist across all five locales', () => {
+    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+      expect(dict.settings.syncDiagnosticsHeading.length).toBeGreaterThan(0);
+      expect(dict.settings.syncDiagnosticsPending).toContain('{n}');
+      expect(dict.settings.syncDiagnosticsConflicts).toContain('{n}');
+      expect(dict.settings.syncDiagnosticsIssues).toContain('{n}');
+      expect(dict.settings.syncDiagnosticsLastSynced.length).toBeGreaterThan(0);
+      expect(dict.settings.syncDiagnosticsNever.length).toBeGreaterThan(0);
+      expect(dict.settings.syncRetryHint).toContain('{seconds}');
+      expect(dict.settings.syncProxyHint.length).toBeGreaterThan(0);
+      expect(dict.settings.syncGoneHint.length).toBeGreaterThan(0);
+      expect(dict.synclog.diagnosticsHeading.length).toBeGreaterThan(0);
+    }
+    expect(enLocale.settings.syncDiagnosticsHeading).toBe('Sync diagnostics');
+    expect(idLocale.settings.syncDiagnosticsHeading).toBe('Diagnostik sinkronisasi');
+    expect(idLocale.synclog.diagnosticsHeading).toBe('Diagnostik');
+    expect(ruLocale.settings.syncRetryHint).toContain('{seconds}');
+    expect(ukLocale.settings.syncProxyHint).toContain('проксі');
+    expect(deLocale.settings.syncDiagnosticsNever).toBe('Nie synchronisiert');
+  });
+
+  it('sync error helper localizes diagnostic classes with placeholders filled', () => {
+    const retry = syncErrorHintText('en', 'Retryable (429): quota (retry after 7s)');
+    expect(retry).toBe(enLocale.settings.syncRetryHint.replace('{seconds}', '7'));
+    expect(syncErrorHintText('id', 'Retryable (429): quota (retry after 7s)')).toContain('7');
+    expect(syncErrorHintText('ru', 'Gone (410): deleted')).toBe(
+      ruLocale.settings.syncGoneHint,
+    );
+    expect(syncErrorHintText('uk', 'Settings → Network proxy')).toBe(
+      ukLocale.settings.syncProxyHint,
+    );
+    expect(syncErrorHintText('de', 'Gone (410): deleted')).toBe(
+      deLocale.settings.syncGoneHint,
+    );
+    expect(syncErrorHintText('en', 'unexpected failure')).toBe('unexpected failure');
   });
 });

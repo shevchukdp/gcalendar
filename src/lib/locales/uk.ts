@@ -411,6 +411,15 @@ export const ukLocale = {
     conflictRestored: "Локальна версія відновлена та поставлена в чергу синхронізації.",
     logWindowLabel: "Вікно журналу синхронізації",
     logWindowHint: "Показувати плаваючу панель із детальними рядками синхронізації та проблемами",
+    syncDiagnosticsHeading: "Діагностика синхронізації",
+    syncDiagnosticsPending: "{n} очікують надсилання",
+    syncDiagnosticsConflicts: "{n} відкритих конфліктів",
+    syncDiagnosticsIssues: "{n} записаних проблем синхронізації",
+    syncDiagnosticsLastSynced: "Остання синхронізація",
+    syncDiagnosticsNever: "Ніколи не синхронізовано",
+    syncRetryHint: "Google попросив повторити після {seconds}s — синхронізація чекатиме перед повторною спробою.",
+    syncProxyHint: "Відповідь схожа на проксі або middlebox — перевірте Налаштування → Мережевий проксі.",
+    syncGoneHint: "Вибраний календар зник у Google — його видалено локально, синхронізація продовжується.",
   },
   oauth: {
     title: "Налаштування Google OAuth (3 хвилини)",
@@ -534,6 +543,7 @@ export const ukLocale = {
     recent: "Останні",
     issues: "Проблеми",
     empty: "Рядків синхронізації ще немає — запустіть синхронізацію",
+    diagnosticsHeading: "Діагностика",
   },
   login: {
     needsCreds:

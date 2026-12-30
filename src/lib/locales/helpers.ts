@@ -11,6 +11,7 @@ import { enLocale } from './en';
 import { ruLocale } from './ru';
 import { ukLocale } from './uk';
 import { deLocale } from './de';
+import { parseRetryAfterSeconds, syncDiagnosticKind } from '../syncDiagnostics';
 
 export function getDict(lang: Language): LocaleDictionary {
   switch (lang) {
@@ -424,5 +425,27 @@ export function oauthErrorText(lang: Language, raw: string): string {
     return fmt(d.login.oauthError, { err: match[1].trim() });
   }
   return trimmed;
+}
+
+/** Cluster N sync diagnostics hint: localized retry-after, proxy/middlebox,
+ * gone-calendar and expired-auth explanations; unknown raw errors pass through. */
+export function syncErrorHintText(lang: Language, raw: string | null | undefined): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return '';
+  const d = getDict(lang);
+  switch (syncDiagnosticKind(trimmed)) {
+    case 'retry_after': {
+      const seconds = parseRetryAfterSeconds(trimmed) ?? 0;
+      return fmt(d.settings.syncRetryHint, { seconds });
+    }
+    case 'proxy_hint':
+      return d.settings.syncProxyHint;
+    case 'gone_calendar':
+      return d.settings.syncGoneHint;
+    case 'auth_expired':
+      return d.settings.expiredSession;
+    default:
+      return trimmed;
+  }
 }
 

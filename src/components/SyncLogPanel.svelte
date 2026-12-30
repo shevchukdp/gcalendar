@@ -1,7 +1,9 @@
 <script lang="ts">
   import { X } from 'lucide-svelte';
   import { appStore } from '../lib/stores/app.svelte';
-  import { i18n } from '../lib/i18n.svelte';
+  import { fmt, i18n } from '../lib/i18n.svelte';
+  import { syncErrorHintText } from '../lib/locales/helpers';
+  import { syncDiagnosticCounts } from '../lib/syncDiagnostics';
 
   interface Props {
     settingsOpen: boolean;
@@ -10,6 +12,7 @@
   let { settingsOpen }: Props = $props();
 
   const d = $derived(i18n.dict);
+  const diagnostics = $derived(syncDiagnosticCounts(appStore.sync, appStore.syncIssues));
   let recentEl: HTMLDivElement | undefined = $state();
 
   $effect(() => {
@@ -43,6 +46,66 @@
       <X size={17} />
     </button>
   </div>
+
+  <section
+    class="border-t pt-2.5"
+    role="group"
+    aria-label={d.synclog.diagnosticsHeading}
+    style="border-color: var(--border-grid);"
+  >
+    <h3 class="flex items-center gap-1.5 text-[11.5px] font-medium" style="color: var(--text-secondary);">
+      <span>{d.synclog.diagnosticsHeading}</span>
+    </h3>
+    <div class="mt-1 flex flex-wrap gap-1">
+      <span
+        class="tabular-nums rounded-full border px-2 py-0.5 text-[10.5px]"
+        style="background-color: var(--bg-surface); border-color: var(--border-grid); color: var(--text-secondary);"
+      >
+        {fmt(d.settings.syncDiagnosticsPending, { n: diagnostics.pendingQueue })}
+      </span>
+      <span
+        class="tabular-nums rounded-full border px-2 py-0.5 text-[10.5px]"
+        style="background-color: {diagnostics.openConflicts > 0
+          ? 'var(--warning-bg)'
+          : 'var(--bg-surface)'}; border-color: {diagnostics.openConflicts > 0
+          ? 'var(--warning-border)'
+          : 'var(--border-grid)'}; color: {diagnostics.openConflicts > 0
+          ? 'var(--warning)'
+          : 'var(--text-secondary)'};"
+      >
+        {fmt(d.settings.syncDiagnosticsConflicts, { n: diagnostics.openConflicts })}
+      </span>
+      <span
+        class="tabular-nums rounded-full border px-2 py-0.5 text-[10.5px]"
+        style="background-color: {diagnostics.syncIssues > 0
+          ? 'var(--warning-bg)'
+          : 'var(--bg-surface)'}; border-color: {diagnostics.syncIssues > 0
+          ? 'var(--warning-border)'
+          : 'var(--border-grid)'}; color: {diagnostics.syncIssues > 0
+          ? 'var(--warning)'
+          : 'var(--text-secondary)'};"
+      >
+        {fmt(d.settings.syncDiagnosticsIssues, { n: diagnostics.syncIssues })}
+      </span>
+    </div>
+    <p class="tabular-nums mt-1 text-[10.5px]" style="color: var(--text-muted);">
+      {d.settings.syncDiagnosticsLastSynced}: {appStore.sync.lastSyncedAt ?? d.settings.syncDiagnosticsNever}
+    </p>
+    {#if appStore.sync.lastError}
+      <div
+        class="mt-1 flex items-start gap-1 rounded-lg border px-2 py-1 text-[10.5px]"
+        style="background-color: {appStore.sync.state === 'offline'
+          ? 'var(--warning-bg)'
+          : 'var(--danger-bg)'}; border-color: {appStore.sync.state === 'offline'
+          ? 'var(--warning-border)'
+          : 'var(--danger-border)'}; color: {appStore.sync.state === 'offline'
+          ? 'var(--warning)'
+          : 'var(--danger)'};"
+      >
+        <span class="break-words">{syncErrorHintText(i18n.lang, appStore.sync.lastError)}</span>
+      </div>
+    {/if}
+  </section>
 
   <section class="border-t pt-2.5" style="border-color: var(--border-grid);">
     <h3 class="text-[11.5px] font-medium" style="color: var(--text-secondary);">{d.synclog.recent}</h3>

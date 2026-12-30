@@ -2041,6 +2041,21 @@ where
     F: Fn(String, String, String, String) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = (u16, String)> + Send,
 {
+    spawn_mock_http_server_with_response_headers(move |method, target, body, headers| {
+        let fut = handler(method, target, body, headers);
+        async move {
+            let (status, resp_body) = fut.await;
+            (status, resp_body, String::new())
+        }
+    })
+    .await
+}
+
+async fn spawn_mock_http_server_with_response_headers<F, Fut>(handler: F) -> String
+where
+    F: Fn(String, String, String, String) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = (u16, String, String)> + Send,
+{
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -2091,7 +2106,8 @@ where
                 let target = parts.next().unwrap_or("/").to_string();
                 let body = String::from_utf8_lossy(&buf[end..]).to_string();
 
-                let (status, resp_body) = handler(method, target, body, hdr_str).await;
+                let (status, resp_body, extra_headers) =
+                    handler(method, target, body, hdr_str).await;
                 let reason = match status {
                     200 => "OK",
                     201 => "Created",
@@ -2101,11 +2117,12 @@ where
                     409 => "Conflict",
                     410 => "Gone",
                     412 => "Precondition Failed",
+                    429 => "Too Many Requests",
                     500 => "Internal Server Error",
                     _ => "OK",
                 };
                 let resp = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                     resp_body.len()
                 );
                 let _ = socket.write_all(resp.as_bytes()).await;
@@ -6114,4 +6131,181 @@ async fn pull_free_busy_error_is_isolated_and_recorded() {
     engine.pull_all("tok_ok", None, now).await.unwrap();
     assert!(db.list_sync_issues().unwrap().is_empty());
     assert!(db.get_setting_raw("busy:fb@group").unwrap().is_some());
+}
+
+#[tokio::test]
+async fn pull_holiday_calendar_percent_encodes_hash_and_at_in_path() {
+    let db = Db::open_in_memory().unwrap();
+    let seen_paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_c = seen_paths.clone();
+    let base = spawn_mock_http_server(move |method, target, _body| {
+        let seen_c = seen_c.clone();
+        async move {
+            seen_c.lock().unwrap().push(format!("{method} {target}"));
+            if method == "GET" && target.contains("/calendarList") {
+                (200, r##"{"items":[{"id":"uk.UA#holiday@group.v.calendar.google.com","summary":"Holidays","timeZone":"Asia/Jakarta","accessRole":"owner","primary":true,"backgroundColor":"#3F51B5","foregroundColor":"#FFFFFF","defaultReminders":[]}]}"##.to_string())
+            } else if method == "GET"
+                && target.starts_with("/cal/calendars/uk.UA%23holiday%40group.v.calendar.google.com/events")
+            {
+                assert!(!target.contains('#'), "raw hash leaked into URL: {target}");
+                (200, r#"{"items":[{"id":"g_holiday","summary":"Holiday Event","status":"confirmed","start":{"dateTime":"2026-12-20T09:00:00Z","timeZone":"Asia/Jakarta"},"end":{"dateTime":"2026-12-20T10:00:00Z","timeZone":"Asia/Jakarta"},"updated":"2026-12-20T09:00:00Z"}],"nextSyncToken":"tok_holiday"}"#.to_string())
+            } else if method == "GET" && target.contains("/users/@me/lists") {
+                (200, r#"{"items":[]}"#.to_string())
+            } else {
+                (404, format!("unexpected: {method} {target}"))
+            }
+        }
+    })
+    .await;
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: format!("{base}/cal"),
+            tasks_base: format!("{base}/tasks"),
+            token_endpoint: format!("{base}/token"),
+        },
+    );
+    engine
+        .pull_all(
+            "tok_ok",
+            None,
+            Utc.with_ymd_and_hms(2026, 12, 20, 0, 0, 0).unwrap(),
+        )
+        .await
+        .unwrap();
+    let ev = db.get_event("g_holiday").unwrap().expect("holiday event stored");
+    assert_eq!(ev.summary, "Holiday Event");
+    let paths = seen_paths.lock().unwrap().clone();
+    assert!(
+        paths.iter().any(|p| p.contains("/cal/calendars/uk.UA%23holiday%40group.v.calendar.google.com/events")),
+        "{paths:?}"
+    );
+    assert!(!paths.iter().any(|p| p.contains('#')), "{paths:?}");
+    assert!(db.list_sync_issues().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn pull_dead_gone_calendar_is_dropped_while_healthy_calendar_keeps_syncing() {
+    let db = Db::open_in_memory().unwrap();
+    let mut dead_cal = sample_calendar(
+        "dead@group.calendar.google.com",
+        "Dead Shared",
+        vec![],
+        vec![],
+    );
+    dead_cal.provenance = Provenance::Google;
+    dead_cal.is_selected = true;
+    db.upsert_calendar(&dead_cal).unwrap();
+    let base = spawn_mock_http_server(|method, target, _body| async move {
+        if method == "GET" && target.contains("/calendarList") {
+            (200, r##"{"items":[{"id":"ok@group.calendar.google.com","summary":"Healthy","timeZone":"Asia/Jakarta","accessRole":"owner","primary":true,"backgroundColor":"#3F51B5","foregroundColor":"#FFFFFF","defaultReminders":[]},{"id":"dead@group.calendar.google.com","summary":"Dead Shared","timeZone":"Asia/Jakarta","accessRole":"owner","primary":false,"backgroundColor":"#0B8043","foregroundColor":"#FFFFFF","defaultReminders":[]}]}"##.to_string())
+        } else if method == "GET" && target.contains("/cal/calendars/dead%40group.calendar.google.com/events") {
+            (404, r#"{"error":{"code":404,"message":"Not Found"}}"#.to_string())
+        } else if method == "GET" && target.contains("/cal/calendars/ok%40group.calendar.google.com/events") {
+            (200, r#"{"items":[{"id":"g_ok","summary":"Healthy Event","status":"confirmed","start":{"dateTime":"2026-12-20T09:00:00Z","timeZone":"Asia/Jakarta"},"end":{"dateTime":"2026-12-20T10:00:00Z","timeZone":"Asia/Jakarta"},"updated":"2026-12-20T09:00:00Z"}],"nextSyncToken":"tok_ok"}"#.to_string())
+        } else if method == "GET" && target.contains("/users/@me/lists") {
+            (200, r#"{"items":[]}"#.to_string())
+        } else {
+            (404, format!("unexpected: {method} {target}"))
+        }
+    })
+    .await;
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: format!("{base}/cal"),
+            tasks_base: format!("{base}/tasks"),
+            token_endpoint: format!("{base}/token"),
+        },
+    );
+    engine
+        .pull_all(
+            "tok_ok",
+            None,
+            Utc.with_ymd_and_hms(2026, 12, 20, 0, 0, 0).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        db.get_calendar("dead@group.calendar.google.com").unwrap().is_none(),
+        "dead calendar row must be dropped from active calendars"
+    );
+    assert!(db.get_calendar("ok@group.calendar.google.com").unwrap().is_some());
+    let ev = db.get_event("g_ok").unwrap().expect("healthy calendar event stored");
+    assert_eq!(ev.summary, "Healthy Event");
+    assert!(db.list_sync_issues().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn flush_queue_honors_retry_after_header_for_429() {
+    let db = Db::open_in_memory().unwrap();
+    let cal = sample_calendar("cal_retry", "Retry Cal", vec![], vec![]);
+    db.upsert_calendar(&cal).unwrap();
+    let mut ev = sample_event(
+        "g_ev_retry",
+        "cal_retry",
+        "Retry Event",
+        "2026-12-20T09:00:00Z",
+        "2026-12-20T10:00:00Z",
+    );
+    ev.provenance = Provenance::Google;
+    db.upsert_event(&ev).unwrap();
+    db.enqueue_sync_ops(&[NewSyncQueueOp {
+        txn_group_id: "grp_retry".to_string(),
+        step_index: 0,
+        entity_type: SyncQueueEntity::Event,
+        entity_id: "g_ev_retry".to_string(),
+        action: SyncQueueAction::Patch,
+        payload_json: serde_json::json!({
+            "calendarId": "cal_retry",
+            "event": ev,
+            "expectedEtag": null
+        })
+        .to_string(),
+    }])
+    .unwrap();
+
+    let base = spawn_mock_http_server_with_response_headers(|method, target, _body, _hdrs| async move {
+        if method == "PATCH" && target.contains("/cal/calendars/cal_retry/events/g_ev_retry") {
+            (
+                429,
+                r#"{"error":{"message":"Rate Limit Exceeded"}}"#.to_string(),
+                "Retry-After: 7\r\n".to_string(),
+            )
+        } else {
+            (404, format!("unexpected: {method} {target}"), String::new())
+        }
+    })
+    .await;
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: format!("{base}/cal"),
+            tasks_base: format!("{base}/tasks"),
+            token_endpoint: format!("{base}/token"),
+        },
+    );
+    let now = Utc::now();
+    let outcome = engine.flush_queue_with_remaps("tok", now).await.unwrap();
+    assert!(!outcome.executed_any);
+    let (retry_count, retry_after, error): (i64, Option<String>, Option<String>) = db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT retry_count, retry_after, last_error FROM sync_queue WHERE entity_id='g_ev_retry'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(retry_count, 1);
+    let ra = retry_after.expect("retry_after recorded");
+    let when = chrono::DateTime::parse_from_rfc3339(&ra).expect("rfc3339");
+    let delta = when.timestamp() - Utc::now().timestamp();
+    assert!((5..=8).contains(&delta), "Retry-After ~7s recorded, got {delta}s");
+    let msg = error.unwrap();
+    assert!(msg.contains("retry after 7s"), "{msg}");
 }

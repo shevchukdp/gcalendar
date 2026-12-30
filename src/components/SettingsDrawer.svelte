@@ -29,7 +29,9 @@
     backupRestoreSummary,
     obsidianErrorText,
     proxyUrlValid,
+    syncErrorHintText,
   } from '../lib/locales/helpers';
+  import { syncDiagnosticCounts } from '../lib/syncDiagnostics';
   import type {
     AnimationMode,
     CalendarView,
@@ -48,6 +50,7 @@
   let { onClose, onOpenOAuth, onRestoreBackup }: Props = $props();
 
   const d = $derived(i18n.dict);
+  const diagnostics = $derived(syncDiagnosticCounts(appStore.sync, appStore.syncIssues));
   let toastTestSent = $state(false);
   let shortcutDraft = $state(appStore.settings.quickAddShortcut);
   let headerTitleDraft = $state(appStore.settings.headerTitle ?? '');
@@ -282,15 +285,68 @@
               </div>
             </div>
 
-            {#if appStore.sync.state === 'error' && appStore.sync.lastError}
+            {#if appStore.sync.lastError}
               <div
                 class="flex items-start gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px]"
-                style="background-color: var(--danger-bg); border-color: var(--danger-border); color: var(--danger);"
+                style="background-color: {appStore.sync.state === 'offline'
+                  ? 'var(--warning-bg)'
+                  : 'var(--danger-bg)'}; border-color: {appStore.sync.state === 'offline'
+                  ? 'var(--warning-border)'
+                  : 'var(--danger-border)'}; color: {appStore.sync.state === 'offline'
+                  ? 'var(--warning)'
+                  : 'var(--danger)'};"
               >
                 <AlertTriangle size={13} class="mt-0.5 shrink-0" />
-                <span class="break-words">{appStore.sync.lastError}</span>
+                <span class="break-words">{syncErrorHintText(i18n.lang, appStore.sync.lastError)}</span>
               </div>
             {/if}
+
+            <div
+              class="mt-2 space-y-1 rounded-xl border p-2.5 text-[11px]"
+              role="group"
+              aria-label={d.settings.syncDiagnosticsHeading}
+              style="background-color: var(--bg-elevated); border-color: var(--border-grid);"
+            >
+              <div class="flex items-center gap-1.5 font-semibold" style="color: var(--text-secondary);">
+                <RefreshCw size={13} class="shrink-0" style="color: var(--accent);" />
+                <span>{d.settings.syncDiagnosticsHeading}</span>
+              </div>
+              <div class="mt-1 flex flex-wrap gap-1.5">
+                <span
+                  class="tabular-nums rounded-full border px-2 py-0.5 text-[10.5px]"
+                  style="background-color: var(--bg-surface); border-color: var(--border-grid); color: var(--text-secondary);"
+                >
+                  {fmt(d.settings.syncDiagnosticsPending, { n: diagnostics.pendingQueue })}
+                </span>
+                <span
+                  class="tabular-nums rounded-full border px-2 py-0.5 text-[10.5px]"
+                  style="background-color: {diagnostics.openConflicts > 0
+                    ? 'var(--warning-bg)'
+                    : 'var(--bg-surface)'}; border-color: {diagnostics.openConflicts > 0
+                    ? 'var(--warning-border)'
+                    : 'var(--border-grid)'}; color: {diagnostics.openConflicts > 0
+                    ? 'var(--warning)'
+                    : 'var(--text-secondary)'};"
+                >
+                  {fmt(d.settings.syncDiagnosticsConflicts, { n: diagnostics.openConflicts })}
+                </span>
+                <span
+                  class="tabular-nums rounded-full border px-2 py-0.5 text-[10.5px]"
+                  style="background-color: {diagnostics.syncIssues > 0
+                    ? 'var(--warning-bg)'
+                    : 'var(--bg-surface)'}; border-color: {diagnostics.syncIssues > 0
+                    ? 'var(--warning-border)'
+                    : 'var(--border-grid)'}; color: {diagnostics.syncIssues > 0
+                    ? 'var(--warning)'
+                    : 'var(--text-secondary)'};"
+                >
+                  {fmt(d.settings.syncDiagnosticsIssues, { n: diagnostics.syncIssues })}
+                </span>
+              </div>
+              <div class="tabular-nums text-[10.5px]" style="color: var(--text-muted);">
+                {d.settings.syncDiagnosticsLastSynced}: {appStore.sync.lastSyncedAt ?? d.settings.syncDiagnosticsNever}
+              </div>
+            </div>
           </div>
         {:else if appStore.oauth.state === 'expired'}
           <div class="flex items-center justify-between gap-2">

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Trash2 } from 'lucide-svelte';
+  import { Trash2, X } from 'lucide-svelte';
   import { fmt, i18n } from '../lib/i18n.svelte';
   import { appStore } from '../lib/stores/app.svelte';
   import type { EventTemplateDto } from '../lib/types';
@@ -45,20 +45,31 @@
     class="gm3-modal-surface w-full max-w-sm rounded-2xl border p-5"
     style="background-color: var(--bg-elevated); border-color: var(--border-subtle); box-shadow: var(--shadow-lg);"
   >
-    <div class="flex items-center gap-3">
-      <span
-        class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full"
-        style="background-color: var(--danger-bg); color: var(--danger);"
+    <div class="flex items-center justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <span
+          class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full"
+          style="background-color: var(--danger-bg); color: var(--danger);"
+        >
+          <Trash2 size={17} />
+        </span>
+        <h2
+          id="tpl-del-title"
+          class="text-[17px] font-semibold"
+          style="color: var(--text-primary);"
+        >
+          {d.templates.deleteTitle}
+        </h2>
+      </div>
+      <button
+        type="button"
+        onclick={onClose}
+        aria-label={d.common.close}
+        class="gm3-pressable gm3-hover-surface flex h-8 w-8 items-center justify-center rounded-full"
+        style="color: var(--text-secondary);"
       >
-        <Trash2 size={17} />
-      </span>
-      <h2
-        id="tpl-del-title"
-        class="text-[17px] font-semibold"
-        style="color: var(--text-primary);"
-      >
-        {d.templates.deleteTitle}
-      </h2>
+        <X size={17} />
+      </button>
     </div>
 
     <p class="mt-3 text-[13px] leading-relaxed" style="color: var(--text-secondary);">

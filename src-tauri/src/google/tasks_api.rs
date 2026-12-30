@@ -2,7 +2,9 @@ use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::google::calendar_api::{classify_http_status, parse_json_body, ApiError};
+use crate::google::calendar_api::{
+    classify_http_status_with_retry_after, parse_json_body, retry_after_seconds, ApiError,
+};
 use crate::models::{Provenance, TaskListRecord, TaskRecord, TaskStatus};
 
 pub const GOOGLE_TASKS_API_BASE: &str = "https://tasks.googleapis.com/tasks/v1";
@@ -58,9 +60,10 @@ impl TasksApiClient {
             .await
             .map_err(|e| ApiError::Network(e.to_string()))?;
         let status = resp.status();
+        let retry_after = retry_after_seconds(resp.headers());
         let body = resp.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
         if !status.is_success() {
-            return Err(classify_http_status(status, body));
+            return Err(classify_http_status_with_retry_after(status, body, retry_after));
         }
 
         let parsed: GoogleTaskListsResponse =
@@ -117,9 +120,10 @@ impl TasksApiClient {
                 .await
                 .map_err(|e| ApiError::Network(e.to_string()))?;
             let status = resp.status();
+            let retry_after = retry_after_seconds(resp.headers());
             let body = resp.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
             if !status.is_success() {
-                return Err(classify_http_status(status, body));
+                return Err(classify_http_status_with_retry_after(status, body, retry_after));
             }
             let parsed: GoogleTasksResponse =
                 parse_json_body(&body)?;
@@ -156,9 +160,10 @@ impl TasksApiClient {
             .await
             .map_err(|e| ApiError::Network(e.to_string()))?;
         let status = resp.status();
+        let retry_after = retry_after_seconds(resp.headers());
         let body = resp.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
         if !status.is_success() {
-            return Err(classify_http_status(status, body));
+            return Err(classify_http_status_with_retry_after(status, body, retry_after));
         }
         let val: Value = parse_json_body(&body)?;
         parse_google_task_json(&val, task_list_id)
@@ -187,9 +192,10 @@ impl TasksApiClient {
             .await
             .map_err(|e| ApiError::Network(e.to_string()))?;
         let status = resp.status();
+        let retry_after = retry_after_seconds(resp.headers());
         let body = resp.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
         if !status.is_success() {
-            return Err(classify_http_status(status, body));
+            return Err(classify_http_status_with_retry_after(status, body, retry_after));
         }
         let val: Value = parse_json_body(&body)?;
         parse_google_task_json(&val, task_list_id)
@@ -216,11 +222,12 @@ impl TasksApiClient {
             .await
             .map_err(|e| ApiError::Network(e.to_string()))?;
         let status = resp.status();
+        let retry_after = retry_after_seconds(resp.headers());
         if status.is_success() || matches!(status.as_u16(), 404 | 410) {
             return Ok(());
         }
         let body = resp.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
-        Err(classify_http_status(status, body))
+        Err(classify_http_status_with_retry_after(status, body, retry_after))
     }
 }
 
@@ -279,4 +286,15 @@ pub fn parse_google_task_json(val: &Value, task_list_id: &str) -> Option<TaskRec
         etag: val.get("etag").and_then(|v| v.as_str()).map(str::to_string),
         deleted_at: if deleted { Some(updated_at) } else { None },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urlencoding_segment_encodes_special_task_list_ids() {
+        assert_eq!(urlencoding_segment("tl#1@group"), "tl%231%40group");
+        assert_eq!(urlencoding_segment("default"), "default");
+    }
 }

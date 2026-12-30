@@ -19,10 +19,20 @@ pub enum ApiError {
     Unauthorized(String),
     Gone(String),
     Conflict { status: u16, body: String },
-    Retryable { status: u16, body: String },
+    Retryable { status: u16, body: String, retry_after: Option<u64> },
     Client { status: u16, body: String },
     Network(String),
     Parse(String),
+}
+
+impl ApiError {
+    /// Seconds the server asked us to wait via `Retry-After` (Cluster N).
+    pub fn retry_in(&self) -> Option<u64> {
+        match self {
+            Self::Retryable { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Display for ApiError {
@@ -31,12 +41,24 @@ impl std::fmt::Display for ApiError {
             Self::Unauthorized(m) => write!(f, "Unauthorized: {m}"),
             Self::Gone(m) => write!(f, "Gone (410): {m}"),
             Self::Conflict { status, body } => write!(f, "Conflict ({status}): {body}"),
-            Self::Retryable { status, body } => write!(f, "Retryable ({status}): {body}"),
+            Self::Retryable { status, body, retry_after } => match retry_after {
+                Some(secs) => write!(f, "Retryable ({status}): {body} (retry after {secs}s)"),
+                None => write!(f, "Retryable ({status}): {body}"),
+            },
             Self::Client { status, body } => write!(f, "Client error ({status}): {body}"),
             Self::Network(m) => write!(f, "Network: {m}"),
             Self::Parse(m) => write!(f, "Parse: {m}"),
         }
     }
+}
+
+/// Parse the `Retry-After` response header (delta-seconds). Invalid or
+/// negative values are ignored; an HTTP-date header is left as `None`.
+pub(crate) fn retry_after_seconds(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
 /// Extract the Google API `error` message when the body is JSON; otherwise
@@ -82,7 +104,16 @@ pub(crate) fn parse_json_body<T: DeserializeOwned>(body: &str) -> Result<T, ApiE
         .map_err(|e| ApiError::Parse(format!("{} ({e})", diagnostic_body(body))))
 }
 
+#[cfg(test)]
 pub(crate) fn classify_http_status(status: reqwest::StatusCode, body: String) -> ApiError {
+    classify_http_status_with_retry_after(status, body, None)
+}
+
+pub(crate) fn classify_http_status_with_retry_after(
+    status: reqwest::StatusCode,
+    body: String,
+    retry_after: Option<u64>,
+) -> ApiError {
     let code = status.as_u16();
     match code {
         401 => ApiError::Unauthorized(error_message_from_body(&body)),
@@ -91,6 +122,7 @@ pub(crate) fn classify_http_status(status: reqwest::StatusCode, body: String) ->
         429 | 500..=599 => ApiError::Retryable {
             status: code,
             body: error_message_from_body(&body),
+            retry_after,
         },
         _ => ApiError::Client {
             status: code,
@@ -263,9 +295,10 @@ impl CalendarApiClient {
                 .await
                 .map_err(|e| ApiError::Network(e.to_string()))?;
             let status = resp.status();
+            let retry_after = retry_after_seconds(resp.headers());
             let body = resp.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
             if !status.is_success() {
-                return Err(classify_http_status(status, body));
+                return Err(classify_http_status_with_retry_after(status, body, retry_after));
             }
 
             let parsed: GoogleCalendarListResponse =
@@ -318,9 +351,10 @@ impl CalendarApiClient {
             .await
             .map_err(|e| ApiError::Network(e.to_string()))?;
         let status = resp.status();
+        let retry_after = retry_after_seconds(resp.headers());
         let text = resp.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
         if !status.is_success() {
-            return Err(classify_http_status(status, text));
+            return Err(classify_http_status_with_retry_after(status, text, retry_after));
         }
         let parsed: Value = parse_json_body(&text)?;
         let mut out = Vec::new();
@@ -377,9 +411,10 @@ impl CalendarApiClient {
             .await
             .map_err(|e| ApiError::Network(e.to_string()))?;
         let status = resp.status();
+        let retry_after = retry_after_seconds(resp.headers());
         let body = resp.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
         if !status.is_success() {
-            return Err(classify_http_status(status, body));
+            return Err(classify_http_status_with_retry_after(status, body, retry_after));
         }
 
         let entry: GoogleCalendarEntry =
@@ -421,9 +456,10 @@ impl CalendarApiClient {
             .await
             .map_err(|e| ApiError::Network(e.to_string()))?;
         let status = resp.status();
+        let retry_after = retry_after_seconds(resp.headers());
         let body = resp.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
         if !status.is_success() {
-            return Err(classify_http_status(status, body));
+            return Err(classify_http_status_with_retry_after(status, body, retry_after));
         }
 
         let entry: GoogleCalendarEntry =
@@ -488,9 +524,10 @@ impl CalendarApiClient {
             .await
             .map_err(|e| ApiError::Network(e.to_string()))?;
         let status = resp.status();
+        let retry_after = retry_after_seconds(resp.headers());
         let body = resp.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
         if !status.is_success() {
-            return Err(classify_http_status(status, body));
+            return Err(classify_http_status_with_retry_after(status, body, retry_after));
         }
 
         let entry: GoogleCalendarEntry =
@@ -517,11 +554,12 @@ impl CalendarApiClient {
             .await
             .map_err(|e| ApiError::Network(e.to_string()))?;
         let status = resp.status();
+        let retry_after = retry_after_seconds(resp.headers());
         if status.is_success() || matches!(status.as_u16(), 404 | 410) {
             return Ok(());
         }
         let body = resp.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
-        Err(classify_http_status(status, body))
+        Err(classify_http_status_with_retry_after(status, body, retry_after))
     }
 
     pub async fn unsubscribe_calendar(
@@ -542,11 +580,12 @@ impl CalendarApiClient {
             .await
             .map_err(|e| ApiError::Network(e.to_string()))?;
         let status = resp.status();
+        let retry_after = retry_after_seconds(resp.headers());
         if status.is_success() || matches!(status.as_u16(), 404 | 410) {
             return Ok(());
         }
         let body = resp.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
-        Err(classify_http_status(status, body))
+        Err(classify_http_status_with_retry_after(status, body, retry_after))
     }
 
     pub async fn list_events(
@@ -589,9 +628,16 @@ impl CalendarApiClient {
                 .await
                 .map_err(|e| ApiError::Network(e.to_string()))?;
             let status = resp.status();
+            // A 404 or 410 from events.list means the calendar itself is gone
+            // on the remote (deleted/suspended shared calendar) or the cursor
+            // went stale — the sync loop resyncs and drops dead rows.
+            if matches!(status.as_u16(), 404 | 410) {
+                return Err(ApiError::Gone(format!("events list {} {}", status.as_u16(), calendar_id)));
+            }
+            let retry_after = retry_after_seconds(resp.headers());
             let body = resp.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
             if !status.is_success() {
-                return Err(classify_http_status(status, body));
+                return Err(classify_http_status_with_retry_after(status, body, retry_after));
             }
 
             let parsed: GoogleEventsListResponse =
@@ -638,9 +684,10 @@ impl CalendarApiClient {
             .await
             .map_err(|e| ApiError::Network(e.to_string()))?;
         let status = resp.status();
+        let retry_after = retry_after_seconds(resp.headers());
         let body = resp.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
         if !status.is_success() {
-            return Err(classify_http_status(status, body));
+            return Err(classify_http_status_with_retry_after(status, body, retry_after));
         }
         let val: Value = parse_json_body(&body)?;
         parse_google_event_json(&val, calendar_id, calendar_tz)
@@ -682,9 +729,10 @@ impl CalendarApiClient {
             .await
             .map_err(|e| ApiError::Network(e.to_string()))?;
         let status = resp.status();
+        let retry_after = retry_after_seconds(resp.headers());
         let body = resp.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
         if !status.is_success() {
-            return Err(classify_http_status(status, body));
+            return Err(classify_http_status_with_retry_after(status, body, retry_after));
         }
         let val: Value = parse_json_body(&body)?;
         parse_google_event_json(&val, calendar_id, &event.start_tz)
@@ -731,9 +779,10 @@ impl CalendarApiClient {
             .await
             .map_err(|e| ApiError::Network(e.to_string()))?;
         let status = resp.status();
+        let retry_after = retry_after_seconds(resp.headers());
         let body = resp.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
         if !status.is_success() {
-            return Err(classify_http_status(status, body));
+            return Err(classify_http_status_with_retry_after(status, body, retry_after));
         }
         let val: Value = parse_json_body(&body)?;
         parse_google_event_json(&val, calendar_id, calendar_tz)
@@ -771,9 +820,10 @@ impl CalendarApiClient {
             .await
             .map_err(|e| ApiError::Network(e.to_string()))?;
         let status = resp.status();
+        let retry_after = retry_after_seconds(resp.headers());
         let body = resp.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
         if !status.is_success() {
-            return Err(classify_http_status(status, body));
+            return Err(classify_http_status_with_retry_after(status, body, retry_after));
         }
         let val: Value = parse_json_body(&body)?;
         parse_google_event_json(&val, destination_calendar_id, destination_tz)
@@ -805,11 +855,12 @@ impl CalendarApiClient {
             .await
             .map_err(|e| ApiError::Network(e.to_string()))?;
         let status = resp.status();
+        let retry_after = retry_after_seconds(resp.headers());
         if status.is_success() || matches!(status.as_u16(), 404 | 410) {
             return Ok(());
         }
         let body = resp.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
-        Err(classify_http_status(status, body))
+        Err(classify_http_status_with_retry_after(status, body, retry_after))
     }
 
     pub async fn find_instance_id(
@@ -838,9 +889,10 @@ impl CalendarApiClient {
             .await
             .map_err(|e| ApiError::Network(e.to_string()))?;
         let status = resp.status();
+        let retry_after = retry_after_seconds(resp.headers());
         let body = resp.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
         if !status.is_success() {
-            return Err(classify_http_status(status, body));
+            return Err(classify_http_status_with_retry_after(status, body, retry_after));
         }
         let parsed: GoogleEventsListResponse =
             parse_json_body(&body)?;
@@ -1265,5 +1317,122 @@ mod tests {
         let err = parsed.unwrap_err();
         assert!(err.to_string().contains("proxy or middlebox"), "{err}");
         assert!(err.to_string().contains("Settings → Network proxy"), "{err}");
+    }
+
+    #[test]
+    fn retry_after_header_parses_delta_seconds_and_ignores_invalid() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static(" 17 "),
+        );
+        assert_eq!(retry_after_seconds(&headers), Some(17));
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static("0"),
+        );
+        assert_eq!(retry_after_seconds(&headers), Some(0));
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static("soon"),
+        );
+        assert_eq!(retry_after_seconds(&headers), None);
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static("-3"),
+        );
+        assert_eq!(retry_after_seconds(&headers), None);
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static("Wed, 21 Oct 2026 07:28:00 GMT"),
+        );
+        assert_eq!(retry_after_seconds(&headers), None);
+    }
+
+    #[test]
+    fn retryable_error_carries_retry_after_and_display_hint() {
+        let err = classify_http_status_with_retry_after(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"message":"Rate Limit Exceeded"}}"#.to_string(),
+            Some(7),
+        );
+        assert_eq!(err.retry_in(), Some(7));
+        assert!(err.to_string().contains("retry after 7s"), "{err}");
+        let plain = classify_http_status(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"message":"Too Many Requests"}}"#.to_string(),
+        );
+        assert_eq!(plain.retry_in(), None);
+        assert_eq!(ApiError::Network("timeout".into()).retry_in(), None);
+        assert_eq!(ApiError::Unauthorized("401".into()).retry_in(), None);
+    }
+
+    #[test]
+    fn urlencoding_segment_encodes_holiday_calendar_ids() {
+        assert_eq!(
+            urlencoding_segment("uk.UA#holiday@group.v.calendar.google.com"),
+            "uk.UA%23holiday%40group.v.calendar.google.com"
+        );
+        assert_eq!(urlencoding_segment("primary"), "primary");
+        assert_eq!(urlencoding_segment("ev/1"), "ev%2F1");
+    }
+
+    #[test]
+    fn event_to_google_json_emits_single_rrule_prefix_and_exdates() {
+        let ev = EventRecord {
+            id: "e-r".into(),
+            calendar_id: "primary".into(),
+            ical_uid: None,
+            summary: "Weekly".into(),
+            description: String::new(),
+            location: String::new(),
+            start_at: "2026-12-20T09:00:00Z".into(),
+            end_at: "2026-12-20T10:00:00Z".into(),
+            start_tz: "UTC".into(),
+            end_tz: "UTC".into(),
+            is_all_day: false,
+            color_id: None,
+            status: EventStatus::Confirmed,
+            visibility: "default".into(),
+            transparency: "opaque".into(),
+            rrule: Some("RRULE:FREQ=WEEKLY;BYDAY=MO".into()),
+            exdate: vec!["20261221T090000Z".into()],
+            rdate: vec!["20261222T090000Z".into()],
+            recurring_event_id: None,
+            original_start_time: None,
+            use_default_reminders: true,
+            reminders_overrides: vec![],
+            organizer_email: None,
+            organizer_display_name: None,
+            is_organizer: true,
+            guests_can_modify: false,
+            self_rsvp: RsvpStatus::Accepted,
+            attendees: vec![],
+            conference_url: None,
+            conference_data_json: None,
+            pending_meet: false,
+            pending_send_updates: None,
+            provenance: Provenance::Google,
+            etag: None,
+            updated_at: "2026-12-20T09:00:00Z".into(),
+            deleted_at: None,
+        };
+        let val = event_to_google_json(&ev, false);
+        assert_eq!(
+            val["recurrence"],
+            serde_json::json!([
+                "RRULE:FREQ=WEEKLY;BYDAY=MO",
+                "EXDATE:20261221T090000Z",
+                "RDATE:20261222T090000Z"
+            ])
+        );
+        assert!(!val["recurrence"].to_string().contains("RRULE:RRULE:"));
+
+        let mut bare = ev.clone();
+        bare.rrule = Some("FREQ=DAILY".into());
+        bare.exdate.clear();
+        bare.rdate.clear();
+        let val2 = event_to_google_json(&bare, false);
+        assert_eq!(val2["recurrence"], serde_json::json!(["RRULE:FREQ=DAILY"]));
     }
 }

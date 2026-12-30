@@ -426,6 +426,15 @@ export const enLocale: LocaleDictionary = {
     conflictRestored: 'Local version restored and queued for sync.',
     logWindowLabel: 'Sync log window',
     logWindowHint: 'Show a floating panel with detailed sync lines and issues',
+    syncDiagnosticsHeading: 'Sync diagnostics',
+    syncDiagnosticsPending: '{n} queued changes',
+    syncDiagnosticsConflicts: '{n} open conflicts',
+    syncDiagnosticsIssues: '{n} recorded sync issues',
+    syncDiagnosticsLastSynced: 'Last synced',
+    syncDiagnosticsNever: 'Never synced',
+    syncRetryHint: 'Google asked to retry after {seconds}s — sync will wait before retrying.',
+    syncProxyHint: 'Response looks like a proxy or middlebox — check Settings → Network proxy.',
+    syncGoneHint: 'A selected calendar is gone on Google — it was removed locally and sync continues.',
   },
   oauth: {
     title: 'Google OAuth Setup (3 Minutes)',
@@ -551,6 +560,7 @@ export const enLocale: LocaleDictionary = {
     recent: 'Recent',
     issues: 'Issues',
     empty: 'No sync lines yet — run a sync to fill the log',
+    diagnosticsHeading: 'Diagnostics',
   },
   login: {
     needsCreds:

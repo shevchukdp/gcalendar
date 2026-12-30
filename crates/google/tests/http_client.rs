@@ -179,6 +179,32 @@ async fn events_list_410_gone_yields_gone_outcome_with_or_without_sync_token() {
 }
 
 #[tokio::test]
+async fn events_list_404_dead_calendar_yields_gone_outcome() {
+    let server = MockServer::start(vec![
+        Reply::json(404, r#"{"error":{"code":404,"message":"Not Found"}}"#),
+        Reply::json(404, r#"{"error":{"code":404,"message":"Not Found"}}"#),
+    ])
+    .await;
+    let client = client_for(&server);
+
+    let out = client
+        .events_list(&tokens(), "dead@group.calendar.google.com", Some("stale"))
+        .await
+        .unwrap();
+    assert!(matches!(out, PullOutcome::Gone));
+    assert_eq!(
+        server.records()[0].path,
+        "/calendar/calendars/dead%40group.calendar.google.com/events"
+    );
+
+    let out = client
+        .events_list(&tokens(), "dead@group.calendar.google.com", None)
+        .await
+        .unwrap();
+    assert!(matches!(out, PullOutcome::Gone));
+}
+
+#[tokio::test]
 async fn events_list_missing_next_sync_token_is_none() {
     let server = MockServer::start(vec![Reply::json(200, r#"{}"#)]).await;
     let client = client_for(&server);

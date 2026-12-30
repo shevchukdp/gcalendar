@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Upload } from 'lucide-svelte';
+  import { Upload, X } from 'lucide-svelte';
   import { appStore } from '../lib/stores/app.svelte';
   import { i18n } from '../lib/i18n.svelte';
   import { backupRestoreConfirm } from '../lib/locales/helpers';
@@ -46,20 +46,31 @@
     class="gm3-modal-surface w-full max-w-sm rounded-2xl border p-5"
     style="background-color: var(--bg-elevated); border-color: var(--border-subtle); box-shadow: var(--shadow-lg);"
   >
-    <div class="flex items-center gap-3">
-      <span
-        class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full"
-        style="background-color: var(--danger-bg); color: var(--danger);"
+    <div class="flex items-center justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <span
+          class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full"
+          style="background-color: var(--danger-bg); color: var(--danger);"
+        >
+          <Upload size={17} />
+        </span>
+        <h2
+          id="backup-restore-title"
+          class="text-[17px] font-semibold"
+          style="color: var(--text-primary);"
+        >
+          {d.backup.confirmTitle}
+        </h2>
+      </div>
+      <button
+        type="button"
+        onclick={onClose}
+        aria-label={d.common.close}
+        class="gm3-pressable gm3-hover-surface flex h-8 w-8 items-center justify-center rounded-full"
+        style="color: var(--text-secondary);"
       >
-        <Upload size={17} />
-      </span>
-      <h2
-        id="backup-restore-title"
-        class="text-[17px] font-semibold"
-        style="color: var(--text-primary);"
-      >
-        {d.backup.confirmTitle}
-      </h2>
+        <X size={17} />
+      </button>
     </div>
 
     <p class="mt-3 text-[13px] leading-relaxed break-words" style="color: var(--text-secondary);">
