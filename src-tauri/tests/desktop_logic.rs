@@ -882,6 +882,7 @@ fn api_error_to_app_error_maps_client_4xx_to_non_retryable_error_while_keeping_n
     let err_503 = api_error_to_app_error(ApiError::Retryable {
         status: 503,
         body: "unavailable".to_string(),
+        retry_after: None,
     });
     assert_eq!(err_503.code, AppErrorCode::Network);
     assert!(err_503.retryable);

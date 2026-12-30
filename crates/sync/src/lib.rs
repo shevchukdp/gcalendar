@@ -1065,7 +1065,11 @@ impl<'a, C: GoogleApi> SyncEngine<'a, C> {
 pub fn append_event_full_fidelity(payload: &mut serde_json::Value, e: &gcalendar_core::models::Event) {
     let mut lines: Vec<String> = Vec::new();
     if let Some(rr) = e.rrule.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        lines.push(format!("RRULE:{rr}"));
+        let body = rr
+            .strip_prefix("RRULE:")
+            .or_else(|| rr.strip_prefix("rrule:"))
+            .unwrap_or(rr);
+        lines.push(format!("RRULE:{body}"));
     }
     if !e.exdates.is_empty() {
         lines.push(format!("EXDATE:{}", e.exdates.join(",")));
@@ -3359,4 +3363,96 @@ mod tests {
         assert!(row.is_some(), "tombstone timestamp preserved");
     }
 
+    #[test]
+    fn full_fidelity_recurrence_keeps_single_rrule_prefix_and_exdates() {
+        let mut ev = gcalendar_core::models::Event {
+            id: "ev-r1".into(),
+            account_id: "a1".into(),
+            calendar_id: "primary".into(),
+            external_id: Some("g-r1".into()),
+            source_key: None,
+            summary: "Weekly".into(),
+            description: None,
+            location: None,
+            start: dt(1),
+            end: dt(2),
+            all_day: false,
+            start_timezone: None,
+            end_timezone: None,
+            rrule: Some("RRULE:FREQ=WEEKLY;BYDAY=MO".into()),
+            exdates: vec!["20261220T090000Z".into()],
+            rdates: vec!["20261221T090000Z".into()],
+            recurring_event_id: None,
+            original_start_time: None,
+            reminders: vec![],
+            attendees: vec![],
+            organizer: None,
+            conferences: vec![],
+            status: gcalendar_core::models::EventStatus::Confirmed,
+            visibility: gcalendar_core::models::Visibility::Default,
+            color_id: None,
+            etag: None,
+            deleted_at: None,
+        };
+        let mut payload = serde_json::json!({ "summary": "Weekly" });
+        append_event_full_fidelity(&mut payload, &ev);
+        assert_eq!(
+            payload["recurrence"],
+            serde_json::json!([
+                "RRULE:FREQ=WEEKLY;BYDAY=MO",
+                "EXDATE:20261220T090000Z",
+                "RDATE:20261221T090000Z"
+            ])
+        );
+        assert!(!payload["recurrence"].to_string().contains("RRULE:RRULE:"));
+        assert!(payload.get("attendees").is_none());
+        assert!(payload.get("organizer").is_none());
+        assert!(payload.get("conferenceData").is_none());
+        assert!(payload.get("visibility").is_none());
+
+        ev.rrule = Some("FREQ=DAILY".into());
+        let mut payload2 = serde_json::json!({});
+        append_event_full_fidelity(&mut payload2, &ev);
+        assert_eq!(
+            payload2["recurrence"],
+            serde_json::json!(["RRULE:FREQ=DAILY", "EXDATE:20261220T090000Z", "RDATE:20261221T090000Z"])
+        );
+    }
+
+    #[test]
+    fn full_fidelity_recurrence_omits_empty_block() {
+        let ev = gcalendar_core::models::Event {
+            id: "ev-plain".into(),
+            account_id: "a1".into(),
+            calendar_id: "primary".into(),
+            external_id: None,
+            source_key: None,
+            summary: "Plain".into(),
+            description: None,
+            location: None,
+            start: dt(1),
+            end: dt(2),
+            all_day: false,
+            start_timezone: None,
+            end_timezone: None,
+            rrule: None,
+            exdates: vec![],
+            rdates: vec![],
+            recurring_event_id: None,
+            original_start_time: None,
+            reminders: vec![],
+            attendees: vec![],
+            organizer: None,
+            conferences: vec![],
+            status: gcalendar_core::models::EventStatus::Confirmed,
+            visibility: gcalendar_core::models::Visibility::Default,
+            color_id: None,
+            etag: None,
+            deleted_at: None,
+        };
+        let mut payload = serde_json::json!({});
+        append_event_full_fidelity(&mut payload, &ev);
+        assert!(payload.get("recurrence").is_none());
+        assert_eq!(payload.as_object().unwrap().len(), 0);
+    }
 }

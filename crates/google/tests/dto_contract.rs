@@ -675,3 +675,31 @@ fn task_unknown_status_maps_to_needs_action() {
         serde_json::from_str(r#"{"id":"t4","title":"x","status":"somethingNew"}"#).unwrap();
     assert_eq!(map_task(&g, "a", "l", "id").status, TaskStatus::NeedsAction);
 }
+
+#[test]
+fn recurrence_lines_preserve_exdate_and_rdate_when_arrays_absent() {
+    let g = ev(r#"{
+        "id": "inst-3",
+        "summary": "Recurring lines",
+        "start": {"dateTime": "2026-12-15T09:00:00Z"},
+        "end": {"dateTime": "2026-12-15T09:30:00Z"},
+        "recurrence": [
+            "RRULE:FREQ=WEEKLY;BYDAY=MO",
+            "EXDATE;TZID=Europe/Kyiv:20261216T090000,20261223T090000",
+            "RDATE;VALUE=DATE:20261225,20261226"
+        ]
+    }"#);
+    let e = map_event(&g, "a", "c", "l");
+    assert_eq!(e.rrule.as_deref(), Some("RRULE:FREQ=WEEKLY;BYDAY=MO"));
+    assert_eq!(
+        e.exdates,
+        vec!["20261216T090000", "20261223T090000"],
+        "EXDATE lines are preserved when exDate array is absent"
+    );
+    assert_eq!(
+        e.rdates,
+        vec!["20261225", "20261226"],
+        "RDATE lines are preserved when rDate array is absent"
+    );
+    assert!(e.is_recurring());
+}

@@ -235,7 +235,9 @@ impl SyncEngine {
                         }
                         Err(err @ (ApiError::Retryable { .. } | ApiError::Network(_))) => {
                             let next_count = op.retry_count + 1;
-                            let delay_secs = BACKOFF_SECS[(op.retry_count as usize).min(BACKOFF_SECS.len() - 1)];
+                            let delay_secs = err.retry_in().map(|s| s as i64).unwrap_or(
+                                BACKOFF_SECS[(op.retry_count as usize).min(BACKOFF_SECS.len() - 1)],
+                            );
                             let retry_at = (now + ChronoDuration::seconds(delay_secs))
                                 .format("%Y-%m-%dT%H:%M:%SZ")
                                 .to_string();
@@ -1405,7 +1407,11 @@ impl SyncEngine {
         now: DateTime<Utc>,
     ) -> Result<OpOutcome, ApiError> {
         match self.execute_single_op(access_token, op, now, true).await {
-            Err(ApiError::Conflict { status, body }) => Err(ApiError::Retryable { status, body }),
+            Err(ApiError::Conflict { status, body }) => Err(ApiError::Retryable {
+                status,
+                body,
+                retry_after: None,
+            }),
             other => other,
         }
     }
@@ -1461,6 +1467,23 @@ impl SyncEngine {
                     {
                         Ok(p) => p,
                         Err(ApiError::Unauthorized(m)) => return Err(AppError::auth(m)),
+                        Err(ApiError::Gone(_)) => {
+                            // Even the cursor-less full resync cannot find the
+                            // calendar: it is gone on the remote (deleted or
+                            // suspended). Drop the local row and keep syncing
+                            // the rest of the account's calendars.
+                            let now_iso = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                            if cal.is_primary {
+                                self.db.soft_delete_calendar(&cal.id, &now_iso)?;
+                            } else {
+                                self.db.delete_calendar_atomically(&cal.id)?;
+                            }
+                            let _ = self.db.clear_sync_issue(
+                                SyncIssueScope::Calendar,
+                                &cal.id,
+                            );
+                            continue;
+                        }
                         Err(e) => {
                             let msg = format!("calendar {}: {}", cal.id, e);
                             let _ = self.db.record_sync_issue(

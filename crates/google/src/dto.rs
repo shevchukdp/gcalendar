@@ -284,6 +284,52 @@ pub fn map_event(g: &GEvent, account_id: &str, calendar_id: &str, local_id: &str
         .unwrap_or((start + chrono::Duration::minutes(30), all_day));
     // Google all-day: end date is exclusive → end == start for display.
     let end = if all_day && end < start { start } else { end };
+    // Full-fidelity recurrence (0.50.9 Cluster N): Google returns RRULE,
+    // EXDATE and RDATE as lines in the `recurrence` array. Preserve a RRULE
+    // line as-is (the core layer tolerates the optional prefix) and fall back
+    // to EXDATE/RDATE lines whenever the separate exDate/rDate arrays are absent.
+    let mut parsed_rrule: Option<String> = None;
+    let mut line_exdates: Vec<String> = Vec::new();
+    let mut line_rdates: Vec<String> = Vec::new();
+    for line in &g.recurrence {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("RRULE:") {
+            parsed_rrule = Some(trimmed.to_string());
+        } else if upper.starts_with("EXDATE") {
+            if let Some((_, rhs)) = trimmed.split_once(':') {
+                line_exdates.extend(
+                    rhs.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                );
+            }
+        } else if upper.starts_with("RDATE") {
+            if let Some((_, rhs)) = trimmed.split_once(':') {
+                line_rdates.extend(
+                    rhs.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                );
+            }
+        }
+    }
+    let rrule = parsed_rrule.or_else(|| g.recurrence.first().cloned().map(|s| s.trim().to_string()));
+    let exdates = if !g.ex_date.is_empty() {
+        g.ex_date.clone()
+    } else {
+        line_exdates
+    };
+    let rdates = if !g.r_date.is_empty() {
+        g.r_date.clone()
+    } else {
+        line_rdates
+    };
     Event {
         id: local_id.to_string(),
         account_id: account_id.to_string(),
@@ -302,9 +348,9 @@ pub fn map_event(g: &GEvent, account_id: &str, calendar_id: &str, local_id: &str
         all_day,
         start_timezone: g.start.as_ref().and_then(|s| s.time_zone.clone()),
         end_timezone: g.end.as_ref().and_then(|s| s.time_zone.clone()),
-        rrule: g.recurrence.first().cloned(),
-        exdates: g.ex_date.clone(),
-        rdates: g.r_date.clone(),
+        rrule,
+        exdates,
+        rdates,
         recurring_event_id: g.recurring_event_id.clone(),
         original_start_time: g.original_start_time.clone(),
         reminders: g
