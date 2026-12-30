@@ -10,8 +10,9 @@ use crate::db::{sanitize_fts_query, Db};
 use crate::models::{
     AccessRole, AppError, AppSettings, Attendee, CalendarRecord, ConflictEntityType,
     ConflictStatus, EditScope, EventRecord, EventStatus, FtsSearchResult, MigrationResultDto,
-    Provenance, ReminderRule, RsvpStatus, SendUpdates, SnoozedReminderRecord, SyncConflictDto,
-    SyncIssueDto, SyncIssueScope, TaskListRecord, TaskRecord, TaskStatus, UpdateTaskInput,
+    Provenance, ReminderRule, RsvpStatus, SavedSearchDto, SendUpdates, SnoozedReminderRecord,
+    SyncConflictDto, SyncIssueDto, SyncIssueScope, TaskListRecord, TaskRecord, TaskStatus,
+    UpdateTaskInput,
 };
 use crate::recurrence::{build_event_instance, plan_event_delete, SplitPlan};
 
@@ -2221,12 +2222,14 @@ impl Db {
             return Ok(FtsSearchResult {
                 events: Vec::new(),
                 tasks: Vec::new(),
+                calendars: Vec::new(),
             });
         };
         let lim = limit.clamp(1, 100) as i64;
-        let calendars: HashMap<String, CalendarRecord> = self
-            .list_calendars()?
-            .into_iter()
+        let calendar_rows = self.list_calendars()?;
+        let calendars: HashMap<String, CalendarRecord> = calendar_rows
+            .iter()
+            .cloned()
             .map(|c| (c.id.clone(), c))
             .collect();
 
@@ -2277,8 +2280,91 @@ impl Db {
                 build_event_instance(&ev, cal, is_recurring, is_exception)
             })
             .collect();
+        let calendars = calendar_search_hits(&calendar_rows, query, lim as usize);
 
-        Ok(FtsSearchResult { events, tasks })
+        Ok(FtsSearchResult { events, tasks, calendars })
+    }
+}
+
+fn calendar_search_hits(
+    calendars: &[CalendarRecord],
+    raw_query: &str,
+    limit: usize,
+) -> Vec<CalendarRecord> {
+    let terms: Vec<String> = raw_query
+        .split_whitespace()
+        .filter_map(|part| {
+            let cleaned: String = part
+                .chars()
+                .filter(|c| {
+                    !matches!(
+                        c,
+                        '"' | '*' | '(' | ')' | ':' | '^' | '-' | '+' | '{' | '}' | '[' | ']' | '\\' | ',' | ';'
+                    )
+                })
+                .collect();
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(cleaned.to_lowercase())
+            }
+        })
+        .collect();
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    calendars
+        .iter()
+        .filter(|cal| {
+            let hay = format!("{} {}", cal.summary, cal.description).to_lowercase();
+            terms.iter().all(|term| hay.contains(term))
+        })
+        .take(limit)
+        .cloned()
+        .collect()
+}
+
+impl Db {
+    pub fn list_saved_searches(&self) -> Result<Vec<SavedSearchDto>, AppError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, query, filter_json, created_at
+             FROM saved_searches ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SavedSearchDto {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                query: r.get(2)?,
+                filter_json: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn add_saved_search(
+        &self,
+        name: &str,
+        query: &str,
+        filter_json: &str,
+    ) -> Result<String, AppError> {
+        let now = Utc::now();
+        let id = format!("ss-{}", now.timestamp_millis());
+        let created_at = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO saved_searches(id, name, query, filter_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, name, query, filter_json, created_at],
+        )?;
+        Ok(id)
+    }
+
+    pub fn delete_saved_search(&self, id: &str) -> Result<(), AppError> {
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM saved_searches WHERE id = ?1", params![id])?;
+        Ok(())
     }
 }
 

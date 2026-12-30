@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
-  import { Calendar, ChevronDown, ListTodo, Plus, Trash2, X } from 'lucide-svelte';
+  import { Calendar, ChevronDown, ListTodo, Pencil, Plus, Trash2, X } from 'lucide-svelte';
   import { appStore } from '../lib/stores/app.svelte';
   import { fmt, i18n, toLocalYmd } from '../lib/i18n.svelte';
   import Dropdown from './Dropdown.svelte';
@@ -37,6 +37,31 @@
   const completedTasks = $derived(
     appStore.tasks.filter((t) => t.status === 'completed' && !completingIds.has(t.id)),
   );
+
+  // Prune orphan inline-edit state and completing timers once a task disappears.
+  $effect(() => {
+    const ids = new Set(appStore.tasks.map((t) => t.id));
+    if (editingTaskId !== null && !ids.has(editingTaskId)) {
+      editingTaskId = null;
+      editTitle = '';
+      editNotes = '';
+      editDueDate = '';
+    }
+    let changed = false;
+    const next = new Set(completingIds);
+    for (const id of completingIds) {
+      if (!ids.has(id)) {
+        const timer = completeTimers.get(id);
+        if (timer) {
+          clearTimeout(timer);
+          completeTimers.delete(id);
+        }
+        next.delete(id);
+        changed = true;
+      }
+    }
+    if (changed) completingIds = next;
+  });
 
   function handleCompleteClick(task: TaskRecord) {
     if (completingIds.has(task.id)) {
@@ -98,14 +123,20 @@
 
   async function saveEdit(task: TaskRecord) {
     const title = editTitle.trim();
+    const notes = editNotes;
+    const dueDate = editDueDate || null;
+    const clearDueDate = !editDueDate && Boolean(task.dueDate);
     editingTaskId = null;
+    editTitle = '';
+    editNotes = '';
+    editDueDate = '';
     if (!title) return;
     await appStore.updateTask({
       taskId: task.id,
       title,
-      notes: editNotes,
-      dueDate: editDueDate || null,
-      clearDueDate: !editDueDate && Boolean(task.dueDate),
+      notes,
+      dueDate,
+      clearDueDate,
     });
   }
 </script>
@@ -202,13 +233,15 @@
               <input
                 type="text"
                 bind:value={editTitle}
+                aria-label={d.tasks.editHint}
                 class="h-7 w-full rounded border px-2 text-[12px] font-medium"
                 style="background-color: var(--bg-surface); border-color: var(--border-subtle); color: var(--text-primary);"
               />
               <textarea
                 rows={2}
                 bind:value={editNotes}
-                placeholder={d.tasks.notesPlaceholder}
+                aria-label={d.tasks.editNotesPh}
+                placeholder={d.tasks.editNotesPh}
                 class="w-full rounded border p-1.5 text-[11px]"
                 style="background-color: var(--bg-surface); border-color: var(--border-subtle); color: var(--text-secondary);"
               ></textarea>
@@ -216,25 +249,34 @@
                 <input
                   type="date"
                   bind:value={editDueDate}
+                  aria-label={d.tasks.editDuePh}
+                  placeholder={d.tasks.editDuePh}
                   class="tabular-nums h-7 rounded border px-1.5 text-[11px]"
                   style="background-color: var(--bg-surface); border-color: var(--border-subtle); color: var(--text-secondary);"
                 />
                 <div class="flex gap-1">
                   <button
                     type="button"
-                    onclick={() => (editingTaskId = null)}
-                    class="rounded px-2 py-1 text-[11px]"
+                    onclick={() => {
+                      editingTaskId = null;
+                      editTitle = '';
+                      editNotes = '';
+                      editDueDate = '';
+                    }}
+                    aria-label={d.tasks.editCancel}
+                    class="gm3-pressable rounded px-2 py-1 text-[11px]"
                     style="color: var(--text-muted);"
                   >
-                    {d.common.cancel}
+                    {d.tasks.editCancel}
                   </button>
                   <button
                     type="button"
                     onclick={() => saveEdit(task)}
-                    class="rounded px-2.5 py-1 text-[11px] font-semibold"
+                    aria-label={d.tasks.editSave}
+                    class="gm3-pressable rounded px-2.5 py-1 text-[11px] font-semibold"
                     style="background-color: var(--accent); color: var(--on-accent);"
                   >
-                    {d.common.save}
+                    {d.tasks.editSave}
                   </button>
                 </div>
               </div>
@@ -246,9 +288,11 @@
             >
               <button
                 type="button"
+                role="checkbox"
+                aria-checked={isChecking}
+                aria-label={task.title}
                 onclick={() => handleCompleteClick(task)}
-                aria-label={d.tasks.markComplete}
-                class="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border"
+                class="gm3-pressable mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border"
                 style={isChecking
                   ? 'background-color: var(--accent); border-color: var(--accent); color: var(--on-accent);'
                   : 'border-color: var(--text-muted);'}
@@ -298,6 +342,16 @@
 
               <button
                 type="button"
+                onclick={() => startEdit(task)}
+                aria-label={d.tasks.editHint}
+                class="gm3-pressable gm3-hover-surface flex h-6 w-6 shrink-0 items-center justify-center rounded-full opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
+                style="color: var(--text-muted);"
+              >
+                <Pencil size={13} />
+              </button>
+
+              <button
+                type="button"
                 onclick={() => appStore.deleteTask(task.id)}
                 aria-label={d.common.delete}
                 class="gm3-pressable gm3-hover-surface flex h-6 w-6 shrink-0 items-center justify-center rounded-full opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
@@ -339,8 +393,10 @@
                 <div class="gm3-hover-surface group flex items-center gap-2 rounded-xl px-2 py-1.5">
                   <button
                     type="button"
+                    role="checkbox"
+                    aria-checked={true}
+                    aria-label={task.title}
                     onclick={() => appStore.toggleTask(task.id, false)}
-                    aria-label={d.tasks.markIncomplete}
                     class="gm3-pressable flex h-4 w-4 shrink-0 items-center justify-center rounded-full"
                     style="background-color: var(--accent); color: var(--on-accent);"
                   >

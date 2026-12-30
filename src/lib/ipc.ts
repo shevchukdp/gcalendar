@@ -22,6 +22,7 @@ import type {
   OAuthStatusDto,
   PopoverShownPayload,
   RsvpStatus,
+  SavedSearchDto,
   SendUpdates,
   SyncConflictDto,
   SyncIssueDto,
@@ -48,6 +49,14 @@ export const ipc = {
 
   searchFts: (params: { query: string; limit?: number }) =>
     invoke<FtsSearchResult>('search_fts', params),
+
+  listSavedSearches: () => invoke<SavedSearchDto[]>('list_saved_searches'),
+
+  saveSavedSearch: (params: { name: string; query: string; filterJson: string }) =>
+    invoke<string>('save_saved_search', params),
+
+  deleteSavedSearch: (params: { id: string }) =>
+    invoke<void>('delete_saved_search', params),
 
   createEvent: (input: CreateEventInput) =>
     invoke<EventInstance>('create_event', { input }),

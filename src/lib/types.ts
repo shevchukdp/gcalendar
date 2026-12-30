@@ -313,6 +313,15 @@ export interface BootstrapStateDto {
 export interface FtsSearchResult {
   events: EventInstance[];
   tasks: TaskRecord[];
+  calendars: CalendarRecord[];
+}
+
+export interface SavedSearchDto {
+  id: string;
+  name: string;
+  query: string;
+  filterJson: string;
+  createdAt: string;
 }
 
 export interface DataChangedPayload {

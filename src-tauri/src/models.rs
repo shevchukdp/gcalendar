@@ -902,6 +902,17 @@ pub struct BootstrapStateDto {
 pub struct FtsSearchResult {
     pub events: Vec<EventInstance>,
     pub tasks: Vec<TaskRecord>,
+    pub calendars: Vec<CalendarRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedSearchDto {
+    pub id: String,
+    pub name: String,
+    pub query: String,
+    pub filter_json: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

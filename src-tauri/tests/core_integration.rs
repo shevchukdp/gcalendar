@@ -104,7 +104,7 @@ fn db_migrations_create_all_tables_and_fts5() {
     let version: i32 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
 
     let tables: Vec<String> = {
         let mut stmt = conn
@@ -121,6 +121,7 @@ fn db_migrations_create_all_tables_and_fts5() {
         "events",
         "events_fts",
         "fired_reminders",
+        "saved_searches",
         "settings",
         "snoozed_reminders",
         "sync_conflicts",
@@ -171,6 +172,33 @@ fn sync_issues_roundtrip_refreshes_seen_and_clears() {
     assert_eq!(db.list_sync_issues().unwrap().len(), 1);
     db.clear_sync_issue(SyncIssueScope::Tasks, "tasks").unwrap();
     assert!(db.list_sync_issues().unwrap().is_empty());
+}
+
+#[test]
+fn saved_searches_roundtrip_and_delete_noops_unknown_id() {
+    let db = Db::open_in_memory().unwrap();
+    assert!(db.list_saved_searches().unwrap().is_empty());
+    let id = db
+        .add_saved_search(
+            "standup",
+            "standup",
+            r#"{"calendar_ids":["c1"],"from":null,"to":null,"color_ids":[2]}"#,
+        )
+        .unwrap();
+    let rows = db.list_saved_searches().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, id);
+    assert_eq!(rows[0].name, "standup");
+    assert_eq!(rows[0].query, "standup");
+    assert_eq!(
+        rows[0].filter_json,
+        r#"{"calendar_ids":["c1"],"from":null,"to":null,"color_ids":[2]}"#
+    );
+    assert!(!rows[0].created_at.is_empty());
+
+    db.delete_saved_search(&id).unwrap();
+    assert!(db.list_saved_searches().unwrap().is_empty());
+    db.delete_saved_search("unknown-id").unwrap();
 }
 
 #[test]
@@ -284,6 +312,9 @@ fn db_sanitize_fts_query_strips_operators_and_search_fts_matches_events_and_task
     assert_eq!(res_arch.events[0].event_id, "local_evt_1");
     assert_eq!(res_arch.tasks.len(), 1);
     assert_eq!(res_arch.tasks[0].id, "local_task_1");
+    let res_cal = db.search_fts("kerja", 10).unwrap();
+    assert_eq!(res_cal.calendars.len(), 1);
+    assert_eq!(res_cal.calendars[0].summary, "Kerja");
 
     // Empty/operator-only query returns empty result safely
     let empty_res = db.search_fts("\"***()\"", 10).unwrap();

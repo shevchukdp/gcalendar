@@ -302,6 +302,10 @@
           query={searchQuery}
           activeIndex={searchActiveIndex}
           onChangeActiveIndex={(idx) => (searchActiveIndex = idx)}
+          onQueryChange={(q) => {
+            searchQuery = q;
+            searchActiveIndex = 0;
+          }}
           onClose={() => {
             searchOpen = false;
             searchInputEl?.blur();
