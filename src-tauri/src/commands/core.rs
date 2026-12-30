@@ -1034,9 +1034,10 @@ pub async fn oauth_start(
     client_secret: Option<String>,
 ) -> Result<OAuthStatusDto, AppError> {
     let store = KeyringStore;
-    if let (Some(cid), Some(csec)) = (client_id, client_secret) {
-        if !cid.trim().is_empty() && !csec.trim().is_empty() {
-            save_client_credentials(&store, &cid, &csec)?;
+    if let Some(cid) = client_id.as_deref() {
+        let trimmed = cid.trim();
+        if !trimmed.is_empty() {
+            save_client_credentials(&store, trimmed, client_secret.as_deref().unwrap_or(""))?;
         }
     }
 

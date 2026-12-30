@@ -24,6 +24,7 @@ import type {
   SyncConflictDto,
   SyncIssueDto,
   SyncIssueScope,
+  SyncLogLineDto,
   SyncStatusDto,
   TaskbarHostStatus,
   TaskListRecord,
@@ -112,6 +113,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   showTasksInAllDay: true,
   leftSidebarOpen: true,
   rightSidebarOpen: false,
+  logWindow: false,
 };
 
 export interface UndoToastItem {
@@ -199,6 +201,7 @@ class CalendarAppStore {
   upNextEvents = $state<EventInstance[]>([]);
   conflicts = $state<SyncConflictDto[]>([]);
   syncIssues = $state<SyncIssueDto[]>([]);
+  syncLogLines = $state<SyncLogLineDto[]>([]);
   backupSummary = $state<BackupSummary | null>(null);
   backupInspect = $state<BackupInspect | null>(null);
   restoreSummary = $state<RestoreSummary | null>(null);
@@ -339,6 +342,7 @@ class CalendarAppStore {
             this.refreshTasks(),
             this.refreshConflicts(),
             this.refreshSyncIssues(),
+            this.refreshSyncLogLines(),
             this.refreshObsidian(),
             this.refreshBusyRanges(),
           ]);
@@ -425,6 +429,7 @@ class CalendarAppStore {
       this.sync = status;
       if (mode === 'main') {
         void this.refreshSyncIssues();
+        void this.refreshSyncLogLines();
         void this.refreshBusyRanges();
         if (status.openConflictsCount !== this.openConflicts.length) {
           void this.refreshConflicts();
@@ -435,6 +440,9 @@ class CalendarAppStore {
     const un3 = await tauriEvents.onSettingsChanged((nextSettings) => {
       this.settings = nextSettings;
       this.applyDocumentAttributes();
+      if (mode === 'main' && nextSettings.logWindow) {
+        void this.refreshSyncLogLines();
+      }
     });
 
     const un4 = await tauriEvents.onOAuthState((status) => {
@@ -667,6 +675,15 @@ class CalendarAppStore {
     }
   }
 
+  async refreshSyncLogLines(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    try {
+      this.syncLogLines = await ipc.listSyncLogLines();
+    } catch {
+      // non-fatal
+    }
+  }
+
   async refreshObsidian(): Promise<void> {
     if (!isTauriRuntime()) return;
     try {
@@ -799,6 +816,9 @@ class CalendarAppStore {
         patch.obsidianNoteFolder !== undefined
       ) {
         await this.refreshObsidian();
+      }
+      if (patch.logWindow !== undefined && saved.logWindow) {
+        await this.refreshSyncLogLines();
       }
     } catch (err) {
       this.settings = prev;
@@ -1120,7 +1140,7 @@ class CalendarAppStore {
     if (!isTauriRuntime()) return;
     try {
       this.sync = await ipc.syncNow();
-      await this.refreshSyncIssues();
+      await Promise.all([this.refreshSyncIssues(), this.refreshSyncLogLines()]);
     } catch (err) {
       this.errorBanner = extractErrorMessage(err, i18n.dict.errors.generic);
     }
@@ -1152,6 +1172,16 @@ class CalendarAppStore {
     try {
       await ipc.clearSyncIssue({ scope, targetId });
       await this.refreshSyncIssues();
+    } catch (err) {
+      this.errorBanner = extractErrorMessage(err, i18n.dict.errors.saveFailed);
+    }
+  }
+
+  async clearSyncLogLines(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    try {
+      await ipc.clearSyncLogLines();
+      await this.refreshSyncLogLines();
     } catch (err) {
       this.errorBanner = extractErrorMessage(err, i18n.dict.errors.saveFailed);
     }
@@ -1233,6 +1263,7 @@ class CalendarAppStore {
         this.refreshTasks(),
         this.refreshConflicts(),
         this.refreshSyncIssues(),
+        this.refreshSyncLogLines(),
         this.refreshObsidian(),
         this.refreshBusyRanges(),
         this.refreshEventTemplates(),

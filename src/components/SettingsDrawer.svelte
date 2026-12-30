@@ -528,6 +528,19 @@
         <span>{d.settings.desktopSection}</span>
       </h3>
 
+      <div class="space-y-1 rounded-xl border p-3" style="background-color: var(--bg-surface); border-color: var(--border-grid);">
+        <label class="flex items-center gap-2.5 text-[13px]">
+          <input
+            type="checkbox"
+            checked={appStore.settings.logWindow}
+            onchange={(e) =>
+              void appStore.updateSettings({ logWindow: e.currentTarget.checked })}
+          />
+          <span style="color: var(--text-primary);">{d.settings.logWindowLabel}</span>
+        </label>
+        <p class="mt-0.5 text-[11px]" style="color: var(--text-muted);">{d.settings.logWindowHint}</p>
+      </div>
+
       <label class="flex items-center gap-2.5 text-[13px]">
         <input
           type="checkbox"

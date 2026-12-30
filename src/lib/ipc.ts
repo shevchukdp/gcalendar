@@ -31,6 +31,7 @@ import type {
   SyncConflictDto,
   SyncIssueDto,
   SyncIssueScope,
+  SyncLogLineDto,
   SyncStatusDto,
   TaskListRecord,
   TaskRecord,
@@ -182,6 +183,10 @@ export const ipc = {
 
   clearSyncIssue: (params: { scope: SyncIssueScope; targetId: string }) =>
     invoke<void>('clear_sync_issue', params),
+
+  listSyncLogLines: () => invoke<SyncLogLineDto[]>('list_sync_log_lines'),
+
+  clearSyncLogLines: () => invoke<number>('clear_sync_log_lines'),
 
   defaultBackupPath: () => invoke<string>('default_backup_path'),
 

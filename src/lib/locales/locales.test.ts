@@ -26,6 +26,7 @@ import {
   monthTitleName,
   periodTitleForDay,
   obsidianErrorText,
+  oauthErrorText,
   periodTitleForWeek,
   proxyUrlValid,
 } from './helpers';
@@ -457,5 +458,53 @@ describe('Cluster K backup/restore settings keys and helpers', () => {
       expect(text.trim().startsWith('  ')).toBe(false);
     }
     expect(backupRestoreConfirm('en', path)).toContain('/tmp/gcalendar-backup.json');
+  });
+});
+
+describe('Cluster M log-window and OAuth locale keys', () => {
+  it('log-window settings and synclog keys exist across all five locales', () => {
+    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+      expect(dict.settings.logWindowLabel.length).toBeGreaterThan(0);
+      expect(dict.settings.logWindowHint.length).toBeGreaterThan(0);
+      expect(dict.synclog.title.length).toBeGreaterThan(0);
+      expect(dict.synclog.recent.length).toBeGreaterThan(0);
+      expect(dict.synclog.issues.length).toBeGreaterThan(0);
+      expect(dict.synclog.empty.length).toBeGreaterThan(0);
+    }
+    expect(enLocale.settings.logWindowLabel).toBe('Sync log window');
+    expect(idLocale.settings.logWindowLabel).toBe('Jendela log sinkronisasi');
+    expect(idLocale.synclog.title).toBe('Log sinkronisasi');
+    expect(ruLocale.synclog.title).toBe('Журнал синхронизации');
+    expect(ukLocale.synclog.empty).toBe(
+      'Рядків синхронізації ще немає — запустіть синхронізацію',
+    );
+    expect(deLocale.settings.logWindowLabel).toBe('Sync-Log-Fenster');
+  });
+
+  it('login hints and OAuth error helpers localize access_denied and missing credentials', () => {
+    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+      expect(dict.login.needsCreds.length).toBeGreaterThan(0);
+      expect(dict.login.accessDenied).toContain('access_denied');
+      expect(dict.login.oauthError).toContain('{err}');
+    }
+    expect(enLocale.login.oauthError).toContain('redirect URIs');
+    expect(idLocale.login.accessDenied).toContain('Workspace');
+    expect(ruLocale.login.accessDenied).toContain('Workspace');
+    expect(ukLocale.login.accessDenied).toContain('Workspace');
+    expect(deLocale.login.accessDenied).toContain('Arbeitsplatz-Konten');
+
+    expect(
+      oauthErrorText('en', 'Google OAuth error: access_denied'),
+    ).toBe(enLocale.login.accessDenied);
+    expect(
+      oauthErrorText('uk', 'Google OAuth error: access_denied'),
+    ).toBe(ukLocale.login.accessDenied);
+    expect(
+      oauthErrorText('ru', 'Google OAuth Client ID is required — enter it in Settings'),
+    ).toBe(ruLocale.login.needsCreds);
+    expect(
+      oauthErrorText('id', 'Google OAuth error: invalid_request'),
+    ).toBe(fmt(idLocale.login.oauthError, { err: 'invalid_request' }));
+    expect(oauthErrorText('de', 'network failed')).toBe('network failed');
   });
 });

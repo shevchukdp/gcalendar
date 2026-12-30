@@ -33,6 +33,7 @@
   import CalendarReminderModal from '../components/CalendarReminderModal.svelte';
   import TasksSidebar from '../components/TasksSidebar.svelte';
   import SettingsDrawer from '../components/SettingsDrawer.svelte';
+  import SyncLogPanel from '../components/SyncLogPanel.svelte';
   import OAuthWizardModal from '../components/OAuthWizardModal.svelte';
   import MigrationModal from '../components/MigrationModal.svelte';
   import ScopeDialog from '../components/ScopeDialog.svelte';
@@ -1327,6 +1328,10 @@
       onOpenOAuth={() => (oauthWizardOpen = true)}
       onRestoreBackup={(path) => (pendingBackupRestore = path.trim())}
     />
+  {/if}
+
+  {#if appStore.settings.logWindow}
+    <SyncLogPanel settingsOpen={settingsOpen} />
   {/if}
 
   {#if oauthWizardOpen}

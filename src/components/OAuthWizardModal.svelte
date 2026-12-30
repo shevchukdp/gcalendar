@@ -3,6 +3,7 @@
   import { appStore, extractErrorMessage, isTauriRuntime } from '../lib/stores/app.svelte';
   import { i18n } from '../lib/i18n.svelte';
   import { ipc } from '../lib/ipc';
+  import { oauthErrorText } from '../lib/locales/helpers';
 
   interface Props {
     onClose: () => void;
@@ -42,10 +43,10 @@
         await appStore.refreshEvents();
         onClose();
       } else if (status.lastError) {
-        errorMsg = status.lastError;
+        errorMsg = oauthErrorText(i18n.lang, status.lastError);
       }
     } catch (err) {
-      errorMsg = extractErrorMessage(err, d.errors.generic);
+      errorMsg = oauthErrorText(i18n.lang, extractErrorMessage(err, d.errors.generic));
     } finally {
       busy = false;
     }

@@ -409,6 +409,8 @@ export const deLocale = {
     conflictRemote: "Google-Version",
     restoreLocal: "Lokale Version wiederherstellen",
     conflictRestored: "Lokale Version wiederhergestellt und für die Synchronisierung eingereiht.",
+    logWindowLabel: "Sync-Log-Fenster",
+    logWindowHint: "Ein schwebendes Panel mit detaillierten Sync-Zeilen und Problemen anzeigen",
   },
   oauth: {
     title: "Google OAuth einrichten (3 Minuten)",
@@ -526,6 +528,20 @@ export const deLocale = {
     exportedToast: "Backup exportiert: {rows} Zeilen über {tables} Tabellen (Schema v{version}).",
     inspectedToast: "Backup-Datei Schema v{version}: {rows} Zeilen über {tables} Tabellen, unbekannte Tabellen: {unknown}.",
     restoredToast: "Backup wiederhergestellt: {rows} Zeilen über {tables} Tabellen (Schema v{version}), unbekannte Tabellen übersprungen: {skipped}.",
+  },
+  synclog: {
+    title: "Sync-Log",
+    recent: "Letzte",
+    issues: "Probleme",
+    empty: "Noch keine Sync-Zeilen — starte eine Sync, um das Log zu füllen",
+  },
+  login: {
+    needsCreds:
+      "Für die Anmeldung werden GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET in der Umgebung oder die oben eingegebenen Client-Zugangsdaten benötigt.",
+    accessDenied:
+      "Google hat die Anmeldung abgelehnt (access_denied). 1) Bei einem Zustimmungsbildschirm im Teststatus müssen Sie das angemeldete Konto als Testnutzer hinzufügen: Google Cloud Console → APIs und Dienste → OAuth-Zustimmungsbildschirm → autorisierte Nutzer (Testnutzer). 2) Bei Arbeitsplatz-Konten (Workspace bzw. Organisationsdomänen) kann der Administrator nicht geprüfte Anwendungen sperren — bitten Sie den Administrator, die Anwendung freizugeben, oder stellen Sie den Zustimmungsbildschirm auf „Internal“ um bzw. schließen Sie die Google-Verifizierung („External“) ab. 3) Melden Sie sich danach erneut an.",
+    oauthError:
+      "Google hat die Anmeldeanfrage abgelehnt ({err}). Prüfen Sie die Redirect-URIs des OAuth-Client (Desktop-App, http://localhost) in der Google Cloud Console und melden Sie sich erneut an.",
   },
   errors: {
     generic: "Etwas ist schiefgelaufen. Bitte versuchen Sie es erneut.",

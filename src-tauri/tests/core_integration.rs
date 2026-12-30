@@ -4,8 +4,10 @@ use chrono::{TimeZone, Utc};
 use gcalendar_lib::db::migrations::CURRENT_SCHEMA_VERSION;
 use gcalendar_lib::db::{sanitize_fts_query, Db, NewSyncQueueOp, SyncQueueAction, SyncQueueEntity};
 use gcalendar_lib::google::auth::{
-    ensure_valid_access_token, generate_pkce_pair, load_oauth_status, save_client_credentials,
-    save_oauth_tokens, AuthTokenOutcome, MemoryCredentialStore, StoredOAuthTokens,
+    ensure_valid_access_token, generate_pkce_pair, load_client_credentials, load_oauth_status,
+    resolve_client_credentials, save_client_credentials, save_oauth_tokens, AuthTokenOutcome,
+    GoogleClientCredentials, MemoryCredentialStore, StoredOAuthTokens, KEY_CLIENT_CREDS,
+    LEGACY_CLIENT_CREDS_KEY,
 };
 use gcalendar_lib::google::calendar_api::{
     event_to_google_json, event_to_google_patch_json, parse_google_event_json, ApiError,
@@ -3396,6 +3398,94 @@ fn app_settings_proxy_url_default_trims_roundtrips_and_legacy_json_defaults() {
     val.as_object_mut().unwrap().remove("proxyUrl");
     let legacy: AppSettings = serde_json::from_value(val).unwrap();
     assert_eq!(legacy.proxy_url, "");
+}
+
+#[test]
+fn app_settings_log_window_default_patch_and_legacy_json_defaults() {
+    use gcalendar_lib::models::{AppSettings, AppSettingsPatch};
+
+    let db = Db::open_in_memory().unwrap();
+    let mut settings = AppSettings::default();
+    assert!(!settings.log_window);
+
+    let json = serde_json::to_value(&settings).unwrap();
+    assert_eq!(json["logWindow"], false);
+
+    let patch: AppSettingsPatch =
+        serde_json::from_str(r#"{"logWindow":true}"#).unwrap();
+    settings.apply_patch(patch);
+    assert!(settings.log_window);
+    db.save_settings(&settings).unwrap();
+    assert!(db.get_settings().unwrap().log_window);
+
+    let mut legacy_val = serde_json::to_value(&settings).unwrap();
+    legacy_val.as_object_mut().unwrap().remove("logWindow");
+    let legacy: AppSettings = serde_json::from_value(legacy_val).unwrap();
+    assert!(!legacy.log_window);
+}
+
+#[test]
+fn tauri_auth_client_credentials_resolve_keyring_first_env_fallback_and_legacy_key() {
+    let keyring = GoogleClientCredentials {
+        client_id: "kr-id".into(),
+        client_secret: "kr-secret".into(),
+    };
+    let got = resolve_client_credentials(
+        Some(keyring),
+        Some("env-id".into()),
+        Some("env-secret".into()),
+    )
+    .unwrap();
+    assert_eq!(got.client_id, "kr-id");
+    assert_eq!(got.client_secret, "kr-secret");
+
+    let env = resolve_client_credentials(None, Some(" env-id ".into()), Some("env-secret".into()))
+        .unwrap();
+    assert_eq!(env.client_id, "env-id");
+    assert_eq!(env.client_secret, "env-secret");
+
+    let blank_keyring = GoogleClientCredentials { client_id: "  ".into(), client_secret: "s".into() };
+    let fallback = resolve_client_credentials(
+        Some(blank_keyring),
+        Some("env-id".into()),
+        Some("env-secret".into()),
+    )
+    .unwrap();
+    assert_eq!(fallback.client_id, "env-id");
+
+    assert!(resolve_client_credentials(None, None, None).is_none());
+    assert!(resolve_client_credentials(None, Some("GCAL_CLIENT_ID".into()), None).is_none());
+    assert!(resolve_client_credentials(None, Some("  ".into()), None).is_none());
+    let public_env = resolve_client_credentials(
+        None,
+        Some("real-id".into()),
+        Some("GCAL_CLIENT_SECRET".into()),
+    )
+    .unwrap();
+    assert_eq!(public_env.client_secret, "");
+
+    let store = MemoryCredentialStore::default();
+    save_client_credentials(&store, " public-id ", "").unwrap();
+    let saved = load_client_credentials(&store).unwrap().unwrap();
+    assert_eq!(saved.client_id, "public-id");
+    assert_eq!(saved.client_secret, "");
+    let raw = store.get_secret(KEY_CLIENT_CREDS).unwrap().unwrap();
+    assert!(raw.contains("\"client_id\":\"public-id\""));
+    assert!(raw.contains("\"client_secret\":\"\""));
+    assert!(load_oauth_status(&store).unwrap().has_client_credentials);
+
+    let legacy_store = MemoryCredentialStore::default();
+    legacy_store
+        .set_secret(
+            LEGACY_CLIENT_CREDS_KEY,
+            r#"{"clientId":"legacy-id","clientSecret":"legacy-sec"}"#,
+        )
+        .unwrap();
+    let migrated = load_client_credentials(&legacy_store).unwrap().unwrap();
+    assert_eq!(migrated.client_id, "legacy-id");
+    assert_eq!(migrated.client_secret, "legacy-sec");
+    let canonical_raw = legacy_store.get_secret(KEY_CLIENT_CREDS).unwrap().unwrap();
+    assert!(canonical_raw.contains("\"client_id\":\"legacy-id\""));
 }
 
 #[tokio::test]

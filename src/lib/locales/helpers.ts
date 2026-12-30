@@ -404,3 +404,25 @@ export function backupRestoreConfirm(lang: Language, rawPath: string): string {
   return fmt(getDict(lang).backup.confirmBody, { path: rawPath.trim() });
 }
 
+/** Localized OAuth failure hint (corporate/Workspace access_denied remediation
+ * and missing client credentials). Unknown raw errors pass through unchanged. */
+export function oauthErrorText(lang: Language, raw: string): string {
+  const d = getDict(lang);
+  const trimmed = raw.trim();
+  if (trimmed.includes('access_denied')) {
+    return d.login.accessDenied;
+  }
+  if (
+    trimmed.includes('Google OAuth Client ID') ||
+    trimmed.includes('GOOGLE_CLIENT_ID') ||
+    trimmed.includes('Client ID and Client Secret are required')
+  ) {
+    return d.login.needsCreds;
+  }
+  const match = trimmed.match(/Google OAuth error:\s*(.+)$/);
+  if (match) {
+    return fmt(d.login.oauthError, { err: match[1].trim() });
+  }
+  return trimmed;
+}
+

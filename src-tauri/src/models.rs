@@ -589,6 +589,9 @@ pub struct AppSettings {
     pub show_tasks_in_all_day: bool,
     pub left_sidebar_open: bool,
     pub right_sidebar_open: bool,
+    /// 0.24.0 overlay: floating sync log window mode (default off).
+    #[serde(default)]
+    pub log_window: bool,
 }
 
 impl Default for AppSettings {
@@ -616,6 +619,7 @@ impl Default for AppSettings {
             show_tasks_in_all_day: true,
             left_sidebar_open: true,
             right_sidebar_open: false,
+            log_window: false,
         }
     }
 }
@@ -654,6 +658,7 @@ pub struct AppSettingsPatch {
     pub show_tasks_in_all_day: Option<bool>,
     pub left_sidebar_open: Option<bool>,
     pub right_sidebar_open: Option<bool>,
+    pub log_window: Option<bool>,
 }
 
 impl AppSettings {
@@ -700,6 +705,7 @@ impl AppSettings {
         if let Some(v) = p.show_tasks_in_all_day { self.show_tasks_in_all_day = v; }
         if let Some(v) = p.left_sidebar_open { self.left_sidebar_open = v; }
         if let Some(v) = p.right_sidebar_open { self.right_sidebar_open = v; }
+        if let Some(v) = p.log_window { self.log_window = v; }
     }
 }
 
