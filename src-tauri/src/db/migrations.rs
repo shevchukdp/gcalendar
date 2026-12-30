@@ -2,7 +2,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use crate::models::AppError;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 4;
+pub const CURRENT_SCHEMA_VERSION: i32 = 5;
 
 const MIGRATION_V1_SQL: &str = r#"
 -- 1. Calendars (sub-calendars with independent Google default reminders + local all-day defaults)
@@ -284,6 +284,16 @@ CREATE TABLE IF NOT EXISTS event_templates (
 );
 "#;
 
+/// V5: persisted sync-log lines for the log window (recent timestamped sync
+/// diagnostics, capped by the repository append path).
+const MIGRATION_V5_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS sync_log_lines (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    logged_at  TEXT NOT NULL,
+    line       TEXT NOT NULL
+);
+"#;
+
 pub fn configure_connection(conn: &Connection) -> Result<(), AppError> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -303,6 +313,7 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), AppError> {
         tx.execute_batch(MIGRATION_V2_SQL)?;
         tx.execute_batch(MIGRATION_V3_SQL)?;
         tx.execute_batch(MIGRATION_V4_SQL)?;
+        tx.execute_batch(MIGRATION_V5_SQL)?;
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
         tx.commit()?;
     }

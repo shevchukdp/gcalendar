@@ -809,6 +809,50 @@ pub struct SyncIssueDto {
     pub last_seen: String,
 }
 
+/// 0.5.3 overlay: per-table row counts of a written backup snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupSummary {
+    /// Schema version of the store the backup was taken from.
+    pub version: i32,
+    /// Per-table row counts (every Tempora real table, zero counts kept).
+    pub tables: std::collections::BTreeMap<String, usize>,
+}
+
+/// 0.5.3 overlay: what a restore actually wrote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreSummary {
+    /// Schema version the backup file carried (<= 1 step from current).
+    pub version: i32,
+    /// Rows inserted per known table (0 when the file carried none).
+    pub tables: std::collections::BTreeMap<String, usize>,
+    /// Tables the file carried that the current schema does not know.
+    pub skipped_unknown_tables: usize,
+}
+
+/// 0.5.3 overlay: read-only inspection of a backup file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupInspect {
+    /// The `version` field the file carries.
+    pub version: i32,
+    /// Per-table row counts as carried by the file.
+    pub tables: std::collections::BTreeMap<String, usize>,
+    /// Tables in the file the current schema does not know.
+    pub unknown_tables: usize,
+    /// Total rows across every table in the file.
+    pub row_total: usize,
+}
+
+/// 0.24.0 overlay: one persisted sync-log line for the log window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncLogLineDto {
+    pub logged_at: String,
+    pub line: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BusyRangeDto {

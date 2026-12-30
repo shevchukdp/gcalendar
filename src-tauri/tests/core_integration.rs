@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use chrono::{TimeZone, Utc};
+use gcalendar_lib::db::migrations::CURRENT_SCHEMA_VERSION;
 use gcalendar_lib::db::{sanitize_fts_query, Db, NewSyncQueueOp, SyncQueueAction, SyncQueueEntity};
 use gcalendar_lib::google::auth::{
     ensure_valid_access_token, generate_pkce_pair, load_oauth_status, save_client_credentials,
@@ -104,7 +105,7 @@ fn db_migrations_create_all_tables_and_fts5() {
     let version: i32 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
 
     let tables: Vec<String> = {
         let mut stmt = conn
@@ -127,6 +128,7 @@ fn db_migrations_create_all_tables_and_fts5() {
         "snoozed_reminders",
         "sync_conflicts",
         "sync_issues",
+        "sync_log_lines",
         "sync_queue",
         "task_lists",
         "tasks",
@@ -286,6 +288,289 @@ fn event_templates_roundtrip_and_undo_reinserts_exact_snapshot() {
         db.upsert_event_template(&blank).unwrap_err().code,
         AppErrorCode::Validation
     );
+}
+
+fn temp_backup_file(tag: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("gcalendar-backup-{tag}-{}.json", std::process::id()))
+}
+
+#[test]
+fn backup_export_inspect_and_restore_roundtrip_all_tempora_tables() {
+    let db = Db::open_in_memory().unwrap();
+    let cal = sample_calendar("cal1", "Primary", vec![], vec![]);
+    db.upsert_calendar(&cal).unwrap();
+    let ev = sample_event(
+        "e1",
+        "cal1",
+        "Meeting",
+        "2026-12-30T09:00:00Z",
+        "2026-12-30T10:00:00Z",
+    );
+    db.upsert_event(&ev).unwrap();
+    db.set_setting_raw("ui_locale", "\"ru\"").unwrap();
+    db.add_saved_search("standup", "standup", "{}").unwrap();
+    let template = EventTemplateDto {
+        id: String::new(),
+        name: "standup-template".into(),
+        title: "Daily standup".into(),
+        description: "Agenda".into(),
+        location: "Room 4".into(),
+        duration_minutes: 15,
+        color_id: None,
+        calendar_id: Some("cal1".into()),
+        recurrence: None,
+        reminders_json: None,
+        created_at: String::new(),
+    };
+    db.add_event_template(&template).unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 30, 10, 0, 0).unwrap();
+    db.record_sync_issue(SyncIssueScope::Calendar, "cal1", "calendar cal1: boom", now)
+        .unwrap();
+    db.append_sync_log_lines(&["10:00:01 synced me@example.com".to_string()], now)
+        .unwrap();
+
+    let path = temp_backup_file("roundtrip");
+    let path_s = path.to_string_lossy().to_string();
+    let _ = std::fs::remove_file(&path);
+    let sum = db.backup_to(&path_s).unwrap();
+    assert_eq!(sum.version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(sum.tables.len(), 13);
+    for (table, expected) in [
+        ("calendars", 1),
+        ("events", 1),
+        ("task_lists", 0),
+        ("tasks", 0),
+        ("sync_queue", 0),
+        ("sync_conflicts", 0),
+        ("settings", 1),
+        ("sync_issues", 1),
+        ("saved_searches", 1),
+        ("event_templates", 1),
+        ("sync_log_lines", 1),
+        ("fired_reminders", 0),
+        ("snoozed_reminders", 0),
+    ] {
+        assert_eq!(sum.tables.get(table), Some(&expected), "table {table}");
+    }
+
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(doc["version"], CURRENT_SCHEMA_VERSION);
+    assert_eq!(doc["tables"]["events"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["tables"]["event_templates"].as_array().unwrap()[0]["name"], "standup-template");
+    assert_eq!(doc["tables"]["saved_searches"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["tables"]["settings"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["tables"]["sync_log_lines"].as_array().unwrap().len(), 1);
+    assert!(doc["tables"].get("events_fts").is_none());
+    assert!(doc["tables"].get("tasks_fts").is_none());
+
+    let inspect = db.inspect_backup(&path_s).unwrap();
+    assert_eq!(inspect.version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(inspect.unknown_tables, 0);
+    assert_eq!(inspect.row_total, sum.tables.values().sum::<usize>());
+
+    // Restore replaces existing rows over all tables (tests FK delete order
+    // and settings/template/saved-search/log-line preservation).
+    let dst = Db::open_in_memory().unwrap();
+    dst.upsert_calendar(&sample_calendar("old-cal", "Old", vec![], vec![]))
+        .unwrap();
+    dst.upsert_event(&sample_event(
+        "old-e",
+        "old-cal",
+        "Old event",
+        "2026-12-30T11:00:00Z",
+        "2026-12-30T12:00:00Z",
+    ))
+    .unwrap();
+    let rs = dst.restore_from(&path_s).unwrap();
+    assert_eq!(rs.version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(rs.skipped_unknown_tables, 0);
+    assert_eq!(rs.tables["events"], 1);
+    assert_eq!(rs.tables["saved_searches"], 1);
+    assert_eq!(rs.tables["event_templates"], 1);
+    assert_eq!(rs.tables["settings"], 1);
+    assert_eq!(rs.tables["sync_log_lines"], 1);
+
+    let cals = dst.list_calendars().unwrap();
+    assert_eq!(cals.len(), 1);
+    assert_eq!(cals[0].id, "cal1");
+    assert!(dst.get_event("old-e").unwrap().is_none());
+    let restored_ev = dst.get_event("e1").unwrap().unwrap();
+    assert_eq!(restored_ev.summary, "Meeting");
+    assert_eq!(dst.list_saved_searches().unwrap().len(), 1);
+    assert_eq!(dst.list_event_templates().unwrap()[0].name, "standup-template");
+    assert_eq!(dst.list_sync_issues().unwrap().len(), 1);
+    let logs = dst.list_sync_log_lines().unwrap();
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].line, "10:00:01 synced me@example.com");
+    assert_eq!(dst.get_setting_raw("ui_locale").unwrap().as_deref(), Some("\"ru\""));
+
+    let conn = dst.conn.lock().unwrap();
+    let version: i32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, CURRENT_SCHEMA_VERSION);
+    let fts_hits: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM events_fts WHERE events_fts MATCH 'Meeting'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(fts_hits, 1, "FTS rebuilt from restored rows");
+    drop(conn);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn backup_restore_accepts_one_step_older_and_skips_unknown_tables() {
+    let db = Db::open_in_memory().unwrap();
+    db.upsert_calendar(&sample_calendar("cal1", "Primary", vec![], vec![]))
+        .unwrap();
+    db.upsert_event(&sample_event(
+        "e1",
+        "cal1",
+        "Meeting",
+        "2026-12-30T09:00:00Z",
+        "2026-12-30T10:00:00Z",
+    ))
+    .unwrap();
+    db.set_setting_raw("ui_locale", "\"uk\"").unwrap();
+    let path = temp_backup_file("older");
+    let path_s = path.to_string_lossy().to_string();
+    let _ = std::fs::remove_file(&path);
+    db.backup_to(&path_s).unwrap();
+
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    doc["version"] = serde_json::json!(CURRENT_SCHEMA_VERSION - 1);
+    // V4 had no sync_log_lines table; unknown future tables must be skipped.
+    doc["tables"].as_object_mut().unwrap().remove("sync_log_lines");
+    doc["tables"]
+        .as_object_mut()
+        .unwrap()
+        .insert("future_widget".into(), serde_json::json!([{"id": "w1"}]));
+    doc["tables"]
+        .as_object_mut()
+        .unwrap()
+        .insert("events_fts".into(), serde_json::json!([{"rowid": 1}]));
+    std::fs::write(&path, serde_json::to_string(&doc).unwrap()).unwrap();
+
+    let inspect = db.inspect_backup(&path_s).unwrap();
+    assert_eq!(inspect.version, CURRENT_SCHEMA_VERSION - 1);
+    assert_eq!(inspect.unknown_tables, 2);
+
+    let dst = Db::open_in_memory().unwrap();
+    let rs = dst.restore_from(&path_s).unwrap();
+    assert_eq!(rs.version, CURRENT_SCHEMA_VERSION - 1);
+    assert_eq!(rs.skipped_unknown_tables, 2);
+    assert_eq!(rs.tables["events"], 1);
+    assert!(dst.get_event("e1").unwrap().is_some());
+    assert_eq!(dst.get_setting_raw("ui_locale").unwrap().as_deref(), Some("\"uk\""));
+    assert!(dst.list_sync_log_lines().unwrap().is_empty());
+    let conn = dst.conn.lock().unwrap();
+    let version: i32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, CURRENT_SCHEMA_VERSION);
+    drop(conn);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn backup_restore_rejects_corrupt_and_version_mismatch_without_mutating() {
+    let db = Db::open_in_memory().unwrap();
+    db.upsert_calendar(&sample_calendar("cal1", "Primary", vec![], vec![]))
+        .unwrap();
+    db.upsert_event(&sample_event(
+        "e1",
+        "cal1",
+        "Meeting",
+        "2026-12-30T09:00:00Z",
+        "2026-12-30T10:00:00Z",
+    ))
+    .unwrap();
+
+    let corrupt = temp_backup_file("corrupt");
+    let corrupt_s = corrupt.to_string_lossy().to_string();
+    std::fs::write(&corrupt, b"{ not a backup").unwrap();
+    let err = db.restore_from(&corrupt_s).unwrap_err();
+    assert_eq!(err.code, AppErrorCode::Validation);
+    assert_eq!(err.message, "backup.corrupt");
+    std::fs::write(&corrupt, b"{ \"tables\": {} }").unwrap();
+    let err = db.restore_from(&corrupt_s).unwrap_err();
+    assert_eq!(err.message, "backup.corrupt");
+    assert_eq!(db.list_calendars().unwrap().len(), 1);
+    assert!(db.get_event("e1").unwrap().is_some());
+    let _ = std::fs::remove_file(&corrupt);
+
+    let gap = temp_backup_file("version-gap");
+    let gap_s = gap.to_string_lossy().to_string();
+    let _ = std::fs::remove_file(&gap);
+    db.backup_to(&gap_s).unwrap();
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&gap).unwrap()).unwrap();
+    doc["version"] = serde_json::json!(CURRENT_SCHEMA_VERSION - 2);
+    std::fs::write(&gap, serde_json::to_string(&doc).unwrap()).unwrap();
+    let err = db.restore_from(&gap_s).unwrap_err();
+    assert_eq!(err.code, AppErrorCode::Validation);
+    assert_eq!(err.message, "backup.version_mismatch");
+    assert_eq!(db.list_calendars().unwrap().len(), 1);
+    assert!(db.get_event("e1").unwrap().is_some());
+    let _ = std::fs::remove_file(&gap);
+}
+
+#[test]
+fn backup_rejects_live_store_destination_and_empty_path() {
+    let dir = std::env::temp_dir().join(format!(
+        "gcalendar-backup-live-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let live = dir.join("gcalendar.db");
+    let db = Db::open(&live).unwrap();
+    let live_s = live.to_string_lossy().to_string();
+
+    let err = db.backup_to(&live_s).unwrap_err();
+    assert_eq!(err.code, AppErrorCode::Validation);
+    assert_eq!(err.message, "backup destination is the live store");
+    let err = db.backup_to("   ").unwrap_err();
+    assert_eq!(err.code, AppErrorCode::Validation);
+    assert_eq!(err.message, "Backup path is required");
+
+    let dst = dir.join("snapshot.json");
+    db.backup_to(&dst.to_string_lossy()).unwrap();
+    assert!(dst.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sync_log_lines_ring_caps_at_200_drops_oldest_and_clears() {
+    let db = Db::open_in_memory().unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 30, 10, 15, 0).unwrap();
+    assert!(db.list_sync_log_lines().unwrap().is_empty());
+    assert_eq!(db.append_sync_log_lines(&[], now).unwrap(), 0);
+    assert!(db.list_sync_log_lines().unwrap().is_empty());
+
+    let batch: Vec<String> = (0..250).map(|i| format!("line {i}")).collect();
+    assert_eq!(db.append_sync_log_lines(&batch, now).unwrap(), 250);
+    let rows = db.list_sync_log_lines().unwrap();
+    assert_eq!(rows.len(), 200);
+    assert_eq!(rows.first().unwrap().line, "line 50");
+    assert_eq!(rows.last().unwrap().line, "line 249");
+    assert_eq!(rows[0].logged_at, "2026-12-30T10:15:00Z");
+
+    db.append_sync_log_lines(&["line 250".to_string()], now).unwrap();
+    let rows = db.list_sync_log_lines().unwrap();
+    assert_eq!(rows.len(), 200);
+    assert_eq!(rows.first().unwrap().line, "line 51");
+    assert_eq!(rows.last().unwrap().line, "line 250");
+
+    assert_eq!(db.clear_sync_log_lines().unwrap(), 200);
+    assert!(db.list_sync_log_lines().unwrap().is_empty());
 }
 
 #[test]

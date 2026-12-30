@@ -1717,6 +1717,15 @@ pub fn refresh_sync_status_counts(db: &Db, lock: &RwLock<SyncStatusDto>) -> Sync
     guard.clone()
 }
 
+/// 0.24.0 overlay data source: append one timestamped sync diagnostic line to
+/// the persisted log ring (best-effort — a log failure never breaks sync).
+fn push_sync_log(db: &Db, text: &str) {
+    let now = Utc::now();
+    let ts = now.format("%H:%M:%S").to_string();
+    let line = format!("{ts} {text}");
+    let _ = db.append_sync_log_lines(&[line], now);
+}
+
 fn mark_oauth_expired(app: &AppHandle, state: &AppState, msg: String) {
     if let Ok(mut oauth) = load_oauth_status(&KeyringStore) {
         oauth.last_error = Some(msg.clone());
@@ -1823,10 +1832,12 @@ pub fn spawn_sync_worker(app: AppHandle, mut rx: UnboundedReceiver<SyncSignal>) 
                 Ok(AuthTokenOutcome::Valid(t)) => t,
                 Ok(AuthTokenOutcome::NotConnected) => continue,
                 Ok(AuthTokenOutcome::InvalidGrant(msg)) => {
+                    push_sync_log(&state.db, &msg);
                     mark_oauth_expired(&app, &state, msg);
                     continue;
                 }
                 Err(e) => {
+                    push_sync_log(&state.db, &e.message);
                     let mut guard = state.sync_status.write().expect("sync rwlock");
                     guard.state = if e.retryable { SyncStateKind::Offline } else { SyncStateKind::Error };
                     guard.last_error = Some(e.message);
@@ -1862,6 +1873,7 @@ pub fn spawn_sync_worker(app: AppHandle, mut rx: UnboundedReceiver<SyncSignal>) 
                             cycle_res = run_cycle_once(&engine, &new_tok, pull_opt, now).await;
                         }
                         Ok(AuthTokenOutcome::InvalidGrant(msg)) => {
+                            push_sync_log(&state.db, &msg);
                             mark_oauth_expired(&app, &state, msg);
                             continue;
                         }
@@ -1883,19 +1895,42 @@ pub fn spawn_sync_worker(app: AppHandle, mut rx: UnboundedReceiver<SyncSignal>) 
                     }
                     changed = flush_outcome.executed_any || pulled;
                     remaps = flush_outcome.remaps;
+                    let email = state
+                        .oauth_status
+                        .read()
+                        .ok()
+                        .and_then(|o| o.account_email.clone())
+                        .unwrap_or_else(|| "Google".to_string());
+                    let issues = state.db.list_sync_issues().unwrap_or_default();
+                    if issues.is_empty() {
+                        push_sync_log(&state.db, &format!("synced {email}"));
+                    } else {
+                        let warnings = issues
+                            .iter()
+                            .map(|i| i.message.clone())
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        push_sync_log(
+                            &state.db,
+                            &format!("synced {email} with warnings: {warnings}"),
+                        );
+                    }
                 }
                 Err(e) => sync_err = Some(e),
+            }
+            if let Some(err) = &sync_err {
+                push_sync_log(&state.db, &err.message);
             }
 
             {
                 let mut guard = state.sync_status.write().expect("sync rwlock");
-                if let Some(err) = sync_err {
+                if let Some(err) = &sync_err {
                     guard.state = if err.retryable {
                         SyncStateKind::Offline
                     } else {
                         SyncStateKind::Error
                     };
-                    guard.last_error = Some(err.message);
+                    guard.last_error = Some(err.message.clone());
                 } else {
                     guard.state = SyncStateKind::Idle;
                     guard.last_synced_at = Some(Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string());

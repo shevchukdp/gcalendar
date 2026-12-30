@@ -1,18 +1,21 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use base64::Engine as _;
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::{params, OptionalExtension, Row, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::db::migrations::CURRENT_SCHEMA_VERSION;
 use crate::db::{sanitize_fts_query, Db};
 use crate::models::{
-    AccessRole, AppError, AppSettings, Attendee, CalendarRecord, ConflictEntityType,
-    ConflictStatus, EditScope, EventRecord, EventStatus, EventTemplateDto, FtsSearchResult,
-    MigrationResultDto, Provenance, ReminderRule, RsvpStatus, SavedSearchDto, SendUpdates,
-    SnoozedReminderRecord, SyncConflictDto, SyncIssueDto, SyncIssueScope, TaskListRecord,
-    TaskRecord, TaskStatus, UpdateTaskInput,
+    AccessRole, AppError, AppSettings, Attendee, BackupInspect, BackupSummary, CalendarRecord,
+    ConflictEntityType, ConflictStatus, EditScope, EventRecord, EventStatus, EventTemplateDto,
+    FtsSearchResult, MigrationResultDto, Provenance, ReminderRule, RestoreSummary, RsvpStatus,
+    SavedSearchDto, SendUpdates, SnoozedReminderRecord, SyncConflictDto, SyncIssueDto,
+    SyncIssueScope, SyncLogLineDto, TaskListRecord, TaskRecord, TaskStatus, UpdateTaskInput,
 };
 use crate::recurrence::{
     build_event_instance, plan_event_delete, plan_event_duplicate, plan_event_end_series,
@@ -358,6 +361,211 @@ fn resolve_remapped_id(lock: &Arc<Mutex<HashMap<String, String>>>, id: &str) -> 
     resolve_id_in_map(&guard, id)
 }
 
+// -------------------------------------------------------------------------
+// 0.5.3 overlay: versioned JSON backup / restore over every Tempora table
+// -------------------------------------------------------------------------
+
+/// The real (non-FTS) Tempora tables a backup snapshot carries. The FTS
+/// virtual tables (`events_fts` / `tasks_fts`) are derived indexes rebuilt on
+/// restore and are never stored in the file.
+const BACKUP_TABLES: &[&str] = &[
+    "calendars",
+    "events",
+    "fired_reminders",
+    "snoozed_reminders",
+    "task_lists",
+    "tasks",
+    "sync_queue",
+    "sync_conflicts",
+    "settings",
+    "sync_issues",
+    "saved_searches",
+    "event_templates",
+    "sync_log_lines",
+];
+
+/// FK-safe delete order for a restore: children before parents
+/// (events -> calendars, tasks -> task_lists); the rest have no FKs.
+const RESTORE_DELETE_ORDER: &[&str] = &[
+    "events",
+    "tasks",
+    "sync_queue",
+    "sync_conflicts",
+    "sync_issues",
+    "fired_reminders",
+    "snoozed_reminders",
+    "calendars",
+    "task_lists",
+    "settings",
+    "saved_searches",
+    "event_templates",
+    "sync_log_lines",
+];
+
+/// 0.24.0 overlay: persisted sync-log ring capacity (oldest lines dropped).
+const SYNC_LOG_CAP: i64 = 200;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct BackupDoc {
+    version: Option<i32>,
+    #[serde(default)]
+    tables: BTreeMap<String, Vec<serde_json::Value>>,
+}
+
+/// JSON -> rusqlite binding: nulls stay null, bools bind as 0/1, numbers as
+/// i64 when lossless else f64, strings as text (base64-decoded for BLOB
+/// columns), nested values as their JSON text.
+fn json_to_rusqlite(
+    v: &serde_json::Value,
+    blob: bool,
+) -> Result<rusqlite::types::Value, AppError> {
+    use serde_json::Value as J;
+    Ok(match v {
+        J::Null => rusqlite::types::Value::Null,
+        J::Bool(b) => rusqlite::types::Value::Integer(i64::from(*b)),
+        J::Number(n) => match n.as_i64() {
+            Some(i) => rusqlite::types::Value::Integer(i),
+            None => rusqlite::types::Value::Real(n.as_f64().unwrap_or(0.0)),
+        },
+        J::String(s) => {
+            if blob {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(s)
+                    .map_err(|_| AppError::validation("backup.corrupt"))?;
+                rusqlite::types::Value::Blob(bytes)
+            } else {
+                rusqlite::types::Value::Text(s.clone())
+            }
+        }
+        J::Array(_) | J::Object(_) => rusqlite::types::Value::Text(v.to_string()),
+    })
+}
+
+fn table_exists(conn: &Connection, name: &str) -> bool {
+    conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+        params![name],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+        > 0
+}
+
+fn column_names(conn: &Connection, table: &str) -> Result<Vec<String>, AppError> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(AppError::from)
+}
+
+fn table_column_types(conn: &Connection, table: &str) -> Result<Vec<String>, AppError> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(2))?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(AppError::from)
+}
+
+fn table_rows(conn: &Connection, table: &str) -> Result<Vec<serde_json::Value>, AppError> {
+    let sql = format!("SELECT * FROM {table}");
+    let mut stmt = conn.prepare(&sql)?;
+    let n_cols = stmt.column_count();
+    let cols: Vec<String> = (0..n_cols)
+        .map(|i| stmt.column_name(i).map(str::to_string))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mapped = stmt.query_map([], |row| {
+        let mut obj = serde_json::Map::new();
+        for (i, c) in cols.iter().enumerate() {
+            let v = match row.get_ref(i)? {
+                rusqlite::types::ValueRef::Null => serde_json::Value::Null,
+                rusqlite::types::ValueRef::Integer(i) => serde_json::Value::Number(i.into()),
+                rusqlite::types::ValueRef::Real(f) => serde_json::Value::Number(
+                    serde_json::Number::from_f64(f)
+                        .unwrap_or_else(|| serde_json::Number::from(0)),
+                ),
+                rusqlite::types::ValueRef::Text(b) => {
+                    serde_json::Value::String(String::from_utf8_lossy(b).into_owned())
+                }
+                rusqlite::types::ValueRef::Blob(b) => serde_json::Value::String(
+                    base64::engine::general_purpose::STANDARD.encode(b),
+                ),
+            };
+            obj.insert(c.clone(), v);
+        }
+        Ok(serde_json::Value::Object(obj))
+    })?;
+    mapped
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(AppError::from)
+}
+
+fn rebuild_fts(conn: &Connection) -> Result<(), AppError> {
+    conn.execute("INSERT INTO events_fts(events_fts) VALUES('rebuild')", [])?;
+    conn.execute("INSERT INTO tasks_fts(tasks_fts) VALUES('rebuild')", [])?;
+    Ok(())
+}
+
+fn restore_table(
+    conn: &Connection,
+    table: &str,
+    cols: &[String],
+    col_types: &[String],
+    rows: &[serde_json::Value],
+) -> Result<usize, AppError> {
+    if cols.is_empty() {
+        return Ok(0);
+    }
+    let mut inserted = 0usize;
+    for row in rows {
+        let Some(obj) = row.as_object() else {
+            continue;
+        };
+        let common: Vec<&String> = cols
+            .iter()
+            .filter(|c| obj.contains_key(c.as_str()))
+            .collect();
+        if common.is_empty() {
+            continue;
+        }
+        let col_sql = common
+            .iter()
+            .map(|c| c.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ph = (0..common.len())
+            .map(|i| format!("?{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("INSERT INTO {table} ({col_sql}) VALUES ({ph})");
+        let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(common.len());
+        for c in &common {
+            let col_idx = cols
+                .iter()
+                .position(|x| x.as_str() == c.as_str())
+                .unwrap_or(0);
+            let blob = col_types
+                .get(col_idx)
+                .map(|t| t.to_ascii_uppercase().contains("BLOB"))
+                .unwrap_or(false);
+            bind.push(json_to_rusqlite(&obj[c.as_str()], blob)?);
+        }
+        conn.execute(&sql, rusqlite::params_from_iter(bind.iter()))?;
+        inserted += 1;
+    }
+    Ok(inserted)
+}
+
+fn parse_backup_doc(raw: &str) -> Result<(i32, BackupDoc), AppError> {
+    let doc: BackupDoc =
+        serde_json::from_str(raw).map_err(|_| AppError::validation("backup.corrupt"))?;
+    let version = doc
+        .version
+        .ok_or_else(|| AppError::validation("backup.corrupt"))?;
+    if (version - CURRENT_SCHEMA_VERSION).abs() > 1 {
+        return Err(AppError::validation("backup.version_mismatch"));
+    }
+    Ok((version, doc))
+}
+
 impl Db {
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, AppError> {
         self.conn.lock().map_err(|_| AppError::db("DB mutex poisoned"))
@@ -412,6 +620,127 @@ impl Db {
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), AppError> {
         let raw = serde_json::to_string(settings)?;
         self.set_setting_raw("app_settings", &raw)
+    }
+
+    // -------------------------------------------------------------------------
+    // 0.5.3 overlay: versioned JSON backup / restore
+    // -------------------------------------------------------------------------
+
+    /// Write every Tempora real table as `{ version, tables }` JSON to `path`.
+    /// The destination must not be the live store file itself.
+    pub fn backup_to(&self, path: &str) -> Result<BackupSummary, AppError> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Err(AppError::validation("Backup path is required"));
+        }
+        if let Some(live) = self.path.as_deref() {
+            if Path::new(live) == Path::new(path) {
+                return Err(AppError::validation("backup destination is the live store"));
+            }
+        }
+        let conn = self.lock_conn()?;
+        let mut tables = BTreeMap::new();
+        for t in BACKUP_TABLES {
+            tables.insert((*t).to_string(), table_rows(&conn, t)?);
+        }
+        let summary = BackupSummary {
+            version: CURRENT_SCHEMA_VERSION,
+            tables: tables
+                .iter()
+                .map(|(t, rows)| (t.clone(), rows.len()))
+                .collect(),
+        };
+        let doc = BackupDoc {
+            version: Some(CURRENT_SCHEMA_VERSION),
+            tables,
+        };
+        let raw = serde_json::to_string_pretty(&doc)?;
+        std::fs::write(path, raw)
+            .map_err(|e| AppError::db(format!("Failed to write backup: {e}")))?;
+        Ok(summary)
+    }
+
+    /// Read-only inspection of a backup file: validates the version (<= 1
+    /// schema step from current) and counts rows / unknown tables.
+    pub fn inspect_backup(&self, path: &str) -> Result<BackupInspect, AppError> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| AppError::db(format!("Failed to read backup: {e}")))?;
+        self.inspect_backup_str(&raw)
+    }
+
+    pub fn inspect_backup_str(&self, raw: &str) -> Result<BackupInspect, AppError> {
+        let (version, doc) = parse_backup_doc(raw)?;
+        let conn = self.lock_conn()?;
+        let mut tables = BTreeMap::new();
+        let mut unknown = 0usize;
+        let mut row_total = 0usize;
+        for (name, rows) in &doc.tables {
+            row_total += rows.len();
+            if !BACKUP_TABLES.contains(&name.as_str()) || !table_exists(&conn, name) {
+                unknown += 1;
+            }
+            tables.insert(name.clone(), rows.len());
+        }
+        Ok(BackupInspect {
+            version,
+            tables,
+            unknown_tables: unknown,
+            row_total,
+        })
+    }
+
+    /// Replace every Tempora real table with the backup file's rows, skipping
+    /// unknown tables (counted), pinning the schema version to current and
+    /// rebuilding the FTS indexes.
+    pub fn restore_from(&self, path: &str) -> Result<RestoreSummary, AppError> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| AppError::db(format!("Failed to read backup: {e}")))?;
+        self.restore_from_str(&raw)
+    }
+
+    pub fn restore_from_str(&self, raw: &str) -> Result<RestoreSummary, AppError> {
+        let (version, doc) = parse_backup_doc(raw)?;
+        let mut conn = self.lock_conn()?;
+        let mut shape: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
+        let mut existing: HashSet<String> = HashSet::new();
+        for t in BACKUP_TABLES {
+            if table_exists(&conn, t) {
+                existing.insert((*t).to_string());
+                shape.insert(
+                    (*t).to_string(),
+                    (column_names(&conn, t)?, table_column_types(&conn, t)?),
+                );
+            }
+        }
+        let mut tables = BTreeMap::new();
+        let mut skipped_unknown = 0usize;
+        {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for t in RESTORE_DELETE_ORDER {
+                if existing.contains(*t) {
+                    tx.execute(&format!("DELETE FROM {t}"), [])?;
+                }
+            }
+            for (name, rows) in &doc.tables {
+                if !BACKUP_TABLES.contains(&name.as_str()) || !existing.contains(name.as_str()) {
+                    skipped_unknown += 1;
+                    continue;
+                }
+                let (cols, col_types) = &shape[name.as_str()];
+                tables.insert(
+                    name.clone(),
+                    restore_table(&tx, name, cols, col_types, rows)?,
+                );
+            }
+            tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+            tx.commit()?;
+        }
+        rebuild_fts(&conn)?;
+        Ok(RestoreSummary {
+            version,
+            tables,
+            skipped_unknown_tables: skipped_unknown,
+        })
     }
 
     // -------------------------------------------------------------------------
@@ -2205,6 +2534,65 @@ impl Db {
             params![scope.as_str(), target_id],
         )?;
         Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // 0.24.0 overlay: persisted sync-log lines for the log window (capped ring)
+    // -------------------------------------------------------------------------
+
+    /// Append timestamped diagnostics to the persisted sync-log ring, keeping
+    /// only the newest 200 lines (oldest dropped).
+    pub fn append_sync_log_lines(
+        &self,
+        lines: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<usize, AppError> {
+        if lines.is_empty() {
+            return Ok(0);
+        }
+        let logged_at = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for line in lines {
+            tx.execute(
+                "INSERT INTO sync_log_lines(logged_at, line) VALUES (?1, ?2)",
+                params![logged_at, line],
+            )?;
+        }
+        let max_id: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM sync_log_lines",
+            [],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "DELETE FROM sync_log_lines WHERE id <= ?1",
+            params![max_id - SYNC_LOG_CAP],
+        )?;
+        tx.commit()?;
+        Ok(lines.len())
+    }
+
+    /// All persisted sync-log lines oldest first (max 200).
+    pub fn list_sync_log_lines(&self) -> Result<Vec<SyncLogLineDto>, AppError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT logged_at, line FROM sync_log_lines ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SyncLogLineDto {
+                logged_at: r.get(0)?,
+                line: r.get(1)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(AppError::from)
+    }
+
+    /// Clear every persisted sync-log line.
+    pub fn clear_sync_log_lines(&self) -> Result<usize, AppError> {
+        let conn = self.lock_conn()?;
+        let deleted = conn.execute("DELETE FROM sync_log_lines", [])?;
+        Ok(deleted)
     }
 
     // -------------------------------------------------------------------------

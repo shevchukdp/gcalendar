@@ -168,17 +168,20 @@ pub const BACKUP_TABLES: &[&str] = &[
     "events",
     "fired_reminders",
     "snoozed_reminders",
+    "reminder_notifications",
     "task_lists",
     "tasks",
     "sync_queue",
     "sync_conflicts",
     "saved_searches",
+    "event_templates",
     "sync_issues",
 ];
 
 /// FK-safe delete order for a restore (children before parents: events /
 /// tasks / queue / conflicts / reminders reference accounts; calendars and
-/// task_lists reference accounts; settings + saved_searches have no FKs).
+/// task_lists reference accounts; settings + saved_searches +
+/// event_templates + reminder_notifications have no FKs).
 const RESTORE_DELETE_ORDER: &[&str] = &[
     "events",
     "tasks",
@@ -187,11 +190,13 @@ const RESTORE_DELETE_ORDER: &[&str] = &[
     "sync_issues",
     "fired_reminders",
     "snoozed_reminders",
+    "reminder_notifications",
     "calendars",
     "task_lists",
     "accounts",
     "settings",
     "saved_searches",
+    "event_templates",
 ];
 
 /// 0.5.3: per-table row counts of a written backup (spec §5.6 backup).
