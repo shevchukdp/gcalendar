@@ -485,6 +485,22 @@ export const deLocale = {
     exportRange: "Aktuellen Zeitraum (.ics) exportieren",
     importFailed: "Import fehlgeschlagen: {err}",
   },
+  templates: {
+    title: "Vorlagen",
+    save: "Als Vorlage speichern",
+    apply: "Anwenden",
+    empty: "Noch keine Vorlagen",
+    namePrompt: "Name der Vorlage",
+    delete: "Löschen",
+    deleteTitle: "Vorlage löschen",
+    deleteConfirm: "Vorlage „{name}“ löschen? Dies kann nicht rückgängig gemacht werden.",
+    saved: "Als Vorlage gespeichert",
+    saveEvent: "Termin als Vorlage speichern",
+    deletedUndo: "Vorlage gelöscht",
+  },
+  events: {
+    seriesDeletedUndo: "Wiederkehrende Serie gelöscht",
+  },
   errors: {
     generic: "Etwas ist schiefgelaufen. Bitte versuchen Sie es erneut.",
     loadFailed: "Kalenderdaten konnten nicht geladen werden.",

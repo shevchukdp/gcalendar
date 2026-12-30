@@ -7,6 +7,7 @@ import { ruLocale } from './ru';
 import { ukLocale } from './uk';
 import {
   agendaBadgeText,
+  fmt,
   formatCountdown,
   getVisibleExportRange,
   icsImportFailedText,
@@ -290,5 +291,44 @@ describe('Cluster G+H task edit and search palette filter keys', () => {
     expect(ruLocale.palette.filterCalendarAll).toBe('Все календари');
     expect(ukLocale.palette.filterCalendar).toBe('Календар');
     expect(deLocale.palette.savedDelete).toContain('Gespeicherte Suche');
+  });
+});
+
+describe('Cluster I templates row and undo toast locale keys', () => {
+  it('templates and events keys exist across all five locales', () => {
+    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+      expect(dict.templates.title.length).toBeGreaterThan(0);
+      expect(dict.templates.save.length).toBeGreaterThan(0);
+      expect(dict.templates.apply.length).toBeGreaterThan(0);
+      expect(dict.templates.empty.length).toBeGreaterThan(0);
+      expect(dict.templates.namePrompt.length).toBeGreaterThan(0);
+      expect(dict.templates.delete.length).toBeGreaterThan(0);
+      expect(dict.templates.deleteTitle.length).toBeGreaterThan(0);
+      expect(dict.templates.deleteConfirm).toContain('{name}');
+      expect(dict.templates.saved.length).toBeGreaterThan(0);
+      expect(dict.templates.saveEvent.length).toBeGreaterThan(0);
+      expect(dict.templates.deletedUndo.length).toBeGreaterThan(0);
+      expect(dict.events.seriesDeletedUndo.length).toBeGreaterThan(0);
+    }
+    expect(idLocale.templates.title).toBe('Template');
+    expect(idLocale.templates.save).toBe('Simpan sebagai template');
+    expect(idLocale.templates.empty).toBe('Belum ada template');
+    expect(ruLocale.templates.deletedUndo).toBe('Шаблон удалён');
+    expect(ukLocale.events.seriesDeletedUndo).toBe('Повторювану серію видалено');
+    expect(deLocale.templates.deleteTitle).toBe('Vorlage löschen');
+  });
+
+  it('delete-confirm placeholders substitute cleanly without leftover braces', () => {
+    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+      const text = fmt(dict.templates.deleteConfirm, { name: 'Standup' });
+      expect(text).toContain('Standup');
+      expect(text).not.toContain('{name}');
+    }
+    expect(fmt(enLocale.templates.deleteConfirm, { name: 'Standup' })).toBe(
+      'Delete template “Standup”? This can’t be undone.',
+    );
+    expect(fmt(idLocale.templates.deleteConfirm, { name: 'Standup' })).toBe(
+      'Hapus template “Standup”? Ini tidak dapat dibatalkan.',
+    );
   });
 });

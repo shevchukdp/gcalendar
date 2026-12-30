@@ -485,6 +485,22 @@ export const ruLocale = {
     exportRange: "Экспорт текущего диапазона (.ics)",
     importFailed: "Ошибка импорта: {err}",
   },
+  templates: {
+    title: "Шаблоны",
+    save: "Сохранить как шаблон",
+    apply: "Применить",
+    empty: "Пока нет шаблонов",
+    namePrompt: "Название шаблона",
+    delete: "Удалить",
+    deleteTitle: "Удалить шаблон",
+    deleteConfirm: "Удалить шаблон «{name}»? Это действие нельзя отменить.",
+    saved: "Сохранено как шаблон",
+    saveEvent: "Сохранить событие как шаблон",
+    deletedUndo: "Шаблон удалён",
+  },
+  events: {
+    seriesDeletedUndo: "Повторяющаяся серия удалена",
+  },
   errors: {
     generic: "Что-то пошло не так. Попробуйте ещё раз.",
     loadFailed: "Не удалось загрузить данные календаря.",

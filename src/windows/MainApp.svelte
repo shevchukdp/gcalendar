@@ -843,9 +843,15 @@
       if (previewEvent?.eventId === ev.eventId) closePreview();
       if (editorOpen && editorExisting?.eventId === ev.eventId) editorOpen = false;
       appStore.showToast(
-        d.detail.eventDeleted,
-        !ev.isRecurring
+        ev.isRecurring ? d.events.seriesDeletedUndo : d.detail.eventDeleted,
+        ev.isRecurring
           ? async () => {
+              await appStore.restoreDeletedEvent({
+                eventId: ev.eventId,
+                scope,
+              });
+            }
+          : async () => {
               await appStore.createEvent({
                 calendarId: ev.calendarId,
                 summary: ev.summary,
@@ -865,8 +871,7 @@
                 visibility: ev.visibility,
                 transparency: ev.transparency,
               });
-            }
-          : undefined,
+            },
       );
     }
   }

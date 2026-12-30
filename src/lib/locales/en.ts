@@ -500,6 +500,22 @@ export const enLocale: LocaleDictionary = {
     exportRange: 'Export current range (.ics)',
     importFailed: 'Import failed: {err}',
   },
+  templates: {
+    title: 'Templates',
+    save: 'Save as template',
+    apply: 'Apply',
+    empty: 'No templates yet',
+    namePrompt: 'Template name',
+    delete: 'Delete',
+    deleteTitle: 'Delete template',
+    deleteConfirm: 'Delete template “{name}”? This can’t be undone.',
+    saved: 'Saved as template',
+    saveEvent: 'Save event as template',
+    deletedUndo: 'Template deleted',
+  },
+  events: {
+    seriesDeletedUndo: 'Recurring series deleted',
+  },
   errors: {
     generic: 'Something went wrong. Please try again.',
     loadFailed: 'Failed to load calendar data.',

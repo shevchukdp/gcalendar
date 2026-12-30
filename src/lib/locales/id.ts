@@ -498,6 +498,22 @@ export const idLocale = {
     exportRange: 'Ekspor rentang saat ini (.ics)',
     importFailed: 'Impor gagal: {err}',
   },
+  templates: {
+    title: 'Template',
+    save: 'Simpan sebagai template',
+    apply: 'Terapkan',
+    empty: 'Belum ada template',
+    namePrompt: 'Nama template',
+    delete: 'Hapus',
+    deleteTitle: 'Hapus template',
+    deleteConfirm: 'Hapus template “{name}”? Ini tidak dapat dibatalkan.',
+    saved: 'Disimpan sebagai template',
+    saveEvent: 'Simpan acara sebagai template',
+    deletedUndo: 'Template dihapus',
+  },
+  events: {
+    seriesDeletedUndo: 'Rangkaian berulang dihapus',
+  },
   errors: {
     generic: 'Terjadi kesalahan. Silakan coba lagi.',
     loadFailed: 'Gagal memuat data kalender.',
