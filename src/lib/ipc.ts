@@ -3,6 +3,8 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import type {
   AppSettings,
+  BackupInspect,
+  BackupSummary,
   BootstrapStateDto,
   BusyRangeDto,
   CalendarRecord,
@@ -22,6 +24,7 @@ import type {
   ObsidianStatusDto,
   OAuthStatusDto,
   PopoverShownPayload,
+  RestoreSummary,
   RsvpStatus,
   SavedSearchDto,
   SendUpdates,
@@ -179,6 +182,17 @@ export const ipc = {
 
   clearSyncIssue: (params: { scope: SyncIssueScope; targetId: string }) =>
     invoke<void>('clear_sync_issue', params),
+
+  defaultBackupPath: () => invoke<string>('default_backup_path'),
+
+  exportBackup: (params: { path: string }) =>
+    invoke<BackupSummary>('export_backup', params),
+
+  inspectBackup: (params: { path: string }) =>
+    invoke<BackupInspect>('inspect_backup', params),
+
+  restoreBackup: (params: { path: string }) =>
+    invoke<RestoreSummary>('restore_backup', params),
 
   importIcs: (params: { path: string }) =>
     invoke<IcsImportResultDto>('import_ics', params),

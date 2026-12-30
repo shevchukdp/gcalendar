@@ -509,6 +509,24 @@ export const deLocale = {
   events: {
     seriesDeletedUndo: "Wiederkehrende Serie gelöscht",
   },
+  backup: {
+    section: "Backup & Wiederherstellung",
+    hint: "Alle lokalen Daten als JSON-Snapshot exportieren oder einen früheren Snapshot wiederherstellen. Wiederherstellung ersetzt jede Tabelle.",
+    pathLabel: "Pfad der Backup-Datei",
+    pathPlaceholder: "gcalendar-backup-YYYYMMDD-HHMMSS.json",
+    pathRequired: "Geben Sie zuerst einen Pfad für die Backup-Datei ein.",
+    defaultPath: "Standardpfad",
+    exportButton: "Backup exportieren",
+    inspectButton: "Datei prüfen",
+    restoreButton: "Backup wiederherstellen",
+    confirmTitle: "Backup wiederherstellen?",
+    confirmBody:
+      "„{path}“ wiederherstellen? Alle Kalender, Termine, Aufgaben, Vorlagen, gespeicherte Suchanfragen, Einstellungen und Sync-Aufzeichnungen werden ersetzt.",
+    confirmAction: "Wiederherstellen",
+    exportedToast: "Backup exportiert: {rows} Zeilen über {tables} Tabellen (Schema v{version}).",
+    inspectedToast: "Backup-Datei Schema v{version}: {rows} Zeilen über {tables} Tabellen, unbekannte Tabellen: {unknown}.",
+    restoredToast: "Backup wiederhergestellt: {rows} Zeilen über {tables} Tabellen (Schema v{version}), unbekannte Tabellen übersprungen: {skipped}.",
+  },
   errors: {
     generic: "Etwas ist schiefgelaufen. Bitte versuchen Sie es erneut.",
     loadFailed: "Kalenderdaten konnten nicht geladen werden.",

@@ -522,6 +522,26 @@ export const idLocale = {
   events: {
     seriesDeletedUndo: 'Rangkaian berulang dihapus',
   },
+  backup: {
+    section: 'Cadangan & Pemulihan',
+    hint: 'Ekspor semua data lokal ke snapshot JSON, atau pulihkan snapshot sebelumnya. Pemulihan mengganti setiap tabel.',
+    pathLabel: 'Jalur berkas cadangan',
+    pathPlaceholder: 'gcalendar-backup-YYYYMMDD-HHMMSS.json',
+    pathRequired: 'Masukkan jalur berkas cadangan terlebih dahulu.',
+    defaultPath: 'Jalur bawaan',
+    exportButton: 'Ekspor cadangan',
+    inspectButton: 'Periksa berkas',
+    restoreButton: 'Pulihkan cadangan',
+    confirmTitle: 'Pulihkan cadangan?',
+    confirmBody:
+      'Pulihkan “{path}”? Semua kalender, acara, tugas, template, pencarian tersimpan, pengaturan, dan catatan sinkronisasi akan diganti.',
+    confirmAction: 'Pulihkan',
+    exportedToast: 'Cadangan diekspor: {rows} baris di {tables} tabel (skema v{version}).',
+    inspectedToast:
+      'Skema berkas cadangan v{version}: {rows} baris di {tables} tabel, {unknown} tabel tidak dikenal.',
+    restoredToast:
+      'Cadangan dipulihkan: {rows} baris di {tables} tabel (skema v{version}), {skipped} tabel tidak dikenal dilewati.',
+  },
   errors: {
     generic: 'Terjadi kesalahan. Silakan coba lagi.',
     loadFailed: 'Gagal memuat data kalender.',

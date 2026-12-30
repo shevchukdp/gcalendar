@@ -350,6 +350,24 @@ export interface SaveEventTemplateInput {
   remindersJson?: string | null;
 }
 
+export interface BackupSummary {
+  version: number;
+  tables: Record<string, number>;
+}
+
+export interface RestoreSummary {
+  version: number;
+  tables: Record<string, number>;
+  skippedUnknownTables: number;
+}
+
+export interface BackupInspect {
+  version: number;
+  tables: Record<string, number>;
+  unknownTables: number;
+  rowTotal: number;
+}
+
 export interface DataChangedPayload {
   scopes: ('calendars' | 'events' | 'tasks' | 'all')[];
   reason: string;

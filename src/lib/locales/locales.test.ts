@@ -7,6 +7,11 @@ import { ruLocale } from './ru';
 import { ukLocale } from './uk';
 import {
   agendaBadgeText,
+  backupExportSummary,
+  backupInspectSummary,
+  backupPathValid,
+  backupRestoreConfirm,
+  backupRestoreSummary,
   fmt,
   formatCountdown,
   getVisibleExportRange,
@@ -362,5 +367,95 @@ describe('Cluster J event ops detail locale keys', () => {
     expect(ruLocale.detail.duplicateSuffix).toBe('(копия)');
     expect(ukLocale.detail.duplicateSuffix).toBe('(копія)');
     expect(deLocale.detail.duplicateSuffix).toBe('(Kopie)');
+  });
+});
+
+describe('Cluster K backup/restore settings keys and helpers', () => {
+  it('backup keys exist across all five locales', () => {
+    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+      expect(dict.backup.section.length).toBeGreaterThan(0);
+      expect(dict.backup.hint.length).toBeGreaterThan(0);
+      expect(dict.backup.pathLabel.length).toBeGreaterThan(0);
+      expect(dict.backup.pathPlaceholder).toContain('gcalendar-backup-');
+      expect(dict.backup.pathRequired.length).toBeGreaterThan(0);
+      expect(dict.backup.defaultPath.length).toBeGreaterThan(0);
+      expect(dict.backup.exportButton.length).toBeGreaterThan(0);
+      expect(dict.backup.inspectButton.length).toBeGreaterThan(0);
+      expect(dict.backup.restoreButton.length).toBeGreaterThan(0);
+      expect(dict.backup.confirmTitle.length).toBeGreaterThan(0);
+      expect(dict.backup.confirmBody).toContain('{path}');
+      expect(dict.backup.confirmAction.length).toBeGreaterThan(0);
+      expect(dict.backup.exportedToast).toContain('{rows}');
+      expect(dict.backup.exportedToast).toContain('{tables}');
+      expect(dict.backup.exportedToast).toContain('{version}');
+      expect(dict.backup.inspectedToast).toContain('{unknown}');
+      expect(dict.backup.restoredToast).toContain('{skipped}');
+    }
+    expect(idLocale.backup.section).toBe('Cadangan & Pemulihan');
+    expect(idLocale.backup.confirmTitle).toBe('Pulihkan cadangan?');
+    expect(ruLocale.backup.restoreButton).toBe('Восстановить резервную копию');
+    expect(ukLocale.backup.section).toBe('Резервна копія та відновлення');
+    expect(deLocale.backup.inspectButton).toBe('Datei prüfen');
+  });
+
+  it('backupPathValid trims whitespace and requires a path', () => {
+    expect(backupPathValid('')).toBe(false);
+    expect(backupPathValid('   ')).toBe(false);
+    expect(backupPathValid(' /tmp/backup.json ')).toBe(true);
+    expect(backupPathValid('/tmp/gcalendar-backup.json')).toBe(true);
+  });
+
+  it('summary helpers substitute localized placeholders without leftover braces', () => {
+    const exportSummary = backupExportSummary('en', {
+      version: 5,
+      tables: { calendars: 2, events: 10 },
+    });
+    expect(exportSummary).toBe(
+      'Backup exported: 12 rows across 2 tables (schema v5).',
+    );
+    expect(exportSummary).not.toContain('{');
+
+    const idExport = backupExportSummary('id', {
+      version: 5,
+      tables: { calendars: 1, tasks: 3 },
+    });
+    expect(idExport).toBe('Cadangan diekspor: 4 baris di 2 tabel (skema v5).');
+
+    const inspectSummary = backupInspectSummary('uk', {
+      version: 5,
+      tables: { calendars: 1, events: 2 },
+      unknownTables: 1,
+      rowTotal: 3,
+    });
+    expect(inspectSummary).toContain('v5');
+    expect(inspectSummary).toContain('невідомих таблиць: 1');
+    expect(inspectSummary).not.toContain('{');
+
+    const restoreSummary = backupRestoreSummary('ru', {
+      version: 5,
+      tables: { calendars: 2, events: 4 },
+      skippedUnknownTables: 3,
+    });
+    expect(restoreSummary).toContain('пропущенных неизвестных таблиц: 3');
+    expect(restoreSummary).not.toContain('{');
+
+    const deRestore = backupRestoreSummary('de', {
+      version: 5,
+      tables: { calendars: 1 },
+      skippedUnknownTables: 0,
+    });
+    expect(deRestore).toContain('1 Zeilen');
+    expect(deRestore).toContain('übersprungen: 0');
+  });
+
+  it('restore confirmation embeds the trimmed path across locales', () => {
+    const path = '/tmp/gcalendar-backup.json';
+    for (const lang of ['en', 'id', 'ru', 'uk', 'de'] as const) {
+      const text = backupRestoreConfirm(lang, `  ${path}  `);
+      expect(text).toContain(path);
+      expect(text).not.toContain('{path}');
+      expect(text.trim().startsWith('  ')).toBe(false);
+    }
+    expect(backupRestoreConfirm('en', path)).toContain('/tmp/gcalendar-backup.json');
   });
 });

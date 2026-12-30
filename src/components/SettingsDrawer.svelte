@@ -5,11 +5,15 @@
     BookOpen,
     CheckCircle,
     CheckCircle2,
+    DatabaseBackup,
+    Download,
+    FileSearch,
     Globe,
     Monitor,
     RefreshCw,
     RotateCcw,
     ShieldAlert,
+    Upload,
     UserCheck,
     WifiOff,
     X,
@@ -18,7 +22,14 @@
   import { fmt, i18n } from '../lib/i18n.svelte';
   import { ipc } from '../lib/ipc';
   import Dropdown from './Dropdown.svelte';
-  import { obsidianErrorText, proxyUrlValid } from '../lib/locales/helpers';
+  import {
+    backupExportSummary,
+    backupInspectSummary,
+    backupPathValid,
+    backupRestoreSummary,
+    obsidianErrorText,
+    proxyUrlValid,
+  } from '../lib/locales/helpers';
   import type {
     AnimationMode,
     CalendarView,
@@ -31,9 +42,10 @@
   interface Props {
     onClose: () => void;
     onOpenOAuth: () => void;
+    onRestoreBackup: (path: string) => void;
   }
 
-  let { onClose, onOpenOAuth }: Props = $props();
+  let { onClose, onOpenOAuth, onRestoreBackup }: Props = $props();
 
   const d = $derived(i18n.dict);
   let toastTestSent = $state(false);
@@ -43,6 +55,10 @@
   let proxyInvalid = $state(false);
   let obsidianVaultDraft = $state(appStore.settings.obsidianVaultPath ?? '');
   let obsidianFolderDraft = $state(appStore.settings.obsidianNoteFolder ?? '');
+  let backupPathDraft = $state('');
+  let exportingBackup = $state(false);
+  let inspectingBackup = $state(false);
+  let backupErrorMsg = $state<string | null>(null);
 
   $effect(() => {
     shortcutDraft = appStore.settings.quickAddShortcut;
@@ -76,6 +92,49 @@
     if (trimmed !== appStore.settings.obsidianNoteFolder) {
       void appStore.updateSettings({ obsidianNoteFolder: trimmed });
     }
+  }
+
+  async function fillDefaultBackupPath() {
+    backupErrorMsg = null;
+    const path = await appStore.defaultBackupPath();
+    if (path) {
+      backupPathDraft = path;
+    } else {
+      backupErrorMsg = appStore.errorBanner ?? d.errors.generic;
+    }
+  }
+
+  async function runExportBackup() {
+    if (exportingBackup) return;
+    exportingBackup = true;
+    backupErrorMsg = null;
+    try {
+      const res = await appStore.exportBackup(backupPathDraft);
+      if (!res) backupErrorMsg = appStore.errorBanner ?? d.errors.saveFailed;
+    } finally {
+      exportingBackup = false;
+    }
+  }
+
+  async function runInspectBackup() {
+    if (inspectingBackup) return;
+    inspectingBackup = true;
+    backupErrorMsg = null;
+    try {
+      const res = await appStore.inspectBackup(backupPathDraft);
+      if (!res) backupErrorMsg = appStore.errorBanner ?? d.errors.loadFailed;
+    } finally {
+      inspectingBackup = false;
+    }
+  }
+
+  function requestRestoreBackup() {
+    if (!backupPathValid(backupPathDraft)) {
+      backupErrorMsg = d.backup.pathRequired;
+      return;
+    }
+    backupErrorMsg = null;
+    onRestoreBackup(backupPathDraft.trim());
   }
 
   function parseSnapshotSummary(json: string): string {
@@ -838,6 +897,109 @@
           {/each}
         </div>
       {/if}
+    </section>
+
+    <!-- 9. Backup & Restore -->
+    <section class="space-y-3 border-t pt-4" style="border-color: var(--border-grid);">
+      <h3 class="flex items-center gap-2 text-[14px] font-semibold" style="color: var(--text-primary);">
+        <DatabaseBackup size={16} style="color: var(--accent);" />
+        <span>{d.backup.section}</span>
+      </h3>
+
+      <p class="text-[11px]" style="color: var(--text-muted);">{d.backup.hint}</p>
+
+      <label class="block space-y-1">
+        <span class="block text-[12px] font-medium" style="color: var(--text-secondary);">
+          {d.backup.pathLabel}
+        </span>
+        <input
+          type="text"
+          aria-label={d.backup.pathLabel}
+          bind:value={backupPathDraft}
+          placeholder={d.backup.pathPlaceholder}
+          onkeydown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              e.currentTarget.blur();
+            }
+          }}
+          class="h-9 w-full rounded-lg border px-2.5 text-[13px]"
+          style="background-color: var(--bg-surface); border-color: var(--border-subtle); color: var(--text-primary);"
+        />
+      </label>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          disabled={exportingBackup}
+          onclick={() => void fillDefaultBackupPath()}
+          class="gm3-pressable gm3-hover-surface rounded-full border px-3 py-1 text-[12px] font-medium disabled:opacity-45"
+          style="border-color: var(--border-subtle); background-color: var(--bg-elevated); color: var(--text-secondary);"
+        >
+          {d.backup.defaultPath}
+        </button>
+        <button
+          type="button"
+          disabled={!backupPathValid(backupPathDraft) || exportingBackup}
+          onclick={() => void runExportBackup()}
+          class="gm3-pressable gm3-hover-surface inline-flex items-center gap-2 rounded-full border px-4 py-1.5 text-[12px] font-medium disabled:opacity-45"
+          style="border-color: var(--border-subtle); background-color: var(--bg-surface); color: var(--text-primary);"
+        >
+          <Download size={14} />
+          <span>{exportingBackup ? d.common.loading : d.backup.exportButton}</span>
+        </button>
+        <button
+          type="button"
+          disabled={!backupPathValid(backupPathDraft) || inspectingBackup}
+          onclick={() => void runInspectBackup()}
+          class="gm3-pressable gm3-hover-surface inline-flex items-center gap-2 rounded-full border px-3 py-1 text-[12px] font-medium disabled:opacity-45"
+          style="border-color: var(--border-subtle); background-color: var(--bg-elevated); color: var(--text-secondary);"
+        >
+          <FileSearch size={14} />
+          <span>{inspectingBackup ? d.common.loading : d.backup.inspectButton}</span>
+        </button>
+        <button
+          type="button"
+          disabled={!backupPathValid(backupPathDraft)}
+          onclick={requestRestoreBackup}
+          class="gm3-pressable inline-flex items-center gap-2 rounded-full border px-3 py-1 text-[12px] font-semibold disabled:opacity-45"
+          style="border-color: var(--warning-border); background-color: var(--bg-elevated); color: var(--warning);"
+        >
+          <Upload size={14} />
+          <span>{d.backup.restoreButton}</span>
+        </button>
+      </div>
+
+      {#if backupErrorMsg}
+        <div
+          role="alert"
+          class="rounded-xl border px-3 py-2 text-[12px]"
+          style="background-color: var(--danger-bg); border-color: var(--danger-border); color: var(--danger);"
+        >
+          {backupErrorMsg}
+        </div>
+      {/if}
+
+      <div class="flex flex-wrap items-center gap-2">
+        {#if appStore.backupSummary}
+          <span class="inline-flex items-center gap-1 text-[11px]" style="color: var(--success);">
+            <CheckCircle size={13} />
+            <span>{backupExportSummary(i18n.lang, appStore.backupSummary)}</span>
+          </span>
+        {/if}
+        {#if appStore.backupInspect}
+          <span class="inline-flex items-center gap-1 text-[11px]" style="color: var(--text-secondary);">
+            <FileSearch size={13} />
+            <span>{backupInspectSummary(i18n.lang, appStore.backupInspect)}</span>
+          </span>
+        {/if}
+        {#if appStore.restoreSummary}
+          <span class="inline-flex items-center gap-1 text-[11px]" style="color: var(--success);">
+            <CheckCircle size={13} />
+            <span>{backupRestoreSummary(i18n.lang, appStore.restoreSummary)}</span>
+          </span>
+        {/if}
+      </div>
     </section>
   </div>
 </aside>

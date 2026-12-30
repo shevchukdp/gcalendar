@@ -3,6 +3,8 @@ import type {
   AnimationMode,
   AppError,
   AppSettings,
+  BackupInspect,
+  BackupSummary,
   BusyRangeDto,
   CalendarRecord,
   CalendarView,
@@ -14,6 +16,7 @@ import type {
   EventTemplateDto,
   MigrationPromptDto,
   ObsidianStatusDto,
+  RestoreSummary,
   OAuthStatusDto,
   RsvpStatus,
   SaveEventTemplateInput,
@@ -32,6 +35,9 @@ import type {
 } from '../types';
 import {
   addDaysLocal,
+  backupExportSummary,
+  backupInspectSummary,
+  backupRestoreSummary,
   getMonthGridDates,
   getWeekDates,
   i18n,
@@ -193,6 +199,9 @@ class CalendarAppStore {
   upNextEvents = $state<EventInstance[]>([]);
   conflicts = $state<SyncConflictDto[]>([]);
   syncIssues = $state<SyncIssueDto[]>([]);
+  backupSummary = $state<BackupSummary | null>(null);
+  backupInspect = $state<BackupInspect | null>(null);
+  restoreSummary = $state<RestoreSummary | null>(null);
   eventTemplates = $state<EventTemplateDto[]>([]);
   obsidian = $state<ObsidianStatusDto>({ enabled: false, vaultError: null, snapshot: null });
   busyRanges = $state<BusyRangeDto[]>([]);
@@ -1145,6 +1154,91 @@ class CalendarAppStore {
       await this.refreshSyncIssues();
     } catch (err) {
       this.errorBanner = extractErrorMessage(err, i18n.dict.errors.saveFailed);
+    }
+  }
+
+  async defaultBackupPath(): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    try {
+      return await ipc.defaultBackupPath();
+    } catch (err) {
+      this.errorBanner = extractErrorMessage(err, i18n.dict.errors.generic);
+      return null;
+    }
+  }
+
+  async exportBackup(rawPath: string): Promise<BackupSummary | null> {
+    if (!isTauriRuntime()) return null;
+    const path = rawPath.trim();
+    if (!path) {
+      this.errorBanner = i18n.dict.backup.pathRequired;
+      return null;
+    }
+    try {
+      const summary = await ipc.exportBackup({ path });
+      this.backupSummary = summary;
+      this.showToast(backupExportSummary(i18n.lang, summary));
+      return summary;
+    } catch (err) {
+      this.errorBanner = extractErrorMessage(err, i18n.dict.errors.saveFailed);
+      return null;
+    }
+  }
+
+  async inspectBackup(rawPath: string): Promise<BackupInspect | null> {
+    if (!isTauriRuntime()) return null;
+    const path = rawPath.trim();
+    if (!path) {
+      this.errorBanner = i18n.dict.backup.pathRequired;
+      return null;
+    }
+    try {
+      const inspect = await ipc.inspectBackup({ path });
+      this.backupInspect = inspect;
+      this.showToast(backupInspectSummary(i18n.lang, inspect));
+      return inspect;
+    } catch (err) {
+      this.errorBanner = extractErrorMessage(err, i18n.dict.errors.loadFailed);
+      return null;
+    }
+  }
+
+  async restoreBackup(rawPath: string): Promise<RestoreSummary | null> {
+    if (!isTauriRuntime()) return null;
+    const path = rawPath.trim();
+    if (!path) {
+      this.errorBanner = i18n.dict.backup.pathRequired;
+      return null;
+    }
+    try {
+      const summary = await ipc.restoreBackup({ path });
+      this.restoreSummary = summary;
+      await this.refreshAfterRestore();
+      this.showToast(backupRestoreSummary(i18n.lang, summary));
+      return summary;
+    } catch (err) {
+      this.errorBanner = extractErrorMessage(err, i18n.dict.errors.saveFailed);
+      return null;
+    }
+  }
+
+  private async refreshAfterRestore(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    try {
+      const boot = await ipc.getBootstrapState();
+      this.hydrateFromBootstrap(boot, this.windowKind);
+      await Promise.all([
+        this.refreshEvents(),
+        this.refreshUpNext(),
+        this.refreshTasks(),
+        this.refreshConflicts(),
+        this.refreshSyncIssues(),
+        this.refreshObsidian(),
+        this.refreshBusyRanges(),
+        this.refreshEventTemplates(),
+      ]);
+    } catch (err) {
+      this.errorBanner = extractErrorMessage(err, i18n.dict.errors.loadFailed);
     }
   }
 

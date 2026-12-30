@@ -524,6 +524,26 @@ export const enLocale: LocaleDictionary = {
   events: {
     seriesDeletedUndo: 'Recurring series deleted',
   },
+  backup: {
+    section: 'Backup & Restore',
+    hint: 'Export all local data to a JSON snapshot, or restore a previous snapshot. Restoring replaces every table.',
+    pathLabel: 'Backup file path',
+    pathPlaceholder: 'gcalendar-backup-YYYYMMDD-HHMMSS.json',
+    pathRequired: 'Enter a backup file path first.',
+    defaultPath: 'Default path',
+    exportButton: 'Export backup',
+    inspectButton: 'Inspect file',
+    restoreButton: 'Restore backup',
+    confirmTitle: 'Restore backup?',
+    confirmBody:
+      'Restore “{path}”? Every calendar, event, task, template, saved search, setting and sync record will be replaced.',
+    confirmAction: 'Restore',
+    exportedToast: 'Backup exported: {rows} rows across {tables} tables (schema v{version}).',
+    inspectedToast:
+      'Backup file schema v{version}: {rows} rows across {tables} tables, {unknown} unknown tables.',
+    restoredToast:
+      'Backup restored: {rows} rows across {tables} tables (schema v{version}), {skipped} unknown tables skipped.',
+  },
   errors: {
     generic: 'Something went wrong. Please try again.',
     loadFailed: 'Failed to load calendar data.',

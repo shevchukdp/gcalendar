@@ -1,4 +1,11 @@
-import type { CalendarView, Language, MeetingProvider } from '../types';
+import type {
+  BackupInspect,
+  BackupSummary,
+  CalendarView,
+  Language,
+  MeetingProvider,
+  RestoreSummary,
+} from '../types';
 import { idLocale, type LocaleDictionary } from './id';
 import { enLocale } from './en';
 import { ruLocale } from './ru';
@@ -354,5 +361,46 @@ export function getVisibleExportRange(
   const start = localMidnight(anchor);
   const last = new Date(anchor.getFullYear(), anchor.getMonth(), anchor.getDate() + 20, 0, 0, 0, 0);
   return { start, end: nextLocalMidnight(last) };
+}
+
+export function backupPathValid(raw: string): boolean {
+  return raw.trim().length > 0;
+}
+
+function backupRowsTotal(tables: Record<string, number>): number {
+  return Object.values(tables).reduce(
+    (sum, count) => sum + Math.max(0, Math.trunc(count)),
+    0,
+  );
+}
+
+export function backupExportSummary(lang: Language, summary: BackupSummary): string {
+  return fmt(getDict(lang).backup.exportedToast, {
+    rows: backupRowsTotal(summary.tables),
+    tables: Object.keys(summary.tables).length,
+    version: summary.version,
+  });
+}
+
+export function backupInspectSummary(lang: Language, inspect: BackupInspect): string {
+  return fmt(getDict(lang).backup.inspectedToast, {
+    rows: Math.max(0, Math.trunc(inspect.rowTotal)),
+    tables: Object.keys(inspect.tables).length,
+    unknown: inspect.unknownTables,
+    version: inspect.version,
+  });
+}
+
+export function backupRestoreSummary(lang: Language, summary: RestoreSummary): string {
+  return fmt(getDict(lang).backup.restoredToast, {
+    rows: backupRowsTotal(summary.tables),
+    tables: Object.keys(summary.tables).length,
+    skipped: summary.skippedUnknownTables,
+    version: summary.version,
+  });
+}
+
+export function backupRestoreConfirm(lang: Language, rawPath: string): string {
+  return fmt(getDict(lang).backup.confirmBody, { path: rawPath.trim() });
 }
 
