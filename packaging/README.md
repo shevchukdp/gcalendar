@@ -6,8 +6,8 @@ Windows packaging and (future) auto-updater setup for gcalendar.
 
 | File | Purpose |
 |---|---|
-| `packaging/installer.iss` | InnoSetup 6 script. Installs the three staged files (`gcalendar.exe`, `README.md`, `LICENSE`) into the Program Files folder, creates a **Start Menu** shortcut "gcalendar", offers an **optional Desktop icon** (task on the wizard), installs a per-user uninstaller, and displays as **gcalendar** (publisher **gcalendar**, with `AppVersion` resolved from the root `Cargo.toml` at release time). |
-| `scripts/build-installer.ps1` | Driver script: resolves the version (root `Cargo.toml`, same logic as `package.ps1`), locates the staged folder, finds `ISCC.exe` on `PATH` (clear error if missing), compiles the installer, and writes `release\gcalendar-<version>-win-x64-setup.exe`. It never builds the release binary - it consumes what `scripts/package.ps1` staged. |
+| `packaging/installer.iss` | InnoSetup 6 script. Installs the staged Tauri GUI shell files (`gcalendar.exe`, `README.md`, `LICENSE`, plus `deskband11lib.dll` when present via `skipifsourcedoesntexist`) into the Program Files folder, creates a **Start Menu** shortcut "gcalendar", offers an **optional Desktop icon** (task on the wizard), installs a per-user uninstaller, and displays as **gcalendar** (publisher **gcalendar**, with `AppVersion` resolved from the root `Cargo.toml` and passed via `/DAppVersion` at release time). |
+| `scripts/build-installer.ps1` | Driver script: resolves the version (root `Cargo.toml`, same logic as `package.ps1`), locates the staged folder, finds `ISCC.exe` on `PATH` (clear error if missing), compiles the installer with `/DStagedir` + `/DAppVersion`, and writes `release\gcalendar-<version>-win-x64-setup.exe`. It never builds the release binary - it consumes what `scripts/package.ps1` staged. |
 | `src-tauri/tauri.conf.json` → `plugins.updater` | Tauri v2 updater endpoint + public key, **wired but inactive** (see below). Note: in Tauri v2 the updater config lives under the top-level `plugins` map (the updater is a plugin); there is no `bundle.updater` field - the build rejects it. |
 
 ## Building the installer
@@ -15,7 +15,8 @@ Windows packaging and (future) auto-updater setup for gcalendar.
 Prerequisites: InnoSetup 6 (`ISCC.exe` on PATH) and a staged release folder.
 
 ```powershell
-# 1. Build + stage the release package (gcalendar.exe + README.md + LICENSE)
+# 1. Build GM3 frontend + Tauri shell and stage the release package
+#    (gcalendar.exe + deskband11lib.dll when built + README.md + LICENSE)
 powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 
 # 2. Build the setup exe
@@ -27,7 +28,7 @@ Result: `release\gcalendar-<version>-win-x64-setup.exe` (version resolved from r
 Manual (no script):
 
 ```powershell
-ISCC /DStagedir=release\gcalendar-<version>-win-x64 packaging\installer.iss
+ISCC /DStagedir=release\gcalendar-<version>-win-x64 /DAppVersion=<version> packaging\installer.iss
 ```
 
 `/DStagedir` is the `#define` placeholder the script reads; without it the

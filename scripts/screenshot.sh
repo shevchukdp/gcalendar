@@ -1,62 +1,58 @@
 #!/usr/bin/env bash
 #
-# gcalendar screenshot capture — documentation frames via the built-in
-# `--screenshot` capture mode of the release binary.
-#
-# The app renders its GUI headlessly (Xvfb + software GL) from an in-memory
-# demo snapshot, waits SCREENSHOT_FRAMES frames, then writes the PNG and
-# exits. No account, no network, no keyring involved. See docs/screenshots.md.
+# gcalendar screenshot capture — GM3 Svelte GUI frames captured headlessly
+# from the built Vite frontend (`dist/`) through the Python Playwright harness
+# in scripts/screenshot_harness.py (headless Chromium + deterministic mock
+# IPC demo snapshot; no Tauri, network, keyring, or database involved).
 #
 # Usage:
-#   scripts/screenshot.sh all [outdir]
+#   scripts/screenshot.sh all [outdir] [--build]
 #       Capture the standard 7-frame documentation set into <outdir>
 #       (default: docs/ in the repo — the frame set shipped with the README).
 #
 #   scripts/screenshot.sh one --view <month|week|day|agenda>
 #                             [--locale <en|ru|uk|de>] [--out <path.png>]
+#                             [--build]
 #       Capture a single frame.
 #
-#   scripts/screenshot.sh features [outdir]
-#       Capture the 0.3.0 feature-state shots (Obsidian agenda + settings,
-#       Share modal, detail Join CTA, reminder toasts) into <outdir>
-#       (default: docs/) via the headless `feature_shots` test harness —
-#       no binary, no X server needed.
+#   scripts/screenshot.sh features [outdir] [--build]
+#       Capture the feature-state frames (sync log window, Obsidian agenda +
+#       settings, calendar context menu, event detail Join CTA, tray popover
+#       reminder spotlight) into <outdir> (default: docs/).
 #
 # Options (accepted in any position):
-#   --bin <path>        gcalendar binary
-#                       (default: $GCALENDAR_BIN, else <repo>/target/release/gcalendar)
-#   --timeout <secs>    per-capture timeout (default: 120)
+#   --build             Run `npm run build` first to refresh dist/.
+#   --timeout <secs>    accepted for compatibility (per-capture timeout is
+#                       enforced by the harness).
+#   --python <path>     Python interpreter with playwright installed
+#                       (default: $SCREENSHOT_PYTHON, else python3).
 #
 # Exit codes: 0 = all captures ok, 1 = one or more captures failed,
 #             2 = usage or environment error.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+HARNESS="$REPO_ROOT/scripts/screenshot_harness.py"
 
 VIEWS=(month week day agenda)
 LOCALES=(en ru uk de)
 
+PYTHON_BIN="${SCREENSHOT_PYTHON:-python3}"
+BUILD=0
 TIMEOUT_SECS=120
-BIN="${GCALENDAR_BIN:-$REPO_ROOT/target/release/gcalendar}"
 
-# The standard documentation frame set (C5, "7 frames"): the seven PNGs
-# referenced by README.md and docs/. `screenshot-week.png` is the README
-# hero shot, `screenshot.png` the generic week frame — same parameters,
-# two files, kept in sync as a set.
 FRAMES=(
-  "screenshot.png|week|en"
-  "screenshot-week.png|week|en"
-  "screenshot-month.png|month|en"
-  "screenshot-day.png|day|en"
-  "screenshot-agenda.png|agenda|en"
-  "screenshot-ru.png|week|ru"
-  "screenshot-de.png|month|de"
+  screenshot.png
+  screenshot-week.png
+  screenshot-month.png
+  screenshot-day.png
+  screenshot-agenda.png
+  screenshot-ru.png
+  screenshot-de.png
 )
 
-# Feature-state frames (0.3.0): written by the headless `feature_shots`
-# test harness (GCAL_SHOTS_DIR=<outdir> cargo test --bin gcalendar
-# feature_shots), not by the binary — no X server needed.
 FEATURE_FRAMES=(
+  screenshot-logwindow.png
   screenshot-obsidian.png
   screenshot-obsidian-settings.png
   screenshot-share.png
@@ -67,7 +63,7 @@ FEATURE_FRAMES=(
 die() { echo "screenshot.sh: $*" >&2; exit 2; }
 
 usage() {
-  sed -n '3,31p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '3,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
   exit 2
 }
 
@@ -83,7 +79,6 @@ human_size() {
 }
 
 # Sanity-check a captured file: exists, >20KB, valid PNG magic bytes.
-# Returns 0 ok, non-zero with a reason on stderr.
 check_png() {
   local f="$1" size magic
   [[ -f "$f" ]] || { echo "file not written"; return 1; }
@@ -94,59 +89,16 @@ check_png() {
   return 0
 }
 
-# capture <out.png> <view> <locale> — runs one headless capture.
-# Echoes "ok <size>" or "fail <reason>"; app output is shown on stderr on fail.
-capture() {
-  local out="$1" view="$2" locale="$3" log rc reason
-  rm -f "$out"
-  log=$(mktemp)
-  if ! timeout "$TIMEOUT_SECS" xvfb-run -a "$BIN" \
-        --screenshot "$out" --view "$view" --locale "$locale" \
-        >"$log" 2>&1; then
-    rc=$?
-    reason="exit $rc"
-    (( rc == 124 )) && reason="timeout after ${TIMEOUT_SECS}s"
-    echo "fail $reason"
-    [[ -s "$log" ]] && sed 's/^/    | /' "$log" >&2
-    rm -f "$log"
-    return 1
+run_harness() {
+  local outdir="$1" mode="$2"
+  if (( BUILD == 1 )); then
+    echo "building Vite/Svelte frontend (npm run build) ..." >&2
+    ( cd "$REPO_ROOT" && npm run build ) >&2
   fi
-  rm -f "$log"
-  if ! reason=$(check_png "$out"); then
-    echo "fail $reason"
-    return 1
+  if [[ ! -f "$REPO_ROOT/dist/index.html" ]]; then
+    die "dist/index.html not found — run this script with --build (npm run build) first"
   fi
-  echo "ok $(stat -c%s "$out")"
-  return 0
-}
-
-# Print one summary row and track pass/fail counts.
-report() {
-  local frame="$1" view="$2" locale="$3" path="$4" result="$5"
-  local size status
-  if [[ "$result" == ok* ]]; then
-    size=$(human_size "${result#ok }")
-    status="ok"
-  else
-    size="-"
-    status="FAIL (${result#fail })"
-  fi
-  printf '%-24s %-8s %-7s %-44s %8s  %s\n' \
-    "$frame" "$view" "$locale" "$path" "$size" "$status"
-  [[ "$status" == ok ]] || FAILED=$((FAILED + 1))
-}
-
-validate_view() {
-  local v="$1"
-  local x
-  for x in "${VIEWS[@]}"; do [[ "$x" == "$v" ]] && return 0; done
-  die "--view expects ${VIEWS[*]}, got '$v'"
-}
-
-validate_locale() {
-  local l="$1" x
-  for x in "${LOCALES[@]}"; do [[ "$x" == "$l" ]] && return 0; done
-  die "--locale expects ${LOCALES[*]}, got '$l' (unknown locales fall back to en in-app; refusing to capture a misleading frame)"
+  "$PYTHON_BIN" "$HARNESS" "$mode" "$outdir" >&2
 }
 
 main() {
@@ -158,8 +110,9 @@ main() {
   local positional=()
   while (( $# )); do
     case "$1" in
-      --bin)     BIN="${2:?--bin needs a path}"; shift 2 ;;
+      --build)   BUILD=1; shift ;;
       --timeout) TIMEOUT_SECS="${2:?--timeout needs seconds}"; shift 2 ;;
+      --python)  PYTHON_BIN="${2:?--python needs a path}"; shift 2 ;;
       --view)    view="${2:?--view needs a value}"; shift 2 ;;
       --locale)  locale="${2:?--locale needs a value}"; shift 2 ;;
       --out)     out="${2:?--out needs a path}"; shift 2 ;;
@@ -168,87 +121,81 @@ main() {
     esac
   done
 
-  # `features` runs the headless test harness — it needs neither xvfb-run
-  # nor a built binary, so it returns before those checks.
-  if [[ "$cmd" == "features" ]]; then
-    outdir="${positional[0]:-$REPO_ROOT/docs}"
-    mkdir -p "$outdir"
-    echo "capturing feature shots into $outdir (headless harness) ..." >&2
-    if ! GCAL_SHOTS_DIR="$outdir" cargo test --manifest-path "$REPO_ROOT/Cargo.toml" \
-          --bin gcalendar feature_shots -- --nocapture --test-threads=1 >&2; then
-      die "feature-shot harness failed (see output above)"
-    fi
-    local ftotal=0 fFAILED=0 fname fpath freason
-    for fname in "${FEATURE_FRAMES[@]}"; do
-      fpath="$outdir/$fname"
-      ftotal=$((ftotal + 1))
-      if freason=$(check_png "$fpath"); then
-        # `wc -c` (not `stat -c%s`) — the size fallback works on macOS too.
-        printf '%-34s %8s  ok\n' "$fname" "$(human_size "$(wc -c < "$fpath" | tr -d '[:space:]')")"
-      else
-        printf '%-34s %8s  FAIL (%s)\n' "$fname" "-" "$freason"
-        fFAILED=$((fFAILED + 1))
-      fi
-    done
-    echo
-    if (( fFAILED > 0 )); then
-      echo "$((ftotal - fFAILED))/$ftotal feature shots ok." >&2
-      exit 1
-    fi
-    echo "$ftotal/$ftotal feature shots ok."
-    exit 0
-  fi
-
-  command -v xvfb-run >/dev/null 2>&1 \
-    || die "xvfb-run not found — install xvfb (e.g. 'apt install xvfb') or run on a machine with an X display"
-  [[ -x "$BIN" ]] \
-    || die "gcalendar binary not found or not executable: $BIN (build it, or pass --bin / set GCALENDAR_BIN)"
-
-  local total=0 FAILED=0
-
+  local rc=0
   case "$cmd" in
     all)
       outdir="${positional[0]:-$REPO_ROOT/docs}"
       mkdir -p "$outdir"
-      local frame name view_ locale_ path result
-      for frame in "${FRAMES[@]}"; do
-        IFS='|' read -r name view_ locale_ <<<"$frame"
-        path="$outdir/$name"
-        echo "capturing $path ($view_/$locale_) ..." >&2
-        total=$((total + 1))
-        result=$(capture "$path" "$view_" "$locale_") || true
-        report "$name" "$view_" "$locale_" "$path" "$result"
-      done
+      run_harness "$outdir" all || rc=$?
+      ;;
+    features)
+      outdir="${positional[0]:-$REPO_ROOT/docs}"
+      mkdir -p "$outdir"
+      run_harness "$outdir" features || rc=$?
       ;;
     one)
       [[ -n "$view" ]] || die "one: --view is required"
-      validate_view "$view"
-      validate_locale "$locale"
+      local x
+      for x in "${VIEWS[@]}"; do [[ "$x" == "$view" ]] && break; done
+      [[ "${x:-}" == "$view" ]] || die "--view expects ${VIEWS[*]}, got '$view'"
+      for x in "${LOCALES[@]}"; do [[ "$x" == "$locale" ]] && break; done
+      [[ "${x:-}" == "$locale" ]] || die "--locale expects ${LOCALES[*]}, got '$locale'"
       if [[ -z "$out" ]]; then
         if [[ -n "${positional[0]:-}" ]]; then
           out="${positional[0]}"
         else
-          out="$REPO_ROOT/docs/screenshot-$view"
+          out="$REPO_ROOT/docs/screenshot-$view.png"
         fi
         [[ "$out" == *.png ]] || out="$out.png"
       fi
       mkdir -p "$(dirname "$out")"
-      echo "capturing $out ($view/$locale) ..." >&2
-      total=$((total + 1))
-      result=$(capture "$out" "$view" "$locale") || true
-      report "$(basename "$out")" "$view" "$locale" "$out" "$result"
+      local args=("--view" "$view" "--locale" "$locale" "--out" "$out")
+      if (( BUILD == 1 )); then
+        echo "building Vite/Svelte frontend (npm run build) ..." >&2
+        ( cd "$REPO_ROOT" && npm run build ) >&2
+      fi
+      if [[ ! -f "$REPO_ROOT/dist/index.html" ]]; then
+        die "dist/index.html not found — run this script with --build (npm run build) first"
+      fi
+      "$PYTHON_BIN" "$HARNESS" one "${args[@]}" >&2 || rc=$?
       ;;
     *)
       usage
       ;;
   esac
 
-  echo
-  if (( FAILED > 0 )); then
-    echo "$((total - FAILED))/$total captures ok." >&2
-    exit 1
+  if (( rc == 0 )); then
+    local frame fpath reason total=0 failed=0
+    local -a check_list=()
+    if [[ "$cmd" == "all" ]]; then
+      check_list=("${FRAMES[@]}")
+    elif [[ "$cmd" == "features" ]]; then
+      check_list=("${FEATURE_FRAMES[@]}")
+    else
+      check_list=("$(basename "$out")")
+    fi
+    [[ "$cmd" == "one" ]] && outdir="$(dirname "$out")"
+    [[ -n "$outdir" && ! -d "$outdir" ]] && outdir="$REPO_ROOT/docs"
+    echo
+    for frame in "${check_list[@]}"; do
+      fpath="$outdir/$frame"
+      total=$((total + 1))
+      if reason=$(check_png "$fpath"); then
+        printf '%-34s %8s  ok\n' "$frame" "$(human_size "$(wc -c < "$fpath" | tr -d '[:space:]')")"
+      else
+        printf '%-34s %8s  FAIL (%s)\n' "$frame" "-" "$reason"
+        failed=$((failed + 1))
+      fi
+    done
+    echo
+    if (( failed > 0 )); then
+      echo "$((total - failed))/$total captures ok." >&2
+      exit 1
+    fi
+    echo "$total/$total captures ok."
+    exit 0
   fi
-  echo "$total/$total captures ok."
+  exit "$rc"
 }
 
 main "$@"

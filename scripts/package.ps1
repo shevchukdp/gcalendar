@@ -3,10 +3,11 @@
     Stage and zip the gcalendar Windows x64 release package.
 
 .DESCRIPTION
-    Builds the release binary (unless -SkipBuild is given), reads the package
-    version from the root Cargo.toml, stages
-    <OutDir>\gcalendar-<version>-win-x64\ (gcalendar.exe + README.md + LICENSE),
-    compresses it to <OutDir>\gcalendar-<version>-win-x64.zip and writes
+    Builds the Tauri GUI shell release binary (unless -SkipBuild is given),
+    reads the package version from the root Cargo.toml, stages
+    <OutDir>\gcalendar-<version>-win-x64\ (gcalendar.exe + deskband11lib.dll
+    when built + README.md + LICENSE), compresses it to
+    <OutDir>\gcalendar-<version>-win-x64.zip and writes
     <OutDir>\SHA256SUMS.txt (SHA-256 of the zip only) for release verification.
 
     Compatible with Windows PowerShell 5.1 and PowerShell 7 (pwsh): no `&&`
@@ -14,10 +15,10 @@
     .NET so the output bytes are identical on both shells.
 
 .PARAMETER SkipBuild
-    Do not run `cargo build --release`; package the existing
-    target\release\gcalendar.exe as-is. The build is run at most once per
-    invocation and never combined with a pre-build (callers that build first
-    must pass this switch).
+    Do not run `npm run build` + `cargo build --manifest-path src-tauri/Cargo.toml --release`;
+    package the existing src-tauri\target\release\gcalendar.exe as-is. The
+    build is run at most once per invocation and never combined with a
+    pre-build (callers that build first must pass this switch).
 
 .PARAMETER Version
     Override the version detected from Cargo.toml (e.g. when repackaging an
@@ -110,12 +111,17 @@ function Get-CrateVersion {
 # that builds first and then calls this script with -SkipBuild never builds
 # twice.
 if (-not $SkipBuild) {
-    Write-Host '==> cargo build --release'
+    Write-Host '==> npm run build'
     Push-Location $root
     try {
-        cargo build --release
+        npm run build
         if ($LASTEXITCODE -ne 0) {
-            throw "cargo build --release failed with exit code $LASTEXITCODE"
+            throw "npm run build failed with exit code $LASTEXITCODE"
+        }
+        Write-Host '==> cargo build --manifest-path src-tauri/Cargo.toml --release --locked'
+        cargo build --manifest-path src-tauri/Cargo.toml --release --locked
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build --manifest-path src-tauri/Cargo.toml --release --locked failed with exit code $LASTEXITCODE"
         }
     }
     finally {
@@ -163,9 +169,9 @@ if (Test-Path -LiteralPath $lockFile) {
 }
 
 # --- Locate the exe ------------------------------------------------------------
-$exe = Join-Path $root 'target\release\gcalendar.exe'
+$exe = Join-Path $root 'src-tauri\target\release\gcalendar.exe'
 if (-not (Test-Path -LiteralPath $exe)) {
-    throw "Release exe not found: $exe - run this script without -SkipBuild (or 'cargo build --release') first."
+    throw "Tauri GUI shell exe not found: $exe - run this script without -SkipBuild (or build src-tauri/Cargo.toml --release) first."
 }
 if ((Get-Item -LiteralPath $exe).Length -eq 0) {
     throw "Release exe is 0 bytes: $exe"
@@ -193,6 +199,22 @@ $payload = @(
     @{ Source = (Join-Path $root 'README.md'); Name = 'README.md' },
     @{ Source = (Join-Path $root 'LICENSE');   Name = 'LICENSE' }
 )
+# The deskband11lib runtime DLL is produced by the Windows shell build; keep
+# it next to the exe when present (skip gracefully on non-Windows dry runs).
+$dllCandidates = @(
+    (Join-Path $root 'src-tauri\resources\deskband11lib.dll'),
+    (Join-Path $root 'src-tauri\target\release\deskband11lib.dll')
+)
+$dllSource = $null
+foreach ($candidate in $dllCandidates) {
+    if (Test-Path -LiteralPath $candidate) { $dllSource = $candidate; break }
+}
+if ($dllSource) {
+    $payload += @{ Source = $dllSource; Name = 'deskband11lib.dll' }
+}
+else {
+    Write-Warning 'deskband11lib.dll not found; packaging without the deskband runtime DLL.'
+}
 foreach ($file in $payload) {
     if (-not (Test-Path -LiteralPath $file.Source)) {
         throw "Cannot stage: required file not found: $($file.Source)"

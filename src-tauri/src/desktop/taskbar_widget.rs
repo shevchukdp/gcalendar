@@ -7,6 +7,32 @@ use tokio::sync::Notify;
 use crate::desktop::theme::WindowsThemeState;
 use crate::models::{AnimationMode, Language, TaskbarPlacement, TaskbarRenderModel, ThemeMode};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClickAction {
+    ShowFocusPopover,
+    Ignore,
+}
+
+impl ClickAction {
+    /// Routes a taskbar slot click using the GWLP_USERDATA pointer value.
+    pub fn from_user_data(raw: isize) -> Self {
+        if raw == 0 {
+            Self::Ignore
+        } else {
+            Self::ShowFocusPopover
+        }
+    }
+}
+
+/// True when DestroyWindow failed while a live GWLP_USERDATA pointer is still attached,
+/// so the pointer must be detached and dropped explicitly instead of leaking.
+pub fn should_clear_user_data_on_destroy_failure(
+    raw_user_data: isize,
+    destroy_succeeded: bool,
+) -> bool {
+    !destroy_succeeded && raw_user_data != 0
+}
+
 impl Default for TaskbarRenderModel {
     fn default() -> Self {
         Self {
@@ -99,14 +125,14 @@ mod win_impl {
         WM_APP_UPDATE_MODEL, create_floating_pill, destroy_floating_pill,
     };
     use crate::desktop::theme::{read_windows_theme, resolve_pill_is_dark, resolve_taskbar_is_dark};
-    use crate::desktop::windows::toggle_popover;
+    use crate::desktop::windows::show_pill_popover;
     use crate::i18n::strings_for;
     use crate::models::{
         TaskbarHostMode, TaskbarHostStatus, TaskbarPlacement, TaskbarRenderModel, WindowKind,
     };
     use crate::state::{AppState, DesktopSignal, SyncSignal};
 
-    use super::WidgetSharedState;
+    use super::{ClickAction, WidgetSharedState, should_clear_user_data_on_destroy_failure};
 
     const WM_MOUSELEAVE: u32 = 0x02A3;
     const MAX_RECREATE_FAILURES: u32 = 3;
@@ -178,6 +204,14 @@ mod win_impl {
         }
     }
 
+    fn destroy_slot_window(hwnd: HWND) {
+        let raw_user_data = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+        let destroy_succeeded = unsafe { DestroyWindow(hwnd) }.is_ok();
+        if should_clear_user_data_on_destroy_failure(raw_user_data, destroy_succeeded) {
+            unsafe { drop_wnd_user_data::<SlotWindowState>(hwnd) };
+        }
+    }
+
     fn map_placement(p: TaskbarPlacement) -> TaskbarContentPlacement {
         match p {
             TaskbarPlacement::Auto => TaskbarContentPlacement::Auto,
@@ -212,9 +246,7 @@ mod win_impl {
                     Ordering::SeqCst,
                     Ordering::SeqCst,
                 );
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                }
+                destroy_slot_window(hwnd);
             }
             if let Some(pill) = self.pill_hwnd.take() {
                 destroy_floating_pill(pill, &self.shared);
@@ -312,9 +344,7 @@ mod win_impl {
             let host = match TaskbarContentHost::new(hwnd.0 as isize, &opts) {
                 Ok(h) => h,
                 Err(e) => {
-                    unsafe {
-                        let _ = DestroyWindow(hwnd);
-                    }
+                    destroy_slot_window(hwnd);
                     self.activate_fallback(Some(format!("deskband11lib init failed: {e}")));
                     return;
                 }
@@ -454,9 +484,7 @@ mod win_impl {
                 drop(host);
                 self.slot_hwnd = None;
                 self.shared.active_hwnd.store(0, Ordering::SeqCst);
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                }
+                destroy_slot_window(hwnd);
                 self.activate_fallback(Some(format!("attach_when_layout_ready failed: {e}")));
                 return;
             }
@@ -808,11 +836,14 @@ mod win_impl {
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                let app = {
-                    let state = unsafe { &*state_ptr };
-                    state.app.clone()
-                };
-                toggle_popover(&app);
+                let raw_user_data = state_ptr as isize;
+                if ClickAction::from_user_data(raw_user_data) == ClickAction::ShowFocusPopover {
+                    let app = {
+                        let state = unsafe { &*state_ptr };
+                        state.app.clone()
+                    };
+                    show_pill_popover(&app);
+                }
                 LRESULT(0)
             }
             WM_RBUTTONUP => {

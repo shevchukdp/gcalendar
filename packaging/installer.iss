@@ -27,7 +27,9 @@
 ; =============================================================================
 
 #define AppName "gcalendar"
-#define AppVersion "0.50.4"
+#ifndef AppVersion
+  #define AppVersion "0.50.4"
+#endif
 #define AppPublisher "gcalendar"
 #define UninstallDisplayIcon "{app}\gcalendar.exe"
 
@@ -76,8 +78,9 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
-; The three staged files, kept in the root of the install folder.
+; The staged files, kept in the root of the install folder.
 Source: "{#Stagedir}\gcalendar.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Stagedir}\deskband11lib.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#Stagedir}\README.md";    DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stagedir}\LICENSE";      DestDir: "{app}"; Flags: ignoreversion
 
