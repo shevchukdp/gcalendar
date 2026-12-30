@@ -72,37 +72,37 @@ a durable outbox that keeps working when the network doesn't.
 | --- | --- | --- |
 | ![Agenda view](docs/screenshot-agenda.png) | ![Russian locale](docs/screenshot-ru.png) | ![German locale](docs/screenshot-de.png) |
 
-Feature-state screenshots — captured headlessly by the `feature_shots`
-test harness (no binary, no X server; see
+Feature-state screenshots — captured headlessly from the GM3 Svelte GUI by
+the Playwright harness in `scripts/screenshot_harness.py` (a deterministic
+mock IPC demo snapshot; no Tauri binary, network or keyring; see
 [docs/screenshots.md](docs/screenshots.md)):
 
-| Obsidian vault agenda | Share calendar (ACL) |
+| Obsidian vault agenda | Calendar context menu |
 | --- | --- |
-| ![Obsidian vault agenda](docs/screenshot-obsidian.png) | ![Share calendar modal](docs/screenshot-share.png) |
+| ![Obsidian vault agenda](docs/screenshot-obsidian.png) | ![Calendar context menu](docs/screenshot-share.png) |
 
-| Event detail — quick-join | Reminder notifications |
+| Event detail — quick-join | Tray popover reminder |
 | --- | --- |
 | ![Event detail with the Join button](docs/screenshot-detail-join.png) | ![Reminder notifications](docs/screenshot-reminder.png) |
 
 <!-- screenshot-de added in 0.1.1 work -->
 
-The standard seven frames (the tables above) are rendered headlessly by the
-release binary itself:
+The standard seven frames (the tables above) are rendered headlessly from the
+built Vite frontend (`dist/`) by the same harness:
 
-```powershell
-.\target\release\gcalendar.exe --screenshot docs\screenshot.png --view week --locale en
-.\target\release\gcalendar.exe --screenshot docs\screenshot-month.png --view month --locale en
-.\target\release\gcalendar.exe --screenshot docs\screenshot-day.png --view day --locale en
-.\target\release\gcalendar.exe --screenshot docs\screenshot-agenda.png --view agenda --locale en
-.\target\release\gcalendar.exe --screenshot docs\screenshot-ru.png --view week --locale ru
-.\target\release\gcalendar.exe --screenshot docs\screenshot-de.png --view month --locale de
+```bash
+npm run build
+./scripts/screenshot.sh all --build          # docs/screenshot*.png (7 frames)
+./scripts/screenshot.sh features --build     # feature frames (6 frames)
+./scripts/screenshot.sh one --view month --locale de --out /tmp/month-de.png
 ```
 
 `--view` accepts `month`, `week`, `day` or `agenda`; `--locale` accepts `en`,
-`ru`, `uk` or `de`; `--data-dir <dir>` overrides the storage location. An
-invalid `--view` value or a missing/empty `--screenshot` path exits with code
-2. Screenshot mode renders the pristine demo snapshot from an in-memory store,
-never auto-syncs and never touches the keyring or your database.
+`ru`, `uk` or `de`. An invalid view/locale, missing `dist/`, or missing
+Playwright Chromium exits with code 2. The harness renders the pristine demo
+snapshot in memory, never auto-syncs and never touches the keyring or your
+database. See [docs/screenshots.md](docs/screenshots.md) for the frame list,
+viewport sizes and CI/local requirements.
 
 ## Download
 
@@ -112,12 +112,14 @@ Grab the latest Windows x64 build from
 ```
 gcalendar-<version>-win-x64.zip
 ├── gcalendar.exe
+├── deskband11lib.dll   (Windows taskbar deskband runtime DLL, when built)
 ├── README.md
 └── LICENSE
 ```
 
-Unzip anywhere and run `gcalendar.exe`. It is a single self-contained
-executable; there is no installer and nothing is written to Program Files. The
+Unzip anywhere and run `gcalendar.exe` (the Tauri GUI shell with the GM3
+Svelte frontend embedded; keep `deskband11lib.dll` beside the exe). There is
+no installer and nothing is written to Program Files. The
 first run asks for a storage location with three choices — per-user
 `%LOCALAPPDATA%\gcalendar`, machine-wide `%PROGRAMDATA%\gcalendar`, or a
 portable `gcalendar-data` folder next to the executable — and remembers the
@@ -248,15 +250,15 @@ account** afterwards.
 
 | Path | What it is |
 | --- | --- |
-| `src/` (root, Rust) | The shipped eframe/egui desktop app (`gcalendar` binary) |
+| `src-tauri/` | The shipped Tauri GUI shell binary (`gcalendar.exe` / `gcalendar`) + desktop tray/taskbar/deep-link commands — a standalone workspace |
+| `src/` (Vite/Svelte) | GM3 Svelte GUI entry pages (`index.html`, `popover.html`, `quickadd.html`), components, nested locale dictionaries and TS libs/tests |
 | `crates/core` | Pure domain models, RRULE expansion, validation, LWW policy, time-zone helpers |
 | `crates/db` | Bundled SQLite store (rusqlite): accounts, calendars, events, tasks, outbox, conflicts, reminders, settings, FTS search |
 | `crates/google` | Calendar v3 / Tasks v1 wire DTOs, OAuth 2.0 PKCE S256 + loopback redirect, async `reqwest` client, error mapping |
 | `crates/sync` | `SyncEngine`: outbox flush, incremental pull, 410 resync, refresh/reauth, backoff, conflict handling |
 | `crates/native` | Pure, testable native-surface models: keyring token storage, autostart, taskbar/tray/reminder schedules, shortcuts |
 | `crates/i18n` | Single message catalog (`en`/`ru`/`uk` full + `de` overlay), plural rules, locale date/time formatting |
-| `src-tauri/` | Alternative Tauri v2 shell (tray, global shortcut, autostart, single instance) — a standalone workspace |
-| `src/lib/` (TypeScript) | SvelteKit/TypeScript mirror of the UI helpers and i18n catalog, covered by Vitest |
+| `src/lib/` (TypeScript) | Shared pure TS helpers, IPC/store wrappers and nested locale parity, covered by Vitest |
 | `mechanics.json` | Tracked 43-value behaviour sheet with provenance for tuned constants |
 | `scripts/package.ps1` | Release packaging script (`release/gcalendar-<version>-win-x64.zip`) |
 
@@ -266,15 +268,16 @@ Requirements: Rust **stable** (edition 2024), and Node.js 22 + npm for the
 frontend mirror. Windows is the primary target.
 
 ```powershell
-# Main desktop app (eframe)
-cargo build --release              # -> target\release\gcalendar.exe
-cargo test --workspace             # unit + HTTP-level E2E tests
+# Crates workspace tests + release build
+cargo test --workspace --locked
+cargo build --workspace --release --locked
 
-# Tauri v2 shell (standalone workspace)
-cd src-tauri; cargo test --locked; cargo build --release
-
-# SvelteKit / TypeScript mirror
+# GM3 Svelte frontend (build dist/ before the Tauri shell compile)
 npm ci; npx vitest run; npm run check; npm run build
+
+# Tauri GUI shell (standalone workspace; embeds dist via generate_context)
+cd src-tauri; cargo test --locked; cargo build --release --locked
+# -> src-tauri\target\release\gcalendar.exe
 ```
 
 Optional live smoke tests call real Google APIs and are skipped unless
@@ -286,8 +289,9 @@ cargo test -p gcalendar-google --test live_smoke
 ```
 
 CI (`.github/workflows/ci.yml`) runs the full matrix on `windows-latest`:
-workspace tests + release build, Tauri shell tests + release build, and the
-frontend tests, type-check and build.
+crates workspace tests + release build, the Vite/Svelte frontend build first
+and then Tauri shell tests + release build, and frontend tests, type-check and
+build.
 
 ## Packaging
 
@@ -295,12 +299,15 @@ frontend tests, type-check and build.
 powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 ```
 
-Builds the release binary and stages `release\gcalendar-<version>-win-x64\`
-(`gcalendar.exe`, `README.md`, `LICENSE`) plus
+Builds the GM3 frontend (`npm run build`) and the Tauri GUI shell release
+binary (`cargo build --manifest-path src-tauri/Cargo.toml --release --locked`),
+then stages `release\gcalendar-<version>-win-x64\` (`gcalendar.exe`,
+`deskband11lib.dll` when built, `README.md`, `LICENSE`) plus
 `release\gcalendar-<version>-win-x64.zip` (the version resolved from root
 `Cargo.toml`). Pass `-SkipBuild` to reuse an existing
-`target\release\gcalendar.exe`. Release artifacts are uploaded to GitHub
-Releases; they are not committed to the repository.
+`src-tauri\target\release\gcalendar.exe` (as CI does after building the shell).
+Release artifacts are uploaded to GitHub Releases; they are not committed to
+the repository.
 
 ## Versioning
 

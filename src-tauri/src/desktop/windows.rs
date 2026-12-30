@@ -218,6 +218,14 @@ fn hide_popover_on_main(app: &AppHandle) {
     }
 }
 
+fn set_pending_focus(app: &AppHandle, focus: Option<ToastFocusPayload>) {
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(mut guard) = state.pending_focus.lock() {
+            *guard = focus;
+        }
+    }
+}
+
 fn show_popover_on_main(
     app: &AppHandle,
     focus: Option<ToastFocusPayload>,
@@ -226,6 +234,10 @@ fn show_popover_on_main(
     let bg = resolve_window_bg_color(app);
     let animate = popover_animate_enabled(app);
     let (x, y, w, h) = popover_bounds(app);
+
+    // Always replace any stale notification focus, including when a new popover
+    // window is created, before emitting popover-shown/toast-focus.
+    set_pending_focus(app, focus.clone());
 
     if let Some(win) = app.get_webview_window("popover") {
         let _ = win.set_background_color(Some(bg));
@@ -236,11 +248,6 @@ fn show_popover_on_main(
         let _ = win.set_focus();
         POPOVER_VISIBLE.store(true, Ordering::SeqCst);
 
-        if let Some(state) = app.try_state::<AppState>() {
-            if let Ok(mut guard) = state.pending_focus.lock() {
-                *guard = focus.clone();
-            }
-        }
         let _ = app.emit("gcal://popover-shown", PopoverShownPayload { animate });
         if let Some(payload) = focus {
             let _ = app.emit("gcal://toast-focus", &payload);
@@ -248,18 +255,35 @@ fn show_popover_on_main(
         return Ok(());
     }
 
-    if let Some(payload) = focus {
-        if let Some(state) = app.try_state::<AppState>() {
-            if let Ok(mut guard) = state.pending_focus.lock() {
-                *guard = Some(payload);
-            }
-        }
-    }
-
     build_popover_window(app, true)?;
     POPOVER_VISIBLE.store(true, Ordering::SeqCst);
     let _ = app.emit("gcal://popover-shown", PopoverShownPayload { animate });
     Ok(())
+}
+
+/// Deskband click semantics: always show/focus the pill popover and clear any stale
+/// notification focus (unlike toggle_popover, which hides when already visible).
+pub fn show_pill_popover(app: &AppHandle) {
+    set_pending_focus(app, None);
+    let now_ms = epoch_millis();
+    if now_ms.saturating_sub(LAST_POPOVER_TOGGLE_MS.load(Ordering::SeqCst)) < TOGGLE_DEBOUNCE_MS {
+        return;
+    }
+    let Some(guard) = TransitionGuard::try_acquire(&POPOVER_TRANSITION_LOCK) else {
+        return;
+    };
+
+    let app_clone = app.clone();
+    if app
+        .run_on_main_thread(move || {
+            let _guard = guard;
+            LAST_POPOVER_TOGGLE_MS.store(epoch_millis(), Ordering::SeqCst);
+            let _ = show_popover_on_main(&app_clone, None);
+        })
+        .is_err()
+    {
+        // `guard` drops automatically here if run_on_main_thread fails
+    }
 }
 
 pub fn schedule_prewarm_popover(app: &AppHandle) {

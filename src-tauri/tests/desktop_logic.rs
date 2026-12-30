@@ -10,6 +10,9 @@ use gcalendar_lib::desktop::toast_xml::{
     build_event_toast_xml, build_event_toast_xml_for_record, build_tasks_digest_toast_xml,
     escape_xml, parse_toast_uri, resolve_toast_primary_action,
 };
+use gcalendar_lib::desktop::taskbar_widget::{
+    ClickAction, should_clear_user_data_on_destroy_failure,
+};
 use gcalendar_lib::desktop::windows::{
     clamp_popover_bounds, clamp_quickadd_bounds, should_open_main_on_startup,
 };
@@ -1454,4 +1457,28 @@ fn delete_with_legacy_cleanup_prevents_resurrection_after_disconnect() {
     )
     .unwrap();
     assert!(primary.borrow().is_none());
+}
+
+#[test]
+fn click_action_from_user_data_routes_deskband_click_to_show_focus_popover() {
+    assert_eq!(ClickAction::from_user_data(0), ClickAction::Ignore);
+    assert_eq!(
+        ClickAction::from_user_data(0x1234 as isize),
+        ClickAction::ShowFocusPopover
+    );
+    assert_eq!(
+        ClickAction::from_user_data(isize::MAX),
+        ClickAction::ShowFocusPopover
+    );
+}
+
+#[test]
+fn pointer_cleanup_on_destroy_window_failure_detaches_live_user_data() {
+    // Null pointer: nothing to clear regardless of DestroyWindow outcome.
+    assert!(!should_clear_user_data_on_destroy_failure(0, false));
+    assert!(!should_clear_user_data_on_destroy_failure(0, true));
+    // Successful DestroyWindow runs WM_NCDESTROY, which already clears/drops the box.
+    assert!(!should_clear_user_data_on_destroy_failure(42, true));
+    // Failed DestroyWindow skips WM_NCDESTROY, so the attached pointer must be cleared explicitly.
+    assert!(should_clear_user_data_on_destroy_failure(42, false));
 }

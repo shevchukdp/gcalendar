@@ -4,11 +4,12 @@
 
 .DESCRIPTION
     Takes the staged release folder produced by scripts\package.ps1
-    (release\gcalendar-<version>-win-x64\ containing gcalendar.exe + README.md
-    + LICENSE), passes it to ISCC via /DStagedir and compiles
-    packaging\installer.iss into release\gcalendar-<version>-win-x64-setup.exe.
-    The release exe itself is never built or re-staged here - run package.ps1
-    (or an equivalent build) first.
+    (release\gcalendar-<version>-win-x64\ containing the Tauri GUI shell
+    gcalendar.exe + README.md + LICENSE, plus deskband11lib.dll when present),
+    passes it to ISCC via /DStagedir and compiles packaging\installer.iss into
+    release\gcalendar-<version>-win-x64-setup.exe. The release exe itself is
+    never built or re-staged here - run package.ps1 (or an equivalent build)
+    first.
 
     Compatible with Windows PowerShell 5.1 and PowerShell 7 (pwsh): no `&&`
     operators, no pwsh-only encoding names.
@@ -149,6 +150,9 @@ foreach ($required in @('gcalendar.exe', 'README.md', 'LICENSE')) {
                "run scripts\package.ps1 first (it stages gcalendar.exe + README.md + LICENSE).")
     }
 }
+if ($stagedNames -notcontains 'deskband11lib.dll') {
+    Write-Warning 'deskband11lib.dll missing from staged folder; installer will continue without it.'
+}
 Write-Host ("==> Staged folder: $staged")
 
 # --- ISCC --------------------------------------------------------------------------
@@ -173,10 +177,10 @@ if (Test-Path -LiteralPath $setupExe) {
 }
 New-Item -ItemType Directory -Path $dist -Force | Out-Null
 
-Write-Host '==> ISCC /DStagedir=... packaging\installer.iss'
+Write-Host '==> ISCC /DStagedir=... /DAppVersion=... packaging\installer.iss'
 Push-Location $root
 try {
-    & $iscc.Source ("/DStagedir=$staged") $iss
+    & $iscc.Source ("/DStagedir=$staged") ("/DAppVersion=$resolvedVersion") $iss
     if ($LASTEXITCODE -ne 0) {
         throw "ISCC failed with exit code $LASTEXITCODE"
     }

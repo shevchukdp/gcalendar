@@ -213,19 +213,26 @@ records, reminder/snooze bookkeeping, FTS search index rows and settings
 `sync_policy`). Tokens stay in the keyring only and never appear in logs,
 screenshots or the UI.
 
-## Command line
+## Screenshots harness
 
-```
-gcalendar.exe [--screenshot <path.png>] [--view month|week|day|agenda] [--locale en|ru|uk|de] [--data-dir <dir>]
+Documentation frames are captured headlessly from the GM3 Svelte GUI with
+the Playwright harness (`scripts/screenshot_harness.py`), driven by
+`scripts/screenshot.sh`:
+
+```bash
+npm run build
+./scripts/screenshot.sh all --build
+./scripts/screenshot.sh features --build
+./scripts/screenshot.sh one --view month --locale de --out /tmp/month-de.png
 ```
 
-`--screenshot` renders the pristine demo snapshot from an **in-memory** store:
-it never auto-syncs, never touches the keyring and never reads or writes your
-database, so captures are deterministic. The window is created behind other
-windows and does not steal focus. `--view` and `--locale` override the stored
-view/locale for the run, and `--data-dir <dir>` overrides the storage-location
-chooser (`GCAL_DATA_DIR` does the same from the environment). An invalid
-`--view` value or a missing/empty `--screenshot` path exits with code 2.
+The harness serves `dist/` locally, serves a deterministic mock IPC demo
+snapshot (in-memory calendars/events/tasks/sync logs; never auto-syncs, never
+touches the keyring or your database) and captures settled headless Chromium
+frames with PNG magic/size/dimension checks. `--view` accepts `month`, `week`,
+`day` or `agenda`; `--locale` accepts `en`, `ru`, `uk` or `de`. Invalid
+view/locale, missing `dist/` or missing Playwright Chromium exits with code 2.
+See [screenshots.md](screenshots.md) for details.
 
 ## Troubleshooting
 
@@ -275,9 +282,10 @@ chooser (`GCAL_DATA_DIR` does the same from the environment). An invalid
 
 ## Building from source & packaging
 
-See the [README](../README.md): `cargo test --workspace`,
-`cargo build --release` (produces `target/release/gcalendar.exe`), and
+See the [README](../README.md): `cargo test --workspace --locked`,
+`npm run build`, `cargo build --manifest-path src-tauri/Cargo.toml --release --locked`
+(produces `src-tauri/target/release/gcalendar.exe`), and
 `scripts/package.ps1` for the distributable zip
 (`release/gcalendar-<version>-win-x64.zip` + `SHA256SUMS.txt`). A headless
 screenshot can be regenerated with
-`.\target\release\gcalendar.exe --screenshot docs\screenshot-week.png --view week --locale en`.
+`./scripts/screenshot.sh all --build` (or `one --view week --locale en`).
