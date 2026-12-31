@@ -5,6 +5,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.50.10] - 2026-12-31
+
+### Highlights
+
+- **New Tempora-based engine with GM3 design preserved.** gcalendar now runs on Tempora's architecture (Tauri 2 + Svelte 5 + Rust) with the GM3 design system intact — taskbar widget, tray popover, Quick Add, stacked grid, reminders, sync queue and conflict recovery. Tempora mentions were removed from code and configs.
+- **Five interface locales.** English, Indonesian, Russian, Ukrainian and German are available; date headers and month labels use localized nominative month names, and all interface text is translated.
+- **Sync reliability and diagnostics.** Pull failures are kept as durable per-calendar/task-list records in Settings with a Clear pill; a Network proxy option and clearer proxy/middlebox hints help configure sync; dead calendars are dropped gracefully, special calendar IDs (holiday `#`/`@`) are encoded correctly, recurring events keep RRULE/EXDATE/RDATE agreement, Retry-After is honored, and localized diagnostics hints replace raw errors.
+- **Obsidian vault connector (read-only Phase 1).** Enable a vault and optional note folder in Settings, rescan manually, and see vault events/tasks merged into Agenda with vault badges plus today's Daily note panel. A debounced filesystem watcher refreshes Agenda automatically; gcalendar never writes to the vault.
+- **ICS import/export and free/busy display.** Import ICS files via dialog or drag-and-drop with UID dedup and safe event conversion, export expanded ranges, and display FreeBusyReader busy blocks in the day/week grid.
+- **Tasks rail accessibility and richer search.** Task checkboxes use proper checkbox semantics/focus ring with notes preview and edit-card localization; search has 7d/30d/All and calendar-scope filter chips, colour chips, calendar hits, and up to five saved searches.
+- **Quick Add templates and recurring-event operations.** Save, pick, delete and restore event templates with an undo toast; duplicate events with unique IDs, make-one-off events, skip a single occurrence, and end recurring series from an occurrence while preserving reminders/rrule/exdate/rdate sync fidelity.
+- **Backup/restore, sync log window and OAuth credentials.** Export/inspect/restore all Tempora tables as JSON with version validation and a confirmation dialog; a floating sync log window shows recent lines and issues; OAuth corporate/client credentials resolve via keyring/env precedence with legacy migration.
+- **GM3 dialog and accessibility polish.** Dialogs share backdrop dismiss/fade tiers, close X chrome and Esc cascade, with a 2px focus ring, accent caret, reduced-motion support and bundled Inter font.
+- **Windows deskband click and Tempora GUI tooling.** Clicking the taskbar deskband shows/focuses the pill popover and clears stale notification focus, with pointer cleanup on destruction failure; CI, packaging, release scripts and the screenshot harness were adapted to the Tempora GUI, and all 13 screenshots were refreshed.
+
+<details>
+<summary>Technical details (cumulative 0.50.x overlay packages 0.50.0–0.50.10)</summary>
+
+- **0.50.0 Tempora base:** imported Tempora v0.37.16 source, rebranded Tempora tokens (no Tempora mentions in code/config/UI), preserved GM3 tokens/components/motion, root workspace crates-only, adapted CI/gates; windows-target cargo check + test --no-run EXIT=0.
+- **0.50.1 Cluster A:** ru/uk/de locales + TS mirror 674×4 parity, nominative P40/P41 period/month labels, language picker/cycle default en; vitest 54/54, svelte-check 0/0, vite build OK, crates cargo 31 suites 0 failed.
+- **0.50.2 Cluster B:** schema v2 `sync_issues(scope,target_id,message,first_seen,last_seen)` migration + Db record/list/clear, SyncEngine durable failure records per Calendar/TaskList/Tasks and clear on recovery, Settings GM3 warning cards + Clear pill, nested locale keys ×5; vitest 55/55, gates green.
+- **0.50.3 Cluster C:** `proxy.rs` runtime proxy slot/validation/`google_http_client` wired into sync/OAuth, AppSettings proxyUrl persistence + ProxyChanged rebuild, HTML proxy/middlebox diagnostics, Settings Network proxy section + inline localized invalid error; vitest 57/57, gates green.
+- **0.50.4 Cluster D:** gcalendar-obsidian crate parser/vault/watch, `obsidian.rs` guard/gate/scan/DTOs, AppSettings obsidian fields + rescan/status commands, Agenda vault events/tasks badges + Daily note panel, debounced watcher, 15 obsidian keys ×5 locales; vitest 59/59, gates green.
+- **0.50.5 Cluster E+F:** gcalendar-core ICS parse/dedup/UID/export + drag-drop IcsImportModal and context menu export, free/busy POST sync pull/store and muted grid busy blocks, schema-safe expansion params; vitest 66/66, root cargo 28 suites 55 tests 0 failed, gates green.
+- **0.50.6 Cluster G+H:** schema V3 saved_searches + commands, search FTS calendar hits, TS search filter mirror with defensive legacy parsing, GM3 filter/colour chips + saved searches + calendar swatch toggle, task checkbox AccessKit semantics/focus ring/notes preview/edit-card locale cleanup; vitest 77/77, gates green.
+- **0.50.7 Cluster I+J:** schema V4 event_templates + Db templates/restore, atomic duplicate/make-one-off/skip/end-series repo methods + sync outbox Create/Patch fidelity, undo toast restore cancelling queued delete ops, GM3 QuickAdd templates + TemplateDeleteDialog + UndoToast + EventDetailDrawer ops + MakeOneOffDialog, nested locale keys ×5; vitest 14 files/93 tests, gates green.
+- **0.50.8 Cluster K+M:** schema V5 sync_log_lines ring cap 200, backup/inspect/restore with FK-safe delete order/version tolerance/validation, Settings backup section + BackupRestoreDialog + SyncLogPanel log window, canonical oauth_client legacy migration + keyring-first env precedence wired into OAuth status/refresh/loopback/start; vitest 14 files/99 tests, gates green.
+- **0.50.9 Cluster L+N:** modal helpers backdrop dismiss/fade tiers/Esc cascade/chrome close X, bundled OFL Inter font, 2px focus ring/accent caret/reduced-motion CSS; RRULE prefix normalization + EXDATE/RDATE fallback, holiday/special calendar ID percent-encoding, 404/410 Gone dead-calendar drop while healthy calendars sync, Retry-After parsing/honoring, auth error propagation, diagnostics helpers + Settings/SyncLogPanel/TopBar localized hints; vitest 16 files/115 tests, gates green.
+- **0.50.10 Cluster O+P:** deskband GWLP_USERDATA WM_LBUTTONUP -> show_pill_popover show/focus + stale focus clear, pointer detach/drop on DestroyWindow failure with desktop_logic tests; CI shell job builds Vite assets before cargo test/build and root workspace release; release.yml builds frontend + Tauri GUI shell on Windows/Linux/macOS and stages src-tauri/target/release/gcalendar; package.ps1/build-installer/installer.iss adapted to Tauri shell exe + optional deskband DLL; screenshot_harness.py headless Chromium Playwright 13 frames (7 standard + 6 feature), screenshot.sh delegates with PNG checks; docs/packaging updated; version bumps package.json/Cargo.toml/src-tauri/Cargo.toml + root/src-tauri lockfiles (gcalendar* entries) with cargo metadata --locked OK; vitest 16 files/115 tests, gates green; screenshots refreshed in PR #174.
+- Final gates across packages: root `cargo test --workspace --locked` all suites 0 failed; Windows-target `cargo check --locked --tests --target x86_64-pc-windows-gnu` EXIT=0; `cargo metadata --locked` root/src-tauri OK; `npx vitest run` green; `npx svelte-check --tsconfig ./tsconfig.json` 0 errors 0 warnings; `npx vite build` OK; `git diff --check` EXIT=0.
+
+</details>
+
 ## [0.50.4] - 2026-12-29
 
 ### Highlights
