@@ -6,11 +6,12 @@ Docs: [USER-GUIDE](docs/USER-GUIDE.md) · [SECURITY](SECURITY.md) ·
 [LIVE-OAUTH](docs/LIVE-OAUTH.md)
 
 **gcalendar** is a fast, offline-first desktop client for **Google Calendar** and
-**Google Tasks** — multi-account, multi-locale, and built in Rust with
-[eframe/egui](https://github.com/emilk/egui). One native window for your whole
-schedule: Month, Week, Day and Agenda views, recurring events with reminders
-and conference links, tasks, Quick Add, a command palette, background sync and
-a durable outbox that keeps working when the network doesn't.
+**Google Tasks** — multi-account, five locales, and built on a Tempora-based
+Tauri 2 + Svelte 5 + Rust engine with the GM3 design system preserved. One
+native window for your whole schedule: Month, Week, Day and Agenda views,
+recurring events with reminders and conference links, tasks, Quick Add, a
+command palette, background sync and a durable outbox that keeps working when
+the network doesn't.
 
 ![gcalendar — Week view](docs/screenshot-week.png)
 
@@ -26,7 +27,6 @@ a durable outbox that keeps working when the network doesn't.
 - [Packaging](#packaging)
 - [Versioning](#versioning)
 - [Privacy & security](#privacy--security)
-- [Upcoming / 0.2.0](#upcoming--020)
 - [Documentation](#documentation)
 - [Credits](#credits)
 - [License](#license)
@@ -55,9 +55,10 @@ a durable outbox that keeps working when the network doesn't.
   ephemeral loopback redirect; tokens live only in the OS keyring, never in
   SQLite or logs. The SQLite store is a plain local file with a last-known-good
   backup.
-- **Four locales** — full `en`, `ru` and `uk` catalogs, an additive partial `de`
-  overlay, with locale-aware dates, week start and 12 h/24 h clocks. Every
-  visible string goes through one catalog.
+- **Five locales** — complete English (`en`), Indonesian (`id`), Russian (`ru`),
+  Ukrainian (`uk`) and German (`de`) interface catalogs, with localized date
+  headers and month labels, Monday-aligned weeks by default and locale-aware
+  date/time formatting.
 - **Runs immediately** — first launch seeds a neutral demo snapshot (two
   accounts, sample calendars, events and tasks) so every view is usable with no
   network and no sign-in.
@@ -228,37 +229,45 @@ account** afterwards.
 
 ## Architecture
 
+gcalendar uses the Tempora-based engine (Tauri 2 + Svelte 5 + Rust) with the
+GM3 design system preserved. The Vite-built Svelte frontend (`dist/`) is
+embedded in the Tauri shell; the shell owns the Rust state, Google clients,
+sync worker and native desktop surfaces.
+
 ```
 ┌──────────────────────────────────────────────────────────────────────┐
-│  gcalendar.exe  (eframe/egui 0.31 · GM3 "Operate" surface)          │
-│  src/main.rs  app shell · state · OAuth loopback · sync thread       │
-│  src/ui.rs    month / week / day / agenda · editor · palette · QAdd  │
-└───────────────┬──────────────────────────────────────────────────────┘
-                │
-     ┌──────────┼───────────┬────────────┬─────────────┐
-     ▼          ▼           ▼            ▼             ▼
- gcalendar-  gcalendar-  gcalendar-  gcalendar-    gcalendar-
-   core        db         google       sync          i18n
- (models,   (SQLite,    (DTOs,      (outbox,      (en/ru/uk
-  RRULE,     outbox,     OAuth PKCE,  pull 410,     + de overlay,
-  LWW)       conflicts)  reqwest)     LWW)          formatting)
-     │
-     ▼
- gcalendar-native
- (keyring tokens · launch-at-startup · taskbar/reminder/tray model)
+│  src/  Svelte 5 GM3 "Operate" UI (Vite → dist/)                      │
+│  main.ts / popover.ts / quickadd.ts · windows/*App.svelte ·          │
+│  components/*.svelte · lib/locales/{en,id,ru,uk,de}.ts · TS tests    │
+└───────────────────────────────┬──────────────────────────────────────┘
+                                │ Tauri IPC commands + events
+┌───────────────────────────────▼──────────────────────────────────────┐
+│  src-tauri/  Tauri 2 GUI shell (`gcalendar.exe` / `gcalendar`)        │
+│  commands · state · db · google (OAuth PKCE, sync worker, proxy)      │
+│  desktop (tray, taskbar deskband, notifications, shortcuts) ·         │
+│  recurrence · obsidian · ics · i18n · models                          │
+└───────────────────────────────┬──────────────────────────────────────┘
+                                │ path dependencies
+     ┌──────────────────────────┼──────────────────────────┐
+     ▼                          ▼                          ▼
+ gcalendar-core                gcalendar-obsidian         standalone workspace crates
+ (models, RRULE, ICS,          (read-only vault parser,  (db, google, sync, native, i18n;
+  search, policy)               watcher)                  CI-tested Rust libraries)
 ```
 
 | Path | What it is |
 | --- | --- |
-| `src-tauri/` | The shipped Tauri GUI shell binary (`gcalendar.exe` / `gcalendar`) + desktop tray/taskbar/deep-link commands — a standalone workspace |
-| `src/` (Vite/Svelte) | GM3 Svelte GUI entry pages (`index.html`, `popover.html`, `quickadd.html`), components, nested locale dictionaries and TS libs/tests |
-| `crates/core` | Pure domain models, RRULE expansion, validation, LWW policy, time-zone helpers |
-| `crates/db` | Bundled SQLite store (rusqlite): accounts, calendars, events, tasks, outbox, conflicts, reminders, settings, FTS search |
+| `src-tauri/` | Shipped Tempora-based Tauri 2 GUI shell (`gcalendar.exe` / `gcalendar`) and standalone workspace: commands, state, SQLite, Google OAuth/sync, tray/taskbar/notifications/deep-link, recurrence, Obsidian, ICS |
+| `src/` (Svelte 5 + Vite) | GM3 GUI entry pages (`main.ts`, `popover.ts`, `quickadd.ts`), `windows/*App.svelte`, components, nested locale dictionaries (`en`/`id`/`ru`/`uk`/`de`) and TS libs/tests |
+| `crates/core` | Pure domain models, RRULE expansion, ICS policy, search, validation, LWW policy, time-zone helpers |
+| `crates/obsidian` | Read-only Obsidian vault parser and debounced filesystem watcher |
+| `crates/db` | Bundled SQLite library crate (rusqlite): accounts, calendars, events, tasks, outbox, conflicts, reminders, settings, FTS search |
 | `crates/google` | Calendar v3 / Tasks v1 wire DTOs, OAuth 2.0 PKCE S256 + loopback redirect, async `reqwest` client, error mapping |
-| `crates/sync` | `SyncEngine`: outbox flush, incremental pull, 410 resync, refresh/reauth, backoff, conflict handling |
-| `crates/native` | Pure, testable native-surface models: keyring token storage, autostart, taskbar/tray/reminder schedules, shortcuts |
-| `crates/i18n` | Single message catalog (`en`/`ru`/`uk` full + `de` overlay), plural rules, locale date/time formatting |
-| `src/lib/` (TypeScript) | Shared pure TS helpers, IPC/store wrappers and nested locale parity, covered by Vitest |
+| `crates/sync` | `SyncEngine` library crate: outbox flush, incremental pull, 410 resync, refresh/reauth, backoff, conflict handling |
+| `crates/native` | Pure native-surface models: keyring token storage, autostart, taskbar/tray/reminder schedules, shortcuts |
+| `crates/i18n` | Rust message catalogs (`en`/`ru`/`uk`/`de`), plural rules and locale date/time formatting |
+| `src/lib/locales/` | Svelte nested dictionaries for all five interface locales (`en`/`id`/`ru`/`uk`/`de`), parity covered by Vitest |
+| `src/lib/` (TypeScript) | Shared pure TS helpers, IPC/store wrappers, diagnostics and tests |
 | `mechanics.json` | Tracked 43-value behaviour sheet with provenance for tuned constants |
 | `scripts/package.ps1` | Release packaging script (`release/gcalendar-<version>-win-x64.zip`) |
 
@@ -320,9 +329,9 @@ badge above shows the current published release).
 
 | Change | Version bump |
 | --- | --- |
-| Bug fixes, docs, dependency or translation patches in the 0.1 line | `0.1.x` patch |
-| New user-facing features, new locales, behaviour changes | `0.2.0` minor |
-| Stable public behaviour and data format | `1.0.0` |
+| Bug fixes, docs, dependency or translation patches in the current line | patch (`X.Y.Z+1`) |
+| New user-facing features, new locales, behaviour changes | minor (`0.X.0`) |
+| Stable public behaviour and data format | major (`1.0.0`) |
 
 Releases are tagged `vX.Y.Z` on `main` with notes from
 [CHANGELOG.md](CHANGELOG.md).
@@ -341,23 +350,6 @@ Releases are tagged `vX.Y.Z` on `main` with notes from
 - No telemetry, no analytics, no gcalendar-operated servers.
 - Please report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
-## Upcoming / 0.2.0
-
-In-progress work already tracked for the next release (none shipped yet):
-
-- **Cross-platform release builds** — Linux and macOS release artifacts
-  alongside the existing Windows x64 build *(in progress)*.
-- **Windows InnoSetup installer + Tauri updater** — installer and updater
-  pipeline wired in `src-tauri`, with the updater public key still a
-  placeholder *(in progress)*.
-- **Opt-in live-smoke CI** — the `GCAL_LIVE`-gated smoke test runs in
-  `.github/workflows/ci.yml` only when the repo variable `GCAL_LIVE` is set
-  with real Google credentials *(in progress)*.
-- **Full German catalog** — the `de` overlay grows into a complete `de`
-  catalog in `crates/i18n` *(in progress)*.
-- **Multi-account isolation test suite** — dedicated tests in `crates/sync`
-  and `crates/db` for cross-account isolation *(in progress)*.
-
 ## Documentation
 
 - [User Guide](docs/USER-GUIDE.md) — views, editing, tasks, Quick Add, sync,
@@ -374,17 +366,19 @@ In-progress work already tracked for the next release (none shipped yet):
 
 ## Credits
 
-The product idea and the original two-locale reference implementation were
-inspired by [Tempora](https://github.com/Raincl-oud/Tempora). gcalendar is an
-independent Rust-first rebuild focused on multi-account isolation and an
-extensible locale system; it shares no code or branding with the reference.
+The product idea, original two-locale reference implementation and Tempora
+engine foundation come from [Tempora](https://github.com/Raincl-oud/Tempora)
+(MIT). Tempora portions are used under MIT and attribution is retained in
+[LICENSE](LICENSE). gcalendar keeps Tempora's GM3 design system and builds on
+its Tauri 2 + Svelte 5 + Rust stack with multi-account isolation, five locales,
+sync diagnostics, the Obsidian connector, ICS/free-busy and templates.
 
-Built with [eframe/egui](https://github.com/emilk/egui),
+Built with [Tauri](https://tauri.app/), [Svelte 5](https://svelte.dev/) and
+[Vite](https://vite.dev/) on the frontend, and Rust with
 [rusqlite](https://github.com/rusqlite/rusqlite),
 [reqwest](https://github.com/seanmonstar/reqwest),
-[chrono](https://github.com/chrono-rs/chrono),
-[keyring](https://github.com/hwchen/keyring-rs),
-[Tauri](https://tauri.app/) and [SvelteKit](https://svelte.dev/).
+[chrono](https://github.com/chrono-rs/chrono) and
+[keyring](https://github.com/hwchen/keyring-rs) on the backend.
 
 ## License
 

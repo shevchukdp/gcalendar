@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <details>
 <summary>Technical details (0.50.11 cleanup)</summary>
 
-- Renamed remaining `tempora` helpers and identifiers in `src-tauri/src/ics.rs`; cleaned comments and test names in `src-tauri/src/db/repo.rs`, `src-tauri/src/models.rs`, `src-tauri/tests/core_integration.rs` and `src/lib/modal.test.ts`.
+- Renamed remaining `tempora` helpers and identifiers in `src-tauri/src/ics.rs`; cleaned comments and test names in `src-tauri/src/db/repo.rs`, `src-tauri/src/models.rs`, `src-tauri/tests/core_integration.rs` and `src/lib/modal.test.ts` (test name cleaned; existing guard assertion checking that localized close label does not contain legacy brand literal is intentionally retained).
 - Rebased the cleanup commit onto `origin/main` (`7a77e714`, including Dependabot PR #164 updating `@tauri-apps/cli` to 2.13.1).
 - Bumped `package.json`, `package-lock.json`, root `Cargo.toml`, `src-tauri/Cargo.toml`, and all `gcalendar*` entries in both lockfiles from 0.50.10 to 0.50.11.
 
