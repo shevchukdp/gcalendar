@@ -403,6 +403,90 @@ fn legacy_v5_schema_migrates_to_v6_accounts_with_provenance_backfill() {
 }
 
 #[test]
+fn partial_v6_schema_migration_is_idempotent_and_adds_missing_account_column() {
+    let dir = std::env::temp_dir().join(format!(
+        "gcalendar-migration-partial-v6-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("gcalendar.db");
+
+    {
+        let db = Db::open(&file).unwrap();
+        db.upsert_calendar(&sample_calendar("cal1", "Primary", vec![], vec![]))
+            .unwrap();
+        let conn = db.conn.lock().unwrap();
+        conn.execute_batch("DROP TABLE accounts;").unwrap();
+        conn.execute("ALTER TABLE sync_issues DROP COLUMN account_id", [])
+            .unwrap();
+        conn.execute_batch("PRAGMA user_version = 5;").unwrap();
+    }
+
+    let db = Db::open(&file).unwrap();
+    {
+        let conn = db.conn.lock().unwrap();
+        let version: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        for table in [
+            "calendars",
+            "events",
+            "task_lists",
+            "tasks",
+            "sync_queue",
+            "sync_conflicts",
+            "fired_reminders",
+            "sync_issues",
+        ] {
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .unwrap();
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert!(cols.contains(&"account_id".to_string()), "{table} missing account_id");
+        }
+    }
+    let accounts = db.list_accounts().unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].id, "local");
+    assert_eq!(db.list_calendars().unwrap().len(), 1);
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_migrations_rejects_future_schema_version() {
+    let dir = std::env::temp_dir().join(format!(
+        "gcalendar-migration-future-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("gcalendar.db");
+
+    {
+        let db = Db::open(&file).unwrap();
+        let conn = db.conn.lock().unwrap();
+        conn.execute_batch("PRAGMA user_version = 999;").unwrap();
+    }
+
+    let err = match Db::open(&file) {
+        Ok(_) => panic!("future schema version must be rejected"),
+        Err(err) => err,
+    };
+    assert_eq!(err.code, AppErrorCode::Db);
+    assert_eq!(err.message, "unknown schema version 999");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn sync_issues_roundtrip_refreshes_seen_and_clears() {
     let db = Db::open_in_memory().unwrap();
     let t0 = Utc.with_ymd_and_hms(2026, 12, 29, 10, 0, 0).unwrap();
@@ -1737,7 +1821,15 @@ fn db_demo_seed_is_bilingual_with_expected_calendars_and_idempotent() {
     assert!(!db.ensure_demo_seed_if_empty(now).unwrap());
 
     let accounts = db.list_accounts().unwrap();
-    assert!(accounts.iter().any(|a| a.id == "local" && a.provider == "local"));
+    let local = accounts
+        .iter()
+        .find(|a| a.id == "local")
+        .expect("fresh DB seeds local account");
+    assert_eq!(local.provider, "local");
+    assert_eq!(local.account_email, "local");
+    assert_eq!(local.status, AccountStatus::Connected);
+    assert_eq!(local.created_at, "1970-01-01T00:00:00Z");
+    assert_eq!(local.updated_at, "1970-01-01T00:00:00Z");
     let conn = db.conn.lock().unwrap();
     let cal_accounts: Vec<String> = conn
         .prepare("SELECT DISTINCT account_id FROM calendars")
@@ -1777,6 +1869,48 @@ fn db_demo_seed_is_bilingual_with_expected_calendars_and_idempotent() {
 
     let fts = db.search_fts("Algoritma", 10).unwrap();
     assert!(!fts.events.is_empty() || !fts.tasks.is_empty());
+}
+
+#[test]
+fn demo_seed_preserves_existing_local_account_metadata() {
+    let db = Db::open_in_memory().expect("open db");
+    let now = Utc.with_ymd_and_hms(2026, 12, 2, 7, 0, 0).unwrap();
+
+    let mut custom = AccountRecord {
+        id: "local".to_string(),
+        provider: "local".to_string(),
+        account_email: "custom-local@example.com".to_string(),
+        display_name: Some("Custom Local".to_string()),
+        is_primary: false,
+        status: AccountStatus::Offline,
+        created_at: "1970-01-01T00:00:00Z".to_string(),
+        updated_at: "2021-02-03T04:05:06Z".to_string(),
+        revoked_at: None,
+    };
+    db.upsert_account(&custom).unwrap();
+    custom.created_at = "1970-01-01T00:00:00Z".to_string();
+    let before = db
+        .list_accounts()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == "local")
+        .expect("local account");
+    assert_eq!(before, custom);
+
+    assert!(db.ensure_demo_seed_if_empty(now).unwrap());
+    assert!(!db.ensure_demo_seed_if_empty(now).unwrap());
+    let after = db
+        .list_accounts()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == "local")
+        .expect("local account after seed");
+    assert_eq!(after, before, "existing local account preserved on seed");
+    assert_eq!(after.account_email, "custom-local@example.com");
+    assert_eq!(after.display_name.as_deref(), Some("Custom Local"));
+    assert_eq!(after.status, AccountStatus::Offline);
+    assert_eq!(after.created_at, "1970-01-01T00:00:00Z");
+    assert_eq!(after.updated_at, "2021-02-03T04:05:06Z");
 }
 
 #[test]
@@ -6612,6 +6746,32 @@ fn set_account_id(db: &Db, table: &str, key_col: &str, key_val: &str, account_id
     .unwrap();
 }
 
+fn rewrite_backup_account_id(
+    tables: &mut serde_json::Map<String, serde_json::Value>,
+    table: &str,
+    id_key: &str,
+    id_val: &str,
+    account_id: Option<&str>,
+) {
+    let rows = tables
+        .get_mut(table)
+        .and_then(|v| v.as_array_mut())
+        .unwrap_or_else(|| panic!("backup table {table} missing"));
+    for row in rows {
+        let obj = row.as_object_mut().expect("backup row object");
+        if obj.get(id_key).and_then(|v| v.as_str()) == Some(id_val) {
+            match account_id {
+                Some(value) => {
+                    obj.insert("account_id".to_string(), serde_json::json!(value));
+                }
+                None => {
+                    obj.remove("account_id");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn accounts_upsert_list_update_and_camel_case_dto() {
     let db = Db::open_in_memory().unwrap();
@@ -6889,6 +7049,335 @@ fn backup_restore_legacy_without_accounts_seeds_defaults_and_preserves_rows() {
     assert_eq!(dst.get_event("e1").unwrap().unwrap().summary, "Meeting");
     assert_eq!(dst.list_calendars().unwrap().len(), 1);
     assert!(!dst.search_fts("Meeting", 10).unwrap().events.is_empty());
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn backup_restore_account_less_partial_preserves_explicit_account_ids() {
+    let db = Db::open_in_memory().unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 30, 10, 0, 0).unwrap();
+
+    let mut gcal_legacy = sample_calendar("gcal_legacy", "Google Legacy", vec![], vec![]);
+    gcal_legacy.provenance = Provenance::Google;
+    db.upsert_calendar(&gcal_legacy).unwrap();
+    let mut gcal_explicit = sample_calendar("gcal_explicit", "Google Explicit", vec![], vec![]);
+    gcal_explicit.provenance = Provenance::Google;
+    db.upsert_calendar(&gcal_explicit).unwrap();
+    db.upsert_calendar(&sample_calendar("lcal", "Local", vec![], vec![]))
+        .unwrap();
+    let mut lcal_explicit = sample_calendar("lcal_explicit", "Local Explicit", vec![], vec![]);
+    lcal_explicit.provenance = Provenance::Demo;
+    db.upsert_calendar(&lcal_explicit).unwrap();
+    set_account_id(&db, "calendars", "id", "gcal_explicit", "a2");
+    set_account_id(&db, "calendars", "id", "lcal_explicit", "a1");
+
+    let mut gev_legacy = sample_event(
+        "gev_legacy",
+        "gcal_legacy",
+        "Google Legacy",
+        "2026-12-30T09:00:00Z",
+        "2026-12-30T10:00:00Z",
+    );
+    gev_legacy.provenance = Provenance::Google;
+    db.upsert_event(&gev_legacy).unwrap();
+    let mut gev_parent = sample_event(
+        "gev_parent",
+        "gcal_legacy",
+        "Google Parent Demo",
+        "2026-12-30T10:00:00Z",
+        "2026-12-30T11:00:00Z",
+    );
+    gev_parent.provenance = Provenance::Demo;
+    db.upsert_event(&gev_parent).unwrap();
+    let mut gev_explicit = sample_event(
+        "gev_explicit",
+        "gcal_legacy",
+        "Google Explicit",
+        "2026-12-30T11:00:00Z",
+        "2026-12-30T12:00:00Z",
+    );
+    gev_explicit.provenance = Provenance::Google;
+    db.upsert_event(&gev_explicit).unwrap();
+    db.upsert_event(&sample_event(
+        "lev",
+        "lcal",
+        "Local",
+        "2026-12-30T12:00:00Z",
+        "2026-12-30T13:00:00Z",
+    ))
+    .unwrap();
+    let mut lev_explicit = sample_event(
+        "lev_explicit",
+        "lcal",
+        "Local Explicit",
+        "2026-12-30T13:00:00Z",
+        "2026-12-30T14:00:00Z",
+    );
+    lev_explicit.provenance = Provenance::Demo;
+    db.upsert_event(&lev_explicit).unwrap();
+    set_account_id(&db, "events", "id", "gev_explicit", "a2");
+    set_account_id(&db, "events", "id", "lev_explicit", "a1");
+
+    db.upsert_task_list(&TaskListRecord {
+        id: "gtl_legacy".into(),
+        title: "Google Tasks Legacy".into(),
+        is_default: true,
+        provenance: Provenance::Google,
+        updated_at: "2026-12-30T10:00:00Z".into(),
+        etag: None,
+        deleted_at: None,
+    })
+    .unwrap();
+    db.upsert_task_list(&TaskListRecord {
+        id: "gtl_explicit".into(),
+        title: "Google Tasks Explicit".into(),
+        is_default: false,
+        provenance: Provenance::Google,
+        updated_at: "2026-12-30T10:00:00Z".into(),
+        etag: None,
+        deleted_at: None,
+    })
+    .unwrap();
+    db.upsert_task_list(&TaskListRecord {
+        id: "ltl".into(),
+        title: "Local Tasks".into(),
+        is_default: false,
+        provenance: Provenance::Demo,
+        updated_at: "2026-12-30T10:00:00Z".into(),
+        etag: None,
+        deleted_at: None,
+    })
+    .unwrap();
+    set_account_id(&db, "task_lists", "id", "gtl_explicit", "a2");
+
+    let task_seed = |id: &str, list: &str, title: &str, provenance: Provenance| TaskRecord {
+        id: id.into(),
+        task_list_id: list.into(),
+        title: title.into(),
+        notes: String::new(),
+        due_date: None,
+        status: TaskStatus::NeedsAction,
+        completed_at: None,
+        position: "0001".into(),
+        parent_task_id: None,
+        provenance,
+        updated_at: "2026-12-30T10:00:00Z".into(),
+        etag: None,
+        deleted_at: None,
+    };
+    db.upsert_task(&task_seed("gt_legacy", "gtl_legacy", "Google Task Legacy", Provenance::Google))
+        .unwrap();
+    db.upsert_task(&task_seed("gt_parent", "gtl_legacy", "Google Parent Demo", Provenance::Demo))
+        .unwrap();
+    db.upsert_task(&task_seed("gt_explicit", "gtl_legacy", "Google Task Explicit", Provenance::Google))
+        .unwrap();
+    db.upsert_task(&task_seed("lt", "ltl", "Local Task", Provenance::Demo))
+        .unwrap();
+    db.upsert_task(&task_seed("lt_explicit", "ltl", "Local Task Explicit", Provenance::Demo))
+        .unwrap();
+    set_account_id(&db, "tasks", "id", "gt_explicit", "a2");
+    set_account_id(&db, "tasks", "id", "lt_explicit", "a1");
+
+    db.enqueue_sync_ops(&[
+        NewSyncQueueOp {
+            txn_group_id: "q-legacy".into(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Calendar,
+            entity_id: "gcal_legacy".into(),
+            action: SyncQueueAction::Create,
+            payload_json: "{}".into(),
+        },
+        NewSyncQueueOp {
+            txn_group_id: "q-explicit".into(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Calendar,
+            entity_id: "gcal_explicit".into(),
+            action: SyncQueueAction::Create,
+            payload_json: "{}".into(),
+        },
+        NewSyncQueueOp {
+            txn_group_id: "q-local".into(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Calendar,
+            entity_id: "lcal".into(),
+            action: SyncQueueAction::Create,
+            payload_json: "{}".into(),
+        },
+        NewSyncQueueOp {
+            txn_group_id: "q-local-explicit".into(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Event,
+            entity_id: "lev_explicit".into(),
+            action: SyncQueueAction::Create,
+            payload_json: "{}".into(),
+        },
+    ])
+    .unwrap();
+    set_account_id(&db, "sync_queue", "entity_id", "gcal_explicit", "a2");
+    set_account_id(&db, "sync_queue", "entity_id", "lev_explicit", "a1");
+
+    db.insert_conflict(
+        ConflictEntityType::Event,
+        "gev_legacy",
+        "legacy conflict",
+        "{}",
+        "{}",
+        "diverged",
+        now,
+    )
+    .unwrap();
+    db.insert_conflict(
+        ConflictEntityType::Event,
+        "gev_explicit",
+        "explicit conflict",
+        "{}",
+        "{}",
+        "diverged",
+        now,
+    )
+    .unwrap();
+    db.insert_conflict(
+        ConflictEntityType::Event,
+        "lev",
+        "local conflict",
+        "{}",
+        "{}",
+        "diverged",
+        now,
+    )
+    .unwrap();
+    set_account_id(&db, "sync_conflicts", "entity_id", "gev_explicit", "a2");
+
+    db.mark_reminder_fired("gev_legacy", "2026-12-30T09:00:00Z", 10, "2026-12-30T08:50:00Z")
+        .unwrap();
+    db.mark_reminder_fired("gev_explicit", "2026-12-30T11:00:00Z", 10, "2026-12-30T10:50:00Z")
+        .unwrap();
+    db.mark_reminder_fired("lev", "2026-12-30T12:00:00Z", 10, "2026-12-30T11:50:00Z")
+        .unwrap();
+    set_account_id(&db, "fired_reminders", "event_id", "gev_explicit", "a2");
+
+    db.record_sync_issue(SyncIssueScope::Calendar, "gcal_legacy", "legacy cal issue", now)
+        .unwrap();
+    db.record_sync_issue(SyncIssueScope::Calendar, "gcal_explicit", "explicit cal issue", now)
+        .unwrap();
+    db.record_sync_issue(SyncIssueScope::Calendar, "lcal", "local cal issue", now)
+        .unwrap();
+    db.record_sync_issue(SyncIssueScope::TaskList, "gtl_legacy", "legacy tasks issue", now)
+        .unwrap();
+    db.record_sync_issue(SyncIssueScope::TaskList, "gtl_explicit", "explicit tasks issue", now)
+        .unwrap();
+    db.record_sync_issue(SyncIssueScope::Tasks, "tasks", "global tasks issue", now)
+        .unwrap();
+    set_account_id(&db, "sync_issues", "target_id", "gcal_explicit", "a2");
+    set_account_id(&db, "sync_issues", "target_id", "gtl_explicit", "a2");
+
+    let path = temp_backup_file("legacy-partial-explicit");
+    let path_s = path.to_string_lossy().to_string();
+    let _ = std::fs::remove_file(&path);
+    db.backup_to(&path_s).unwrap();
+
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    doc["version"] = serde_json::json!(CURRENT_SCHEMA_VERSION - 1);
+    let tables = doc["tables"].as_object_mut().unwrap();
+    tables.remove("accounts");
+
+    rewrite_backup_account_id(tables, "calendars", "id", "gcal_legacy", Some(""));
+    rewrite_backup_account_id(tables, "calendars", "id", "lcal", None);
+    rewrite_backup_account_id(tables, "events", "id", "gev_legacy", None);
+    rewrite_backup_account_id(tables, "events", "id", "gev_parent", Some(""));
+    rewrite_backup_account_id(tables, "events", "id", "lev", None);
+    rewrite_backup_account_id(tables, "task_lists", "id", "gtl_legacy", Some(""));
+    rewrite_backup_account_id(tables, "task_lists", "id", "ltl", None);
+    rewrite_backup_account_id(tables, "tasks", "id", "gt_legacy", None);
+    rewrite_backup_account_id(tables, "tasks", "id", "gt_parent", Some(""));
+    rewrite_backup_account_id(tables, "tasks", "id", "lt", None);
+    rewrite_backup_account_id(tables, "sync_queue", "entity_id", "gcal_legacy", Some(""));
+    rewrite_backup_account_id(tables, "sync_queue", "entity_id", "lcal", None);
+    rewrite_backup_account_id(tables, "sync_conflicts", "entity_id", "gev_legacy", Some(""));
+    rewrite_backup_account_id(tables, "sync_conflicts", "entity_id", "lev", None);
+    rewrite_backup_account_id(tables, "fired_reminders", "event_id", "gev_legacy", Some(""));
+    rewrite_backup_account_id(tables, "fired_reminders", "event_id", "lev", None);
+    rewrite_backup_account_id(tables, "sync_issues", "target_id", "gcal_legacy", Some(""));
+    rewrite_backup_account_id(tables, "sync_issues", "target_id", "lcal", None);
+    rewrite_backup_account_id(tables, "sync_issues", "target_id", "gtl_legacy", None);
+    rewrite_backup_account_id(tables, "sync_issues", "target_id", "tasks", Some(""));
+    std::fs::write(&path, serde_json::to_string(&doc).unwrap()).unwrap();
+
+    let dst = Db::open_in_memory().unwrap();
+    let rs = dst.restore_from(&path_s).unwrap();
+    assert_eq!(rs.version, CURRENT_SCHEMA_VERSION - 1);
+    assert_eq!(rs.tables["calendars"], 4);
+    assert_eq!(rs.tables["events"], 5);
+    assert_eq!(rs.tables["task_lists"], 3);
+    assert_eq!(rs.tables["tasks"], 5);
+
+    let accounts = dst.list_accounts().unwrap();
+    assert_eq!(accounts.len(), 2);
+    assert!(
+        accounts.iter().all(|a| a.id == "local" || a.id == "google-1"),
+        "must not invent account rows for explicit ids"
+    );
+    assert!(accounts.iter().any(|a| a.id == "local"));
+    let google = accounts
+        .iter()
+        .find(|a| a.id == "google-1")
+        .expect("google account seeded");
+    assert_eq!(google.provider, "google");
+    assert_eq!(google.account_email, "google");
+    assert!(google.is_primary);
+    assert_eq!(google.status, AccountStatus::Connected);
+
+    let conn = dst.conn.lock().unwrap();
+    let account_of = |table: &str, key_col: &str, key_val: &str| -> String {
+        conn.query_row(
+            &format!("SELECT account_id FROM {table} WHERE {key_col} = ?1"),
+            rusqlite::params![key_val],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(account_of("calendars", "id", "gcal_legacy"), "google-1");
+    assert_eq!(account_of("calendars", "id", "gcal_explicit"), "a2");
+    assert_eq!(account_of("calendars", "id", "lcal"), "local");
+    assert_eq!(account_of("calendars", "id", "lcal_explicit"), "a1");
+    assert_eq!(account_of("events", "id", "gev_legacy"), "google-1");
+    assert_eq!(account_of("events", "id", "gev_parent"), "google-1");
+    assert_eq!(account_of("events", "id", "gev_explicit"), "a2");
+    assert_eq!(account_of("events", "id", "lev"), "local");
+    assert_eq!(account_of("events", "id", "lev_explicit"), "a1");
+    assert_eq!(account_of("task_lists", "id", "gtl_legacy"), "google-1");
+    assert_eq!(account_of("task_lists", "id", "gtl_explicit"), "a2");
+    assert_eq!(account_of("task_lists", "id", "ltl"), "local");
+    assert_eq!(account_of("tasks", "id", "gt_legacy"), "google-1");
+    assert_eq!(account_of("tasks", "id", "gt_parent"), "google-1");
+    assert_eq!(account_of("tasks", "id", "gt_explicit"), "a2");
+    assert_eq!(account_of("tasks", "id", "lt"), "local");
+    assert_eq!(account_of("tasks", "id", "lt_explicit"), "a1");
+    assert_eq!(account_of("sync_queue", "entity_id", "gcal_legacy"), "google-1");
+    assert_eq!(account_of("sync_queue", "entity_id", "gcal_explicit"), "a2");
+    assert_eq!(account_of("sync_queue", "entity_id", "lcal"), "local");
+    assert_eq!(account_of("sync_queue", "entity_id", "lev_explicit"), "a1");
+    assert_eq!(account_of("sync_conflicts", "entity_id", "gev_legacy"), "google-1");
+    assert_eq!(account_of("sync_conflicts", "entity_id", "gev_explicit"), "a2");
+    assert_eq!(account_of("sync_conflicts", "entity_id", "lev"), "local");
+    assert_eq!(account_of("fired_reminders", "event_id", "gev_legacy"), "google-1");
+    assert_eq!(account_of("fired_reminders", "event_id", "gev_explicit"), "a2");
+    assert_eq!(account_of("fired_reminders", "event_id", "lev"), "local");
+    assert_eq!(account_of("sync_issues", "target_id", "gcal_legacy"), "google-1");
+    assert_eq!(account_of("sync_issues", "target_id", "gcal_explicit"), "a2");
+    assert_eq!(account_of("sync_issues", "target_id", "lcal"), "local");
+    assert_eq!(account_of("sync_issues", "target_id", "gtl_legacy"), "google-1");
+    assert_eq!(account_of("sync_issues", "target_id", "gtl_explicit"), "a2");
+    assert_eq!(account_of("sync_issues", "target_id", "tasks"), "google-1");
+    drop(conn);
+
+    assert_eq!(dst.list_calendars().unwrap().len(), 4);
+    assert_eq!(dst.list_task_lists().unwrap().len(), 3);
+    assert_eq!(dst.list_tasks(None, true).unwrap().len(), 5);
+    assert_eq!(dst.get_event("gev_explicit").unwrap().unwrap().summary, "Google Explicit");
+    assert!(!dst.search_fts("Google Explicit", 10).unwrap().events.is_empty());
 
     let _ = std::fs::remove_file(&path);
 }

@@ -311,16 +311,35 @@ CREATE TABLE IF NOT EXISTS accounts (
     updated_at    TEXT NOT NULL,
     revoked_at    TEXT
 );
-
-ALTER TABLE calendars ADD COLUMN account_id TEXT NOT NULL DEFAULT 'local';
-ALTER TABLE events ADD COLUMN account_id TEXT NOT NULL DEFAULT 'local';
-ALTER TABLE task_lists ADD COLUMN account_id TEXT NOT NULL DEFAULT 'local';
-ALTER TABLE tasks ADD COLUMN account_id TEXT NOT NULL DEFAULT 'local';
-ALTER TABLE sync_queue ADD COLUMN account_id TEXT NOT NULL DEFAULT 'local';
-ALTER TABLE sync_conflicts ADD COLUMN account_id TEXT NOT NULL DEFAULT 'local';
-ALTER TABLE fired_reminders ADD COLUMN account_id TEXT NOT NULL DEFAULT 'local';
-ALTER TABLE sync_issues ADD COLUMN account_id TEXT NOT NULL DEFAULT 'local';
 "#;
+
+const ACCOUNT_SCOPED_TABLES: [&str; 8] = [
+    "calendars",
+    "events",
+    "task_lists",
+    "tasks",
+    "sync_queue",
+    "sync_conflicts",
+    "fired_reminders",
+    "sync_issues",
+];
+
+/// Idempotent `account_id` column add for databases that already have a
+/// partial V6 shape (`user_version < 6` but the column already present).
+fn ensure_account_id_column(conn: &Connection, table: &str) -> Result<(), AppError> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for name in rows {
+        if name? == "account_id" {
+            return Ok(());
+        }
+    }
+    conn.execute(
+        &format!("ALTER TABLE {table} ADD COLUMN account_id TEXT NOT NULL DEFAULT 'local'"),
+        [],
+    )?;
+    Ok(())
+}
 
 /// Seed the default accounts and provenance-aware legacy ownership. Safe to
 /// call on both fresh/legacy schema migration and restore of an account-less
@@ -359,23 +378,29 @@ pub(crate) fn seed_and_backfill_accounts(conn: &Connection) -> Result<(), AppErr
             params![now],
         )?;
         conn.execute(
-            "UPDATE calendars SET account_id = 'google-1' WHERE provenance = 'google'",
+            "UPDATE calendars SET account_id = 'google-1'
+             WHERE provenance = 'google'
+                AND (account_id IS NULL OR account_id = '' OR account_id = 'local')",
             [],
         )?;
         conn.execute(
             "UPDATE events SET account_id = 'google-1'
-             WHERE provenance = 'google'
-                OR calendar_id IN (SELECT id FROM calendars WHERE provenance = 'google')",
+             WHERE (provenance = 'google'
+                    OR calendar_id IN (SELECT id FROM calendars WHERE provenance = 'google'))
+                AND (account_id IS NULL OR account_id = '' OR account_id = 'local')",
             [],
         )?;
         conn.execute(
-            "UPDATE task_lists SET account_id = 'google-1' WHERE provenance = 'google'",
+            "UPDATE task_lists SET account_id = 'google-1'
+             WHERE provenance = 'google'
+                AND (account_id IS NULL OR account_id = '' OR account_id = 'local')",
             [],
         )?;
         conn.execute(
             "UPDATE tasks SET account_id = 'google-1'
-             WHERE provenance = 'google'
-                OR task_list_id IN (SELECT id FROM task_lists WHERE provenance = 'google')",
+             WHERE (provenance = 'google'
+                    OR task_list_id IN (SELECT id FROM task_lists WHERE provenance = 'google'))
+                AND (account_id IS NULL OR account_id = '' OR account_id = 'local')",
             [],
         )?;
     }
@@ -388,7 +413,8 @@ pub(crate) fn seed_and_backfill_accounts(conn: &Connection) -> Result<(), AppErr
                 WHEN 'task' THEN (SELECT account_id FROM tasks WHERE id = sync_queue.entity_id)
                 WHEN 'task_list' THEN (SELECT account_id FROM task_lists WHERE id = sync_queue.entity_id)
                 ELSE NULL
-            END, 'local')",
+            END, 'local')
+         WHERE account_id IS NULL OR account_id = '' OR account_id = 'local'",
         [],
     )?;
     conn.execute(
@@ -397,12 +423,14 @@ pub(crate) fn seed_and_backfill_accounts(conn: &Connection) -> Result<(), AppErr
                 WHEN 'calendar' THEN (SELECT account_id FROM calendars WHERE id = sync_conflicts.entity_id)
                 WHEN 'task' THEN (SELECT account_id FROM tasks WHERE id = sync_conflicts.entity_id)
                 ELSE (SELECT account_id FROM events WHERE id = sync_conflicts.entity_id)
-            END, 'local')",
+            END, 'local')
+         WHERE account_id IS NULL OR account_id = '' OR account_id = 'local'",
         [],
     )?;
     conn.execute(
         "UPDATE fired_reminders SET account_id = COALESCE(
-            (SELECT account_id FROM events WHERE id = fired_reminders.event_id), 'local')",
+            (SELECT account_id FROM events WHERE id = fired_reminders.event_id), 'local')
+         WHERE account_id IS NULL OR account_id = '' OR account_id = 'local'",
         [],
     )?;
     let issue_fallback = if has_google { "google-1" } else { "local" };
@@ -412,7 +440,8 @@ pub(crate) fn seed_and_backfill_accounts(conn: &Connection) -> Result<(), AppErr
                 WHEN 'calendar' THEN (SELECT account_id FROM calendars WHERE id = sync_issues.target_id)
                 WHEN 'task_list' THEN (SELECT account_id FROM task_lists WHERE id = sync_issues.target_id)
                 ELSE NULL
-            END, ?1)",
+            END, ?1)
+         WHERE account_id IS NULL OR account_id = '' OR account_id = 'local'",
         params![issue_fallback],
     )?;
 
@@ -432,6 +461,11 @@ pub fn configure_connection(conn: &Connection) -> Result<(), AppError> {
 pub fn run_migrations(conn: &mut Connection) -> Result<(), AppError> {
     configure_connection(conn)?;
     let user_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if user_version > CURRENT_SCHEMA_VERSION {
+        return Err(AppError::db(format!(
+            "unknown schema version {user_version}"
+        )));
+    }
     if user_version < CURRENT_SCHEMA_VERSION {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(MIGRATION_V1_SQL)?;
@@ -440,6 +474,9 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), AppError> {
         tx.execute_batch(MIGRATION_V4_SQL)?;
         tx.execute_batch(MIGRATION_V5_SQL)?;
         tx.execute_batch(MIGRATION_V6_SQL)?;
+        for table in ACCOUNT_SCOPED_TABLES {
+            ensure_account_id_column(&tx, table)?;
+        }
         seed_and_backfill_accounts(&tx)?;
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
         tx.commit()?;

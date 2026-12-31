@@ -686,6 +686,30 @@ impl Db {
         Ok(())
     }
 
+    /// Insert an account only when its id is not already present, leaving any
+    /// existing row's metadata/status untouched.
+    pub fn insert_account_if_missing(&self, account: &AccountRecord) -> Result<(), AppError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT OR IGNORE INTO accounts(
+                id, provider, account_email, display_name, is_primary, status,
+                created_at, updated_at, revoked_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                account.id,
+                account.provider,
+                account.account_email,
+                account.display_name,
+                i64::from(account.is_primary),
+                account.status.as_str(),
+                account.created_at,
+                account.updated_at,
+                account.revoked_at,
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Atomically remove an account and cascade every account-scoped row:
     /// reminders/snoozes, queue, conflicts, sync issues, tasks, task lists,
     /// events and calendars. Rows of other accounts stay untouched.

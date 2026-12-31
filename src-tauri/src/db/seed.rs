@@ -56,7 +56,7 @@ pub fn ensure_demo_seed_if_empty(db: &Db, now: DateTime<Utc>) -> Result<bool, Ap
     let day_after = today + Duration::days(2);
     let now_iso = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
-    db.upsert_account(&AccountRecord {
+    db.insert_account_if_missing(&AccountRecord {
         id: "local".to_string(),
         provider: "local".to_string(),
         account_email: "local".to_string(),
