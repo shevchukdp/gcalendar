@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.50.11] - 2026-12-31
+
+### Highlights
+
+- **Cleaner internal code.** Leftover Tempora mentions were removed from code comments, helper names, test names and internal identifiers. The README and LICENSE attribution is intentionally kept, and there are no visible interface changes.
+- **Updated build tooling.** The Tauri CLI development dependency was updated to 2.13.1.
+
+<details>
+<summary>Technical details (0.50.11 cleanup)</summary>
+
+- Renamed remaining `tempora` helpers and identifiers in `src-tauri/src/ics.rs`; cleaned comments and test names in `src-tauri/src/db/repo.rs`, `src-tauri/src/models.rs`, `src-tauri/tests/core_integration.rs` and `src/lib/modal.test.ts`.
+- Rebased the cleanup commit onto `origin/main` (`7a77e714`, including Dependabot PR #164 updating `@tauri-apps/cli` to 2.13.1).
+- Bumped `package.json`, `package-lock.json`, root `Cargo.toml`, `src-tauri/Cargo.toml`, and all `gcalendar*` entries in both lockfiles from 0.50.10 to 0.50.11.
+
+</details>
+
 ## [0.50.10] - 2026-12-31
 
 ### Highlights

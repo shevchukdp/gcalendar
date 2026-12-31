@@ -65,7 +65,7 @@ describe('GM3 dialog fade progress across motion tiers', () => {
 
 describe('GM3 dialog chrome labels across all five locales', () => {
   const languages: Language[] = ['en', 'id', 'ru', 'uk', 'de'];
-  it('provides localized close/cancel chrome labels without Tempora mentions', () => {
+  it('provides localized close/cancel chrome labels without legacy-brand mentions', () => {
     for (const lang of languages) {
       const d = getDict(lang);
       expect(d.common.close.trim().length).toBeGreaterThan(0);

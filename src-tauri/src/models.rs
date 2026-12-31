@@ -821,7 +821,7 @@ pub struct SyncIssueDto {
 pub struct BackupSummary {
     /// Schema version of the store the backup was taken from.
     pub version: i32,
-    /// Per-table row counts (every Tempora real table, zero counts kept).
+    /// Per-table row counts (every gcalendar real table, zero counts kept).
     pub tables: std::collections::BTreeMap<String, usize>,
 }
 

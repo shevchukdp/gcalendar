@@ -362,10 +362,10 @@ fn resolve_remapped_id(lock: &Arc<Mutex<HashMap<String, String>>>, id: &str) -> 
 }
 
 // -------------------------------------------------------------------------
-// 0.5.3 overlay: versioned JSON backup / restore over every Tempora table
+// 0.5.3 overlay: versioned JSON backup / restore over every gcalendar table
 // -------------------------------------------------------------------------
 
-/// The real (non-FTS) Tempora tables a backup snapshot carries. The FTS
+/// The real (non-FTS) gcalendar tables a backup snapshot carries. The FTS
 /// virtual tables (`events_fts` / `tasks_fts`) are derived indexes rebuilt on
 /// restore and are never stored in the file.
 const BACKUP_TABLES: &[&str] = &[
@@ -626,7 +626,7 @@ impl Db {
     // 0.5.3 overlay: versioned JSON backup / restore
     // -------------------------------------------------------------------------
 
-    /// Write every Tempora real table as `{ version, tables }` JSON to `path`.
+    /// Write every gcalendar real table as `{ version, tables }` JSON to `path`.
     /// The destination must not be the live store file itself.
     pub fn backup_to(&self, path: &str) -> Result<BackupSummary, AppError> {
         let path = path.trim();
@@ -689,7 +689,7 @@ impl Db {
         })
     }
 
-    /// Replace every Tempora real table with the backup file's rows, skipping
+    /// Replace every gcalendar real table with the backup file's rows, skipping
     /// unknown tables (counted), pinning the schema version to current and
     /// rebuilding the FTS indexes.
     pub fn restore_from(&self, path: &str) -> Result<RestoreSummary, AppError> {
