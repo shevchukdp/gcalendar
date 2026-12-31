@@ -302,6 +302,7 @@
               {@const statusLabel = accountStatusLabel(d, account.status)}
               {@const statusColors = accountStatusColors(account.status)}
               <div
+                role="listitem"
                 class="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2"
                 style="background-color: var(--bg-surface); border-color: var(--border-subtle);"
               >
