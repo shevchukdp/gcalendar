@@ -2,8 +2,9 @@
 
 ## Overview
 
-gcalendar is a desktop Google Calendar + Google Tasks client built with
-eframe/egui. It ships four views (Month, Week, Day, Agenda), an event editor
+gcalendar is a desktop Google Calendar + Google Tasks client built on the
+Tempora-based Tauri 2 + Svelte 5 + Rust engine with the GM3 design system
+preserved. It ships four views (Month, Week, Day, Agenda), an event editor
 with recurrence, reminders and conference links, Quick Add in three modes, a
 command palette, multi-account scope, an offline-first outbox with
 last-writer-wins conflicts, and background sync with a 180-second poll. The
@@ -89,7 +90,8 @@ timezone) and `‹` / `›` to move backward/forward. Overlapping events are lai
 out side by side in lanes; a red line marks the current time; cards are clamped
 to the grid so they never overflow. Click a month cell to open that day in Day
 view; click any event card or agenda row to open the detail panel. Times follow
-the display timezone; the clock is 24 h for ru/uk/de and 12 h for en.
+the display timezone; the clock format follows Settings → Calendar → Time
+Format (24 h by default).
 
 ## Quick add
 
@@ -174,10 +176,11 @@ store as `gcalendar.db.bak` (SQLite `VACUUM INTO`).
 
 - **Theme** — the `◐/◑` button toggles light/dark; the initial value follows
   the Windows system preference.
-- **Locale** — `en`, `ru`, `uk` (full catalogs) and `de` (partial overlay on
-  English). The app reads the `ui_locale` setting from the store (default `en`)
-  and the `--locale <tag>` CLI flag overrides it for a run. Week starts Monday
-  in every locale; dates, month names and clocks are formatted per locale.
+- **Locale** — complete English (`en`), Indonesian (`id`), Russian (`ru`),
+  Ukrainian (`uk`) and German (`de`) interface catalogs (default `en`). Pick
+  the interface language in Settings; dates and month names follow the
+  interface locale, and week start/time format are configurable in Settings
+  (Monday and 24 h by default).
 - **Display timezone** — day columns, the "now" line and all-day rows follow
   the `display_timezone` setting (`UTC` when unset).
 - **Snap** — 15 minutes for the event grid; **Agenda** span is 21 days.
