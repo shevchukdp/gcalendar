@@ -28,6 +28,7 @@
   import EventEditorModal from '../components/EventEditorModal.svelte';
   import CalendarContextMenu from '../components/CalendarContextMenu.svelte';
   import CalendarDeleteDialog from '../components/CalendarDeleteDialog.svelte';
+  import AccountDeleteDialog from '../components/AccountDeleteDialog.svelte';
   import IcsImportModal from '../components/IcsImportModal.svelte';
   import CalendarFormModal from '../components/CalendarFormModal.svelte';
   import CalendarReminderModal from '../components/CalendarReminderModal.svelte';
@@ -42,6 +43,7 @@
   import UndoToast from '../components/UndoToast.svelte';
   import { eventOccurrenceStart } from '../lib/eventOps';
   import type {
+    AccountDto,
     CalendarRecord,
     EditScope,
     EventInstance,
@@ -102,6 +104,7 @@
   let pendingDeleteEvent = $state<EventInstance | null>(null);
   let pendingMakeOneOff = $state<EventInstance | null>(null);
   let pendingBackupRestore = $state<string | null>(null);
+  let pendingRemoveAccount = $state<AccountDto | null>(null);
   let pendingReschedule = $state<{
     ev: EventInstance;
     newStartAt: string;
@@ -330,6 +333,10 @@
           pendingBackupRestore = null;
           return;
         }
+        if (pendingRemoveAccount) {
+          pendingRemoveAccount = null;
+          return;
+        }
         if (pendingReschedule) {
           pendingReschedule = null;
           return;
@@ -389,6 +396,7 @@
         pendingDeleteEvent ||
         pendingMakeOneOff ||
         pendingBackupRestore ||
+        pendingRemoveAccount ||
         pendingReschedule ||
         appStore.pendingMigration
       ) {
@@ -520,6 +528,7 @@
         pendingDeleteEvent ||
         pendingMakeOneOff ||
         pendingBackupRestore ||
+        pendingRemoveAccount ||
         pendingReschedule ||
         appStore.pendingMigration
       ) {
@@ -1335,6 +1344,7 @@
       onClose={() => (settingsOpen = false)}
       onOpenOAuth={() => (oauthWizardOpen = true)}
       onRestoreBackup={(path) => (pendingBackupRestore = path.trim())}
+      onRemoveAccount={(account) => (pendingRemoveAccount = account)}
     />
   {/if}
 
@@ -1394,6 +1404,13 @@
       path={pendingBackupRestore}
       onConfirm={executeRestoreBackup}
       onClose={() => (pendingBackupRestore = null)}
+    />
+  {/if}
+
+  {#if pendingRemoveAccount}
+    <AccountDeleteDialog
+      account={pendingRemoveAccount}
+      onClose={() => (pendingRemoveAccount = null)}
     />
   {/if}
 

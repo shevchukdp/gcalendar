@@ -2,6 +2,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import type {
+  AccountDto,
+  AddAccountInput,
   AppSettings,
   BackupInspect,
   BackupSummary,
@@ -161,6 +163,13 @@ export const ipc = {
   oauthStatus: () => invoke<OAuthStatusDto>('oauth_status'),
 
   oauthDisconnect: () => invoke<OAuthStatusDto>('oauth_disconnect'),
+
+  listAccounts: () => invoke<AccountDto[]>('list_accounts'),
+
+  addAccount: (input: AddAccountInput) => invoke<AccountDto>('add_account', { input }),
+
+  removeAccount: (params: { accountId: string }) =>
+    invoke<void>('remove_account', params),
 
   syncNow: () => invoke<SyncStatusDto>('sync_now'),
 

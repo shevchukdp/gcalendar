@@ -548,3 +548,40 @@ describe('Cluster N sync diagnostics locale keys', () => {
     expect(syncErrorHintText('en', 'unexpected failure')).toBe('unexpected failure');
   });
 });
+
+describe('Google Accounts settings keys', () => {
+  it('account list/add/remove keys and status chips exist across all five locales', () => {
+    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+      expect(dict.settings.accountsSection.length).toBeGreaterThan(0);
+      expect(dict.settings.accountsEmpty.length).toBeGreaterThan(0);
+      expect(dict.settings.accountEmailLabel.length).toBeGreaterThan(0);
+      expect(dict.settings.accountEmailPlaceholder.length).toBeGreaterThan(0);
+      expect(dict.settings.accountDisplayNameLabel.length).toBeGreaterThan(0);
+      expect(dict.settings.accountDisplayNamePlaceholder.length).toBeGreaterThan(0);
+      expect(dict.settings.accountPrimaryLabel.length).toBeGreaterThan(0);
+      expect(dict.settings.accountPrimaryBadge.length).toBeGreaterThan(0);
+      expect(dict.settings.accountAddButton.length).toBeGreaterThan(0);
+      expect(dict.settings.accountRemoveButton.length).toBeGreaterThan(0);
+      expect(dict.settings.accountRemoveLabel).toContain('{email}');
+      expect(dict.settings.accountRemoveConfirmTitle.length).toBeGreaterThan(0);
+      expect(dict.settings.accountRemoveConfirmBody).toContain('{email}');
+      expect(dict.settings.accountRemoveConfirmAction.length).toBeGreaterThan(0);
+      expect(dict.settings.accountAddedToast).toContain('{email}');
+      expect(dict.settings.accountRemovedToast).toContain('{email}');
+      expect(dict.settings.accountStatusConnected.length).toBeGreaterThan(0);
+      expect(dict.settings.accountStatusReauth.length).toBeGreaterThan(0);
+      expect(dict.settings.accountStatusError.length).toBeGreaterThan(0);
+      expect(dict.settings.accountStatusOffline.length).toBeGreaterThan(0);
+      expect(dict.settings.accountStatusRevoked.length).toBeGreaterThan(0);
+      expect(dict.settings.accountValidationEmail.length).toBeGreaterThan(0);
+    }
+    expect(enLocale.settings.accountsSection).toBe('Google Accounts');
+    expect(idLocale.settings.accountsSection).toBe('Akun Google');
+    expect(ruLocale.settings.accountsSection).toBe('Аккаунты Google');
+    expect(ukLocale.settings.accountsSection).toBe('Акаунти Google');
+    expect(deLocale.settings.accountsSection).toBe('Google-Konten');
+    expect(fmt(enLocale.settings.accountAddedToast, { email: 'a@b.com' })).toContain('a@b.com');
+    expect(fmt(deLocale.settings.accountRemoveConfirmBody, { email: 'a@b.com' })).toContain('a@b.com');
+    expect(idLocale.settings.accountRemoveButton).toBe('Hapus');
+  });
+});

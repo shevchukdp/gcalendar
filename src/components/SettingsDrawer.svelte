@@ -10,11 +10,13 @@
     FileSearch,
     Globe,
     Monitor,
+    Plus,
     RefreshCw,
     RotateCcw,
     ShieldAlert,
     Upload,
     UserCheck,
+    UserPlus,
     WifiOff,
     X,
   } from 'lucide-svelte';
@@ -31,8 +33,11 @@
     proxyUrlValid,
     syncErrorHintText,
   } from '../lib/locales/helpers';
+  import type { LocaleDictionary } from '../lib/locales/id';
   import { syncDiagnosticCounts } from '../lib/syncDiagnostics';
   import type {
+    AccountDto,
+    AccountStatus,
     AnimationMode,
     CalendarView,
     Language,
@@ -45,9 +50,10 @@
     onClose: () => void;
     onOpenOAuth: () => void;
     onRestoreBackup: (path: string) => void;
+    onRemoveAccount: (account: AccountDto) => void;
   }
 
-  let { onClose, onOpenOAuth, onRestoreBackup }: Props = $props();
+  let { onClose, onOpenOAuth, onRestoreBackup, onRemoveAccount }: Props = $props();
 
   const d = $derived(i18n.dict);
   const diagnostics = $derived(syncDiagnosticCounts(appStore.sync, appStore.syncIssues));
@@ -62,6 +68,11 @@
   let exportingBackup = $state(false);
   let inspectingBackup = $state(false);
   let backupErrorMsg = $state<string | null>(null);
+  let accountEmailDraft = $state('');
+  let accountDisplayNameDraft = $state('');
+  let accountIsPrimaryDraft = $state(false);
+  let accountAdding = $state(false);
+  let accountFormError = $state<string | null>(null);
 
   $effect(() => {
     shortcutDraft = appStore.settings.quickAddShortcut;
@@ -171,6 +182,59 @@
     appStore.oauth = status;
   }
 
+  function accountStatusLabel(dict: LocaleDictionary, status: AccountStatus): string {
+    switch (status) {
+      case 'connected':
+        return dict.settings.accountStatusConnected;
+      case 'reauth':
+        return dict.settings.accountStatusReauth;
+      case 'error':
+        return dict.settings.accountStatusError;
+      case 'offline':
+        return dict.settings.accountStatusOffline;
+      case 'revoked':
+        return dict.settings.accountStatusRevoked;
+    }
+  }
+
+  function accountStatusColors(status: AccountStatus): string {
+    if (status === 'connected') {
+      return 'background-color: var(--success-bg); border-color: var(--success-border); color: var(--success);';
+    }
+    if (status === 'reauth' || status === 'offline') {
+      return 'background-color: var(--warning-bg); border-color: var(--warning-border); color: var(--warning);';
+    }
+    return 'background-color: var(--danger-bg); border-color: var(--danger-border); color: var(--danger);';
+  }
+
+  async function submitAddAccount(e: SubmitEvent) {
+    e.preventDefault();
+    if (accountAdding) return;
+    const email = accountEmailDraft.trim();
+    if (!email) {
+      accountFormError = d.settings.accountValidationEmail;
+      return;
+    }
+    accountFormError = null;
+    accountAdding = true;
+    try {
+      const created = await appStore.addAccount({
+        email,
+        displayName: accountDisplayNameDraft.trim() || undefined,
+        isPrimary: accountIsPrimaryDraft,
+      });
+      if (created) {
+        accountEmailDraft = '';
+        accountDisplayNameDraft = '';
+        accountIsPrimaryDraft = false;
+      } else {
+        accountFormError = appStore.errorBanner ?? d.errors.saveFailed;
+      }
+    } finally {
+      accountAdding = false;
+    }
+  }
+
   function syncIssueTargetLabel(issue: SyncIssueDto): string {
     if (issue.scope === 'calendar') {
       return appStore.calendars.find((c) => c.id === issue.targetId)?.summary ?? issue.targetId;
@@ -217,17 +281,144 @@
   </div>
 
   <div class="flex-1 space-y-6 overflow-y-auto px-5 py-4 text-[13px]">
-    <!-- 1. Google Account -->
-    <section class="space-y-2.5">
+    <!-- 1. Google Accounts -->
+    <section class="space-y-3">
       <h3 class="flex items-center gap-2 text-[14px] font-semibold" style="color: var(--text-primary);">
         <UserCheck size={16} style="color: var(--accent);" />
-        <span>{d.settings.accountSection}</span>
+        <span>{d.settings.accountsSection}</span>
       </h3>
+
+      <div
+        class="space-y-3 rounded-xl border p-3.5"
+        style="background-color: var(--bg-surface); border-color: var(--border-grid);"
+      >
+        {#if appStore.accounts.length === 0}
+          <p class="text-[12px]" style="color: var(--text-muted);">
+            {d.settings.accountsEmpty}
+          </p>
+        {:else}
+          <div class="space-y-2" role="list" aria-label={d.settings.accountsSection}>
+            {#each appStore.accounts as account (account.id)}
+              {@const statusLabel = accountStatusLabel(d, account.status)}
+              {@const statusColors = accountStatusColors(account.status)}
+              <div
+                class="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2"
+                style="background-color: var(--bg-surface); border-color: var(--border-subtle);"
+              >
+                <div class="min-w-0 flex flex-col">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="truncate text-[13px] font-medium" style="color: var(--text-primary);">
+                      {account.accountEmail}
+                    </span>
+                    {#if account.isPrimary}
+                      <span
+                        class="rounded-full border px-2 py-0.5 text-[10.5px] font-medium"
+                        style="background-color: var(--accent-container); border-color: var(--border-subtle); color: var(--on-accent-container);"
+                      >
+                        {d.settings.accountPrimaryBadge}
+                      </span>
+                    {/if}
+                    <span
+                      class="rounded-full border px-2 py-0.5 text-[10.5px] font-medium"
+                      style={statusColors}
+                    >
+                      {statusLabel}
+                    </span>
+                  </div>
+                  {#if account.displayName}
+                    <span class="text-[11px]" style="color: var(--text-secondary);">
+                      {account.displayName}
+                    </span>
+                  {/if}
+                </div>
+                <button
+                  type="button"
+                  onclick={() => onRemoveAccount(account)}
+                  aria-label={fmt(d.settings.accountRemoveLabel, { email: account.accountEmail })}
+                  class="gm3-pressable gm3-hover-surface rounded-full border px-2.5 py-1 text-[12px]"
+                  style="border-color: var(--danger-border); color: var(--danger);"
+                >
+                  <span>{d.settings.accountRemoveButton}</span>
+                </button>
+              </div>
+            {/each}
+          </div>
+        {/if}
+
+        <div
+          class="space-y-2 rounded-xl border p-2.5"
+          style="background-color: var(--bg-elevated); border-color: var(--border-grid);"
+        >
+          <div class="flex items-center gap-1.5 font-semibold" style="color: var(--text-secondary);">
+            <UserPlus size={13} class="shrink-0" style="color: var(--accent);" />
+            <span>{d.settings.accountAddButton}</span>
+          </div>
+          <form onsubmit={submitAddAccount} class="space-y-2">
+            <label class="block space-y-1">
+              <span class="block text-[12px] font-medium" style="color: var(--text-secondary);">
+                {d.settings.accountEmailLabel}
+              </span>
+              <input
+                type="email"
+                bind:value={accountEmailDraft}
+                placeholder={d.settings.accountEmailPlaceholder}
+                aria-label={d.settings.accountEmailLabel}
+                class="h-9 w-full rounded-lg border px-2.5 text-[13px]"
+                style="background-color: var(--bg-surface); border-color: var(--border-subtle); color: var(--text-primary);"
+              />
+            </label>
+            <label class="block space-y-1">
+              <span class="block text-[12px] font-medium" style="color: var(--text-secondary);">
+                {d.settings.accountDisplayNameLabel}
+              </span>
+              <input
+                type="text"
+                bind:value={accountDisplayNameDraft}
+                placeholder={d.settings.accountDisplayNamePlaceholder}
+                aria-label={d.settings.accountDisplayNameLabel}
+                class="h-9 w-full rounded-lg border px-2.5 text-[13px]"
+                style="background-color: var(--bg-surface); border-color: var(--border-subtle); color: var(--text-primary);"
+              />
+            </label>
+            <label class="flex items-center gap-2.5 text-[13px]">
+              <input
+                type="checkbox"
+                checked={accountIsPrimaryDraft}
+                onchange={(e) => (accountIsPrimaryDraft = e.currentTarget.checked)}
+                aria-label={d.settings.accountPrimaryLabel}
+              />
+              <span style="color: var(--text-primary);">{d.settings.accountPrimaryLabel}</span>
+            </label>
+            {#if accountFormError}
+              <div
+                role="alert"
+                class="rounded-xl border px-3 py-2 text-[12px]"
+                style="background-color: var(--danger-bg); border-color: var(--danger-border); color: var(--danger);"
+              >
+                {accountFormError}
+              </div>
+            {/if}
+            <button
+              type="submit"
+              disabled={accountAdding}
+              class="gm3-pressable gm3-hover-surface inline-flex items-center gap-2 rounded-full border px-4 py-1.5 text-[12px] font-medium disabled:opacity-45"
+              style="border-color: var(--border-subtle); background-color: var(--bg-surface); color: var(--text-primary);"
+            >
+              <Plus size={13} />
+              <span>{accountAdding ? d.common.loading : d.settings.accountAddButton}</span>
+            </button>
+          </form>
+        </div>
+      </div>
 
       <div
         class="rounded-xl border p-3.5"
         style="background-color: var(--bg-surface); border-color: var(--border-grid);"
       >
+        <div class="flex items-center gap-1.5 font-semibold" style="color: var(--text-secondary);">
+          <UserCheck size={13} class="shrink-0" style="color: var(--accent);" />
+          <span>{d.settings.accountSection}</span>
+        </div>
         {#if appStore.oauth.state === 'connected'}
           <div class="space-y-2">
             <div class="flex items-center justify-between gap-2">

@@ -1,5 +1,7 @@
 import { events as tauriEvents, ipc } from '../ipc';
 import type {
+  AccountDto,
+  AddAccountInput,
   AnimationMode,
   AppError,
   AppSettings,
@@ -39,6 +41,7 @@ import {
   backupExportSummary,
   backupInspectSummary,
   backupRestoreSummary,
+  fmt,
   getMonthGridDates,
   getWeekDates,
   i18n,
@@ -195,6 +198,7 @@ class CalendarAppStore {
   settings = $state<AppSettings>({ ...DEFAULT_SETTINGS });
   calendars = $state<CalendarRecord[]>([]);
   taskLists = $state<TaskListRecord[]>([]);
+  accounts = $state<AccountDto[]>([]);
   activeTaskListId = $state<string>('');
   tasks = $state<TaskRecord[]>([]);
   events = $state<EventInstance[]>([]);
@@ -345,6 +349,7 @@ class CalendarAppStore {
             this.refreshSyncLogLines(),
             this.refreshObsidian(),
             this.refreshBusyRanges(),
+            this.refreshAccounts(),
           ]);
         } else if (mode === 'popover') {
           await this.refreshUpNext();
@@ -393,6 +398,9 @@ class CalendarAppStore {
     const un1 = await tauriEvents.onDataChanged(async (payload) => {
       const scopes = payload.scopes;
       const all = scopes.includes('all');
+      if (all || scopes.includes('accounts')) {
+        await this.refreshAccounts();
+      }
       if (
         all ||
         scopes.includes('calendars') ||
@@ -702,6 +710,18 @@ class CalendarAppStore {
     }
   }
 
+  async refreshAccounts(): Promise<void> {
+    if (!isTauriRuntime()) {
+      this.accounts = [];
+      return;
+    }
+    try {
+      this.accounts = await ipc.listAccounts();
+    } catch {
+      // non-fatal
+    }
+  }
+
   async refreshEventTemplates(): Promise<void> {
     if (!isTauriRuntime()) {
       this.eventTemplates = [];
@@ -861,6 +881,37 @@ class CalendarAppStore {
     } catch (err) {
       this.errorBanner = extractErrorMessage(err, i18n.dict.errors.saveFailed);
       return null;
+    }
+  }
+
+  async addAccount(input: AddAccountInput): Promise<AccountDto | null> {
+    if (!isTauriRuntime()) return null;
+    try {
+      const created = await ipc.addAccount(input);
+      if (this.accounts.some((a) => a.id === created.id)) {
+        this.accounts = this.accounts.map((a) => (a.id === created.id ? created : a));
+      } else {
+        this.accounts = [...this.accounts, created];
+      }
+      this.showToast(fmt(i18n.dict.settings.accountAddedToast, { email: created.accountEmail }));
+      return created;
+    } catch (err) {
+      this.errorBanner = extractErrorMessage(err, i18n.dict.errors.saveFailed);
+      return null;
+    }
+  }
+
+  async removeAccount(accountId: string): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    try {
+      const email = this.accounts.find((a) => a.id === accountId)?.accountEmail ?? accountId;
+      await ipc.removeAccount({ accountId });
+      this.accounts = this.accounts.filter((a) => a.id !== accountId);
+      this.showToast(fmt(i18n.dict.settings.accountRemovedToast, { email }));
+      return true;
+    } catch (err) {
+      this.errorBanner = extractErrorMessage(err, i18n.dict.errors.saveFailed);
+      return false;
     }
   }
 
@@ -1267,6 +1318,7 @@ class CalendarAppStore {
         this.refreshObsidian(),
         this.refreshBusyRanges(),
         this.refreshEventTemplates(),
+        this.refreshAccounts(),
       ]);
     } catch (err) {
       this.errorBanner = extractErrorMessage(err, i18n.dict.errors.loadFailed);

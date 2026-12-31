@@ -169,6 +169,27 @@ export interface AppSettings {
   logWindow: boolean;
 }
 
+export type AccountStatus = 'connected' | 'reauth' | 'error' | 'offline' | 'revoked';
+
+export interface AccountDto {
+  id: string;
+  provider: string;
+  accountEmail: string;
+  displayName: string | null;
+  isPrimary: boolean;
+  status: AccountStatus;
+  createdAt: string;
+  updatedAt: string;
+  revokedAt: string | null;
+}
+
+export interface AddAccountInput {
+  email: string;
+  provider?: string;
+  displayName?: string;
+  isPrimary?: boolean;
+}
+
 export interface OAuthStatusDto {
   state: 'disconnected' | 'connecting' | 'connected' | 'expired';
   accountEmail: string | null;
@@ -375,7 +396,7 @@ export interface BackupInspect {
 }
 
 export interface DataChangedPayload {
-  scopes: ('calendars' | 'events' | 'tasks' | 'all')[];
+  scopes: ('accounts' | 'calendars' | 'events' | 'tasks' | 'all')[];
   reason: string;
 }
 

@@ -13,6 +13,7 @@ import { getDict } from './locales/helpers';
 import type { Language } from './types';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import accountDeleteDialogSrc from '../components/AccountDeleteDialog.svelte?raw';
 import backupRestoreDialogSrc from '../components/BackupRestoreDialog.svelte?raw';
 import calendarDeleteDialogSrc from '../components/CalendarDeleteDialog.svelte?raw';
 import calendarFormModalSrc from '../components/CalendarFormModal.svelte?raw';
@@ -100,6 +101,7 @@ describe('GM3 dialog CSS contract', () => {
 
 describe('GM3 dialog chrome coverage', () => {
   const dialogSources: Array<[string, string]> = [
+    ['AccountDeleteDialog.svelte', accountDeleteDialogSrc],
     ['BackupRestoreDialog.svelte', backupRestoreDialogSrc],
     ['CalendarDeleteDialog.svelte', calendarDeleteDialogSrc],
     ['CalendarFormModal.svelte', calendarFormModalSrc],
@@ -126,6 +128,7 @@ describe('GM3 dialog chrome coverage', () => {
   it('ICS import is dismissible on backdrop click while blocking confirms ignore it', () => {
     expect(icsImportModalSrc).toContain('modalBackdropClickOnBackdrop');
     const destructive: Array<[string, string]> = [
+      ['AccountDeleteDialog.svelte', accountDeleteDialogSrc],
       ['BackupRestoreDialog.svelte', backupRestoreDialogSrc],
       ['CalendarDeleteDialog.svelte', calendarDeleteDialogSrc],
       ['MakeOneOffDialog.svelte', makeOneOffDialogSrc],
