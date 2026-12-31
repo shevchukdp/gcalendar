@@ -106,6 +106,96 @@ impl Provenance {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccountStatus {
+    Connected,
+    Reauth,
+    Error,
+    Offline,
+    Revoked,
+}
+
+impl AccountStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Connected => "connected",
+            Self::Reauth => "reauth",
+            Self::Error => "error",
+            Self::Offline => "offline",
+            Self::Revoked => "revoked",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "connected" => Self::Connected,
+            "reauth" => Self::Reauth,
+            "error" => Self::Error,
+            "offline" => Self::Offline,
+            _ => Self::Revoked,
+        }
+    }
+}
+
+/// Persisted account row (schema V6 `accounts` table).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountRecord {
+    pub id: String,
+    pub provider: String,
+    pub account_email: String,
+    pub display_name: Option<String>,
+    pub is_primary: bool,
+    pub status: AccountStatus,
+    pub created_at: String,
+    pub updated_at: String,
+    pub revoked_at: Option<String>,
+}
+
+/// IPC-facing account projection returned by the Tauri account commands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountDto {
+    pub id: String,
+    pub provider: String,
+    pub account_email: String,
+    pub display_name: Option<String>,
+    pub is_primary: bool,
+    pub status: AccountStatus,
+    pub created_at: String,
+    pub updated_at: String,
+    pub revoked_at: Option<String>,
+}
+
+impl From<AccountRecord> for AccountDto {
+    fn from(a: AccountRecord) -> Self {
+        Self {
+            id: a.id,
+            provider: a.provider,
+            account_email: a.account_email,
+            display_name: a.display_name,
+            is_primary: a.is_primary,
+            status: a.status,
+            created_at: a.created_at,
+            updated_at: a.updated_at,
+            revoked_at: a.revoked_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddAccountInput {
+    pub email: String,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AccessRole {
     Owner,

@@ -3,8 +3,9 @@ use chrono_tz::Tz;
 
 use crate::db::Db;
 use crate::models::{
-    AccessRole, AppError, Attendee, CalendarRecord, EventRecord, EventStatus, Provenance,
-    ReminderMethod, ReminderRule, RsvpStatus, TaskListRecord, TaskRecord, TaskStatus,
+    AccessRole, AccountRecord, AccountStatus, AppError, Attendee, CalendarRecord, EventRecord,
+    EventStatus, Provenance, ReminderMethod, ReminderRule, RsvpStatus, TaskListRecord, TaskRecord,
+    TaskStatus,
 };
 
 fn local_to_utc_iso(tz: Tz, date: NaiveDate, hour: u32, min: u32) -> String {
@@ -54,6 +55,18 @@ pub fn ensure_demo_seed_if_empty(db: &Db, now: DateTime<Utc>) -> Result<bool, Ap
     let tomorrow = today + Duration::days(1);
     let day_after = today + Duration::days(2);
     let now_iso = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+
+    db.upsert_account(&AccountRecord {
+        id: "local".to_string(),
+        provider: "local".to_string(),
+        account_email: "local".to_string(),
+        display_name: None,
+        is_primary: false,
+        status: AccountStatus::Connected,
+        created_at: now_iso.clone(),
+        updated_at: now_iso.clone(),
+        revoked_at: None,
+    })?;
 
     let calendars = vec![
         CalendarRecord {

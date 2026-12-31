@@ -1,8 +1,8 @@
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{params, Connection, TransactionBehavior};
 
 use crate::models::AppError;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 5;
+pub const CURRENT_SCHEMA_VERSION: i32 = 6;
 
 const MIGRATION_V1_SQL: &str = r#"
 -- 1. Calendars (sub-calendars with independent Google default reminders + local all-day defaults)
@@ -294,6 +294,131 @@ CREATE TABLE IF NOT EXISTS sync_log_lines (
 );
 "#;
 
+/// V6: multi-account foundation. Accounts table plus an `account_id` on every
+/// account-scoped table. The legacy backfill is provenance-aware: rows with
+/// `google` provenance are attached to the seeded `google-1` account, while
+/// demo/local rows stay on the seeded `local` account.
+const MIGRATION_V6_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS accounts (
+    id            TEXT PRIMARY KEY,
+    provider      TEXT NOT NULL DEFAULT 'google',
+    account_email TEXT NOT NULL,
+    display_name  TEXT,
+    is_primary    INTEGER NOT NULL DEFAULT 0,
+    status        TEXT NOT NULL DEFAULT 'connected'
+                  CHECK(status IN ('connected','reauth','error','offline','revoked')),
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    revoked_at    TEXT
+);
+
+ALTER TABLE calendars ADD COLUMN account_id TEXT NOT NULL DEFAULT 'local';
+ALTER TABLE events ADD COLUMN account_id TEXT NOT NULL DEFAULT 'local';
+ALTER TABLE task_lists ADD COLUMN account_id TEXT NOT NULL DEFAULT 'local';
+ALTER TABLE tasks ADD COLUMN account_id TEXT NOT NULL DEFAULT 'local';
+ALTER TABLE sync_queue ADD COLUMN account_id TEXT NOT NULL DEFAULT 'local';
+ALTER TABLE sync_conflicts ADD COLUMN account_id TEXT NOT NULL DEFAULT 'local';
+ALTER TABLE fired_reminders ADD COLUMN account_id TEXT NOT NULL DEFAULT 'local';
+ALTER TABLE sync_issues ADD COLUMN account_id TEXT NOT NULL DEFAULT 'local';
+"#;
+
+/// Seed the default accounts and provenance-aware legacy ownership. Safe to
+/// call on both fresh/legacy schema migration and restore of an account-less
+/// backup: existing accounts are preserved and existing rows keep their data.
+pub(crate) fn seed_and_backfill_accounts(conn: &Connection) -> Result<(), AppError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO accounts(
+            id, provider, account_email, display_name, is_primary, status,
+            created_at, updated_at, revoked_at
+         ) VALUES ('local', 'local', 'local', NULL, 0, 'connected',
+                   '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z', NULL)",
+        [],
+    )?;
+
+    let mut has_google = false;
+    for table in ["calendars", "events", "task_lists", "tasks"] {
+        let count: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE provenance = 'google'"),
+            [],
+            |row| row.get(0),
+        )?;
+        if count > 0 {
+            has_google = true;
+            break;
+        }
+    }
+
+    if has_google {
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        conn.execute(
+            "INSERT OR IGNORE INTO accounts(
+                id, provider, account_email, display_name, is_primary, status,
+                created_at, updated_at, revoked_at
+             ) VALUES ('google-1', 'google', 'google', NULL, 1, 'connected',
+                       ?1, ?1, NULL)",
+            params![now],
+        )?;
+        conn.execute(
+            "UPDATE calendars SET account_id = 'google-1' WHERE provenance = 'google'",
+            [],
+        )?;
+        conn.execute(
+            "UPDATE events SET account_id = 'google-1'
+             WHERE provenance = 'google'
+                OR calendar_id IN (SELECT id FROM calendars WHERE provenance = 'google')",
+            [],
+        )?;
+        conn.execute(
+            "UPDATE task_lists SET account_id = 'google-1' WHERE provenance = 'google'",
+            [],
+        )?;
+        conn.execute(
+            "UPDATE tasks SET account_id = 'google-1'
+             WHERE provenance = 'google'
+                OR task_list_id IN (SELECT id FROM task_lists WHERE provenance = 'google')",
+            [],
+        )?;
+    }
+
+    conn.execute(
+        "UPDATE sync_queue SET account_id = COALESCE(
+            CASE entity_type
+                WHEN 'calendar' THEN (SELECT account_id FROM calendars WHERE id = sync_queue.entity_id)
+                WHEN 'event' THEN (SELECT account_id FROM events WHERE id = sync_queue.entity_id)
+                WHEN 'task' THEN (SELECT account_id FROM tasks WHERE id = sync_queue.entity_id)
+                WHEN 'task_list' THEN (SELECT account_id FROM task_lists WHERE id = sync_queue.entity_id)
+                ELSE NULL
+            END, 'local')",
+        [],
+    )?;
+    conn.execute(
+        "UPDATE sync_conflicts SET account_id = COALESCE(
+            CASE entity_type
+                WHEN 'calendar' THEN (SELECT account_id FROM calendars WHERE id = sync_conflicts.entity_id)
+                WHEN 'task' THEN (SELECT account_id FROM tasks WHERE id = sync_conflicts.entity_id)
+                ELSE (SELECT account_id FROM events WHERE id = sync_conflicts.entity_id)
+            END, 'local')",
+        [],
+    )?;
+    conn.execute(
+        "UPDATE fired_reminders SET account_id = COALESCE(
+            (SELECT account_id FROM events WHERE id = fired_reminders.event_id), 'local')",
+        [],
+    )?;
+    let issue_fallback = if has_google { "google-1" } else { "local" };
+    conn.execute(
+        "UPDATE sync_issues SET account_id = COALESCE(
+            CASE scope
+                WHEN 'calendar' THEN (SELECT account_id FROM calendars WHERE id = sync_issues.target_id)
+                WHEN 'task_list' THEN (SELECT account_id FROM task_lists WHERE id = sync_issues.target_id)
+                ELSE NULL
+            END, ?1)",
+        params![issue_fallback],
+    )?;
+
+    Ok(())
+}
+
 pub fn configure_connection(conn: &Connection) -> Result<(), AppError> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -314,6 +439,8 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), AppError> {
         tx.execute_batch(MIGRATION_V3_SQL)?;
         tx.execute_batch(MIGRATION_V4_SQL)?;
         tx.execute_batch(MIGRATION_V5_SQL)?;
+        tx.execute_batch(MIGRATION_V6_SQL)?;
+        seed_and_backfill_accounts(&tx)?;
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
         tx.commit()?;
     }

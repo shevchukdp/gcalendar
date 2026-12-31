@@ -7,7 +7,7 @@ use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
 
-use crate::db::{NewSyncQueueOp, SyncQueueAction, SyncQueueEntity};
+use crate::db::{Db, NewSyncQueueOp, SyncQueueAction, SyncQueueEntity};
 use crate::google::auth::{
     clear_oauth_tokens, load_oauth_status, load_oauth_tokens, run_loopback_pkce_flow,
     save_client_credentials, KeyringStore,
@@ -27,7 +27,8 @@ use crate::ics;
 use crate::obsidian::{self, ObsidianStatusDto};
 use crate::models::{
     auto_contrast_foreground, normalize_transparency, normalize_visibility,
-    resolve_calendar_color, AccessRole, AppError, AppSettings, AppSettingsPatch, Attendee,
+    resolve_calendar_color, AccessRole, AccountDto, AccountRecord, AccountStatus,
+    AddAccountInput, AppError, AppSettings, AppSettingsPatch, Attendee,
     BackupInspect, BackupSummary, BootstrapStateDto, BusyRangeDto, CalendarRecord,
     CreateCalendarInput, CreateEventInput, CreateTaskInput, DataChangedPayload, DiscardResultDto,
     EditScope, EventInstance, EventRecord, EventStatus, EventTemplateDto, FtsSearchResult,
@@ -44,6 +45,56 @@ use crate::state::{AppState, DesktopSignal, SyncSignal};
 
 fn now_utc_iso() -> String {
     Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+fn mint_account_id() -> String {
+    format!("acc-{}", Utc::now().timestamp_nanos_opt().unwrap_or_default())
+}
+
+fn list_accounts_impl(db: &Db) -> Result<Vec<AccountDto>, AppError> {
+    let accounts = db.list_accounts()?;
+    Ok(accounts.into_iter().map(AccountDto::from).collect())
+}
+
+fn add_account_impl(
+    db: &Db,
+    input: &AddAccountInput,
+    now: &str,
+) -> Result<AccountDto, AppError> {
+    let email = input.email.trim();
+    if email.is_empty() {
+        return Err(AppError::validation("Account email is required"));
+    }
+    let provider = input
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("google")
+        .to_string();
+    let display_name = input
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let record = AccountRecord {
+        id: mint_account_id(),
+        provider,
+        account_email: email.to_string(),
+        display_name,
+        is_primary: input.is_primary,
+        status: AccountStatus::Connected,
+        created_at: now.to_string(),
+        updated_at: now.to_string(),
+        revoked_at: None,
+    };
+    db.upsert_account(&record)?;
+    Ok(AccountDto::from(record))
+}
+
+fn remove_account_impl(db: &Db, account_id: &str) -> Result<(), AppError> {
+    db.remove_account(account_id)
 }
 
 fn emit_data_changed(app: &AppHandle, scopes: &[&str], reason: &str) {
@@ -1009,6 +1060,40 @@ pub async fn update_settings(
 }
 
 #[tauri::command]
+pub async fn list_accounts(state: State<'_, AppState>) -> Result<Vec<AccountDto>, AppError> {
+    list_accounts_impl(&state.db)
+}
+
+#[tauri::command]
+pub async fn add_account(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: AddAccountInput,
+) -> Result<AccountDto, AppError> {
+    let now = now_utc_iso();
+    let dto = add_account_impl(&state.db, &input, &now)?;
+    emit_data_changed(&app, &["accounts"], "add_account");
+    Ok(dto)
+}
+
+#[tauri::command]
+pub async fn remove_account(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<(), AppError> {
+    remove_account_impl(&state.db, &account_id)?;
+    emit_sync_status(&app, &state);
+    emit_data_changed(
+        &app,
+        &["accounts", "calendars", "events", "tasks"],
+        "remove_account",
+    );
+    let _ = state.desktop_tx.send(DesktopSignal::RefreshTaskbarAndReminders);
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn obsidian_status(state: State<'_, AppState>) -> Result<ObsidianStatusDto, AppError> {
     let settings = state.db.get_settings()?;
     Ok(state.obsidian.status(settings.obsidian_enabled))
@@ -1507,4 +1592,79 @@ pub async fn discard_local_data(
     emit_data_changed(&app, &["all"], "discard_local_data");
     let _ = state.desktop_tx.send(DesktopSignal::RefreshTaskbarAndReminders);
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_account_input_accepts_camel_case_trims_and_returns_dto() {
+        let input: AddAccountInput = serde_json::from_value(json!({
+            "email": "  me@example.com  ",
+            "provider": "  google  ",
+            "displayName": "  Me  ",
+            "isPrimary": true
+        }))
+        .unwrap();
+        let db = Db::open_in_memory().unwrap();
+        let dto = add_account_impl(&db, &input, "2026-12-31T20:00:00Z").unwrap();
+        assert!(dto.id.starts_with("acc-"));
+        assert_eq!(dto.provider, "google");
+        assert_eq!(dto.account_email, "me@example.com");
+        assert_eq!(dto.display_name.as_deref(), Some("Me"));
+        assert!(dto.is_primary);
+        assert_eq!(dto.status, AccountStatus::Connected);
+        let value = serde_json::to_value(&dto).unwrap();
+        assert_eq!(value["accountEmail"], "me@example.com");
+        assert_eq!(value["displayName"], "Me");
+        assert_eq!(value["isPrimary"], true);
+        assert_eq!(value["status"], "connected");
+        let listed = list_accounts_impl(&db).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().any(|a| a.id == dto.id && a.account_email == "me@example.com"));
+        assert!(listed.iter().any(|a| a.id == "local"));
+    }
+
+    #[test]
+    fn add_account_input_defaults_provider_and_rejects_blank_email() {
+        let input: AddAccountInput = serde_json::from_value(json!({
+            "email": "user@example.com",
+            "displayName": "   ",
+            "isPrimary": false
+        }))
+        .unwrap();
+        let db = Db::open_in_memory().unwrap();
+        let dto = add_account_impl(&db, &input, "2026-12-31T20:00:00Z").unwrap();
+        assert_eq!(dto.provider, "google");
+        assert!(dto.display_name.is_none());
+        assert!(!dto.is_primary);
+
+        let blank = AddAccountInput {
+            email: "   ".into(),
+            provider: Some("google".into()),
+            display_name: None,
+            is_primary: false,
+        };
+        let err = add_account_impl(&db, &blank, "2026-12-31T20:00:00Z").unwrap_err();
+        assert_eq!(err.code, crate::models::AppErrorCode::Validation);
+        assert_eq!(err.message, "Account email is required");
+    }
+
+    #[test]
+    fn remove_account_impl_removes_added_account_and_keeps_defaults() {
+        let db = Db::open_in_memory().unwrap();
+        let input = AddAccountInput {
+            email: "remove-me@example.com".into(),
+            provider: Some("google".into()),
+            display_name: Some("Remove Me".into()),
+            is_primary: false,
+        };
+        let dto = add_account_impl(&db, &input, "2026-12-31T20:00:00Z").unwrap();
+        remove_account_impl(&db, &dto.id).unwrap();
+        let listed = list_accounts_impl(&db).unwrap();
+        assert!(listed.iter().all(|a| a.id != dto.id));
+        assert!(listed.iter().any(|a| a.id == "local"));
+        remove_account_impl(&db, "unknown-account").unwrap();
+    }
 }

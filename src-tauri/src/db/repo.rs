@@ -8,10 +8,10 @@ use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::db::migrations::CURRENT_SCHEMA_VERSION;
+use crate::db::migrations::{seed_and_backfill_accounts, CURRENT_SCHEMA_VERSION};
 use crate::db::{sanitize_fts_query, Db};
 use crate::models::{
-    AccessRole, AppError, AppSettings, Attendee, BackupInspect, BackupSummary, CalendarRecord,
+    AccessRole, AccountRecord, AccountStatus, AppError, AppSettings, Attendee, BackupInspect, BackupSummary, CalendarRecord,
     ConflictEntityType, ConflictStatus, EditScope, EventRecord, EventStatus, EventTemplateDto,
     FtsSearchResult, MigrationResultDto, Provenance, ReminderRule, RestoreSummary, RsvpStatus,
     SavedSearchDto, SendUpdates, SnoozedReminderRecord, SyncConflictDto, SyncIssueDto,
@@ -264,6 +264,21 @@ fn map_task_row(row: &Row<'_>) -> rusqlite::Result<TaskRecord> {
     })
 }
 
+fn map_account_row(row: &Row<'_>) -> rusqlite::Result<AccountRecord> {
+    let status_str: String = row.get("status")?;
+    Ok(AccountRecord {
+        id: row.get("id")?,
+        provider: row.get("provider")?,
+        account_email: row.get("account_email")?,
+        display_name: row.get("display_name")?,
+        is_primary: row.get::<_, i64>("is_primary")? != 0,
+        status: AccountStatus::from_db(&status_str),
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+        revoked_at: row.get("revoked_at")?,
+    })
+}
+
 fn map_sync_queue_row(row: &Row<'_>) -> rusqlite::Result<SyncQueueOp> {
     let entity_type: String = row.get("entity_type")?;
     let action: String = row.get("action")?;
@@ -369,6 +384,7 @@ fn resolve_remapped_id(lock: &Arc<Mutex<HashMap<String, String>>>, id: &str) -> 
 /// virtual tables (`events_fts` / `tasks_fts`) are derived indexes rebuilt on
 /// restore and are never stored in the file.
 const BACKUP_TABLES: &[&str] = &[
+    "accounts",
     "calendars",
     "events",
     "fired_reminders",
@@ -400,6 +416,7 @@ const RESTORE_DELETE_ORDER: &[&str] = &[
     "saved_searches",
     "event_templates",
     "sync_log_lines",
+    "accounts",
 ];
 
 /// 0.24.0 overlay: persisted sync-log ring capacity (oldest lines dropped).
@@ -623,6 +640,95 @@ impl Db {
     }
 
     // -------------------------------------------------------------------------
+    // Accounts (schema V6 multi-account foundation)
+    // -------------------------------------------------------------------------
+
+    pub fn list_accounts(&self) -> Result<Vec<AccountRecord>, AppError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT * FROM accounts ORDER BY is_primary DESC, created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], map_account_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_account(&self, account: &AccountRecord) -> Result<(), AppError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO accounts(
+                id, provider, account_email, display_name, is_primary, status,
+                created_at, updated_at, revoked_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                provider = excluded.provider,
+                account_email = excluded.account_email,
+                display_name = excluded.display_name,
+                is_primary = excluded.is_primary,
+                status = excluded.status,
+                updated_at = excluded.updated_at,
+                revoked_at = excluded.revoked_at",
+            params![
+                account.id,
+                account.provider,
+                account.account_email,
+                account.display_name,
+                i64::from(account.is_primary),
+                account.status.as_str(),
+                account.created_at,
+                account.updated_at,
+                account.revoked_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Atomically remove an account and cascade every account-scoped row:
+    /// reminders/snoozes, queue, conflicts, sync issues, tasks, task lists,
+    /// events and calendars. Rows of other accounts stay untouched.
+    pub fn remove_account(&self, account_id: &str) -> Result<(), AppError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM snoozed_reminders
+             WHERE event_id IN (SELECT id FROM events WHERE account_id = ?1)",
+            params![account_id],
+        )?;
+        tx.execute(
+            "DELETE FROM fired_reminders WHERE account_id = ?1",
+            params![account_id],
+        )?;
+        tx.execute(
+            "DELETE FROM sync_queue WHERE account_id = ?1",
+            params![account_id],
+        )?;
+        tx.execute(
+            "DELETE FROM sync_conflicts WHERE account_id = ?1",
+            params![account_id],
+        )?;
+        tx.execute(
+            "DELETE FROM sync_issues WHERE account_id = ?1",
+            params![account_id],
+        )?;
+        tx.execute("DELETE FROM tasks WHERE account_id = ?1", params![account_id])?;
+        tx.execute(
+            "DELETE FROM task_lists WHERE account_id = ?1",
+            params![account_id],
+        )?;
+        tx.execute("DELETE FROM events WHERE account_id = ?1", params![account_id])?;
+        tx.execute(
+            "DELETE FROM calendars WHERE account_id = ?1",
+            params![account_id],
+        )?;
+        tx.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
     // 0.5.3 overlay: versioned JSON backup / restore
     // -------------------------------------------------------------------------
 
@@ -731,6 +837,14 @@ impl Db {
                     name.clone(),
                     restore_table(&tx, name, cols, col_types, rows)?,
                 );
+            }
+            let accounts_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM accounts",
+                [],
+                |r| r.get(0),
+            )?;
+            if accounts_count == 0 {
+                seed_and_backfill_accounts(&tx)?;
             }
             tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
             tx.commit()?;
