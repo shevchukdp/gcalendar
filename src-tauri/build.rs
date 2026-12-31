@@ -28,6 +28,19 @@ fn main() {
             }
         }
     }
+    // Windows builds copy the real deskband11lib.dll produced by the Windows-only
+    // dependency build script. Linux/macOS builds never compile that dependency,
+    // so create an empty placeholder to satisfy tauri-build resource validation.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
+            let res_dir = PathBuf::from(manifest_dir).join("resources");
+            let dst_dll = res_dir.join("deskband11lib.dll");
+            if !dst_dll.is_file() {
+                let _ = fs::create_dir_all(&res_dir);
+                let _ = fs::write(&dst_dll, b"");
+            }
+        }
+    }
     println!("cargo:rerun-if-changed=resources/deskband11lib.dll");
     tauri_build::build()
 }
