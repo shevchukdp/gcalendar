@@ -1,8 +1,8 @@
-//! ICS (.ics) import/export overlay for Tempora's event store.
+//! ICS (.ics) import/export overlay for gcalendar event store.
 //!
 //! Parsing/export policy lives in `gcalendar_core::ics`; this module adapts
-//! Tempora's `EventRecord` / `EventInstance` rows to the core `Event` shape
-//! and applies Tempora's persistence + Google outbox semantics.
+//! gcalendar's `EventRecord` / `EventInstance` rows to the core `Event` shape
+//! and applies gcalendar's persistence + Google outbox semantics.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -45,7 +45,7 @@ fn parse_event_datetime(raw: &str, all_day: bool) -> Option<DateTime<Utc>> {
         })
 }
 
-fn core_status_to_tempora(status: CoreEventStatus) -> EventStatus {
+fn core_status_to_event(status: CoreEventStatus) -> EventStatus {
     match status {
         CoreEventStatus::Confirmed => EventStatus::Confirmed,
         CoreEventStatus::Tentative => EventStatus::Tentative,
@@ -53,7 +53,7 @@ fn core_status_to_tempora(status: CoreEventStatus) -> EventStatus {
     }
 }
 
-fn tempora_status_to_core(status: EventStatus) -> CoreEventStatus {
+fn event_status_to_core(status: EventStatus) -> CoreEventStatus {
     match status {
         EventStatus::Confirmed => CoreEventStatus::Confirmed,
         EventStatus::Tentative => CoreEventStatus::Tentative,
@@ -61,7 +61,7 @@ fn tempora_status_to_core(status: EventStatus) -> CoreEventStatus {
     }
 }
 
-fn visibility_to_tempora(v: CoreVisibility) -> String {
+fn visibility_to_row(v: CoreVisibility) -> String {
     match v {
         CoreVisibility::Default => "default".to_string(),
         CoreVisibility::Public => "public".to_string(),
@@ -181,8 +181,8 @@ fn draft_to_event_record(
         end_tz,
         is_all_day: e.all_day,
         color_id: e.color_id.map(|c| c.to_string()),
-        status: core_status_to_tempora(e.status),
-        visibility: visibility_to_tempora(e.visibility),
+        status: core_status_to_event(e.status),
+        visibility: visibility_to_row(e.visibility),
         transparency: "opaque".to_string(),
         rrule,
         exdate: e.exdates.clone(),
@@ -272,7 +272,7 @@ fn existing_core_events(db: &Db) -> Result<Vec<CoreEvent>, crate::models::AppErr
 }
 
 /// Parse one `.ics` document, dedup by UID against stored rows, validate every
-/// draft with Tempora's reminder rules, persist surviving rows, and queue a
+/// draft with gcalendar reminder rules, persist surviving rows, and queue a
 /// Google Create op for Google-backed target calendars. Returns localized-ready
 /// counts; warnings + UID duplicates count as skipped, validation rejects as
 /// failed.
@@ -418,7 +418,7 @@ fn instance_to_core_event(ev: &EventInstance) -> Option<CoreEvent> {
         attendees,
         organizer: organizers,
         conferences,
-        status: tempora_status_to_core(ev.status),
+        status: event_status_to_core(ev.status),
         visibility: visibility_to_core(&ev.visibility),
         color_id: ev
             .color_id

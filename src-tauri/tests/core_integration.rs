@@ -297,7 +297,7 @@ fn temp_backup_file(tag: &str) -> std::path::PathBuf {
 }
 
 #[test]
-fn backup_export_inspect_and_restore_roundtrip_all_tempora_tables() {
+fn backup_export_inspect_and_restore_roundtrip_all_gcalendar_tables() {
     let db = Db::open_in_memory().unwrap();
     let cal = sample_calendar("cal1", "Primary", vec![], vec![]);
     db.upsert_calendar(&cal).unwrap();
