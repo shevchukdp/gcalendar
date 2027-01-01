@@ -1,12 +1,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::db::{Db, NewSyncQueueOp, SyncQueueAction, SyncQueueEntity, SyncQueueOp, SyncQueueStatus};
@@ -15,7 +17,7 @@ use crate::google::auth::{
     KeyringStore, GOOGLE_TOKEN_ENDPOINT,
 };
 use crate::google::calendar_api::{
-    event_to_google_patch_json, ApiError, CalendarApiClient, CalendarListPatch,
+    event_to_google_patch_json, ApiError, CalendarApiClient, CalendarListPatch, EventSyncPage,
     GOOGLE_CALENDAR_API_BASE,
 };
 use crate::google::tasks_api::{TasksApiClient, GOOGLE_TASKS_API_BASE};
@@ -30,6 +32,14 @@ use crate::state::{AppState, DesktopSignal, SyncSignal};
 const BACKOFF_SECS: [i64; 5] = [10, 30, 120, 600, 1800];
 const POLL_INTERVAL_SECS: u64 = 180;
 const PULL_THROTTLE_SECS: i64 = 15;
+/// Max concurrent per-calendar / per-task-list fetch tasks during a pull.
+/// DB writes still happen sequentially after the fetch phase, in the
+/// original calendar/list order.
+pub const PULL_CONCURRENCY: usize = 4;
+/// How long a regular (non-forced) `list_calendar_list` metadata snapshot is
+/// considered fresh. Manual/oauth/os_wake/explicit-calendar-sync pulls and
+/// the first worker cycle always refresh.
+pub const CALENDAR_METADATA_TTL_SECS: i64 = 20 * 60;
 
 #[derive(Debug, Clone)]
 pub struct SyncEndpoints {
@@ -52,6 +62,179 @@ pub struct SyncEngine {
     pub db: Db,
     pub cal_api: CalendarApiClient,
     pub tasks_api: TasksApiClient,
+}
+
+/// Outcome of the events fetch for one calendar. The 410 Gone cursor-less
+/// retry happens inside the fetch task; the sync token is cleared later by
+/// the sequential apply phase (never inside a concurrent task).
+enum CalendarEventsFetch {
+    /// Events page fetched. `full_resync` is true when a Gone retry without a
+    /// sync token succeeded (caller must clear the stored token first).
+    Page { page: EventSyncPage, full_resync: bool },
+    /// Gone even after the cursor-less full resync: drop the local row.
+    Gone,
+}
+
+/// Fetch-phase result for one calendar. No DB writes happen here — the apply
+/// phase replays outcomes sequentially in the original calendar order.
+struct CalendarFetchOutcome {
+    index: usize,
+    cal: CalendarRecord,
+    events: Result<CalendarEventsFetch, ApiError>,
+    freebusy: Option<Result<Vec<(DateTime<Utc>, DateTime<Utc>)>, ApiError>>,
+}
+
+impl CalendarFetchOutcome {
+    fn auth_message(&self) -> Option<String> {
+        if let Err(ApiError::Unauthorized(m)) = &self.events {
+            return Some(m.clone());
+        }
+        if let Some(Err(ApiError::Unauthorized(m))) = &self.freebusy {
+            return Some(m.clone());
+        }
+        None
+    }
+}
+
+/// Fetch-phase result for one task list. DB writes happen later, in the
+/// sequential apply phase, in the original list order.
+struct TaskListFetchOutcome {
+    index: usize,
+    tl: crate::models::TaskListRecord,
+    tasks: Result<Vec<TaskRecord>, ApiError>,
+}
+
+impl TaskListFetchOutcome {
+    fn auth_message(&self) -> Option<String> {
+        if let Err(ApiError::Unauthorized(m)) = &self.tasks {
+            return Some(m.clone());
+        }
+        None
+    }
+}
+
+/// Fan out homogeneous futures with at most `PULL_CONCURRENCY` in flight
+/// (Semaphore + JoinSet). Outputs are returned in completion order; callers
+/// sort by their embedded `index`. When `abort_on(output)` fires (e.g. an
+/// Unauthorized response), all remaining tasks are aborted and their results
+/// discarded — the caller decides how to report the failure. Join errors
+/// other than our own cancellation (i.e. panics) are never swallowed: the
+/// remaining set is drained and surfaced as `Err(AppError::network(..))`.
+async fn collect_bounded<F>(
+    futures: Vec<F>,
+    abort_on: impl Fn(&F::Output) -> bool,
+) -> Result<Vec<F::Output>, AppError>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send,
+{
+    let semaphore = Arc::new(Semaphore::new(PULL_CONCURRENCY));
+    let mut set = JoinSet::new();
+    for fut in futures {
+        let sem = semaphore.clone();
+        set.spawn(async move {
+            let _permit = sem
+                .acquire_owned()
+                .await
+                .expect("pull concurrency semaphore closed");
+            fut.await
+        });
+    }
+    let mut out = Vec::with_capacity(set.len());
+    let mut aborted = false;
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(output) => {
+                if !aborted && abort_on(&output) {
+                    aborted = true;
+                    set.abort_all();
+                }
+                out.push(output);
+            }
+            Err(err) => {
+                if err.is_cancelled() {
+                    // We aborted this task ourselves — not a failure.
+                    continue;
+                }
+                set.abort_all();
+                while set.join_next().await.is_some() {}
+                return Err(AppError::network(format!(
+                    "sync fetch task failed to join: {err}"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Events fetch with the 410 Gone cursor-less retry, shared by the bounded
+/// fan-out. Never touches the DB.
+async fn fetch_calendar_events(
+    cal_api: &CalendarApiClient,
+    access_token: &str,
+    cal: &CalendarRecord,
+) -> Result<CalendarEventsFetch, ApiError> {
+    match cal_api
+        .list_events(access_token, &cal.id, &cal.time_zone, cal.sync_token.as_deref())
+        .await
+    {
+        Ok(page) => Ok(CalendarEventsFetch::Page {
+            page,
+            full_resync: false,
+        }),
+        Err(ApiError::Gone(_)) => {
+            match cal_api.list_events(access_token, &cal.id, &cal.time_zone, None).await {
+                Ok(page) => Ok(CalendarEventsFetch::Page {
+                    page,
+                    full_resync: true,
+                }),
+                Err(ApiError::Gone(_)) => Ok(CalendarEventsFetch::Gone),
+                Err(e) => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn fetch_calendar(
+    cal_api: CalendarApiClient,
+    access_token: String,
+    cal: CalendarRecord,
+    index: usize,
+    now: DateTime<Utc>,
+) -> CalendarFetchOutcome {
+    let events = fetch_calendar_events(&cal_api, &access_token, &cal).await;
+    let freebusy = if cal.access_role == AccessRole::FreeBusyReader {
+        let fb_max = now + ChronoDuration::days(7);
+        Some(cal_api.free_busy(&access_token, &cal.id, now, fb_max).await)
+    } else {
+        None
+    };
+    CalendarFetchOutcome {
+        index,
+        cal,
+        events,
+        freebusy,
+    }
+}
+
+/// Cadence decision for the `list_calendar_list` metadata snapshot.
+/// Regular interval polls (`force = false`) skip the full metadata fetch
+/// while the previous snapshot is younger than `CALENDAR_METADATA_TTL_SECS`;
+/// manual / oauth / os_wake / explicit calendar sync pulls and the first
+/// cycle always refresh.
+pub fn metadata_refresh_due(
+    last_refresh: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    force: bool,
+) -> bool {
+    if force {
+        return true;
+    }
+    match last_refresh {
+        Some(t) => (now - t).num_seconds() >= CALENDAR_METADATA_TTL_SECS,
+        None => true,
+    }
 }
 
 pub fn api_error_to_app_error(err: ApiError) -> AppError {
@@ -1416,85 +1599,123 @@ impl SyncEngine {
         }
     }
 
+    /// Standard pull: always refreshes the `list_calendar_list` metadata
+    /// snapshot. `SyncEngine::pull_all` keeps its historical behavior for
+    /// existing callers/tests; the sync worker uses
+    /// [`SyncEngine::pull_all_with_metadata_cadence`] to skip the metadata
+    /// fetch on regular interval polls while the snapshot is fresh.
     pub async fn pull_all(
         &self,
         access_token: &str,
         only_calendar_id: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<bool, AppError> {
+        self.pull_all_with_metadata_cadence(access_token, only_calendar_id, now, true)
+            .await
+    }
+
+    /// Pull with an explicit calendar-metadata cadence. When
+    /// `refresh_calendar_metadata` is false, the `list_calendar_list` fetch is
+    /// skipped and the locally stored calendar set (with its local
+    /// preferences and sync tokens) is used as-is. Events/freeBusy/tasks are
+    /// still pulled every call.
+    ///
+    /// Honest limitation: with the cadence active, a calendar created on the
+    /// remote only appears locally after `CALENDAR_METADATA_TTL_SECS` elapse
+    /// or on the next manual/forced sync; per-calendar Gone (404/410)
+    /// detection is unaffected and still runs every cycle.
+    pub async fn pull_all_with_metadata_cadence(
+        &self,
+        access_token: &str,
+        only_calendar_id: Option<&str>,
+        now: DateTime<Utc>,
+        refresh_calendar_metadata: bool,
+    ) -> Result<bool, AppError> {
         let mut any_changed = false;
 
-        // 1. Pull calendar list (preserving local preferences & sync tokens)
-        let remote_cals = self
-            .cal_api
-            .list_calendar_list(access_token)
-            .await
-            .map_err(api_error_to_app_error)?;
-        if upsert_remote_calendars_preserving_prefs(&self.db, remote_cals)? {
-            any_changed = true;
+        // 1. Pull calendar list (preserving local preferences & sync tokens),
+        //    unless the caller says the snapshot is fresh enough to reuse.
+        if refresh_calendar_metadata {
+            let remote_cals = self
+                .cal_api
+                .list_calendar_list(access_token)
+                .await
+                .map_err(api_error_to_app_error)?;
+            if upsert_remote_calendars_preserving_prefs(&self.db, remote_cals)? {
+                any_changed = true;
+            }
         }
 
-        // 2. Sync events ONLY for is_selected = true Google calendars (or specific lazy-synced calendar)
+        // 2. Sync events ONLY for is_selected = true Google calendars (or specific lazy-synced calendar).
+        //    Fetch phase: bounded parallel (PULL_CONCURRENCY). No DB writes happen here.
         let current_cals = self.db.list_calendars()?;
-        for cal in current_cals {
-            if cal.provenance != Provenance::Google || !cal.is_selected {
-                continue;
-            }
-            if let Some(target_id) = only_calendar_id {
-                if cal.id != target_id {
-                    continue;
-                }
-            }
+        let target_cals: Vec<CalendarRecord> = current_cals
+            .into_iter()
+            .filter(|cal| {
+                cal.provenance == Provenance::Google
+                    && cal.is_selected
+                    && only_calendar_id
+                        .map(|target_id| cal.id == target_id)
+                        .unwrap_or(true)
+            })
+            .collect();
 
-            let page_result = self
-                .cal_api
-                .list_events(
-                    access_token,
-                    &cal.id,
-                    &cal.time_zone,
-                    cal.sync_token.as_deref(),
-                )
-                .await;
-            let page = match page_result {
-                Ok(p) => p,
-                Err(ApiError::Unauthorized(m)) => return Err(AppError::auth(m)),
-                Err(ApiError::Gone(_)) => {
-                    self.db.set_calendar_sync_token(&cal.id, None)?;
-                    match self
-                        .cal_api
-                        .list_events(access_token, &cal.id, &cal.time_zone, None)
-                        .await
-                    {
-                        Ok(p) => p,
-                        Err(ApiError::Unauthorized(m)) => return Err(AppError::auth(m)),
-                        Err(ApiError::Gone(_)) => {
-                            // Even the cursor-less full resync cannot find the
-                            // calendar: it is gone on the remote (deleted or
-                            // suspended). Drop the local row and keep syncing
-                            // the rest of the account's calendars.
-                            let now_iso = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-                            if cal.is_primary {
-                                self.db.soft_delete_calendar(&cal.id, &now_iso)?;
-                            } else {
-                                self.db.delete_calendar_atomically(&cal.id)?;
-                            }
-                            let _ = self.db.clear_sync_issue(
-                                SyncIssueScope::Calendar,
-                                &cal.id,
-                            );
-                            continue;
-                        }
-                        Err(e) => {
-                            let msg = format!("calendar {}: {}", cal.id, e);
-                            let _ = self.db.record_sync_issue(
-                                SyncIssueScope::Calendar,
-                                &cal.id,
-                                &msg,
-                                now,
-                            );
-                            continue;
-                        }
+        let fetches: Vec<_> = target_cals
+            .into_iter()
+            .enumerate()
+            .map(|(index, cal)| {
+                let cal_api = self.cal_api.clone();
+                let token = access_token.to_string();
+                async move { fetch_calendar(cal_api, token, cal, index, now).await }
+            })
+            .collect();
+        let mut cal_outcomes = collect_bounded(fetches, |o: &CalendarFetchOutcome| {
+            o.auth_message().is_some()
+        })
+        .await?;
+        cal_outcomes.sort_by_key(|o| o.index);
+
+        // Auth errors win over everything: remaining fetch tasks were aborted
+        // inside collect_bounded, and no per-calendar DB writes happen for this
+        // phase. Lowest calendar index decides the reported message, which keeps
+        // the failure deterministic regardless of completion order.
+        if let Some(msg) = cal_outcomes.iter().find_map(CalendarFetchOutcome::auth_message) {
+            return Err(AppError::auth(msg));
+        }
+
+        // Apply phase: sequential, in the original calendar order — this keeps
+        // batch upserts, sync-token writes and sync-issue recording deterministic.
+        for outcome in cal_outcomes {
+            let cal = outcome.cal;
+            match outcome.events {
+                Ok(CalendarEventsFetch::Page { page, full_resync }) => {
+                    if full_resync {
+                        // Cursor-less resync after Gone: clear the stale token
+                        // before applying (mirrors the pre-concurrency behavior).
+                        self.db.set_calendar_sync_token(&cal.id, None)?;
                     }
+                    if apply_pulled_events_with_lww_check(&self.db, page.events, now)? {
+                        any_changed = true;
+                    }
+                    if let Some(next_token) = page.next_sync_token {
+                        self.db
+                            .set_calendar_sync_token(&cal.id, Some(&next_token))?;
+                    }
+                    let _ = self.db.clear_sync_issue(SyncIssueScope::Calendar, &cal.id);
+                }
+                Ok(CalendarEventsFetch::Gone) => {
+                    // Even the cursor-less full resync cannot find the calendar:
+                    // it is gone on the remote (deleted or suspended). Drop the
+                    // local row and keep syncing the rest of the account's calendars.
+                    let now_iso = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                    if cal.is_primary {
+                        self.db.soft_delete_calendar(&cal.id, &now_iso)?;
+                    } else {
+                        self.db.delete_calendar_atomically(&cal.id)?;
+                    }
+                    let _ = self
+                        .db
+                        .clear_sync_issue(SyncIssueScope::Calendar, &cal.id);
                 }
                 Err(e) => {
                     let msg = format!("calendar {}: {}", cal.id, e);
@@ -1504,27 +1725,17 @@ impl SyncEngine {
                         &msg,
                         now,
                     );
-                    continue;
                 }
-            };
-
-            if apply_pulled_events_with_lww_check(&self.db, page.events, now)? {
-                any_changed = true;
             }
-
-            if let Some(next_token) = page.next_sync_token {
-                self.db.set_calendar_sync_token(&cal.id, Some(&next_token))?;
-            }
-            let _ = self.db.clear_sync_issue(SyncIssueScope::Calendar, &cal.id);
 
             // Free/busy display (P35): freeBusyReader calendars pull their
             // busy intervals via POST /freeBusy (window: now -> now + 7 days,
             // UTC) and persist them in the settings kv row `busy:<cal.id>` as
-            // a JSON list of RFC3339 pairs. Auth errors propagate; other
-            // failures record a sync issue and continue with the next calendar.
-            if cal.access_role == AccessRole::FreeBusyReader {
-                let fb_max = now + ChronoDuration::days(7);
-                match self.cal_api.free_busy(access_token, &cal.id, now, fb_max).await {
+            // a JSON list of RFC3339 pairs. Auth errors were already handled
+            // above (batch aborted); other failures record a sync issue and
+            // continue with the next calendar.
+            if let Some(fb_result) = outcome.freebusy {
+                match fb_result {
                     Ok(busy) => {
                         let payload: Vec<(String, String)> = busy
                             .iter()
@@ -1540,7 +1751,10 @@ impl SyncEngine {
                         }
                         let _ = self.db.clear_sync_issue(SyncIssueScope::Calendar, &cal.id);
                     }
-                    Err(ApiError::Unauthorized(m)) => return Err(AppError::auth(m)),
+                    Err(ApiError::Unauthorized(m)) => {
+                        // Unreachable: auth outcomes abort the phase before apply.
+                        return Err(AppError::auth(m));
+                    }
                     Err(e) => {
                         let msg = format!("calendar {} freeBusy: {}", cal.id, e);
                         let _ = self.db.record_sync_issue(
@@ -1559,9 +1773,39 @@ impl SyncEngine {
             match self.tasks_api.list_task_lists(access_token).await {
                 Ok(lists) => {
                     let _ = self.db.clear_sync_issue(SyncIssueScope::Tasks, "tasks");
-                    for tl in lists {
-                        self.db.upsert_task_list(&tl)?;
-                        match self.tasks_api.list_tasks(access_token, &tl.id).await {
+                    for tl in &lists {
+                        self.db.upsert_task_list(tl)?;
+                    }
+                    // Fetch phase: bounded parallel per-list list_tasks. No DB
+                    // writes happen inside the fetches.
+                    let fetches: Vec<_> = lists
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, tl)| {
+                            let tasks_api = self.tasks_api.clone();
+                            let token = access_token.to_string();
+                            async move {
+                                let tasks = tasks_api.list_tasks(&token, &tl.id).await;
+                                TaskListFetchOutcome { index, tl, tasks }
+                            }
+                        })
+                        .collect();
+                    let mut tl_outcomes = collect_bounded(fetches, |o: &TaskListFetchOutcome| {
+                        o.auth_message().is_some()
+                    })
+                    .await?;
+                    tl_outcomes.sort_by_key(|o| o.index);
+
+                    if let Some(msg) =
+                        tl_outcomes.iter().find_map(TaskListFetchOutcome::auth_message)
+                    {
+                        return Err(AppError::auth(msg));
+                    }
+
+                    // Apply phase: sequential, in the original list order.
+                    for outcome in tl_outcomes {
+                        let tl = outcome.tl;
+                        match outcome.tasks {
                             Ok(tasks) => {
                                 let _ = self
                                     .db
@@ -1570,7 +1814,10 @@ impl SyncEngine {
                                     any_changed = true;
                                 }
                             }
-                            Err(ApiError::Unauthorized(m)) => return Err(AppError::auth(m)),
+                            Err(ApiError::Unauthorized(m)) => {
+                                // Unreachable: auth outcomes abort the phase before apply.
+                                return Err(AppError::auth(m));
+                            }
                             Err(e) => {
                                 let msg = format!("tasks list {}: {}", tl.id, e);
                                 let _ = self.db.record_sync_issue(
@@ -1823,10 +2070,15 @@ async fn run_cycle_once(
     token: &str,
     pull_cal_id: Option<Option<&str>>,
     now: DateTime<Utc>,
+    refresh_calendar_metadata: bool,
 ) -> Result<(FlushOutcome, bool), AppError> {
     let flush_outcome = engine.flush_queue_with_remaps(token, now).await?;
     let pulled = match pull_cal_id {
-        Some(cal_id) => engine.pull_all(token, cal_id, now).await?,
+        Some(cal_id) => {
+            engine
+                .pull_all_with_metadata_cadence(token, cal_id, now, refresh_calendar_metadata)
+                .await?
+        }
         None => false,
     };
     Ok((flush_outcome, pulled))
@@ -1849,6 +2101,9 @@ pub fn spawn_sync_worker(app: AppHandle, mut rx: UnboundedReceiver<SyncSignal>) 
         let _ = app.emit("gcal://sync-status", &initial_sync);
 
         let mut last_pull_at: Option<DateTime<Utc>> = None;
+        // In-memory calendar-metadata snapshot freshness for the cadence.
+        // Not persisted: a worker restart simply refreshes on its first cycle.
+        let mut last_metadata_refresh_at: Option<DateTime<Utc>> = None;
         let mut interval = tokio::time::interval(Duration::from_secs(POLL_INTERVAL_SECS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -1939,15 +2194,32 @@ pub fn spawn_sync_worker(app: AppHandle, mut rx: UnboundedReceiver<SyncSignal>) 
                 Trigger::Pull { cal_id, .. } => Some(cal_id.as_deref()),
                 Trigger::PushOnly | Trigger::Disconnect | Trigger::ProxyChanged => None,
             };
+            // Calendar metadata cadence: force / manual / oauth / os_wake /
+            // explicit calendar syncs always refresh the list_calendar_list
+            // snapshot; regular interval polls reuse it while fresh (TTL).
+            let refresh_calendar_metadata = match &trigger {
+                Trigger::Pull { force, cal_id } => {
+                    metadata_refresh_due(last_metadata_refresh_at, now, *force || cal_id.is_some())
+                }
+                Trigger::PushOnly | Trigger::Disconnect | Trigger::ProxyChanged => false,
+            };
 
-            let mut cycle_res = run_cycle_once(&engine, &token, pull_opt, now).await;
+            let mut cycle_res =
+                run_cycle_once(&engine, &token, pull_opt, now, refresh_calendar_metadata).await;
 
             // Mid-sync 401 Unauthorized: force-refresh once; degrade cleanly to Expired if invalid_grant.
             if let Err(ref err) = cycle_res {
                 if err.code == AppErrorCode::Auth {
                     match force_refresh_access_token(&http, &store, GOOGLE_TOKEN_ENDPOINT).await {
                         Ok(AuthTokenOutcome::Valid(new_tok)) => {
-                            cycle_res = run_cycle_once(&engine, &new_tok, pull_opt, now).await;
+                            cycle_res = run_cycle_once(
+                                &engine,
+                                &new_tok,
+                                pull_opt,
+                                now,
+                                refresh_calendar_metadata,
+                            )
+                            .await;
                         }
                         Ok(AuthTokenOutcome::InvalidGrant(msg)) => {
                             push_sync_log(&state.db, &msg);
@@ -1969,6 +2241,12 @@ pub fn spawn_sync_worker(app: AppHandle, mut rx: UnboundedReceiver<SyncSignal>) 
                 Ok((flush_outcome, pulled)) => {
                     if pull_opt.is_some() {
                         last_pull_at = Some(Utc::now());
+                        if refresh_calendar_metadata {
+                            // Stamp only on success — a failed metadata refresh
+                            // is retried on the next poll instead of being
+                            // skipped for the whole TTL.
+                            last_metadata_refresh_at = Some(now);
+                        }
                     }
                     changed = flush_outcome.executed_any || pulled;
                     remaps = flush_outcome.remaps;
@@ -2034,4 +2312,97 @@ pub fn spawn_sync_worker(app: AppHandle, mut rx: UnboundedReceiver<SyncSignal>) 
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    fn secs_ago(now: DateTime<Utc>, secs: i64) -> DateTime<Utc> {
+        now - ChronoDuration::seconds(secs)
+    }
+
+    #[test]
+    fn metadata_refresh_due_first_cycle_refreshes() {
+        let now = Utc::now();
+        assert!(metadata_refresh_due(None, now, false));
+    }
+
+    #[test]
+    fn metadata_refresh_due_within_ttl_skips() {
+        let now = Utc::now();
+        let last = secs_ago(now, CALENDAR_METADATA_TTL_SECS - 60);
+        assert!(!metadata_refresh_due(Some(last), now, false));
+    }
+
+    #[test]
+    fn metadata_refresh_due_after_ttl_refreshes() {
+        let now = Utc::now();
+        let last = secs_ago(now, CALENDAR_METADATA_TTL_SECS);
+        assert!(metadata_refresh_due(Some(last), now, false));
+    }
+
+    #[test]
+    fn metadata_refresh_due_force_always_refreshes() {
+        let now = Utc::now();
+        let last = secs_ago(now, 1);
+        assert!(metadata_refresh_due(Some(last), now, true));
+    }
+
+    #[tokio::test]
+    async fn collect_bounded_limits_in_flight_to_pull_concurrency() {
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let futures: Vec<_> = (0..3 * PULL_CONCURRENCY)
+            .map(|i| {
+                let in_flight = in_flight.clone();
+                let max_in_flight = max_in_flight.clone();
+                async move {
+                    let now = in_flight.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                    max_in_flight.fetch_max(now, AtomicOrdering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    in_flight.fetch_sub(1, AtomicOrdering::SeqCst);
+                    i
+                }
+            })
+            .collect();
+
+        let mut out = collect_bounded(futures, |_| false).await.unwrap();
+        out.sort_unstable();
+        assert_eq!(out, (0..3 * PULL_CONCURRENCY).collect::<Vec<usize>>());
+        let peak = max_in_flight.load(AtomicOrdering::SeqCst);
+        assert!(peak <= PULL_CONCURRENCY, "in-flight peak {peak} exceeded bound");
+        assert!(peak >= 2, "expected actual parallelism, observed peak {peak}");
+    }
+
+    #[tokio::test]
+    async fn collect_bounded_aborts_stragglers_on_auth() {
+        // One future reports an auth failure immediately; the rest sleep far
+        // longer than the test is willing to wait. The abort must preempt them.
+        let futures: Vec<_> = (0..PULL_CONCURRENCY + 2)
+            .map(|i| async move {
+                if i == 0 {
+                    "auth"
+                } else {
+                    tokio::time::sleep(Duration::from_millis(30_000)).await;
+                    "ok"
+                }
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        let out = collect_bounded(futures, |o| *o == "auth").await.unwrap();
+        assert_eq!(out, vec!["auth"]);
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn collect_bounded_surfaces_panics_as_errors() {
+        let panics = async { panic!("boom") };
+        let futures: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = usize> + Send>>> =
+            vec![Box::pin(async { 1usize }), Box::pin(panics)];
+        let res = collect_bounded(futures, |_| false).await;
+        let err = res.expect_err("panicking task must surface as Err");
+        assert!(err.message.contains("failed to join"), "{}", err.message);
+    }
 }

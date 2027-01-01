@@ -20,7 +20,7 @@ use gcalendar_lib::google::sync_worker::{
     apply_pulled_event_with_lww_check, apply_pulled_events_with_lww_check,
     apply_pulled_task_with_lww_check, apply_pulled_tasks_with_lww_check, dismiss_conflict,
     load_busy_ranges, restore_conflict, upsert_remote_calendars_preserving_prefs, SyncEndpoints,
-    SyncEngine,
+    SyncEngine, PULL_CONCURRENCY,
 };
 use gcalendar_lib::ics::{export_ics_range, import_ics_content_to_db, import_ics_file_to_db};
 use gcalendar_lib::models::{
@@ -7699,4 +7699,429 @@ fn single_row_apply_functions_agree_with_batch_variants() {
     assert!(!apply_pulled_tasks_with_lww_check(&db_batch, vec![sample_task_record("task_agree", "tl_batch", "Remote Agree")], now).unwrap());
     assert_eq!(db_single.get_task("task_agree").unwrap().unwrap().title, "Local Agree");
     assert_eq!(db_batch.get_task("task_agree").unwrap().unwrap().title, "Local Agree");
+}
+
+#[tokio::test]
+async fn pull_all_500_on_one_calendar_isolates_failure_and_records_issue() {
+    let db = Db::open_in_memory().unwrap();
+    for (id, summary) in [("cal_bad_500", "Boom"), ("cal_ok", "Healthy")] {
+        let mut cal = sample_calendar(id, summary, vec![], vec![]);
+        cal.provenance = Provenance::Google;
+        cal.is_selected = true;
+        db.upsert_calendar(&cal).unwrap();
+    }
+    let base = spawn_mock_http_server(|method, target, _body| async move {
+        if method == "GET" && target.contains("/calendarList") {
+            (200, r##"{"items":[{"id":"cal_bad_500","summary":"Boom","timeZone":"Asia/Jakarta","accessRole":"owner","primary":false,"backgroundColor":"#3F51B5","foregroundColor":"#FFFFFF","defaultReminders":[]},{"id":"cal_ok","summary":"Healthy","timeZone":"Asia/Jakarta","accessRole":"owner","primary":false,"backgroundColor":"#0B8043","foregroundColor":"#FFFFFF","defaultReminders":[]}]}"##.to_string())
+        } else if method == "GET" && target.contains("/calendars/cal_bad_500/events") {
+            (500, r#"{"error":{"code":500,"message":"calendar boom"}}"#.to_string())
+        } else if method == "GET" && target.contains("/calendars/cal_ok/events") {
+            (200, r#"{"items":[{"id":"g_ok_event","summary":"OK Event","status":"confirmed","start":{"dateTime":"2026-12-02T09:00:00Z","timeZone":"Asia/Jakarta"},"end":{"dateTime":"2026-12-02T10:00:00Z","timeZone":"Asia/Jakarta"},"updated":"2026-12-02T09:00:00Z"}],"nextSyncToken":"tok_ok"}"#.to_string())
+        } else if method == "GET" && target.contains("/users/@me/lists") {
+            (200, r#"{"items":[]}"#.to_string())
+        } else {
+            (200, r#"{"items":[]}"#.to_string())
+        }
+    })
+    .await;
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: format!("{base}/cal"),
+            tasks_base: format!("{base}/tasks"),
+            token_endpoint: format!("{base}/token"),
+        },
+    );
+    engine.pull_all("tok_ok", None, Utc::now()).await.unwrap();
+    let ev = db
+        .get_event("g_ok_event")
+        .unwrap()
+        .expect("healthy calendar event stored despite sibling 500");
+    assert_eq!(ev.summary, "OK Event");
+    let issues = db.list_sync_issues().unwrap();
+    assert!(issues.iter().any(|i| {
+        i.scope == SyncIssueScope::Calendar
+            && i.target_id == "cal_bad_500"
+            && i.message.contains("calendar cal_bad_500:")
+    }), "{issues:?}");
+    let ok_cal = db
+        .list_calendars()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == "cal_ok")
+        .expect("cal_ok present");
+    assert_eq!(ok_cal.sync_token.as_deref(), Some("tok_ok"));
+}
+
+#[tokio::test]
+async fn pull_all_auth_401_aborts_batch_without_partial_apply() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let tasks_hits = Arc::new(AtomicUsize::new(0));
+    let tasks_hits_c = tasks_hits.clone();
+    let db = Db::open_in_memory().unwrap();
+    for id in ["cal_auth", "cal_ok"] {
+        let mut cal = sample_calendar(id, id, vec![], vec![]);
+        cal.provenance = Provenance::Google;
+        cal.is_selected = true;
+        db.upsert_calendar(&cal).unwrap();
+    }
+    let base = spawn_mock_http_server(move |method, target, _body| {
+        let tasks_hits_c = tasks_hits_c.clone();
+        async move {
+            if method == "GET" && target.contains("/calendarList") {
+                (200, r##"{"items":[{"id":"cal_auth","summary":"Auth","timeZone":"Asia/Jakarta","accessRole":"owner","primary":false,"backgroundColor":"#3F51B5","foregroundColor":"#FFFFFF","defaultReminders":[]},{"id":"cal_ok","summary":"Healthy","timeZone":"Asia/Jakarta","accessRole":"owner","primary":false,"backgroundColor":"#0B8043","foregroundColor":"#FFFFFF","defaultReminders":[]}]}"##.to_string())
+            } else if method == "GET" && target.contains("/calendars/cal_auth/events") {
+                (401, r#"{"error":{"code":401,"message":"Invalid Credentials"}}"#.to_string())
+            } else if method == "GET" && target.contains("/calendars/cal_ok/events") {
+                (200, r#"{"items":[{"id":"g_must_not_apply","summary":"Nope","status":"confirmed","start":{"dateTime":"2026-12-02T09:00:00Z","timeZone":"Asia/Jakarta"},"end":{"dateTime":"2026-12-02T10:00:00Z","timeZone":"Asia/Jakarta"},"updated":"2026-12-02T09:00:00Z"}],"nextSyncToken":"tok_ok"}"#.to_string())
+            } else if target.contains("/tasks") {
+                tasks_hits_c.fetch_add(1, Ordering::SeqCst);
+                (200, r#"{"items":[]}"#.to_string())
+            } else {
+                (200, r#"{"items":[]}"#.to_string())
+            }
+        }
+    })
+    .await;
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: format!("{base}/cal"),
+            tasks_base: format!("{base}/tasks"),
+            token_endpoint: format!("{base}/token"),
+        },
+    );
+    let err = engine
+        .pull_all("revoked_tok", None, Utc::now())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, AppErrorCode::Auth);
+    // Batch aborted: no per-calendar apply happened, and Tasks never ran.
+    assert!(db.get_event("g_must_not_apply").unwrap().is_none());
+    assert_eq!(tasks_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn pull_all_auth_401_in_task_list_propagates_auth_error() {
+    let db = Db::open_in_memory().unwrap();
+    let mut cal = sample_calendar("cal_tl_ok", "Healthy", vec![], vec![]);
+    cal.provenance = Provenance::Google;
+    cal.is_selected = true;
+    db.upsert_calendar(&cal).unwrap();
+
+    let base = spawn_mock_http_server(|method, target, _body| async move {
+        if method == "GET" && target.contains("/calendarList") {
+            (200, r##"{"items":[{"id":"cal_tl_ok","summary":"Healthy","timeZone":"Asia/Jakarta","accessRole":"owner","primary":false,"backgroundColor":"#3F51B5","foregroundColor":"#FFFFFF","defaultReminders":[]}]}"##.to_string())
+        } else if method == "GET" && target.contains("/calendars/cal_tl_ok/events") {
+            (200, r#"{"items":[],"nextSyncToken":"tok_ok"}"#.to_string())
+        } else if method == "GET" && target.contains("/users/@me/lists") {
+            (200, r#"{"items":[{"id":"tl_auth","title":"Auth List"}]}"#.to_string())
+        } else if method == "GET" && target.contains("/lists/tl_auth/tasks") {
+            (401, r#"{"error":{"code":401,"message":"Invalid Credentials"}}"#.to_string())
+        } else {
+            (200, r#"{"items":[]}"#.to_string())
+        }
+    })
+    .await;
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: format!("{base}/cal"),
+            tasks_base: format!("{base}/tasks"),
+            token_endpoint: format!("{base}/token"),
+        },
+    );
+    let err = engine
+        .pull_all("revoked_tok", None, Utc::now())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, AppErrorCode::Auth);
+}
+
+#[tokio::test]
+async fn pull_all_completion_order_does_not_change_final_state() {
+    let db = Db::open_in_memory().unwrap();
+    for id in ["cal_slow", "cal_fast"] {
+        let mut cal = sample_calendar(id, id, vec![], vec![]);
+        cal.provenance = Provenance::Google;
+        cal.is_selected = true;
+        db.upsert_calendar(&cal).unwrap();
+    }
+    let base = spawn_mock_http_server(move |method, target, _body| async move {
+        if method == "GET" && target.contains("/calendarList") {
+            (200, r##"{"items":[{"id":"cal_slow","summary":"Slow","timeZone":"Asia/Jakarta","accessRole":"owner","primary":false,"backgroundColor":"#3F51B5","foregroundColor":"#FFFFFF","defaultReminders":[]},{"id":"cal_fast","summary":"Fast","timeZone":"Asia/Jakarta","accessRole":"owner","primary":false,"backgroundColor":"#0B8043","foregroundColor":"#FFFFFF","defaultReminders":[]}]}"##.to_string())
+        } else if method == "GET" && target.contains("/calendars/cal_slow/events") {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            (200, r#"{"items":[{"id":"g_slow_ev","summary":"Slow Event","status":"confirmed","start":{"dateTime":"2026-12-02T09:00:00Z","timeZone":"Asia/Jakarta"},"end":{"dateTime":"2026-12-02T10:00:00Z","timeZone":"Asia/Jakarta"},"updated":"2026-12-02T09:00:00Z"}],"nextSyncToken":"tok_slow"}"#.to_string())
+        } else if method == "GET" && target.contains("/calendars/cal_fast/events") {
+            (200, r#"{"items":[{"id":"g_fast_ev","summary":"Fast Event","status":"confirmed","start":{"dateTime":"2026-12-02T11:00:00Z","timeZone":"Asia/Jakarta"},"end":{"dateTime":"2026-12-02T12:00:00Z","timeZone":"Asia/Jakarta"},"updated":"2026-12-02T09:00:00Z"}],"nextSyncToken":"tok_fast"}"#.to_string())
+        } else if method == "GET" && target.contains("/users/@me/lists") {
+            (200, r#"{"items":[]}"#.to_string())
+        } else {
+            (200, r#"{"items":[]}"#.to_string())
+        }
+    })
+    .await;
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: format!("{base}/cal"),
+            tasks_base: format!("{base}/tasks"),
+            token_endpoint: format!("{base}/token"),
+        },
+    );
+    engine.pull_all("tok_ok", None, Utc::now()).await.unwrap();
+    assert!(db.get_event("g_slow_ev").unwrap().is_some());
+    assert!(db.get_event("g_fast_ev").unwrap().is_some());
+    let cals = db.list_calendars().unwrap();
+    let tok = |id: &str| {
+        cals.iter()
+            .find(|c| c.id == id)
+            .and_then(|c| c.sync_token.clone())
+    };
+    assert_eq!(tok("cal_slow").as_deref(), Some("tok_slow"));
+    assert_eq!(tok("cal_fast").as_deref(), Some("tok_fast"));
+    assert!(db.list_sync_issues().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn pull_all_bounds_concurrent_calendar_fetches() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let in_flight_c = in_flight.clone();
+    let max_in_flight_c = max_in_flight.clone();
+
+    let db = Db::open_in_memory().unwrap();
+    let n = 6usize;
+    for i in 0..n {
+        let id = format!("conc_cal_{i}");
+        let mut cal = sample_calendar(&id, &id, vec![], vec![]);
+        cal.provenance = Provenance::Google;
+        cal.is_selected = true;
+        db.upsert_calendar(&cal).unwrap();
+    }
+    let items: String = (0..n)
+        .map(|i| {
+            format!(
+                r##"{{"id":"conc_cal_{i}","summary":"Conc {i}","timeZone":"Asia/Jakarta","accessRole":"owner","primary":false,"backgroundColor":"#3F51B5","foregroundColor":"#FFFFFF","defaultReminders":[]}}"##
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let calendar_list_body = format!(r##"{{"items":[{items}]}}"##);
+
+    let base = spawn_mock_http_server(move |method, target, _body| {
+        let in_flight_c = in_flight_c.clone();
+        let max_in_flight_c = max_in_flight_c.clone();
+        let calendar_list_body = calendar_list_body.clone();
+        async move {
+            if method == "GET" && target.contains("/calendarList") {
+                (200, calendar_list_body)
+            } else if method == "GET" && target.contains("/events") {
+                let now = in_flight_c.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight_c.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                in_flight_c.fetch_sub(1, Ordering::SeqCst);
+                (200, r#"{"items":[],"nextSyncToken":"tok_conc"}"#.to_string())
+            } else if method == "GET" && target.contains("/users/@me/lists") {
+                (200, r#"{"items":[]}"#.to_string())
+            } else {
+                (200, r#"{"items":[]}"#.to_string())
+            }
+        }
+    })
+    .await;
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: format!("{base}/cal"),
+            tasks_base: format!("{base}/tasks"),
+            token_endpoint: format!("{base}/token"),
+        },
+    );
+    engine.pull_all("tok_ok", None, Utc::now()).await.unwrap();
+    let peak = max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        peak <= PULL_CONCURRENCY,
+        "mock observed {peak} concurrent events fetches, bound is {PULL_CONCURRENCY}"
+    );
+    assert!(peak >= 2, "expected actual parallelism against the mock, observed peak {peak}");
+    let synced = db
+        .list_calendars()
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.sync_token.as_deref() == Some("tok_conc"))
+        .count();
+    assert_eq!(synced, n, "all bounded fetches must complete and apply");
+}
+
+#[tokio::test]
+async fn pull_all_auth_aborts_before_gone_applies() {
+    let db = Db::open_in_memory().unwrap();
+    for id in ["cal_auth_gone", "cal_gone"] {
+        let mut cal = sample_calendar(id, id, vec![], vec![]);
+        cal.provenance = Provenance::Google;
+        cal.is_selected = true;
+        db.upsert_calendar(&cal).unwrap();
+    }
+    let base = spawn_mock_http_server(|method, target, _body| async move {
+        if method == "GET" && target.contains("/calendarList") {
+            (200, r##"{"items":[{"id":"cal_auth_gone","summary":"Auth","timeZone":"Asia/Jakarta","accessRole":"owner","primary":false,"backgroundColor":"#3F51B5","foregroundColor":"#FFFFFF","defaultReminders":[]},{"id":"cal_gone","summary":"Gone","timeZone":"Asia/Jakarta","accessRole":"owner","primary":false,"backgroundColor":"#0B8043","foregroundColor":"#FFFFFF","defaultReminders":[]}]}"##.to_string())
+        } else if method == "GET" && target.contains("/calendars/cal_auth_gone/events") {
+            (401, r#"{"error":{"code":401,"message":"Invalid Credentials"}}"#.to_string())
+        } else if method == "GET" && target.contains("/calendars/cal_gone/events") {
+            (410, r#"{"error":{"code":410,"message":"Sync token invalid"}}"#.to_string())
+        } else if method == "GET" && target.contains("/users/@me/lists") {
+            (200, r#"{"items":[]}"#.to_string())
+        } else {
+            (200, r#"{"items":[]}"#.to_string())
+        }
+    })
+    .await;
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: format!("{base}/cal"),
+            tasks_base: format!("{base}/tasks"),
+            token_endpoint: format!("{base}/token"),
+        },
+    );
+    let err = engine
+        .pull_all("revoked_tok", None, Utc::now())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, AppErrorCode::Auth);
+    // Deterministic: auth aborts the batch — the Gone calendar is NOT dropped.
+    assert!(db.get_calendar("cal_gone").unwrap().is_some());
+}
+
+#[tokio::test]
+async fn pull_all_cadence_skips_fresh_snapshot_but_keeps_event_sync() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let calendar_list_hits = Arc::new(AtomicUsize::new(0));
+    let events_hits = Arc::new(AtomicUsize::new(0));
+    let calendar_list_hits_c = calendar_list_hits.clone();
+    let events_hits_c = events_hits.clone();
+
+    let db = Db::open_in_memory().unwrap();
+    let mut cal = sample_calendar("cal_meta", "Meta", vec![], vec![]);
+    cal.provenance = Provenance::Google;
+    cal.is_selected = true;
+    cal.sync_token = Some("tok_local_meta".to_string());
+    db.upsert_calendar(&cal).unwrap();
+
+    let base = spawn_mock_http_server(move |method, target, _body| {
+        let calendar_list_hits_c = calendar_list_hits_c.clone();
+        let events_hits_c = events_hits_c.clone();
+        async move {
+            if method == "GET" && target.contains("/calendarList") {
+                calendar_list_hits_c.fetch_add(1, Ordering::SeqCst);
+                (200, r##"{"items":[{"id":"cal_meta","summary":"Meta","timeZone":"Asia/Jakarta","accessRole":"owner","primary":false,"backgroundColor":"#3F51B5","foregroundColor":"#FFFFFF","defaultReminders":[]}]}"##.to_string())
+            } else if method == "GET" && target.contains("/calendars/cal_meta/events") {
+                events_hits_c.fetch_add(1, Ordering::SeqCst);
+                (200, r#"{"items":[],"nextSyncToken":"tok_meta_next"}"#.to_string())
+            } else if method == "GET" && target.contains("/users/@me/lists") {
+                (200, r#"{"items":[]}"#.to_string())
+            } else {
+                (200, r#"{"items":[]}"#.to_string())
+            }
+        }
+    })
+    .await;
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: format!("{base}/cal"),
+            tasks_base: format!("{base}/tasks"),
+            token_endpoint: format!("{base}/token"),
+        },
+    );
+
+    // Three regular interval polls within the TTL: metadata snapshot fetched zero times.
+    for _ in 0..3 {
+        engine
+            .pull_all_with_metadata_cadence("tok_ok", None, Utc::now(), false)
+            .await
+            .unwrap();
+    }
+    assert_eq!(calendar_list_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(events_hits.load(Ordering::SeqCst), 3);
+
+    // Forced / manual refresh pulls the snapshot exactly once more.
+    engine
+        .pull_all_with_metadata_cadence("tok_ok", None, Utc::now(), true)
+        .await
+        .unwrap();
+    assert_eq!(calendar_list_hits.load(Ordering::SeqCst), 1);
+
+    // The default entry point keeps historical semantics: refreshes every call.
+    engine.pull_all("tok_ok", None, Utc::now()).await.unwrap();
+    engine.pull_all("tok_ok", None, Utc::now()).await.unwrap();
+    assert_eq!(calendar_list_hits.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn pull_all_cadence_preserves_local_calendar_prefs() {
+    let all_day = vec![ReminderRule {
+        method: ReminderMethod::Popup,
+        minutes: 45,
+    }];
+    let db = Db::open_in_memory().unwrap();
+    let mut cal = sample_calendar("cal_keep", "Keep Me", vec![], all_day.clone());
+    cal.provenance = Provenance::Google;
+    cal.is_selected = true;
+    cal.sync_token = Some("local_tok_keep".to_string());
+    db.upsert_calendar(&cal).unwrap();
+
+    let base = spawn_mock_http_server(|method, target, _body| async move {
+        if method == "GET" && target.contains("/calendarList") {
+            // Remote advertises the same calendar with different metadata; the
+            // local selection, reminders and sync token must survive the refresh.
+            (200, r##"{"items":[{"id":"cal_keep","summary":"Keep Me (renamed)","timeZone":"Asia/Jakarta","accessRole":"owner","primary":false,"backgroundColor":"#E8112D","foregroundColor":"#FFFFFF","defaultReminders":[]}]}"##.to_string())
+        } else if method == "GET" && target.contains("/calendars/cal_keep/events") {
+            (200, r#"{"items":[],"nextSyncToken":"tok_keep_next"}"#.to_string())
+        } else if method == "GET" && target.contains("/users/@me/lists") {
+            (200, r#"{"items":[]}"#.to_string())
+        } else {
+            (200, r#"{"items":[]}"#.to_string())
+        }
+    })
+    .await;
+    let engine = SyncEngine::new(
+        db.clone(),
+        reqwest::Client::new(),
+        SyncEndpoints {
+            calendar_base: format!("{base}/cal"),
+            tasks_base: format!("{base}/tasks"),
+            token_endpoint: format!("{base}/token"),
+        },
+    );
+    engine
+        .pull_all_with_metadata_cadence("tok_ok", None, Utc::now(), true)
+        .await
+        .unwrap();
+    let cal = db
+        .list_calendars()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == "cal_keep")
+        .expect("local calendar preserved");
+    assert!(cal.is_selected, "local selection must survive metadata refresh");
+    assert_eq!(cal.all_day_default_reminders, all_day);
+    // Sync token: local token is used for the pull, then advanced by the events sync.
+    assert_eq!(cal.sync_token.as_deref(), Some("tok_keep_next"));
 }
