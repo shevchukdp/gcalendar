@@ -37,6 +37,15 @@
   const completedTasks = $derived(
     appStore.tasks.filter((t) => t.status === 'completed' && !completingIds.has(t.id)),
   );
+  const completedLoaded = $derived(appStore.completedTasksLoaded);
+
+  function toggleShowCompleted() {
+    showCompleted = !showCompleted;
+    if (showCompleted) {
+      // Completed tasks are fetched lazily, only when the accordion is opened.
+      void appStore.refreshCompletedTasks();
+    }
+  }
 
   // Prune orphan inline-edit state and completing timers once a task disappears.
   $effect(() => {
@@ -215,7 +224,7 @@
 
   <!-- Tasks List -->
   <div class="flex-1 overflow-y-auto px-2.5 py-2">
-    {#if openTasks.length === 0 && completedTasks.length === 0}
+    {#if openTasks.length === 0 && completedLoaded && completedTasks.length === 0}
       <p class="px-2 py-6 text-center text-[12px]" style="color: var(--text-muted);">
         {d.tasks.empty}
       </p>
@@ -365,12 +374,12 @@
       </div>
 
       <!-- Completed Accordion -->
-      {#if completedTasks.length > 0}
+      {#if !completedLoaded || completedTasks.length > 0}
         <div class="mt-3 border-t pt-2" style="border-color: var(--border-grid);">
           <button
             type="button"
             aria-expanded={showCompleted}
-            onclick={() => (showCompleted = !showCompleted)}
+            onclick={toggleShowCompleted}
             class="gm3-pressable gm3-hover-surface flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-[12px] font-medium"
             style="color: var(--text-secondary);"
           >

@@ -179,6 +179,48 @@ pub async fn get_bootstrap_state(
     })
 }
 
+// Builds the calendar map needed by `expand_events`. When `calendar_ids` is
+// `Some`, only those calendars are read (via `get_calendar`, which filters
+// soft-deleted rows — matching the previous `list_calendars()`-built map).
+// When `None`, all non-deleted calendars are listed and only selected ones are
+// used as effective ids (existing semantics).
+fn query_calendars_impl(
+    db: &Db,
+    calendar_ids: Option<Vec<String>>,
+) -> Result<(HashMap<String, CalendarRecord>, Vec<String>), AppError> {
+    match calendar_ids {
+        Some(ids) => {
+            let effective_ids: Vec<String> = ids
+                .into_iter()
+                .map(|id| db.resolve_calendar_id(&id))
+                .collect();
+            let mut cal_map = HashMap::with_capacity(effective_ids.len());
+            for id in &effective_ids {
+                if cal_map.contains_key(id) {
+                    continue;
+                }
+                if let Some(cal) = db.get_calendar(id)? {
+                    cal_map.insert(cal.id.clone(), cal);
+                }
+            }
+            Ok((cal_map, effective_ids))
+        }
+        None => {
+            let calendars = db.list_calendars()?;
+            let cal_map: HashMap<String, CalendarRecord> = calendars
+                .iter()
+                .map(|c| (c.id.clone(), c.clone()))
+                .collect();
+            let effective_ids = calendars
+                .into_iter()
+                .filter(|c| c.is_selected)
+                .map(|c| c.id)
+                .collect();
+            Ok((cal_map, effective_ids))
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn query_event_instances(
     state: State<'_, AppState>,
@@ -189,21 +231,7 @@ pub async fn query_event_instances(
     let start_dt = parse_bound_utc(&range_start, false)?;
     let end_dt = parse_bound_utc(&range_end, true)?;
 
-    let calendars = state.db.list_calendars()?;
-    let cal_map: HashMap<String, CalendarRecord> =
-        calendars.iter().map(|c| (c.id.clone(), c.clone())).collect();
-
-    let effective_ids: Vec<String> = match calendar_ids {
-        Some(ids) => ids
-            .into_iter()
-            .map(|id| state.db.resolve_calendar_id(&id))
-            .collect(),
-        None => calendars
-            .into_iter()
-            .filter(|c| c.is_selected)
-            .map(|c| c.id)
-            .collect(),
-    };
+    let (cal_map, effective_ids) = query_calendars_impl(&state.db, calendar_ids)?;
 
     let (masters, exceptions) =
         state
@@ -1682,5 +1710,79 @@ mod tests {
         let err = remove_account_impl(&db, "   ").unwrap_err();
         assert_eq!(err.code, crate::models::AppErrorCode::Validation);
         assert_eq!(err.message, "Account id is required");
+    }
+
+    fn sample_cal(id: &str, is_selected: bool) -> CalendarRecord {
+        CalendarRecord {
+            id: id.to_string(),
+            summary: format!("Cal {id}"),
+            description: String::new(),
+            time_zone: "UTC".to_string(),
+            color_id: None,
+            background_color: "#3F51B5".to_string(),
+            foreground_color: "#FFFFFF".to_string(),
+            access_role: AccessRole::Owner,
+            is_primary: false,
+            is_selected,
+            default_reminders: Vec::new(),
+            all_day_default_reminders: Vec::new(),
+            provenance: Provenance::Local,
+            has_sync_token: false,
+            updated_at: "2026-12-31T00:00:00Z".to_string(),
+            sync_token: None,
+            etag: None,
+            deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn query_calendars_impl_some_ids_reads_only_requested() {
+        let db = Db::open_in_memory().unwrap();
+        db.upsert_calendar(&sample_cal("cal_a", true)).unwrap();
+        db.upsert_calendar(&sample_cal("cal_b", true)).unwrap();
+        db.upsert_calendar(&sample_cal("cal_del", true)).unwrap();
+        db.soft_delete_calendar("cal_del", "2026-12-31T01:00:00Z").unwrap();
+
+        let (map, ids) =
+            query_calendars_impl(&db, Some(vec!["cal_a".to_string(), "missing".to_string()]))
+                .unwrap();
+        // Only the requested, non-deleted calendar is present; others and the
+        // soft-deleted one are absent.
+        assert_eq!(ids, vec!["cal_a".to_string(), "missing".to_string()]);
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key("cal_a"));
+        assert!(!map.contains_key("cal_b"));
+        assert!(!map.contains_key("cal_del"));
+        assert!(!map.contains_key("missing"));
+
+        // Soft-deleted requested id behaves like before (absent from map).
+        let (map_del, ids_del) =
+            query_calendars_impl(&db, Some(vec!["cal_del".to_string()])).unwrap();
+        assert_eq!(ids_del, vec!["cal_del".to_string()]);
+        assert!(map_del.is_empty());
+
+        // Duplicate requested ids are de-duplicated in the map fetch loop.
+        let (map_dup, ids_dup) = query_calendars_impl(
+            &db,
+            Some(vec!["cal_b".to_string(), "cal_b".to_string()]),
+        )
+        .unwrap();
+        assert_eq!(ids_dup, vec!["cal_b".to_string(), "cal_b".to_string()]);
+        assert_eq!(map_dup.len(), 1);
+    }
+
+    #[test]
+    fn query_calendars_impl_none_lists_selected() {
+        let db = Db::open_in_memory().unwrap();
+        db.upsert_calendar(&sample_cal("cal_sel", true)).unwrap();
+        db.upsert_calendar(&sample_cal("cal_unsel", false)).unwrap();
+
+        let (map, ids) = query_calendars_impl(&db, None).unwrap();
+        // Map includes every non-deleted calendar (previous semantics)...
+        assert!(map.contains_key("cal_sel"));
+        assert!(map.contains_key("cal_unsel"));
+        // ...but effective ids contain only selected ones.
+        assert!(ids.contains(&"cal_sel".to_string()));
+        assert!(!ids.contains(&"cal_unsel".to_string()));
     }
 }

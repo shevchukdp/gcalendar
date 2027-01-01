@@ -152,6 +152,26 @@ export function extractErrorMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
+// UpNext window (today-1 .. today+4) shared by refreshUpNext and by the
+// derivation from a covering events snapshot.
+function getUpNextRange(): { start: Date; end: Date } {
+  const now = new Date();
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+  return {
+    start: addDaysLocal(todayStart, -1),
+    end: addDaysLocal(todayStart, 4),
+  };
+}
+
+function parseInstanceBound(raw: string): number {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+    const [y, m, d] = raw.split('-').map(Number);
+    return new Date(y, (m || 1) - 1, d || 1, 0, 0, 0, 0).getTime();
+  }
+  const parsed = Date.parse(raw);
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
 export function getVisibleQueryRange(
   anchor: Date,
   view: CalendarView,
@@ -203,6 +223,7 @@ class CalendarAppStore {
   tasks = $state<TaskRecord[]>([]);
   events = $state<EventInstance[]>([]);
   upNextEvents = $state<EventInstance[]>([]);
+  completedTasksLoaded = $state<boolean>(false);
   conflicts = $state<SyncConflictDto[]>([]);
   syncIssues = $state<SyncIssueDto[]>([]);
   syncLogLines = $state<SyncLogLineDto[]>([]);
@@ -290,6 +311,8 @@ class CalendarAppStore {
   private toastCloseTimer: ReturnType<typeof setTimeout> | null = null;
   private toastSeq = 0;
   private eventsQuerySeq = 0;
+  private lastEventsRange: { startMs: number; endMs: number; seq: number } | null = null;
+  private eventsInFlight: Promise<void> | null = null;
   private calendarIdRemaps = new Map<string, string>();
   private eventIdRemaps = new Map<string, string>();
   private taskIdRemaps = new Map<string, string>();
@@ -313,6 +336,7 @@ class CalendarAppStore {
   private windowKind: 'main' | 'popover' | 'quickadd' = 'main';
   private dataChangedTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingDataScopes = new Set<string>();
+  private completedFetchInflight: Promise<void> | null = null;
   private syncStatusTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingSyncStatus: SyncStatusDto | null = null;
 
@@ -678,6 +702,7 @@ class CalendarAppStore {
     const ids = this.selectedCalendarIds;
     if (ids.length === 0) {
       this.events = [];
+      this.lastEventsRange = null;
       this.eventsLoading = false;
       return;
     }
@@ -688,6 +713,21 @@ class CalendarAppStore {
       this.agendaScope,
     );
     this.eventsLoading = true;
+    const run = this.fetchEvents(seq, start, end, ids);
+    this.eventsInFlight = run;
+    try {
+      await run;
+    } finally {
+      if (this.eventsInFlight === run) this.eventsInFlight = null;
+    }
+  }
+
+  private async fetchEvents(
+    seq: number,
+    start: Date,
+    end: Date,
+    ids: string[],
+  ): Promise<void> {
     try {
       const rows = await ipc.queryEventInstances({
         rangeStart: toUtcRfc3339(start),
@@ -696,6 +736,10 @@ class CalendarAppStore {
       });
       if (seq !== this.eventsQuerySeq) return;
       this.events = rows;
+      this.lastEventsRange = { startMs: start.getTime(), endMs: end.getTime(), seq };
+      // Opportunistically satisfy refreshUpNext from the same snapshot when the
+      // visible range fully covers the upNext window.
+      this.syncUpNextFromEvents();
     } catch (err) {
       if (seq !== this.eventsQuerySeq) return;
       this.errorBanner = extractErrorMessage(err, i18n.dict.errors.loadFailed);
@@ -706,17 +750,42 @@ class CalendarAppStore {
     }
   }
 
+  // Derives upNextEvents from the current events snapshot when (and only when) the
+  // last applied events query fully covers the upNext window. Returns true when derived.
+  private syncUpNextFromEvents(): boolean {
+    const range = this.lastEventsRange;
+    if (!range || range.seq !== this.eventsQuerySeq) return false;
+    const upNext = getUpNextRange();
+    const startMs = upNext.start.getTime();
+    const endMs = upNext.end.getTime();
+    if (range.startMs > startMs || range.endMs < endMs) return false;
+    this.upNextEvents = this.events.filter((ev) => {
+      const evEnd = parseInstanceBound(ev.endAt);
+      const evStart = parseInstanceBound(ev.startAt);
+      return evEnd > startMs && evStart < endMs;
+    });
+    return true;
+  }
+
   async refreshUpNext(): Promise<void> {
     if (!isTauriRuntime()) return;
+    // If an events query is in flight, wait for it so a covering snapshot can be
+    // reused instead of issuing a duplicate IPC query.
+    const inflight = this.eventsInFlight;
+    if (inflight) {
+      try {
+        await inflight;
+      } catch {
+        // non-fatal: fall through to derivation/fetch below
+      }
+    }
+    if (this.syncUpNextFromEvents()) return;
     const ids = this.selectedCalendarIds;
     if (ids.length === 0) {
       this.upNextEvents = [];
       return;
     }
-    const now = new Date();
-    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-    const start = addDaysLocal(todayStart, -1);
-    const end = addDaysLocal(todayStart, 4);
+    const { start, end } = getUpNextRange();
     try {
       this.upNextEvents = await ipc.queryEventInstances({
         rangeStart: toUtcRfc3339(start),
@@ -728,16 +797,32 @@ class CalendarAppStore {
     }
   }
 
-  async refreshTasks(): Promise<void> {
+  // Default refresh fetches open tasks only. Pass `includeCompleted: true` to load
+  // (or keep) completed tasks, or use refreshCompletedTasks() for the lazy path.
+  // When called without arguments, the current loaded-mode is preserved so
+  // create/toggle/update/delete flows don't silently drop an open completed list.
+  async refreshTasks(includeCompleted?: boolean): Promise<void> {
     if (!isTauriRuntime()) return;
+    const wantCompleted = includeCompleted ?? this.completedTasksLoaded;
     try {
       this.tasks = await ipc.listTasks({
         taskListId: this.activeTaskListId || undefined,
-        includeCompleted: true,
+        includeCompleted: wantCompleted,
       });
+      this.completedTasksLoaded = wantCompleted;
     } catch {
       // non-fatal
     }
+  }
+
+  // Lazily loads completed tasks (once) for the "Show completed" accordion.
+  async refreshCompletedTasks(): Promise<void> {
+    if (this.completedTasksLoaded) return;
+    if (this.completedFetchInflight) return this.completedFetchInflight;
+    this.completedFetchInflight = this.refreshTasks(true).finally(() => {
+      this.completedFetchInflight = null;
+    });
+    return this.completedFetchInflight;
   }
 
   async refreshConflicts(): Promise<void> {
@@ -1199,7 +1284,13 @@ class CalendarAppStore {
     if (!isTauriRuntime()) return;
     try {
       await ipc.toggleTask({ taskId: resolvedId, completed });
-      void this.refreshTasks();
+      if (completed) {
+        // Keep the just-checked task in the list so the completion animation
+        // finishes and the completed accordion (if open) stays accurate.
+        await this.refreshTasks(true);
+      } else {
+        void this.refreshTasks();
+      }
     } catch (err) {
       this.errorBanner = extractErrorMessage(err, i18n.dict.errors.saveFailed);
       await this.refreshTasks();
