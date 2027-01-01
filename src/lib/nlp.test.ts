@@ -10,9 +10,9 @@ describe('nlp.parseQuickAddInput', () => {
   // Wednesday, Dec 2, 2026 10:00 local time
   const anchor = new Date(2026, 11, 2, 10, 0, 0);
 
-  it('parses Indonesian relative date and 24h time ("besok 14:00")', () => {
-    const res = parseQuickAddInput('Meeting desain besok 14:00', { now: anchor });
-    expect(res.summary).toBe('Meeting desain');
+  it('parses relative date and 24h time ("tomorrow 14:00")', () => {
+    const res = parseQuickAddInput('Design meeting tomorrow 14:00', { now: anchor });
+    expect(res.summary).toBe('Design meeting');
     expect(res.isAllDay).toBe(false);
     expect(res.rrule).toBeNull();
 
@@ -26,17 +26,17 @@ describe('nlp.parseQuickAddInput', () => {
     expect(end.getTime() - start.getTime()).toBe(60 * 60_000);
   });
 
-  it('parses "lusa" as all-day when no time is present', () => {
-    const res = parseQuickAddInput('Seminar Nasional lusa', { now: anchor });
-    expect(res.summary).toBe('Seminar Nasional');
+  it('parses "day after tomorrow" as all-day when no time is present', () => {
+    const res = parseQuickAddInput('National Seminar day after tomorrow', { now: anchor });
+    expect(res.summary).toBe('National Seminar');
     expect(res.isAllDay).toBe(true);
     expect(res.startAt).toBe('2026-12-04');
     expect(res.endAt).toBe('2026-12-05');
   });
 
-  it('parses "hari ini" with explicit time range', () => {
-    const res = parseQuickAddInput('Review sprint hari ini 09:30-11:00', { now: anchor });
-    expect(res.summary).toBe('Review sprint');
+  it('parses "today" with explicit time range', () => {
+    const res = parseQuickAddInput('Sprint review today 09:30-11:00', { now: anchor });
+    expect(res.summary).toBe('Sprint review');
     expect(res.isAllDay).toBe(false);
     const start = new Date(res.startAt);
     const end = new Date(res.endAt);
@@ -47,18 +47,18 @@ describe('nlp.parseQuickAddInput', () => {
     expect(end.getMinutes()).toBe(0);
   });
 
-  it('parses Indonesian recurring weekday with duration and calendar hint', () => {
+  it('parses recurring weekday with duration and calendar hint', () => {
     const calendars = [
-      makeCal('c1', 'Pribadi', true),
-      makeCal('c2', 'Kuliah', false),
+      makeCal('c1', 'Personal', true),
+      makeCal('c2', 'Study', false),
     ];
-    const res = parseQuickAddInput('Standup tiap Senin 09:00 30m #Kuliah', {
+    const res = parseQuickAddInput('Standup every Monday 09:00 30m #Study', {
       now: anchor,
       calendars,
     });
     expect(res.summary).toBe('Standup');
     expect(res.rrule).toBe('FREQ=WEEKLY;BYDAY=MO');
-    expect(res.calendarHint).toBe('Kuliah');
+    expect(res.calendarHint).toBe('Study');
     expect(res.calendarId).toBe('c2');
     expect(res.isAllDay).toBe(false);
 
@@ -81,9 +81,9 @@ describe('nlp.parseQuickAddInput', () => {
     expect(end.getHours()).toBe(15);
   });
 
-  it('parses Indonesian month abbreviation ("15 Des") and date jumps', () => {
-    const res = parseQuickAddInput('UAS Algoritma 15 Des 08:00 2j', { now: anchor });
-    expect(res.summary).toBe('UAS Algoritma');
+  it('parses month abbreviation ("15 Dec") and date jumps', () => {
+    const res = parseQuickAddInput('Algorithms Final 15 Dec 08:00 2h', { now: anchor });
+    expect(res.summary).toBe('Algorithms Final');
     const start = new Date(res.startAt);
     const end = new Date(res.endAt);
     expect(start.getFullYear()).toBe(2026);
@@ -92,15 +92,15 @@ describe('nlp.parseQuickAddInput', () => {
     expect(start.getHours()).toBe(8);
     expect(end.getHours()).toBe(10);
 
-    const jumped = parseDateJump('15 Des', anchor);
+    const jumped = parseDateJump('15 Dec', anchor);
     expect(jumped?.getFullYear()).toBe(2026);
     expect(jumped?.getMonth()).toBe(11);
     expect(jumped?.getDate()).toBe(15);
     expect(parseDateJump('Design review', anchor)).toBeNull();
   });
 
-  it('parses every weekday / hari kerja', () => {
-    const res = parseQuickAddInput('Focus block setiap hari kerja 08:30 45 menit', { now: anchor });
+  it('parses every weekday', () => {
+    const res = parseQuickAddInput('Focus block every weekday 08:30 45 minutes', { now: anchor });
     expect(res.rrule).toBe('FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR');
     expect(res.summary).toBe('Focus block');
     const start = new Date(res.startAt);

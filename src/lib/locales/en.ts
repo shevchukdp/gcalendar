@@ -1,6 +1,4 @@
-import type { LocaleDictionary } from './id';
-
-export const enLocale: LocaleDictionary = {
+export const enLocale = {
   appName: 'gcalendar',
   common: {
     today: 'Today',
@@ -370,7 +368,6 @@ export const enLocale: LocaleDictionary = {
     headerName: 'App Header Name',
     headerNamePlaceholder: 'gcalendar',
     language: 'Interface Language',
-    languageId: 'Bahasa Indonesia',
     languageEn: 'English',
     languageRu: 'Русский',
     languageUk: 'Українська',
@@ -599,3 +596,15 @@ export const enLocale: LocaleDictionary = {
     networkOffline: 'Currently offline — changes saved to sync queue.',
   },
 } as const;
+
+export type LocaleDictionary = {
+  [K in keyof typeof enLocale]: (typeof enLocale)[K] extends readonly string[]
+    ? readonly string[]
+    : (typeof enLocale)[K] extends string
+      ? string
+      : {
+          [SK in keyof (typeof enLocale)[K]]: (typeof enLocale)[K][SK] extends readonly string[]
+            ? readonly string[]
+            : string;
+        };
+};

@@ -19,7 +19,7 @@ The browser viewport matches the documented frame sizes: **1180×720** for the
 standard frames, **1180×2500** for the tall Settings drawer frame, and
 **380×540** for the tray popover frame. `animationMode` is pinned to `off` and
 `theme` to `light` so captures are settled and deterministic; all UI copy comes
-from the nested locale dictionaries (en/ru/uk/de/id).
+from the nested locale dictionaries (en/ru/uk/de).
 
 ## Recapturing with the script
 

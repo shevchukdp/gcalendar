@@ -348,7 +348,7 @@ pub enum WindowKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Language {
-    Id,
+    #[serde(alias = "id")]
     En,
     Ru,
     Uk,

@@ -85,7 +85,7 @@ fn all_day_instance(id: &str, summary: &str, start_ymd: &str, end_ymd: &str) -> 
 }
 
 #[test]
-fn upcoming_soon_under_15m_preempts_live_event_in_both_languages() {
+fn upcoming_soon_under_15m_preempts_live_event_in_multiple_languages() {
     // 2026-12-02 09:50 Asia/Jakarta == 02:50 UTC
     let now = Utc.with_ymd_and_hms(2026, 12, 2, 2, 50, 0).unwrap();
 
@@ -106,19 +106,19 @@ fn upcoming_soon_under_15m_preempts_live_event_in_both_languages() {
         "#F4511E",
     );
 
-    let model_id = compute_taskbar_model(
+    let model_ru = compute_taskbar_model(
         now,
         Jakarta,
         &[live.clone(), soon.clone()],
-        Language::Id,
+        Language::Ru,
         TimeFormat::H24,
     );
-    assert_eq!(model_id.primary_text, "Client Call (+1) · 10 mnt");
-    assert!(model_id.tooltip.contains("Design Sync"));
-    assert!(model_id.is_urgent);
-    assert!(!model_id.is_live);
-    assert_eq!(model_id.target_event_id.as_deref(), Some("evt_soon"));
-    assert_eq!(model_id.accent_hex, "#F4511E");
+    assert_eq!(model_ru.primary_text, "Client Call (+1) · через 10 мин");
+    assert!(model_ru.tooltip.contains("Design Sync"));
+    assert!(model_ru.is_urgent);
+    assert!(!model_ru.is_live);
+    assert_eq!(model_ru.target_event_id.as_deref(), Some("evt_soon"));
+    assert_eq!(model_ru.accent_hex, "#F4511E");
 
     let model_en = compute_taskbar_model(
         now,
@@ -155,17 +155,17 @@ fn live_event_displays_remaining_minutes_when_next_is_15m_or_more_away() {
         "#1A73E8",
     );
 
-    let model_id = compute_taskbar_model(
+    let model_ru = compute_taskbar_model(
         now,
         Jakarta,
         &[later.clone(), live.clone()],
-        Language::Id,
+        Language::Ru,
         TimeFormat::H24,
     );
-    assert_eq!(model_id.primary_text, "Live: Standup · sisa 18 mnt");
-    assert!(model_id.is_live);
-    assert!(!model_id.is_urgent);
-    assert_eq!(model_id.target_event_id.as_deref(), Some("evt_live"));
+    assert_eq!(model_ru.primary_text, "Активно: Standup · осталось 18 мин");
+    assert!(model_ru.is_live);
+    assert!(!model_ru.is_urgent);
+    assert_eq!(model_ru.target_event_id.as_deref(), Some("evt_live"));
 
     let model_en = compute_taskbar_model(
         now,
@@ -197,7 +197,7 @@ fn all_day_never_overshadows_timed_and_shows_in_tooltip_only() {
         now,
         Jakarta,
         &[all_day.clone(), afternoon],
-        Language::Id,
+        Language::Ru,
         TimeFormat::H24,
     );
     assert_eq!(model_with_timed.primary_text, "14:00 · Sprint Planning");
@@ -214,15 +214,15 @@ fn all_day_never_overshadows_timed_and_shows_in_tooltip_only() {
     assert!(model_12h.tooltip.contains("Hari Batik Nasional"));
     assert_eq!(model_12h.target_event_id, None);
 
-    let model_free_id = compute_taskbar_model(
+    let model_free_ru = compute_taskbar_model(
         now,
         Jakarta,
         &[all_day],
-        Language::Id,
+        Language::Ru,
         TimeFormat::H24,
     );
-    assert_eq!(model_free_id.primary_text, "Kosong hari ini");
-    assert!(model_free_id.tooltip.contains("Hari Batik Nasional"));
+    assert_eq!(model_free_ru.primary_text, "Сегодня свободно");
+    assert!(model_free_ru.tooltip.contains("Hari Batik Nasional"));
 }
 
 #[test]
@@ -256,14 +256,14 @@ fn next_today_first_tomorrow_tie_break_and_declined_cancelled_filtering() {
         "#33B679",
     );
 
-    let model_tmr_id = compute_taskbar_model(
+    let model_tmr_ru = compute_taskbar_model(
         now,
         Jakarta,
         &[cancelled.clone(), declined.clone(), tomorrow.clone()],
-        Language::Id,
+        Language::Ru,
         TimeFormat::H24,
     );
-    assert_eq!(model_tmr_id.primary_text, "Besok 09:00 · Review");
+    assert_eq!(model_tmr_ru.primary_text, "Завтра 09:00 · Review");
 
     let model_tmr_en = compute_taskbar_model(
         now,
@@ -323,7 +323,7 @@ fn toast_xml_escapes_entities_includes_join_only_with_meeting_url_and_roundtrips
         Some(MeetingProvider::Meet),
         "Room 'A'",
         5,
-        Language::Id,
+        Language::Ru,
     );
 
     assert!(xml_with_meet.contains("activationType=\"protocol\""));
@@ -331,7 +331,7 @@ fn toast_xml_escapes_entities_includes_join_only_with_meeting_url_and_roundtrips
     assert!(xml_with_meet.contains("Design &amp; Sync &lt;Q4&gt; &quot;Final&quot;"));
     assert!(xml_with_meet.contains("Room &apos;A&apos;"));
     assert!(xml_with_meet.contains("content=\"Join Meet\""));
-    assert!(xml_with_meet.contains("content=\"Tunda 5 mnt\""));
+    assert!(xml_with_meet.contains("content=\"Отложить на 5 мин\""));
     assert!(xml_with_meet.contains("gcalendar://toast?action=join&amp;event=evt%261%3C2%3E"));
 
     let xml_no_meet = build_event_toast_xml(
@@ -350,9 +350,9 @@ fn toast_xml_escapes_entities_includes_join_only_with_meeting_url_and_roundtrips
     assert!(!xml_no_meet.contains("action=join"));
     assert!(xml_no_meet.contains("content=\"Snooze 10m\""));
 
-    let tasks_xml = build_tasks_digest_toast_xml(3, Language::Id);
+    let tasks_xml = build_tasks_digest_toast_xml(3, Language::Ru);
     assert!(tasks_xml.contains("gcalendar://toast?action=open_tasks"));
-    assert!(tasks_xml.contains("3 tugas belum selesai hari ini"));
+    assert!(tasks_xml.contains("3 незавершенных задач на сегодня"));
 
     // Roundtrip URI parser (gcalendar + legacy GCalender fallback)
     let parsed_open = parse_toast_uri(
@@ -437,10 +437,10 @@ fn boundary_15m_preemption_empty_summary_and_all_day_exclusive_end() {
         now,
         Jakarta,
         &[live, under_15m],
-        Language::Id,
+        Language::Ru,
         TimeFormat::H24,
     );
-    assert_eq!(model_preempt.primary_text, "Preempting Sync (+1) · 14 mnt");
+    assert_eq!(model_preempt.primary_text, "Preempting Sync (+1) · через 14 мин");
     assert!(model_preempt.is_urgent);
 }
 
@@ -770,8 +770,8 @@ fn catchup_toast_subtitle_reflects_missed_in_progress_and_remaining_minutes() {
 
     let mut settings_en = AppSettings::default();
     settings_en.language = Language::En;
-    let mut settings_id = AppSettings::default();
-    settings_id.language = Language::Id;
+    let mut settings_ru = AppSettings::default();
+    settings_ru.language = Language::Ru;
 
     // Ended earlier today (08:00-09:00 WIB == 01:00-02:00 UTC)
     let ended = timed_instance(
@@ -782,10 +782,10 @@ fn catchup_toast_subtitle_reflects_missed_in_progress_and_remaining_minutes() {
         "#1A73E8",
     );
     let sub_ended_en = format_event_subtitle(&ended, 10, now, true, Jakarta, &settings_en);
-    let sub_ended_id = format_event_subtitle(&ended, 10, now, true, Jakarta, &settings_id);
+    let sub_ended_ru = format_event_subtitle(&ended, 10, now, true, Jakarta, &settings_ru);
     assert_eq!(sub_ended_en, "Missed · 08:00 - 09:00");
     assert!(!sub_ended_en.contains("In 10 min"));
-    assert_eq!(sub_ended_id, "Terlewat · 08:00 - 09:00");
+    assert_eq!(sub_ended_ru, "Пропущено · 08:00 - 09:00");
 
     // In progress now (09:30-10:30 WIB == 02:30-03:30 UTC)
     let live = timed_instance(
@@ -800,8 +800,8 @@ fn catchup_toast_subtitle_reflects_missed_in_progress_and_remaining_minutes() {
         "In progress · 09:30 - 10:30"
     );
     assert_eq!(
-        format_event_subtitle(&live, 15, now, true, Jakarta, &settings_id),
-        "Sedang berlangsung · 09:30 - 10:30"
+        format_event_subtitle(&live, 15, now, true, Jakarta, &settings_ru),
+        "Идёт сейчас · 09:30 - 10:30"
     );
 
     // Upcoming in 12m (10:12-11:00 WIB == 03:12-04:00 UTC), catching up a 60m reminder trigger
@@ -817,8 +817,8 @@ fn catchup_toast_subtitle_reflects_missed_in_progress_and_remaining_minutes() {
         "In 12 minutes · 10:12 - 11:00"
     );
     assert_eq!(
-        format_event_subtitle(&upcoming, 60, now, true, Jakarta, &settings_id),
-        "12 menit lagi · 10:12 - 11:00"
+        format_event_subtitle(&upcoming, 60, now, true, Jakarta, &settings_ru),
+        "Через 12 минут · 10:12 - 11:00"
     );
 
     // Normal 0m trigger just before start (10:00:05 WIB == 03:00:05 UTC)
@@ -832,6 +832,10 @@ fn catchup_toast_subtitle_reflects_missed_in_progress_and_remaining_minutes() {
     assert_eq!(
         format_event_subtitle(&starting_now, 0, now, false, Jakarta, &settings_en),
         "Starting now · 10:00 - 11:00"
+    );
+    assert_eq!(
+        format_event_subtitle(&starting_now, 0, now, false, Jakarta, &settings_ru),
+        "Начинается сейчас · 10:00 - 11:00"
     );
 }
 
@@ -1108,25 +1112,25 @@ fn batch4_multiday_advance_reminders_and_snooze_subtitles_and_digest_epoch() {
 
     // 2026-12-04 09:00 WIB == 02:00Z (exact 1440m ahead)
     let now = Utc.with_ymd_and_hms(2026, 12, 4, 2, 0, 0).unwrap();
-    let mut settings_id = AppSettings::default();
-    settings_id.language = Language::Id;
+    let mut settings_ru = AppSettings::default();
+    settings_ru.language = Language::Ru;
     let mut settings_en = AppSettings::default();
     settings_en.language = Language::En;
 
-    let due_id = select_due_reminders(
+    let due_ru = select_due_reminders(
         now,
         Jakarta,
         false,
         &[inst_tmr.clone()],
         &records,
         &cals,
-        &settings_id,
+        &settings_ru,
         |_, _, _| false,
     );
-    assert_eq!(due_id.len(), 1);
+    assert_eq!(due_ru.len(), 1);
     assert_eq!(
-        due_id[0].subtitle,
-        "1 hari lagi · Besok, 09:00 - 10:00 · Terminal 3"
+        due_ru[0].subtitle,
+        "через 1 дн. · Завтра, 09:00 - 10:00 · Terminal 3"
     );
 
     assert_eq!(
@@ -1143,8 +1147,8 @@ fn batch4_multiday_advance_reminders_and_snooze_subtitles_and_digest_epoch() {
         "#1A73E8",
     );
     assert_eq!(
-        format_event_subtitle(&dec7_inst, 4320, now, false, Jakarta, &settings_id),
-        "3 hari lagi · 7 Des, 09:00 - 10:00"
+        format_event_subtitle(&dec7_inst, 4320, now, false, Jakarta, &settings_ru),
+        "через 3 дн. · 7 декабря, 09:00 - 10:00"
     );
     assert_eq!(
         format_event_subtitle(&dec7_inst, 4320, now, false, Jakarta, &settings_en),
@@ -1155,8 +1159,8 @@ fn batch4_multiday_advance_reminders_and_snooze_subtitles_and_digest_epoch() {
     let mut ad_tmr = all_day_instance("evt_ad_tmr", "Trip", "2026-12-05", "2026-12-06");
     ad_tmr.location = "Bali".to_string();
     assert_eq!(
-        format_event_subtitle(&ad_tmr, 1440, now, false, Jakarta, &settings_id),
-        "1 hari lagi · Besok · Bali"
+        format_event_subtitle(&ad_tmr, 1440, now, false, Jakarta, &settings_ru),
+        "через 1 дн. · Завтра · Bali"
     );
     assert_eq!(
         format_event_subtitle(&ad_tmr, 1440, now, false, Jakarta, &settings_en),
@@ -1165,8 +1169,8 @@ fn batch4_multiday_advance_reminders_and_snooze_subtitles_and_digest_epoch() {
 
     // Snooze subtitle formats event date & range cleanly
     assert_eq!(
-        format_snooze_subtitle(&ev_tmr, "2026-12-05T02:00:00Z", now, Jakarta, &settings_id),
-        "Besok, 09:00 - 10:00 · Terminal 3"
+        format_snooze_subtitle(&ev_tmr, "2026-12-05T02:00:00Z", now, Jakarta, &settings_ru),
+        "Завтра, 09:00 - 10:00 · Terminal 3"
     );
     assert_eq!(
         format_snooze_subtitle(&ev_tmr, "2026-12-05T02:00:00Z", now, Jakarta, &settings_en),
@@ -1277,14 +1281,6 @@ fn taskbar_multi_spotlight_transitive_cluster_overlap_and_tooltip() {
     ev_dec.self_rsvp = RsvpStatus::Declined;
 
     let instances = vec![ev_a, ev_b, ev_c, ev_d, ev_can, ev_dec];
-    let model_id = compute_taskbar_model(now, Jakarta, &instances, Language::Id, TimeFormat::H24);
-    assert_eq!(model_id.primary_text, "Live: Standup A (+2) · sisa 45 mnt");
-    assert!(model_id.tooltip.contains("Design Review B"));
-    assert!(model_id.tooltip.contains("Sync C"));
-    assert!(!model_id.tooltip.contains("Afternoon D"));
-    assert!(!model_id.tooltip.contains("Cancelled Overlap"));
-    assert!(!model_id.tooltip.contains("Declined Overlap"));
-
     let model_en = compute_taskbar_model(now, Jakarta, &instances, Language::En, TimeFormat::H24);
     assert_eq!(model_en.primary_text, "Live: Standup A (+2) · 45m left");
     assert!(model_en.tooltip.contains("Overlapping:"));

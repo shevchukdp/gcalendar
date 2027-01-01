@@ -355,7 +355,6 @@ export const deLocale = {
     headerName: "App-Titelname",
     headerNamePlaceholder: "gcalendar",
     language: "Sprache der Oberfläche",
-    languageId: "Bahasa Indonesia",
     languageEn: "English",
     languageRu: "Русский",
     languageUk: "Українська",

@@ -63,28 +63,22 @@ describe('rrule builder, parser, and formatter', () => {
     expect(parsed?.count).toBe(12);
   });
 
-  it('formats bilingual ID and EN human descriptions accurately', () => {
-    expect(formatRruleDescription('FREQ=DAILY', 'id', dec2)).toBe('Setiap hari');
+  it('formats English human descriptions accurately', () => {
     expect(formatRruleDescription('FREQ=DAILY', 'en', dec2)).toBe('Daily');
-
-    const nthDescId = formatRruleDescription('FREQ=MONTHLY;BYDAY=2TU;COUNT=5', 'id', dec2);
-    expect(nthDescId).toContain('ke-2 Selasa');
-    expect(nthDescId).toContain('5 kali');
+    expect(formatRruleDescription('FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR', 'en', dec2)).toBe(
+      'Every weekday (Monday to Friday)',
+    );
 
     const nthDescEn = formatRruleDescription('FREQ=MONTHLY;BYDAY=2TU;COUNT=5', 'en', dec2);
     expect(nthDescEn).toContain('2nd Tuesday');
     expect(nthDescEn).toContain('5 times');
-
-    expect(formatRruleDescription('FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR', 'id', dec2)).toBe(
-      'Setiap hari kerja (Senin–Jumat)',
-    );
   });
 
   it('produces sensible presets and default config', () => {
     const cfg = createDefaultRruleConfig(dec2);
     expect(cfg.freq).toBe('WEEKLY');
     expect(cfg.byDay).toEqual(['WE']);
-    const presets = getRrulePresets(dec2, 'id');
+    const presets = getRrulePresets(dec2, 'en');
     expect(presets.length).toBeGreaterThanOrEqual(6);
     expect(presets[0].rrule).toBeNull();
   });

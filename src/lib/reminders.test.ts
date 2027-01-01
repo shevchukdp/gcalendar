@@ -96,11 +96,7 @@ describe('reminders utilities & Google Calendar parity', () => {
     ).toEqual([]);
   });
 
-  it('formats Google Calendar bilingual reminder strings', () => {
-    expect(formatReminderText({ method: 'popup', minutes: 10 }, 'id')).toBe('10 menit sebelumnya');
-    expect(formatReminderText({ method: 'popup', minutes: 1440 }, 'id')).toBe('1 hari sebelumnya');
-    expect(formatReminderText({ method: 'popup', minutes: 0 }, 'id')).toBe('Pada waktu acara');
-
+  it('formats Google Calendar reminder strings in English', () => {
     expect(formatReminderText({ method: 'popup', minutes: 10 }, 'en')).toBe('10 minutes before');
     expect(formatReminderText({ method: 'popup', minutes: 1440 }, 'en')).toBe('1 day before');
     expect(formatReminderText({ method: 'email', minutes: 60 }, 'en')).toBe('1 hour before (Email)');

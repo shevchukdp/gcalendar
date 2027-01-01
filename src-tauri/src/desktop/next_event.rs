@@ -19,7 +19,6 @@ fn event_title(inst: &EventInstance, lang: Language) -> &str {
     let trimmed = inst.summary.trim();
     if trimmed.is_empty() {
         match lang {
-            Language::Id => "(Tanpa judul)",
             Language::En => "(Untitled)",
             Language::Ru => "(Без названия)",
             Language::Uk => "(Без назви)",
@@ -60,15 +59,6 @@ fn format_relative_wait(diff_secs: i64, lang: Language) -> String {
     let hours = total_mins / 60;
     let mins = total_mins % 60;
     match lang {
-        Language::Id => {
-            if hours > 0 && mins > 0 {
-                format!("{hours}j {mins} mnt lagi")
-            } else if hours > 0 {
-                format!("{hours} jam lagi")
-            } else {
-                format!("{mins} mnt lagi")
-            }
-        }
         Language::En => {
             if hours > 0 && mins > 0 {
                 format!("in {hours}h {mins}m")
@@ -117,7 +107,6 @@ fn append_all_day_tooltip(tooltip: &mut String, all_day_today: &[&EventInstance]
         .map(|ev| event_title(ev, lang))
         .collect();
     let label = match lang {
-        Language::Id => "Sepanjang hari",
         Language::En => "All day",
         Language::Ru => "Весь день",
         Language::Uk => "Весь день",
@@ -200,7 +189,6 @@ fn build_event_tooltip(
     }
     if !overlaps.is_empty() {
         let header = match lang {
-            Language::Id => "Jadwal bersamaan:",
             Language::En => "Overlapping:",
             Language::Ru => "Перекрытия:",
             Language::Uk => "Перекривання:",
@@ -293,7 +281,6 @@ pub fn compute_taskbar_model(
         let overlaps = find_overlapping_cluster(&timed, soon, now, local_tz);
         let title = title_with_overlap_badge(soon.inst, overlaps.len(), lang);
         let primary_text = match lang {
-            Language::Id => format!("{title} · {mins} {}", s.taskbar_min_unit),
             Language::En => format!("{title} · {}{mins}{}", s.taskbar_in_prefix, s.taskbar_min_unit),
             Language::Ru => format!("{title} · через {mins} мин"),
             Language::Uk => format!("{title} · за {mins} хв"),
@@ -332,10 +319,6 @@ pub fn compute_taskbar_model(
         let overlaps = find_overlapping_cluster(&timed, live, now, local_tz);
         let title = title_with_overlap_badge(live.inst, overlaps.len(), lang);
         let primary_text = match lang {
-            Language::Id => format!(
-                "{} {title} · {} {mins} {}",
-                s.taskbar_live_prefix, s.taskbar_left_suffix, s.taskbar_min_unit
-            ),
             Language::En => format!(
                 "{} {title} · {mins}{} {}",
                 s.taskbar_live_prefix, s.taskbar_min_unit, s.taskbar_left_suffix

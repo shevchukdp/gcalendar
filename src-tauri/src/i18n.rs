@@ -20,29 +20,11 @@ pub struct NativeStrings {
     pub toast_all_day: &'static str,
     pub toast_tasks_title: &'static str,
     pub toast_tasks_body_fmt: &'static str,
+    pub oauth_callback_success_title: &'static str,
+    pub oauth_callback_success_body: &'static str,
+    pub oauth_callback_error_title: &'static str,
+    pub oauth_callback_state_mismatch: &'static str,
 }
-
-pub const ID_STRINGS: NativeStrings = NativeStrings {
-    tray_open: "Buka gcalendar",
-    tray_quick_add: "Tambah Cepat ({shortcut})",
-    tray_sync_now: "Sinkronkan Sekarang",
-    tray_quit: "Keluar",
-    taskbar_live_prefix: "Live:",
-    taskbar_left_suffix: "sisa",
-    taskbar_in_prefix: "",
-    taskbar_min_unit: "mnt",
-    taskbar_tomorrow_prefix: "Besok",
-    taskbar_free_today: "Kosong hari ini",
-    toast_join_meeting: "Gabung Meeting",
-    toast_snooze_fmt: "Tunda {n} mnt",
-    toast_now: "Mulai sekarang",
-    toast_in_minutes_fmt: "{n} menit lagi",
-    toast_in_progress: "Sedang berlangsung",
-    toast_missed: "Terlewat",
-    toast_all_day: "Sepanjang hari",
-    toast_tasks_title: "Tugas Hari Ini",
-    toast_tasks_body_fmt: "{n} tugas belum selesai hari ini",
-};
 
 pub const EN_STRINGS: NativeStrings = NativeStrings {
     tray_open: "Open gcalendar",
@@ -64,6 +46,10 @@ pub const EN_STRINGS: NativeStrings = NativeStrings {
     toast_all_day: "All day",
     toast_tasks_title: "Tasks Due Today",
     toast_tasks_body_fmt: "{n} incomplete tasks for today",
+    oauth_callback_success_title: "Connected to gcalendar!",
+    oauth_callback_success_body: "You can close this tab and return to the app.",
+    oauth_callback_error_title: "Authorization Failed",
+    oauth_callback_state_mismatch: "State mismatch",
 };
 
 pub const RU_STRINGS: NativeStrings = NativeStrings {
@@ -86,6 +72,10 @@ pub const RU_STRINGS: NativeStrings = NativeStrings {
     toast_all_day: "Весь день",
     toast_tasks_title: "Задачи на сегодня",
     toast_tasks_body_fmt: "{n} незавершенных задач на сегодня",
+    oauth_callback_success_title: "Подключено к gcalendar!",
+    oauth_callback_success_body: "Вы можете закрыть эту вкладку и вернуться в приложение.",
+    oauth_callback_error_title: "Авторизация не выполнена",
+    oauth_callback_state_mismatch: "Проверка состояния не совпала — повторите вход из gcalendar.",
 };
 
 pub const UK_STRINGS: NativeStrings = NativeStrings {
@@ -108,6 +98,10 @@ pub const UK_STRINGS: NativeStrings = NativeStrings {
     toast_all_day: "Весь день",
     toast_tasks_title: "Завдання на сьогодні",
     toast_tasks_body_fmt: "{n} незавершених завдань на сьогодні",
+    oauth_callback_success_title: "Підключено до gcalendar!",
+    oauth_callback_success_body: "Ви можете закрити цю вкладку та повернутися до програми.",
+    oauth_callback_error_title: "Авторизація не виконана",
+    oauth_callback_state_mismatch: "Перевірка стану не збіглася — повторіть вхід з gcalendar.",
 };
 
 pub const DE_STRINGS: NativeStrings = NativeStrings {
@@ -130,11 +124,14 @@ pub const DE_STRINGS: NativeStrings = NativeStrings {
     toast_all_day: "Ganztägig",
     toast_tasks_title: "Aufgaben für heute",
     toast_tasks_body_fmt: "{n} unvollständige Aufgaben für heute",
+    oauth_callback_success_title: "Mit gcalendar verbunden!",
+    oauth_callback_success_body: "Sie können diese Registerkarte schließen und zur App zurückkehren.",
+    oauth_callback_error_title: "Autorisierung fehlgeschlagen",
+    oauth_callback_state_mismatch: "Die Statusprüfung stimmt nicht überein — wiederhole die Anmeldung aus gcalendar.",
 };
 
 pub fn strings_for(lang: Language) -> &'static NativeStrings {
     match lang {
-        Language::Id => &ID_STRINGS,
         Language::En => &EN_STRINGS,
         Language::Ru => &RU_STRINGS,
         Language::Uk => &UK_STRINGS,

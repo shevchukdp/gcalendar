@@ -1142,8 +1142,9 @@ pub async fn oauth_start(
     let _ = app.emit("gcal://oauth-state", &connecting);
 
     let http = proxy::google_http_client();
+    let settings = state.db.get_settings()?;
 
-    let flow_res = run_loopback_pkce_flow(&http, &store, |auth_url| {
+    let flow_res = run_loopback_pkce_flow(&http, &store, settings.language, |auth_url| {
         app.opener()
             .open_url(auth_url, None::<&str>)
             .map_err(|e| AppError::desktop(format!("Failed to open browser: {e}")))

@@ -375,7 +375,7 @@
       label: d.palette.actionLanguageToggle,
       sublabel: appStore.settings.language.toUpperCase(),
       run: () => {
-        const order: Language[] = ['en', 'ru', 'uk', 'de', 'id'];
+        const order: Language[] = ['en', 'ru', 'uk', 'de'];
         const next = order[(order.indexOf(appStore.settings.language) + 1) % order.length];
         void appStore.updateSettings({ language: next });
         onClose();

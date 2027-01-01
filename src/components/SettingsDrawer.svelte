@@ -33,7 +33,7 @@
     proxyUrlValid,
     syncErrorHintText,
   } from '../lib/locales/helpers';
-  import type { LocaleDictionary } from '../lib/locales/id';
+  import type { LocaleDictionary } from '../lib/locales/en';
   import { syncDiagnosticCounts } from '../lib/syncDiagnostics';
   import type {
     AccountDto,
@@ -653,7 +653,6 @@
               { value: 'ru', label: d.settings.languageRu },
               { value: 'uk', label: d.settings.languageUk },
               { value: 'de', label: d.settings.languageDe },
-              { value: 'id', label: d.settings.languageId },
             ]}
             onChange={(v) => void appStore.updateSettings({ language: v as Language })}
           />

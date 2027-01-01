@@ -12,7 +12,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::google::calendar_api::{diagnostic_body, error_message_from_body};
-use crate::models::{AppError, OAuthConnectionState, OAuthStatusDto};
+use crate::i18n::strings_for;
+use crate::models::{AppError, Language, OAuthConnectionState, OAuthStatusDto};
 
 pub const KEYRING_SERVICE: &str = "com.gcalendar.desktop";
 pub const LEGACY_KEYRING_SERVICE: &str = "com.gcalender.desktop";
@@ -404,6 +405,23 @@ fn escape_html(raw: &str) -> String {
     out
 }
 
+fn callback_document(title: &str, body: &str) -> String {
+    format!(
+        "<html><body style='font-family:Segoe UI,sans-serif;padding:40px;text-align:center'>\
+         <h2>{title}</h2><p>{body}</p></body></html>"
+    )
+}
+
+fn success_callback_html(lang: Language) -> String {
+    let s = strings_for(lang);
+    callback_document(s.oauth_callback_success_title, s.oauth_callback_success_body)
+}
+
+fn error_callback_html(lang: Language, err: &str) -> String {
+    let s = strings_for(lang);
+    callback_document(s.oauth_callback_error_title, &escape_html(err))
+}
+
 pub async fn force_refresh_access_token(
     http: &reqwest::Client,
     store: &dyn CredentialStore,
@@ -489,6 +507,7 @@ pub async fn ensure_valid_access_token(
 pub async fn run_loopback_pkce_flow<F>(
     http: &reqwest::Client,
     store: &dyn CredentialStore,
+    language: Language,
     open_browser: F,
 ) -> Result<OAuthStatusDto, AppError>
 where
@@ -537,20 +556,20 @@ where
     let params: HashMap<String, String> = callback_url.query_pairs().into_owned().collect();
 
     if let Some(err) = params.get("error") {
-        let escaped_err = escape_html(err);
         let html = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n\
-             <html><body style='font-family:Segoe UI,sans-serif;padding:40px;text-align:center'>\
-             <h2>Otorisasi Dibatalkan / Authorization Failed</h2><p>{escaped_err}</p></body></html>"
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n{}",
+            error_callback_html(language, err)
         );
         let _ = socket.write_all(html.as_bytes()).await;
         return Err(AppError::auth(format!("Google OAuth error: {err}")));
     }
 
     if params.get("state").map(String::as_str) != Some(expected_state.as_str()) {
-        let _ = socket
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nState mismatch")
-            .await;
+        let mismatch = strings_for(language).oauth_callback_state_mismatch;
+        let response = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n{mismatch}"
+        );
+        let _ = socket.write_all(response.as_bytes()).await;
         return Err(AppError::auth("OAuth state mismatch"));
     }
 
@@ -559,11 +578,10 @@ where
         .cloned()
         .ok_or_else(|| AppError::auth("Missing authorization code in callback"))?;
 
-    let success_html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n\
-        <html><body style='font-family:Segoe UI,sans-serif;padding:40px;text-align:center'>\
-        <h2>Berhasil terhubung ke gcalendar!</h2>\
-        <p>Connected to gcalendar. Anda dapat menutup tab ini dan kembali ke aplikasi.</p>\
-        </body></html>";
+    let success_html = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n{}",
+        success_callback_html(language)
+    );
     let _ = socket.write_all(success_html.as_bytes()).await;
     drop(socket);
 
@@ -624,4 +642,53 @@ async fn fetch_user_info(
     }
     let info: UserInfoResponse = resp.json().await.map_err(|e| AppError::internal(e.to_string()))?;
     Ok((info.email, info.name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oauth_callback_pages_localize_success_error_and_state_mismatch() {
+        let cases = [
+            (
+                Language::En,
+                "Connected to gcalendar!",
+                "You can close this tab and return to the app.",
+            ),
+            (
+                Language::Ru,
+                "Подключено к gcalendar!",
+                "Вы можете закрыть эту вкладку и вернуться в приложение.",
+            ),
+            (
+                Language::Uk,
+                "Підключено до gcalendar!",
+                "Ви можете закрити цю вкладку та повернутися до програми.",
+            ),
+            (
+                Language::De,
+                "Mit gcalendar verbunden!",
+                "Sie können diese Registerkarte schließen und zur App zurückkehren.",
+            ),
+        ];
+        for (lang, title, body) in cases {
+            let html = success_callback_html(lang);
+            assert!(html.contains(title));
+            assert!(html.contains(body));
+            assert!(!html.contains("Berhasil"));
+            assert!(!html.contains("Anda dapat"));
+        }
+
+        let err = error_callback_html(Language::Ru, "access_denied<&>");
+        assert!(err.contains("Авторизация не выполнена"));
+        assert!(err.contains("access_denied&lt;&amp;&gt;"));
+        assert!(!err.contains("Otorisasi"));
+
+        for lang in [Language::En, Language::Ru, Language::Uk, Language::De] {
+            let mismatch = strings_for(lang).oauth_callback_state_mismatch;
+            assert!(!mismatch.trim().is_empty());
+            assert!(!mismatch.contains("Indonesian"));
+        }
+    }
 }

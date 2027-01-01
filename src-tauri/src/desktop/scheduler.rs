@@ -134,7 +134,6 @@ where
 
         let title = if inst.summary.trim().is_empty() {
             match settings.language {
-                Language::Id => "(Tanpa judul)".to_string(),
                 Language::En => "(Untitled)".to_string(),
                 Language::Ru => "(Без названия)".to_string(),
                 Language::Uk => "(Без назви)".to_string(),
@@ -323,10 +322,6 @@ pub fn send_test_toast(app: &AppHandle, lang: Language) -> Result<(), AppError> 
         .unwrap_or_default();
 
     let (default_title, default_subtitle) = match lang {
-        Language::Id => (
-            "Tes Notifikasi gcalendar",
-            "Pengingat desktop aktif & tombol aksi berfungsi",
-        ),
         Language::En => (
             "gcalendar Test Notification",
             "Desktop reminders are active & action buttons work",
@@ -454,7 +449,6 @@ fn format_lead_duration(mins: u32, s: &NativeStrings, lang: Language) -> String 
     if mins >= 10_080 && mins.is_multiple_of(10_080) {
         let weeks = mins / 10_080;
         return match lang {
-            Language::Id => format!("{weeks} minggu lagi"),
             Language::En => {
                 if weeks == 1 {
                     "In 1 week".to_string()
@@ -477,13 +471,6 @@ fn format_lead_duration(mins: u32, s: &NativeStrings, lang: Language) -> String 
         let days = mins / 1_440;
         let rem_hours = (mins % 1_440) / 60;
         return match lang {
-            Language::Id => {
-                if rem_hours == 0 {
-                    format!("{days} hari lagi")
-                } else {
-                    format!("{days} hari {rem_hours} jam lagi")
-                }
-            }
             Language::En => {
                 if rem_hours == 0 {
                     if days == 1 {
@@ -527,13 +514,6 @@ fn format_lead_duration(mins: u32, s: &NativeStrings, lang: Language) -> String 
     let hours = mins / 60;
     let rem_mins = mins % 60;
     match lang {
-        Language::Id => {
-            if rem_mins == 0 {
-                format!("{hours} jam lagi")
-            } else {
-                format!("{hours} jam {rem_mins} menit lagi")
-            }
-        }
         Language::En => {
             if rem_mins == 0 {
                 if hours == 1 {
@@ -577,9 +557,6 @@ fn format_date_prefix(date: NaiveDate, today_local: NaiveDate, lang: Language) -
     if date == today_local + Duration::days(1) {
         return strings_for(lang).taskbar_tomorrow_prefix.to_string();
     }
-    const MONTHS_ID: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des",
-    ];
     const MONTHS_EN: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
@@ -597,7 +574,6 @@ fn format_date_prefix(date: NaiveDate, today_local: NaiveDate, lang: Language) -
     ];
     let idx = date.month0() as usize;
     let base = match lang {
-        Language::Id => format!("{} {}", date.day(), MONTHS_ID[idx]),
         Language::En => format!("{} {}", MONTHS_EN[idx], date.day()),
         Language::Ru => format!("{} {}", date.day(), MONTHS_RU[idx]),
         Language::Uk => format!("{} {}", date.day(), MONTHS_UK[idx]),

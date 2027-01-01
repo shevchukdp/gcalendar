@@ -21,68 +21,47 @@ export interface QuickAddParseOptions {
 
 const MONTH_MAP: Record<string, number> = {
   jan: 0,
-  januari: 0,
   january: 0,
   feb: 1,
-  februari: 1,
   february: 1,
   mar: 2,
-  maret: 2,
   march: 2,
   apr: 3,
   april: 3,
-  mei: 4,
   may: 4,
   jun: 5,
-  juni: 5,
   june: 5,
   jul: 6,
-  juli: 6,
   july: 6,
-  agu: 7,
-  agustus: 7,
   aug: 7,
   august: 7,
   sep: 8,
   sept: 8,
   september: 8,
-  okt: 9,
-  oktober: 9,
   oct: 9,
   october: 9,
   nov: 10,
   november: 10,
-  des: 11,
-  desember: 11,
   dec: 11,
   december: 11,
 };
 
 const WEEKDAY_MAP: Record<string, { jsDay: number; code: WeekdayCode }> = {
-  minggu: { jsDay: 0, code: 'SU' },
-  ahad: { jsDay: 0, code: 'SU' },
   sun: { jsDay: 0, code: 'SU' },
   sunday: { jsDay: 0, code: 'SU' },
-  senin: { jsDay: 1, code: 'MO' },
   mon: { jsDay: 1, code: 'MO' },
   monday: { jsDay: 1, code: 'MO' },
-  selasa: { jsDay: 2, code: 'TU' },
   tue: { jsDay: 2, code: 'TU' },
   tues: { jsDay: 2, code: 'TU' },
   tuesday: { jsDay: 2, code: 'TU' },
-  rabu: { jsDay: 3, code: 'WE' },
   wed: { jsDay: 3, code: 'WE' },
   wednesday: { jsDay: 3, code: 'WE' },
-  kamis: { jsDay: 4, code: 'TH' },
   thu: { jsDay: 4, code: 'TH' },
   thur: { jsDay: 4, code: 'TH' },
   thurs: { jsDay: 4, code: 'TH' },
   thursday: { jsDay: 4, code: 'TH' },
-  jumat: { jsDay: 5, code: 'FR' },
-  "jum'at": { jsDay: 5, code: 'FR' },
   fri: { jsDay: 5, code: 'FR' },
   friday: { jsDay: 5, code: 'FR' },
-  sabtu: { jsDay: 6, code: 'SA' },
   sat: { jsDay: 6, code: 'SA' },
   saturday: { jsDay: 6, code: 'SA' },
 };
@@ -104,26 +83,25 @@ function resolveHourWithMeridiem(
 ): number {
   const m = meridiemRaw?.toLowerCase();
   if (!m) return hour;
-  if (m === 'am' || m === 'pagi') {
+  if (m === 'am') {
     return hour === 12 ? 0 : hour;
   }
-  if (m === 'pm' || m === 'siang' || m === 'sore' || m === 'malam') {
-    if (m === 'siang' && hour >= 11 && hour <= 14) return hour;
+  if (m === 'pm') {
     return hour < 12 ? hour + 12 : hour;
   }
   return hour;
 }
 
 /**
- * Bilingual Indonesian & English natural-language Quick-Add parser.
+ * English natural-language Quick-Add parser.
  * Supports:
- * - Relative dates: "hari ini", "today", "besok", "tomorrow", "lusa", "day after tomorrow",
- *   "minggu depan", "next week", weekday names ("Senin", "Monday", etc.)
- * - Explicit dates: "15 Des", "15 Desember 2026", "Dec 15", "2026-12-15", "15/12"
- * - Times & ranges: "14:00", "14.00", "2pm", "2:30pm", "09:00-10:30", "jam 9 pagi", "pukul 14:00"
- * - Durations: "30m", "30 mnt", "30 menit", "1h", "1.5h", "1 jam"
- * - Recurrence: "tiap Senin", "every Monday", "tiap hari", "every day", "weekdays", "hari kerja"
- * - Calendar hint: "#Kuliah", "@Work"
+ * - Relative dates: "today", "tomorrow", "tmr", "day after tomorrow", "next week",
+ *   weekday names ("Monday", etc.)
+ * - Explicit dates: "15 Dec", "15 December 2026", "Dec 15", "2026-12-15", "15/12"
+ * - Times & ranges: "14:00", "14.00", "2pm", "2:30pm", "09:00-10:30", "at 9am"
+ * - Durations: "30m", "30 min", "1h", "1.5h", "1 hour"
+ * - Recurrence: "every Monday", "every day", "every weekday", "daily", "weekly"
+ * - Calendar hint: "#Study", "@Work"
  */
 export function parseQuickAddInput(
   rawInput: string,
@@ -153,30 +131,30 @@ export function parseQuickAddInput(
 
   // 2. Extract explicit all-day marker
   let forcedAllDay = false;
-  const allDayRegex = /\b(seharian|sepanjang hari|all[\s-]?day)\b/i;
+  const allDayRegex = /\b(all[\s-]?day)\b/i;
   const allDayMatch = allDayRegex.exec(working);
   if (allDayMatch) {
     forcedAllDay = true;
     working = stripMatch(working, allDayMatch[0]);
   }
 
-  // 3. Extract recurrence (tiap ... / setiap ... / every ... / daily / weekly / weekdays)
+  // 3. Extract recurrence (every ... / daily / weekly / weekdays)
   let rrule: string | null = null;
   let targetDate = new Date(baseDate.getTime());
   let dateExplicitlyMatched = false;
 
   const weekdayTokensPattern =
-    '(?:minggu|ahad|senin|selasa|rabu|kamis|jumat|jum\'at|sabtu|sun|sunday|mon|monday|tue|tues|tuesday|wed|wednesday|thu|thur|thurs|thursday|fri|friday|sat|saturday)';
+    '(?:sunday|sun|monday|mon|tuesday|tues|tue|wednesday|wed|thursday|thurs|thur|thu|friday|fri|saturday|sat)\\b';
 
   const recWeekdayRegex = new RegExp(
-    `\\b(?:setiap|tiap|every)\\s+(${weekdayTokensPattern}(?:\\s*(?:,|dan|and|&)\\s*${weekdayTokensPattern})*)`,
+    `\\b(?:every)\\s+(${weekdayTokensPattern}(?:\\s*(?:,|and|&)\\s*${weekdayTokensPattern})*)`,
     'i',
   );
   const recWeekdayMatch = recWeekdayRegex.exec(working);
   if (recWeekdayMatch) {
     const dayMatches = recWeekdayMatch[1]
       .toLowerCase()
-      .split(/(?:\s*,\s*|\s+(?:dan|and)\s+|\s*&\s*)/)
+      .split(/(?:\s*,\s*|\s+(?:and)\s+|\s*&\s*)/)
       .map((t) => WEEKDAY_MAP[t.trim()])
       .filter(Boolean);
     if (dayMatches.length > 0) {
@@ -190,22 +168,22 @@ export function parseQuickAddInput(
 
   if (!rrule) {
     const recSimpleRegex =
-      /\b(?:(setiap|tiap|every)\s+(hari kerja|weekdays?|hari|day|minggu|week|bulan|month|tahun|year)|(daily|harian|weekly|mingguan|monthly|bulanan|yearly|tahunan|weekdays?))\b/i;
+      /\b(?:every\s+(weekdays?|day|week|month|year)|(daily|weekly|monthly|yearly|weekdays?))\b/i;
     const recSimpleMatch = recSimpleRegex.exec(working);
     if (recSimpleMatch) {
-      const unit = (recSimpleMatch[2] || recSimpleMatch[3] || '').toLowerCase();
-      if (unit.startsWith('hari kerja') || unit.startsWith('weekday')) {
+      const unit = (recSimpleMatch[1] || recSimpleMatch[2] || '').toLowerCase();
+      if (unit.startsWith('weekday')) {
         rrule = 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR';
         const d = baseDate.getDay();
         if (d === 0) targetDate = addDaysLocal(baseDate, 1);
         else if (d === 6) targetDate = addDaysLocal(baseDate, 2);
-      } else if (unit === 'hari' || unit === 'day' || unit === 'daily' || unit === 'harian') {
+      } else if (unit === 'day' || unit === 'daily') {
         rrule = 'FREQ=DAILY';
-      } else if (unit === 'minggu' || unit === 'week' || unit === 'weekly' || unit === 'mingguan') {
+      } else if (unit === 'week' || unit === 'weekly') {
         rrule = `FREQ=WEEKLY;BYDAY=${jsDayToWeekdayCode(baseDate.getDay())}`;
-      } else if (unit === 'bulan' || unit === 'month' || unit === 'monthly' || unit === 'bulanan') {
+      } else if (unit === 'month' || unit === 'monthly') {
         rrule = 'FREQ=MONTHLY';
-      } else if (unit === 'tahun' || unit === 'year' || unit === 'yearly' || unit === 'tahunan') {
+      } else if (unit === 'year' || unit === 'yearly') {
         rrule = 'FREQ=YEARLY';
       }
       working = stripMatch(working, recSimpleMatch[0]);
@@ -215,15 +193,15 @@ export function parseQuickAddInput(
   // 4. Extract date phrases (if not already set by recurrence weekday)
   if (!dateExplicitlyMatched) {
     const relRegex =
-      /\b(hari ini|today|besok|tomorrow|tmr|lusa|day after tomorrow|minggu depan|next week)\b/i;
+      /\b(today|tomorrow|tmr|day after tomorrow|next week)\b/i;
     const relMatch = relRegex.exec(working);
     if (relMatch) {
       const token = relMatch[1].toLowerCase();
-      if (token === 'besok' || token === 'tomorrow' || token === 'tmr') {
+      if (token === 'tomorrow' || token === 'tmr') {
         targetDate = addDaysLocal(baseDate, 1);
-      } else if (token === 'lusa' || token === 'day after tomorrow') {
+      } else if (token === 'day after tomorrow') {
         targetDate = addDaysLocal(baseDate, 2);
-      } else if (token === 'minggu depan' || token === 'next week') {
+      } else if (token === 'next week') {
         targetDate = addDaysLocal(baseDate, 7);
       }
       dateExplicitlyMatched = true;
@@ -246,7 +224,7 @@ export function parseQuickAddInput(
   }
 
   if (!dateExplicitlyMatched) {
-    // "15 Des" / "15 Desember 2026"
+    // "15 Dec" / "15 December 2026"
     const monthNames = Object.keys(MONTH_MAP).join('|');
     const dmMatch = new RegExp(`\\b(\\d{1,2})\\s+(${monthNames})(?:\\s+(\\d{4}))?\\b`, 'i').exec(
       working,
@@ -298,16 +276,16 @@ export function parseQuickAddInput(
   }
 
   if (!dateExplicitlyMatched) {
-    // Standalone weekday: "Senin depan" / "next Monday" / "Jumat"
+    // Standalone weekday: "next Monday" / "Friday"
     const wdRegex = new RegExp(
-      `\\b(?:(next|depan)\\s+)?(${weekdayTokensPattern})(?:\\s+(depan))?\\b`,
+      `\\b(?:(next)\\s+)?(${weekdayTokensPattern})\\b`,
       'i',
     );
     const wdMatch = wdRegex.exec(working);
     if (wdMatch) {
       const info = WEEKDAY_MAP[wdMatch[2].toLowerCase()];
       if (info) {
-        const forceNext = Boolean(wdMatch[1] || wdMatch[3]);
+        const forceNext = Boolean(wdMatch[1]);
         targetDate = nextOccurrenceOfWeekday(baseDate, info.jsDay, !forceNext);
         if (forceNext && targetDate.getTime() === baseDate.getTime()) {
           targetDate = addDaysLocal(targetDate, 7);
@@ -318,16 +296,16 @@ export function parseQuickAddInput(
     }
   }
 
-  // 5. Extract duration (30m, 1h, 1.5h, 45 menit, 2 jam)
+  // 5. Extract duration (30m, 1h, 1.5h, 45 minutes)
   let durationMinutes: number | null = null;
   const durRegex =
-    /\b(\d+(?:[.,]\d+)?)\s*(h|hr|hrs|hours?|j|jam|m|min|mins|minutes?|mnt|menit)\b/i;
+    /\b(\d+(?:[.,]\d+)?)\s*(h|hr|hrs|hours?|m|min|mins|minutes?)\b/i;
   const durMatch = durRegex.exec(working);
   if (durMatch) {
     const val = parseFloat(durMatch[1].replace(',', '.'));
     const unit = durMatch[2].toLowerCase();
     if (Number.isFinite(val) && val > 0) {
-      if (unit.startsWith('h') || unit.startsWith('j')) {
+      if (unit.startsWith('h')) {
         durationMinutes = Math.round(val * 60);
       } else {
         durationMinutes = Math.round(val);
@@ -344,7 +322,7 @@ export function parseQuickAddInput(
 
   // Time range: 09:00-10:30 or 2pm-3:30pm
   const rangeRegex =
-    /(?:^|\s)(?:pukul|jam|at)?\s*(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)?\s*(?:-|–|to|sampai|s\/d)\s*(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)?(?=\s|$)/i;
+    /(?:^|\s)(?:at\s+)?(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)?\s*(?:-|–|to)\s*(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)?(?=\s|$)/i;
   const rangeMatch = rangeRegex.exec(working);
   if (rangeMatch && (rangeMatch[2] || rangeMatch[3] || rangeMatch[5] || rangeMatch[6])) {
     const sh = resolveHourWithMeridiem(parseInt(rangeMatch[1], 10), rangeMatch[3] || rangeMatch[6]);
@@ -361,9 +339,9 @@ export function parseQuickAddInput(
   }
 
   if (startHour === null) {
-    // 14:00, 14.00, 2pm, 2:30pm, jam 9 pagi, pukul 14:00
+    // 14:00, 14.00, 2pm, 2:30pm, at 9am, at 14:00
     const singleTimeRegex =
-      /\b(?:(?:pukul|jam|at)\s+)?(\d{1,2})(?:[:.](\d{2}))\s*(am|pm|pagi|siang|sore|malam)?\b|\b(?:(?:pukul|jam|at)\s+)(\d{1,2})\s*(am|pm|pagi|siang|sore|malam)?\b|\b(\d{1,2})\s*(am|pm)\b/i;
+      /\b(?:(?:at)\s+)?(\d{1,2})(?:[:.](\d{2}))\s*(am|pm)?\b|\b(?:at\s+)(\d{1,2})\s*(am|pm)?\b|\b(\d{1,2})\s*(am|pm)\b/i;
     const timeMatch = singleTimeRegex.exec(working);
     if (timeMatch) {
       if (timeMatch[1] !== undefined) {
@@ -392,11 +370,11 @@ export function parseQuickAddInput(
     }
   }
 
-  // Clean up leftover prepositions/connectors at edges ("at ", "pada ", "jam ")
+  // Clean up leftover prepositions/connectors at edges ("at ", "on ")
   const cleanedSummary = working
     .replace(/\s+/g, ' ')
-    .replace(/^(?:pada|di|on|at)\s+/i, '')
-    .replace(/\s+(?:pada|on|at)$/i, '')
+    .replace(/^(?:on|at)\s+/i, '')
+    .replace(/\s+(?:on|at)$/i, '')
     .trim();
 
   const summary = cleanedSummary || rawInput.trim();
@@ -459,7 +437,7 @@ export function parseQuickAddInput(
 }
 
 /**
- * Parses a pure date jump string for Ctrl+K Command Palette (e.g. "15 Des", "besok", "2026-12-20").
+ * Parses a pure date jump string for Ctrl+K Command Palette (e.g. "15 Dec", "tomorrow", "2026-12-20").
  */
 export function parseDateJump(input: string, now: Date = new Date()): Date | null {
   const trimmed = input.trim();

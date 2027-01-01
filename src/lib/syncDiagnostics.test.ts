@@ -37,9 +37,9 @@ describe('Cluster N sync diagnostics helpers', () => {
     expect(syncDiagnosticKind('network timeout')).toBe('generic');
   });
 
-  it('localizes retry-after, proxy, gone-calendar and generic error hints across all five locales', () => {
+  it('localizes retry-after, proxy, gone-calendar and generic error hints across all four locales', () => {
     const retryRaw = 'Retryable (429): quota (retry after 17s)';
-    for (const lang of ['en', 'id', 'ru', 'uk', 'de'] as const) {
+    for (const lang of ['en', 'ru', 'uk', 'de'] as const) {
       const hint = syncErrorHintText(lang, retryRaw);
       expect(hint).toContain('17');
       expect(hint).not.toContain('{');
@@ -49,7 +49,6 @@ describe('Cluster N sync diagnostics helpers', () => {
     expect(syncErrorHintText('en', 'possibly a proxy or middlebox')).toContain('Network proxy');
     expect(syncErrorHintText('uk', 'possibly a proxy or middlebox')).toContain('проксі');
     expect(syncErrorHintText('ru', 'Gone (410): deleted')).toContain('календарь');
-    expect(syncErrorHintText('id', 'invalid_grant')).toBe('Sesi Google kedaluwarsa — silakan hubungkan ulang');
     expect(syncErrorHintText('de', 'plain timeout')).toBe('plain timeout');
     expect(syncErrorHintText('en', '')).toBe('');
   });

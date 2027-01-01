@@ -355,7 +355,6 @@ export const ruLocale = {
     headerName: "Название заголовка приложения",
     headerNamePlaceholder: "gcalendar",
     language: "Язык интерфейса",
-    languageId: "Bahasa Indonesia",
     languageEn: "English",
     languageRu: "Русский",
     languageUk: "Українська",

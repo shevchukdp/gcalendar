@@ -1,12 +1,12 @@
 import type { Language } from './types';
-import type { LocaleDictionary } from './locales/id';
+import type { LocaleDictionary } from './locales/en';
 import { getDict } from './locales/helpers';
 
 export * from './locales/helpers';
 
 /** Reactive bilingual translator state for Svelte 5 components. */
 class I18nState {
-  lang = $state<Language>('id');
+  lang = $state<Language>('en');
   dict = $derived<LocaleDictionary>(getDict(this.lang));
 
   setLanguage(lang: Language): void {

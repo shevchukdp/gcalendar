@@ -6,8 +6,7 @@ import type {
   MeetingProvider,
   RestoreSummary,
 } from '../types';
-import { idLocale, type LocaleDictionary } from './id';
-import { enLocale } from './en';
+import { enLocale, type LocaleDictionary } from './en';
 import { ruLocale } from './ru';
 import { ukLocale } from './uk';
 import { deLocale } from './de';
@@ -23,9 +22,8 @@ export function getDict(lang: Language): LocaleDictionary {
       return ukLocale;
     case 'de':
       return deLocale;
-    case 'id':
     default:
-      return idLocale;
+      return enLocale;
   }
 }
 
@@ -150,14 +148,12 @@ const MONTH_TITLES: Record<Language, readonly string[]> = {
   ru: ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь', 'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'],
   uk: ['Січень', 'Лютий', 'Березень', 'Квітень', 'Травень', 'Червень', 'Липень', 'Серпень', 'Вересень', 'Жовтень', 'Листопад', 'Грудень'],
   de: ['Januar', 'Februar', 'März', 'April', 'Mai', 'Juni', 'Juli', 'August', 'September', 'Oktober', 'November', 'Dezember'],
-  id: ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'],
 };
 const MONTH_COMPACT: Record<Language, readonly string[]> = {
   en: ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'],
   ru: MONTH_TITLES.ru,
   uk: MONTH_TITLES.uk,
   de: MONTH_TITLES.de,
-  id: MONTH_TITLES.id,
 };
 function clampMonth(month: number): number {
   return Math.min(12, Math.max(1, Math.trunc(month)));

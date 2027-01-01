@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 
 import { deLocale } from './de';
 import { enLocale } from './en';
-import { idLocale } from './id';
 import { ruLocale } from './ru';
 import { ukLocale } from './uk';
 import {
@@ -48,9 +47,9 @@ function leafPaths(value: unknown, prefix = ''): string[] {
 }
 
 describe('gcalendar locale dictionaries', () => {
-  it('all five locales expose the same nested key set', () => {
+  it('all four locales expose the same nested key set', () => {
     const expected = leafPaths(enLocale).sort();
-    for (const dict of [idLocale, ruLocale, ukLocale, deLocale]) {
+    for (const dict of [ruLocale, ukLocale, deLocale]) {
       expect(leafPaths(dict).sort()).toEqual(expected);
     }
     expect(expected.length).toBeGreaterThan(380);
@@ -59,7 +58,6 @@ describe('gcalendar locale dictionaries', () => {
   it('getDict routes each language to its dictionary', () => {
     const cases: Array<[Language, unknown]> = [
       ['en', enLocale],
-      ['id', idLocale],
       ['ru', ruLocale],
       ['uk', ukLocale],
       ['de', deLocale],
@@ -70,7 +68,7 @@ describe('gcalendar locale dictionaries', () => {
   });
 
   it('adds Russian, Ukrainian and German labels to the language picker', () => {
-    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+    for (const dict of [enLocale, ruLocale, ukLocale, deLocale]) {
       expect(dict.settings.languageRu).toBe('Русский');
       expect(dict.settings.languageUk).toBe('Українська');
       expect(dict.settings.languageDe).toBe('Deutsch');
@@ -79,8 +77,8 @@ describe('gcalendar locale dictionaries', () => {
 });
 
 describe('Obsidian settings keys and guard error helper', () => {
-  it('all fifteen obsidian keys exist across the five dictionaries', () => {
-    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+  it('all fifteen obsidian keys exist across the four dictionaries', () => {
+    for (const dict of [enLocale, ruLocale, ukLocale, deLocale]) {
       expect(dict.obsidian.section).toBe('Obsidian');
       expect(dict.obsidian.badge).toBe('vault');
       expect(dict.obsidian.vaultPath.length).toBeGreaterThan(0);
@@ -88,7 +86,6 @@ describe('Obsidian settings keys and guard error helper', () => {
       expect(dict.obsidian.dailyNote.length).toBeGreaterThan(0);
       expect(dict.obsidian.readOnly.length).toBeGreaterThan(0);
     }
-    expect(idLocale.obsidian.errNoPath).toBe('Masukkan jalur vault terlebih dahulu');
     expect(ruLocale.obsidian.errNotVault).toContain('Obsidian');
     expect(ukLocale.obsidian.errNotDir.length).toBeGreaterThan(0);
     expect(deLocale.obsidian.scanOk.length).toBeGreaterThan(0);
@@ -104,9 +101,8 @@ describe('Obsidian settings keys and guard error helper', () => {
 });
 
 describe('Network proxy settings keys and URL validation', () => {
-  it('proxy dictionary keys exist across all five locales', () => {
+  it('proxy dictionary keys exist across all four locales', () => {
     expect(enLocale.settings.proxySection).toBe('Network proxy');
-    expect(idLocale.settings.proxySection).toBe('Proksi jaringan');
     expect(ruLocale.settings.proxySection).toBe('Сетевой прокси');
     expect(ukLocale.settings.proxySection).toBe('Мережевий проксі');
     expect(deLocale.settings.proxySection).toBe('Netzwerk-Proxy');
@@ -140,9 +136,8 @@ describe('Network proxy settings keys and URL validation', () => {
 });
 
 describe('Sync issues settings keys', () => {
-  it('exist in all five locale dictionaries', () => {
+  it('exist in all four locale dictionaries', () => {
     expect(enLocale.settings.syncIssuesSection).toBe('Sync issues');
-    expect(idLocale.settings.syncIssuesSection).toBe('Masalah sinkronisasi');
     expect(ruLocale.settings.syncIssuesSection).toBe('Проблемы синхронизации');
     expect(ukLocale.settings.syncIssuesSection).toBe('Проблеми синхронізації');
     expect(deLocale.settings.syncIssuesSection).toBe('Sync-Probleme');
@@ -220,8 +215,8 @@ describe('formatted helpers for ru/uk/de', () => {
 });
 
 describe('ICS import/export keys and visible export range', () => {
-  it('twelve ics keys exist across the five dictionaries', () => {
-    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+  it('twelve ics keys exist across the four dictionaries', () => {
+    for (const dict of [enLocale, ruLocale, ukLocale, deLocale]) {
       expect(dict.ics.title.length).toBeGreaterThan(0);
       expect(dict.ics.pathHint.length).toBeGreaterThan(0);
       expect(dict.ics.pathRequired.length).toBeGreaterThan(0);
@@ -232,7 +227,6 @@ describe('ICS import/export keys and visible export range', () => {
       expect(dict.ics.exportRange.length).toBeGreaterThan(0);
       expect(dict.ics.importFailed).toContain('{err}');
     }
-    expect(idLocale.ics.title).toBe('Impor .ics');
     expect(ruLocale.ics.noEvents.length).toBeGreaterThan(0);
     expect(ukLocale.ics.cancel.length).toBeGreaterThan(0);
     expect(deLocale.ics.import.length).toBeGreaterThan(0);
@@ -267,22 +261,21 @@ describe('ICS import/export keys and visible export range', () => {
 });
 
 describe('Cluster G+H task edit and search palette filter keys', () => {
-  it('task edit-card keys exist across all five locales', () => {
-    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+  it('task edit-card keys exist across all four locales', () => {
+    for (const dict of [enLocale, ruLocale, ukLocale, deLocale]) {
       expect(dict.tasks.editHint.length).toBeGreaterThan(0);
       expect(dict.tasks.editCancel.length).toBeGreaterThan(0);
       expect(dict.tasks.editSave.length).toBeGreaterThan(0);
       expect(dict.tasks.editNotesPh.length).toBeGreaterThan(0);
       expect(dict.tasks.editDuePh.length).toBeGreaterThan(0);
     }
-    expect(idLocale.tasks.editCancel).toBe('Batal');
     expect(ruLocale.tasks.editSave).toBe('Сохранить');
     expect(ukLocale.tasks.editNotesPh).toBe('Нотатки');
     expect(deLocale.tasks.editHint).toBe('Bearbeiten');
   });
 
-  it('search filter/saved and color-name keys exist across all five locales', () => {
-    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+  it('search filter/saved and color-name keys exist across all four locales', () => {
+    for (const dict of [enLocale, ruLocale, ukLocale, deLocale]) {
       expect(dict.palette.filterRange7d.length).toBeGreaterThan(0);
       expect(dict.palette.filterRange30d.length).toBeGreaterThan(0);
       expect(dict.palette.filterAll.length).toBeGreaterThan(0);
@@ -294,7 +287,6 @@ describe('Cluster G+H task edit and search palette filter keys', () => {
       expect(dict.palette.color1.length).toBeGreaterThan(0);
       expect(dict.palette.color11.length).toBeGreaterThan(0);
     }
-    expect(idLocale.palette.savedEmpty).toBe('Belum ada pencarian tersimpan');
     expect(ruLocale.palette.filterCalendarAll).toBe('Все календари');
     expect(ukLocale.palette.filterCalendar).toBe('Календар');
     expect(deLocale.palette.savedDelete).toContain('Gespeicherte Suche');
@@ -302,8 +294,8 @@ describe('Cluster G+H task edit and search palette filter keys', () => {
 });
 
 describe('Cluster I templates row and undo toast locale keys', () => {
-  it('templates and events keys exist across all five locales', () => {
-    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+  it('templates and events keys exist across all four locales', () => {
+    for (const dict of [enLocale, ruLocale, ukLocale, deLocale]) {
       expect(dict.templates.title.length).toBeGreaterThan(0);
       expect(dict.templates.save.length).toBeGreaterThan(0);
       expect(dict.templates.apply.length).toBeGreaterThan(0);
@@ -317,16 +309,13 @@ describe('Cluster I templates row and undo toast locale keys', () => {
       expect(dict.templates.deletedUndo.length).toBeGreaterThan(0);
       expect(dict.events.seriesDeletedUndo.length).toBeGreaterThan(0);
     }
-    expect(idLocale.templates.title).toBe('Template');
-    expect(idLocale.templates.save).toBe('Simpan sebagai template');
-    expect(idLocale.templates.empty).toBe('Belum ada template');
     expect(ruLocale.templates.deletedUndo).toBe('Шаблон удалён');
     expect(ukLocale.events.seriesDeletedUndo).toBe('Повторювану серію видалено');
     expect(deLocale.templates.deleteTitle).toBe('Vorlage löschen');
   });
 
   it('delete-confirm placeholders substitute cleanly without leftover braces', () => {
-    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+    for (const dict of [enLocale, ruLocale, ukLocale, deLocale]) {
       const text = fmt(dict.templates.deleteConfirm, { name: 'Standup' });
       expect(text).toContain('Standup');
       expect(text).not.toContain('{name}');
@@ -334,15 +323,12 @@ describe('Cluster I templates row and undo toast locale keys', () => {
     expect(fmt(enLocale.templates.deleteConfirm, { name: 'Standup' })).toBe(
       'Delete template “Standup”? This can’t be undone.',
     );
-    expect(fmt(idLocale.templates.deleteConfirm, { name: 'Standup' })).toBe(
-      'Hapus template “Standup”? Ini tidak dapat dibatalkan.',
-    );
   });
 });
 
 describe('Cluster J event ops detail locale keys', () => {
-  it('duplicate/series action labels exist across all five locales', () => {
-    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+  it('duplicate/series action labels exist across all four locales', () => {
+    for (const dict of [enLocale, ruLocale, ukLocale, deLocale]) {
       expect(dict.detail.duplicate.length).toBeGreaterThan(0);
       expect(dict.detail.duplicateSuffix.length).toBeGreaterThan(0);
       expect(dict.detail.skipOccurrence.length).toBeGreaterThan(0);
@@ -351,21 +337,17 @@ describe('Cluster J event ops detail locale keys', () => {
       expect(dict.detail.makeOneOffTitle.length).toBeGreaterThan(0);
       expect(dict.detail.makeOneOffConfirm.length).toBeGreaterThan(0);
     }
-    expect(idLocale.detail.duplicate).toBe('Duplikat');
-    expect(idLocale.detail.skipOccurrence).toBe('Lewati kemunculan ini');
-    expect(idLocale.detail.makeOneOffTitle).toBe('Hentikan rangkaian ini?');
     expect(ruLocale.detail.skipOccurrence).toBe('Пропустить это');
     expect(ukLocale.detail.endSeries).toContain('серію');
     expect(deLocale.detail.makeOneOffTitle).toBe('Serie stoppen?');
   });
 
   it('duplicate suffix wraps titles consistently in parentheses', () => {
-    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+    for (const dict of [enLocale, ruLocale, ukLocale, deLocale]) {
       expect(dict.detail.duplicateSuffix.startsWith('(')).toBe(true);
       expect(dict.detail.duplicateSuffix.endsWith(')')).toBe(true);
     }
     expect(enLocale.detail.duplicateSuffix).toBe('(copy)');
-    expect(idLocale.detail.duplicateSuffix).toBe('(salinan)');
     expect(ruLocale.detail.duplicateSuffix).toBe('(копия)');
     expect(ukLocale.detail.duplicateSuffix).toBe('(копія)');
     expect(deLocale.detail.duplicateSuffix).toBe('(Kopie)');
@@ -373,8 +355,8 @@ describe('Cluster J event ops detail locale keys', () => {
 });
 
 describe('Cluster K backup/restore settings keys and helpers', () => {
-  it('backup keys exist across all five locales', () => {
-    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+  it('backup keys exist across all four locales', () => {
+    for (const dict of [enLocale, ruLocale, ukLocale, deLocale]) {
       expect(dict.backup.section.length).toBeGreaterThan(0);
       expect(dict.backup.hint.length).toBeGreaterThan(0);
       expect(dict.backup.pathLabel.length).toBeGreaterThan(0);
@@ -393,8 +375,6 @@ describe('Cluster K backup/restore settings keys and helpers', () => {
       expect(dict.backup.inspectedToast).toContain('{unknown}');
       expect(dict.backup.restoredToast).toContain('{skipped}');
     }
-    expect(idLocale.backup.section).toBe('Cadangan & Pemulihan');
-    expect(idLocale.backup.confirmTitle).toBe('Pulihkan cadangan?');
     expect(ruLocale.backup.restoreButton).toBe('Восстановить резервную копию');
     expect(ukLocale.backup.section).toBe('Резервна копія та відновлення');
     expect(deLocale.backup.inspectButton).toBe('Datei prüfen');
@@ -416,12 +396,6 @@ describe('Cluster K backup/restore settings keys and helpers', () => {
       'Backup exported: 12 rows across 2 tables (schema v5).',
     );
     expect(exportSummary).not.toContain('{');
-
-    const idExport = backupExportSummary('id', {
-      version: 5,
-      tables: { calendars: 1, tasks: 3 },
-    });
-    expect(idExport).toBe('Cadangan diekspor: 4 baris di 2 tabel (skema v5).');
 
     const inspectSummary = backupInspectSummary('uk', {
       version: 5,
@@ -452,7 +426,7 @@ describe('Cluster K backup/restore settings keys and helpers', () => {
 
   it('restore confirmation embeds the trimmed path across locales', () => {
     const path = '/tmp/gcalendar-backup.json';
-    for (const lang of ['en', 'id', 'ru', 'uk', 'de'] as const) {
+    for (const lang of ['en', 'ru', 'uk', 'de'] as const) {
       const text = backupRestoreConfirm(lang, `  ${path}  `);
       expect(text).toContain(path);
       expect(text).not.toContain('{path}');
@@ -463,8 +437,8 @@ describe('Cluster K backup/restore settings keys and helpers', () => {
 });
 
 describe('Cluster M log-window and OAuth locale keys', () => {
-  it('log-window settings and synclog keys exist across all five locales', () => {
-    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+  it('log-window settings and synclog keys exist across all four locales', () => {
+    for (const dict of [enLocale, ruLocale, ukLocale, deLocale]) {
       expect(dict.settings.logWindowLabel.length).toBeGreaterThan(0);
       expect(dict.settings.logWindowHint.length).toBeGreaterThan(0);
       expect(dict.synclog.title.length).toBeGreaterThan(0);
@@ -473,8 +447,6 @@ describe('Cluster M log-window and OAuth locale keys', () => {
       expect(dict.synclog.empty.length).toBeGreaterThan(0);
     }
     expect(enLocale.settings.logWindowLabel).toBe('Sync log window');
-    expect(idLocale.settings.logWindowLabel).toBe('Jendela log sinkronisasi');
-    expect(idLocale.synclog.title).toBe('Log sinkronisasi');
     expect(ruLocale.synclog.title).toBe('Журнал синхронизации');
     expect(ukLocale.synclog.empty).toBe(
       'Рядків синхронізації ще немає — запустіть синхронізацію',
@@ -483,13 +455,12 @@ describe('Cluster M log-window and OAuth locale keys', () => {
   });
 
   it('login hints and OAuth error helpers localize access_denied and missing credentials', () => {
-    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+    for (const dict of [enLocale, ruLocale, ukLocale, deLocale]) {
       expect(dict.login.needsCreds.length).toBeGreaterThan(0);
       expect(dict.login.accessDenied).toContain('access_denied');
       expect(dict.login.oauthError).toContain('{err}');
     }
     expect(enLocale.login.oauthError).toContain('redirect URIs');
-    expect(idLocale.login.accessDenied).toContain('Workspace');
     expect(ruLocale.login.accessDenied).toContain('Workspace');
     expect(ukLocale.login.accessDenied).toContain('Workspace');
     expect(deLocale.login.accessDenied).toContain('Arbeitsplatz-Konten');
@@ -503,16 +474,13 @@ describe('Cluster M log-window and OAuth locale keys', () => {
     expect(
       oauthErrorText('ru', 'Google OAuth Client ID is required — enter it in Settings'),
     ).toBe(ruLocale.login.needsCreds);
-    expect(
-      oauthErrorText('id', 'Google OAuth error: invalid_request'),
-    ).toBe(fmt(idLocale.login.oauthError, { err: 'invalid_request' }));
     expect(oauthErrorText('de', 'network failed')).toBe('network failed');
   });
 });
 
 describe('Cluster N sync diagnostics locale keys', () => {
-  it('sync diagnostic status and hint keys exist across all five locales', () => {
-    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+  it('sync diagnostic status and hint keys exist across all four locales', () => {
+    for (const dict of [enLocale, ruLocale, ukLocale, deLocale]) {
       expect(dict.settings.syncDiagnosticsHeading.length).toBeGreaterThan(0);
       expect(dict.settings.syncDiagnosticsPending).toContain('{n}');
       expect(dict.settings.syncDiagnosticsConflicts).toContain('{n}');
@@ -525,8 +493,6 @@ describe('Cluster N sync diagnostics locale keys', () => {
       expect(dict.synclog.diagnosticsHeading.length).toBeGreaterThan(0);
     }
     expect(enLocale.settings.syncDiagnosticsHeading).toBe('Sync diagnostics');
-    expect(idLocale.settings.syncDiagnosticsHeading).toBe('Diagnostik sinkronisasi');
-    expect(idLocale.synclog.diagnosticsHeading).toBe('Diagnostik');
     expect(ruLocale.settings.syncRetryHint).toContain('{seconds}');
     expect(ukLocale.settings.syncProxyHint).toContain('проксі');
     expect(deLocale.settings.syncDiagnosticsNever).toBe('Nie synchronisiert');
@@ -535,7 +501,6 @@ describe('Cluster N sync diagnostics locale keys', () => {
   it('sync error helper localizes diagnostic classes with placeholders filled', () => {
     const retry = syncErrorHintText('en', 'Retryable (429): quota (retry after 7s)');
     expect(retry).toBe(enLocale.settings.syncRetryHint.replace('{seconds}', '7'));
-    expect(syncErrorHintText('id', 'Retryable (429): quota (retry after 7s)')).toContain('7');
     expect(syncErrorHintText('ru', 'Gone (410): deleted')).toBe(
       ruLocale.settings.syncGoneHint,
     );
@@ -550,8 +515,8 @@ describe('Cluster N sync diagnostics locale keys', () => {
 });
 
 describe('Google Accounts settings keys', () => {
-  it('account list/add/remove keys and status chips exist across all five locales', () => {
-    for (const dict of [enLocale, idLocale, ruLocale, ukLocale, deLocale]) {
+  it('account list/add/remove keys and status chips exist across all four locales', () => {
+    for (const dict of [enLocale, ruLocale, ukLocale, deLocale]) {
       expect(dict.settings.accountsSection.length).toBeGreaterThan(0);
       expect(dict.settings.accountsEmpty.length).toBeGreaterThan(0);
       expect(dict.settings.accountEmailLabel.length).toBeGreaterThan(0);
@@ -576,12 +541,10 @@ describe('Google Accounts settings keys', () => {
       expect(dict.settings.accountValidationEmail.length).toBeGreaterThan(0);
     }
     expect(enLocale.settings.accountsSection).toBe('Google Accounts');
-    expect(idLocale.settings.accountsSection).toBe('Akun Google');
     expect(ruLocale.settings.accountsSection).toBe('Аккаунты Google');
     expect(ukLocale.settings.accountsSection).toBe('Акаунти Google');
     expect(deLocale.settings.accountsSection).toBe('Google-Konten');
     expect(fmt(enLocale.settings.accountAddedToast, { email: 'a@b.com' })).toContain('a@b.com');
     expect(fmt(deLocale.settings.accountRemoveConfirmBody, { email: 'a@b.com' })).toContain('a@b.com');
-    expect(idLocale.settings.accountRemoveButton).toBe('Hapus');
   });
 });

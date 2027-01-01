@@ -355,7 +355,6 @@ export const ukLocale = {
     headerName: "Назва заголовка додатку",
     headerNamePlaceholder: "gcalendar",
     language: "Мова інтерфейсу",
-    languageId: "Bahasa Indonesia",
     languageEn: "English",
     languageRu: "Русский",
     languageUk: "Українська",

@@ -26,9 +26,9 @@ use gcalendar_lib::models::{
     normalize_transparency, normalize_visibility, resolve_calendar_color, AccessRole, AccountDto,
     AccountRecord, AccountStatus, AppErrorCode, Attendee, AttendeeInput, CalendarRecord,
     ConflictEntityType, EditScope, EntityRemappedPayload, EventRecord, EventStatus, EventTemplateDto,
-    MeetingProvider, OAuthConnectionState, Provenance, ReminderMethod, ReminderRule, RsvpStatus,
-    SendUpdates, SyncIssueScope, TaskListRecord, TaskRecord, TaskStatus, UpdateEventInput,
-    UpdateTaskInput, GOOGLE_CALENDAR_COLORS,
+    Language, MeetingProvider, OAuthConnectionState, Provenance, ReminderMethod, ReminderRule,
+    RsvpStatus, SendUpdates, SyncIssueScope, TaskListRecord, TaskRecord, TaskStatus,
+    UpdateEventInput, UpdateTaskInput, GOOGLE_CALENDAR_COLORS,
 };
 use gcalendar_lib::recurrence::{
     build_event_instance, expand_events, extract_meeting_url, infer_platform_label,
@@ -7380,4 +7380,17 @@ fn backup_restore_account_less_partial_preserves_explicit_account_ids() {
     assert!(!dst.search_fts("Google Explicit", 10).unwrap().events.is_empty());
 
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn legacy_indonesian_language_value_loads_as_english() {
+    let lang: Language = serde_json::from_str("\"id\"").unwrap();
+    assert_eq!(lang, Language::En);
+    assert_eq!(serde_json::to_string(&lang).unwrap(), "\"en\"");
+
+    let patch: gcalendar_lib::models::AppSettingsPatch =
+        serde_json::from_str(r#"{"language":"id"}"#).unwrap();
+    let mut settings = gcalendar_lib::models::AppSettings::default();
+    settings.apply_patch(patch);
+    assert_eq!(settings.language, Language::En);
 }
