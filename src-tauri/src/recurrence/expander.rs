@@ -146,12 +146,38 @@ pub fn effective_color_hex(color_id: Option<&str>, calendar_bg: &str) -> String 
     }
 }
 
+/// Overrides for the start/end/original-start fields when materializing a
+/// recurring occurrence from its master record. Lets us skip cloning the
+/// whole `EventRecord` (attendees, reminders, conference payloads, ...) just
+/// to patch three fields.
+struct InstanceOverrides<'a> {
+    start_at: &'a str,
+    end_at: &'a str,
+    original_start_time: &'a str,
+}
+
 pub fn build_event_instance(
     ev: &EventRecord,
     cal: Option<&CalendarRecord>,
     is_recurring: bool,
     is_exception: bool,
 ) -> EventInstance {
+    build_event_instance_inner(ev, cal, is_recurring, is_exception, None)
+}
+
+fn build_event_instance_inner(
+    ev: &EventRecord,
+    cal: Option<&CalendarRecord>,
+    is_recurring: bool,
+    is_exception: bool,
+    overrides: Option<&InstanceOverrides<'_>>,
+) -> EventInstance {
+    let start_at = overrides.map(|o| o.start_at).unwrap_or(ev.start_at.as_str());
+    let end_at = overrides.map(|o| o.end_at).unwrap_or(ev.end_at.as_str());
+    let original_start_time: Option<String> = match overrides {
+        Some(o) => Some(o.original_start_time.to_string()),
+        None => ev.original_start_time.clone(),
+    };
     let effective_reminders = resolve_effective_reminders(ev, cal);
     let (meeting_url, meeting_provider) = extract_meeting_url(
         ev.conference_url.as_deref(),
@@ -161,7 +187,7 @@ pub fn build_event_instance(
     );
     let cal_bg = cal.map(|c| c.background_color.as_str()).unwrap_or("#1A73E8");
     let effective_color_hex = effective_color_hex(ev.color_id.as_deref(), cal_bg);
-    let instance_key = format!("{}::{}", ev.id, ev.start_at);
+    let instance_key = format!("{}::{}", ev.id, start_at);
 
     EventInstance {
         instance_key,
@@ -171,8 +197,8 @@ pub fn build_event_instance(
         summary: ev.summary.clone(),
         description: ev.description.clone(),
         location: ev.location.clone(),
-        start_at: ev.start_at.clone(),
-        end_at: ev.end_at.clone(),
+        start_at: start_at.to_string(),
+        end_at: end_at.to_string(),
         start_tz: ev.start_tz.clone(),
         end_tz: ev.end_tz.clone(),
         is_all_day: ev.is_all_day,
@@ -184,7 +210,7 @@ pub fn build_event_instance(
         rrule: ev.rrule.clone(),
         is_recurring,
         is_exception,
-        original_start_time: ev.original_start_time.clone(),
+        original_start_time,
         use_default_reminders: ev.use_default_reminders,
         reminders_overrides: ev.reminders_overrides.clone(),
         effective_reminders,
@@ -402,17 +428,23 @@ pub fn expand_events(
     range_end: DateTime<Utc>,
     local_tz: Tz,
 ) -> Vec<EventInstance> {
-    let mut exc_by_master: HashMap<(String, String), &EventRecord> = HashMap::new();
+    // Nested map: outer keyed by master id (borrowed), inner by canonical
+    // start key. Lookups from the occurrence loop borrow `&str` directly
+    // instead of allocating a fresh `(String, String)` tuple per occurrence.
+    let mut exc_by_master: HashMap<&str, HashMap<String, &EventRecord>> = HashMap::new();
     for ex in exceptions {
         if let (Some(master_id), Some(orig_start)) =
-            (ex.recurring_event_id.as_ref(), ex.original_start_time.as_ref())
+            (ex.recurring_event_id.as_deref(), ex.original_start_time.as_ref())
         {
             let key = canonical_start_key(orig_start, ex.is_all_day);
-            exc_by_master.insert((master_id.clone(), key), ex);
+            exc_by_master
+                .entry(master_id)
+                .or_default()
+                .insert(key, ex);
         }
     }
 
-    let mut emitted_exception_ids: HashSet<String> = HashSet::new();
+    let mut emitted_exception_ids: HashSet<&str> = HashSet::new();
     let mut instances: Vec<EventInstance> = Vec::new();
 
     for ev in masters_and_singles {
@@ -446,8 +478,11 @@ pub fn expand_events(
             if ev.is_all_day {
                 let occ_date = occ.date_naive();
                 let key = occ_date.format("%Y-%m-%d").to_string();
-                if let Some(ex) = exc_by_master.get(&(ev.id.clone(), key.clone())) {
-                    emitted_exception_ids.insert(ex.id.clone());
+                if let Some(ex) = exc_by_master
+                    .get(ev.id.as_str())
+                    .and_then(|m| m.get(key.as_str()))
+                {
+                    emitted_exception_ids.insert(ex.id.as_str());
                     if ex.deleted_at.is_none() && ex.status != EventStatus::Cancelled {
                         if let Some((ex_start, ex_end)) = event_utc_bounds(ex, local_tz) {
                             if ex_end > range_start && ex_start < range_end {
@@ -464,11 +499,17 @@ pub fn expand_events(
                         local_midnight_utc(&end_ymd, local_tz),
                     ) {
                         if e_utc > range_start && s_utc < range_end {
-                            let mut inst_ev = ev.clone();
-                            inst_ev.start_at = key.clone();
-                            inst_ev.end_at = end_ymd;
-                            inst_ev.original_start_time = Some(key);
-                            instances.push(build_event_instance(&inst_ev, cal, true, false));
+                            instances.push(build_event_instance_inner(
+                                ev,
+                                cal,
+                                true,
+                                false,
+                                Some(&InstanceOverrides {
+                                    start_at: &key,
+                                    end_at: &end_ymd,
+                                    original_start_time: &key,
+                                }),
+                            ));
                         }
                     }
                 }
@@ -476,8 +517,11 @@ pub fn expand_events(
                 let occ_utc = occ.with_timezone(&Utc);
                 let key = occ_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
-                if let Some(ex) = exc_by_master.get(&(ev.id.clone(), key.clone())) {
-                    emitted_exception_ids.insert(ex.id.clone());
+                if let Some(ex) = exc_by_master
+                    .get(ev.id.as_str())
+                    .and_then(|m| m.get(key.as_str()))
+                {
+                    emitted_exception_ids.insert(ex.id.as_str());
                     if ex.deleted_at.is_none() && ex.status != EventStatus::Cancelled {
                         if let Some((ex_start, ex_end)) = event_utc_bounds(ex, local_tz) {
                             if ex_end > range_start && ex_start < range_end {
@@ -489,11 +533,18 @@ pub fn expand_events(
                 } else {
                     let occ_end_utc = occ_utc + master_duration;
                     if occ_end_utc > range_start && occ_utc < range_end {
-                        let mut inst_ev = ev.clone();
-                        inst_ev.start_at = key.clone();
-                        inst_ev.end_at = occ_end_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-                        inst_ev.original_start_time = Some(key);
-                        instances.push(build_event_instance(&inst_ev, cal, true, false));
+                        let end_at = occ_end_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                        instances.push(build_event_instance_inner(
+                            ev,
+                            cal,
+                            true,
+                            false,
+                            Some(&InstanceOverrides {
+                                start_at: &key,
+                                end_at: &end_at,
+                                original_start_time: &key,
+                            }),
+                        ));
                     }
                 }
             }
@@ -502,7 +553,7 @@ pub fn expand_events(
 
     // Pass 2: Exceptions rescheduled INTO the window from an original_start_time outside it.
     for ex in exceptions {
-        if emitted_exception_ids.contains(&ex.id)
+        if emitted_exception_ids.contains(ex.id.as_str())
             || ex.deleted_at.is_some()
             || ex.status == EventStatus::Cancelled
         {
@@ -783,6 +834,229 @@ mod tests {
         // And again — still None, still not cached.
         assert!(build_rrule_set(&ev, chrono_tz::UTC).is_none());
         assert_eq!(rrule_set_cache_len(), 0);
+    }
+
+    fn full_fingerprint(v: &[EventInstance]) -> Vec<String> {
+        // Full structural comparison via derived Debug — catches field drift
+        // that the 4-tuple fingerprint would miss.
+        let mut d: Vec<String> = v.iter().map(|i| format!("{:?}", i)).collect();
+        d.sort();
+        d
+    }
+
+    fn old_path_occurrence_instance(
+        master: &EventRecord,
+        cal: Option<&CalendarRecord>,
+        key: &str,
+        end_at: String,
+    ) -> EventInstance {
+        // Replicates the pre-optimization path: clone master, patch fields,
+        // then build via the public entry point.
+        let mut inst_ev = master.clone();
+        inst_ev.start_at = key.to_string();
+        inst_ev.end_at = end_at;
+        inst_ev.original_start_time = Some(key.to_string());
+        build_event_instance(&inst_ev, cal, true, false)
+    }
+
+    fn timed_exception(master: &EventRecord) -> EventRecord {
+        let mut ex = fixture_event();
+        ex.id = "exc-timed-1".to_string();
+        ex.rrule = None;
+        ex.recurring_event_id = Some(master.id.clone());
+        // Original occurrence: 2026-01-12T09:00:00Z (2nd weekly occurrence),
+        // moved to a different day/time.
+        ex.original_start_time = Some("2026-01-12T09:00:00Z".to_string());
+        ex.start_at = "2026-01-13T15:00:00Z".to_string();
+        ex.end_at = "2026-01-13T16:00:00Z".to_string();
+        ex.summary = "Moved occurrence".to_string();
+        ex
+    }
+
+    fn pass2_exception(master: &EventRecord) -> EventRecord {
+        let mut ex = fixture_event();
+        ex.id = "exc-pass2-1".to_string();
+        ex.rrule = None;
+        ex.recurring_event_id = Some(master.id.clone());
+        // Original occurrence lives OUTSIDE the query window; the exception
+        // itself was rescheduled INTO it. Must be emitted via pass 2.
+        ex.original_start_time = Some("2025-12-01T09:00:00Z".to_string());
+        ex.start_at = "2026-02-10T10:00:00Z".to_string();
+        ex.end_at = "2026-02-10T11:00:00Z".to_string();
+        ex.summary = "Rescheduled in".to_string();
+        ex
+    }
+
+    fn all_day_exception(master: &EventRecord) -> EventRecord {
+        let mut ex = all_day_fixture();
+        ex.id = "exc-allday-1".to_string();
+        ex.rrule = None;
+        ex.recurring_event_id = Some(master.id.clone());
+        ex.original_start_time = Some("2026-01-07".to_string());
+        ex.start_at = "2026-01-08".to_string();
+        ex.end_at = "2026-01-09".to_string();
+        ex.summary = "All-day moved".to_string();
+        ex
+    }
+
+    #[test]
+    fn timed_instances_match_old_clone_path() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = HashMap::new();
+        let (rs, re) = window();
+        let master = fixture_event();
+        let masters = vec![master.clone()];
+        let got = expand_events(&masters, &[], &calendars, rs, re, chrono_tz::UTC);
+
+        // Expected: each occurrence materialized via the old clone+patch path.
+        let master_duration = Duration::hours(1);
+        let mut expected = Vec::new();
+        for occ_str in [
+            "2026-01-05T09:00:00Z",
+            "2026-01-12T09:00:00Z",
+            "2026-01-19T09:00:00Z",
+            "2026-01-26T09:00:00Z",
+        ] {
+            let occ = DateTime::parse_from_rfc3339(occ_str).unwrap().with_timezone(&Utc);
+            let end = (occ + master_duration).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            expected.push(old_path_occurrence_instance(&master, None, occ_str, end));
+        }
+        assert_eq!(full_fingerprint(&got), full_fingerprint(&expected));
+    }
+
+    #[test]
+    fn timed_exception_and_pass2_match_expected() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = HashMap::new();
+        let (rs, re) = window();
+        let master = fixture_event();
+        let exc = timed_exception(&master);
+        let pass2 = pass2_exception(&master);
+        let exceptions = vec![exc.clone(), pass2.clone()];
+        let got = expand_events(&vec![master.clone()], &exceptions, &calendars, rs, re, chrono_tz::UTC);
+
+        let master_duration = Duration::hours(1);
+        let mut expected = Vec::new();
+        for occ_str in [
+            "2026-01-05T09:00:00Z",
+            "2026-01-19T09:00:00Z",
+            "2026-01-26T09:00:00Z",
+        ] {
+            let occ = DateTime::parse_from_rfc3339(occ_str).unwrap().with_timezone(&Utc);
+            let end = (occ + master_duration).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            expected.push(old_path_occurrence_instance(&master, None, occ_str, end));
+        }
+        expected.push(build_event_instance(&exc, None, true, true));
+        expected.push(build_event_instance(&pass2, None, true, true));
+        assert_eq!(full_fingerprint(&got), full_fingerprint(&expected));
+        // The exception occurrence must NOT also appear via the master path.
+        assert!(!got.iter().any(|i| i.start_at == "2026-01-12T09:00:00Z"));
+        assert_eq!(got.len(), 5);
+    }
+
+    #[test]
+    fn all_day_instances_match_old_clone_path() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = HashMap::new();
+        let (rs, re) = window();
+        let master = all_day_fixture();
+        let got = expand_events(&vec![master.clone()], &[], &calendars, rs, re, chrono_tz::UTC);
+
+        // span_days = 1 for this fixture.
+        let days = [
+            "2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09",
+        ];
+        let mut expected = Vec::new();
+        for d in days {
+            let start = NaiveDate::parse_from_str(d, "%Y-%m-%d").unwrap();
+            let end = (start + Duration::days(1)).format("%Y-%m-%d").to_string();
+            expected.push(old_path_occurrence_instance(&master, None, d, end));
+        }
+        assert_eq!(full_fingerprint(&got), full_fingerprint(&expected));
+    }
+
+    #[test]
+    fn all_day_exception_matches_expected() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = HashMap::new();
+        let (rs, re) = window();
+        let master = all_day_fixture();
+        let exc = all_day_exception(&master);
+        let exceptions = vec![exc.clone()];
+        let got = expand_events(&vec![master.clone()], &exceptions, &calendars, rs, re, chrono_tz::UTC);
+
+        let days = [
+            "2026-01-05", "2026-01-06", "2026-01-08", "2026-01-09",
+        ];
+        let mut expected = Vec::new();
+        for d in days {
+            let start = NaiveDate::parse_from_str(d, "%Y-%m-%d").unwrap();
+            let end = (start + Duration::days(1)).format("%Y-%m-%d").to_string();
+            expected.push(old_path_occurrence_instance(&master, None, d, end));
+        }
+        expected.push(build_event_instance(&exc, None, true, true));
+        assert_eq!(full_fingerprint(&got), full_fingerprint(&expected));
+        assert_eq!(got.len(), 5);
+        // Exception's original occurrence must not appear via master path.
+        assert!(!got.iter().any(|i| i.start_at == "2026-01-07" && i.event_id == master.id));
+    }
+
+    #[test]
+    fn expansion_with_exceptions_is_stable_across_cache_warmup() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = HashMap::new();
+        let (rs, re) = window();
+        let master = fixture_event();
+        let exc = timed_exception(&master);
+        let pass2 = pass2_exception(&master);
+        let exceptions = vec![exc, pass2];
+        let masters = vec![master];
+        let first = expand_events(&masters, &exceptions, &calendars, rs, re, chrono_tz::UTC);
+        let second = expand_events(&masters, &exceptions, &calendars, rs, re, chrono_tz::UTC);
+        assert_eq!(full_fingerprint(&first), full_fingerprint(&second));
+        assert_eq!(rrule_set_parse_count(), 1, "second call must be cache-served");
+    }
+
+    #[test]
+    fn all_day_expansion_stable_across_cache_warmup() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = HashMap::new();
+        let (rs, re) = window();
+        let master = all_day_fixture();
+        let exc = all_day_exception(&master);
+        let exceptions = vec![exc];
+        let masters = vec![master];
+        let first = expand_events(&masters, &exceptions, &calendars, rs, re, "Europe/Kyiv".parse().unwrap());
+        let second = expand_events(&masters, &exceptions, &calendars, rs, re, "Europe/Kyiv".parse().unwrap());
+        assert_eq!(full_fingerprint(&first), full_fingerprint(&second));
+        assert_eq!(rrule_set_parse_count(), 1);
+    }
+
+    #[test]
+    fn exception_replacing_occurrence_keeps_is_exception_flag_and_key() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = HashMap::new();
+        let (rs, re) = window();
+        let master = fixture_event();
+        let exc = timed_exception(&master);
+        let got = expand_events(&vec![master], &vec![exc], &calendars, rs, re, chrono_tz::UTC);
+        let moved = got.iter().find(|i| i.start_at == "2026-01-13T15:00:00Z").expect("moved instance");
+        assert!(moved.is_exception);
+        assert!(moved.is_recurring);
+        assert_eq!(moved.master_event_id.as_deref(), Some("evt-cache-1"));
+        assert_eq!(moved.original_start_time.as_deref(), Some("2026-01-12T09:00:00Z"));
+        // Master-path occurrences carry is_exception=false and original_start_time=set.
+        let plain = got.iter().find(|i| i.start_at == "2026-01-05T09:00:00Z").expect("plain instance");
+        assert!(!plain.is_exception);
+        assert_eq!(plain.original_start_time.as_deref(), Some("2026-01-05T09:00:00Z"));
+        assert_eq!(plain.instance_key, "evt-cache-1::2026-01-05T09:00:00Z");
     }
 
     #[test]
