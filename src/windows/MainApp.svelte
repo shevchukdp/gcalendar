@@ -25,21 +25,10 @@
   import EventQuickCreatePopover, {
     type EventEditorDraft,
   } from '../components/EventQuickCreatePopover.svelte';
-  import EventEditorModal from '../components/EventEditorModal.svelte';
   import CalendarContextMenu from '../components/CalendarContextMenu.svelte';
-  import CalendarDeleteDialog from '../components/CalendarDeleteDialog.svelte';
-  import AccountDeleteDialog from '../components/AccountDeleteDialog.svelte';
-  import IcsImportModal from '../components/IcsImportModal.svelte';
-  import CalendarFormModal from '../components/CalendarFormModal.svelte';
-  import CalendarReminderModal from '../components/CalendarReminderModal.svelte';
   import TasksSidebar from '../components/TasksSidebar.svelte';
   import SettingsDrawer from '../components/SettingsDrawer.svelte';
   import SyncLogPanel from '../components/SyncLogPanel.svelte';
-  import OAuthWizardModal from '../components/OAuthWizardModal.svelte';
-  import MigrationModal from '../components/MigrationModal.svelte';
-  import ScopeDialog from '../components/ScopeDialog.svelte';
-  import MakeOneOffDialog from '../components/MakeOneOffDialog.svelte';
-  import BackupRestoreDialog from '../components/BackupRestoreDialog.svelte';
   import UndoToast from '../components/UndoToast.svelte';
   import { eventOccurrenceStart } from '../lib/eventOps';
   import type {
@@ -1287,6 +1276,7 @@
   {/if}
 
   {#if editorOpen}
+    {#await import('../components/EventEditorModal.svelte') then { default: EventEditorModal }}
     <EventEditorModal
       existing={editorExisting}
       initialStart={editorInitialStart}
@@ -1305,35 +1295,44 @@
       }}
       onDeleteRequest={handleDeleteRequest}
     />
+    {/await}
   {/if}
 
   {#if calendarRemModal}
+    {#await import('../components/CalendarReminderModal.svelte') then { default: CalendarReminderModal }}
     <CalendarReminderModal
       calendar={calendarRemModal}
       onClose={() => (calendarRemModal = null)}
     />
+    {/await}
   {/if}
 
   {#if calFormModal.open}
+    {#await import('../components/CalendarFormModal.svelte') then { default: CalendarFormModal }}
     <CalendarFormModal
       existing={calFormModal.existing}
       onClose={() => (calFormModal = { open: false, existing: null })}
     />
+    {/await}
   {/if}
 
   {#if calDeleteDialog}
+    {#await import('../components/CalendarDeleteDialog.svelte') then { default: CalendarDeleteDialog }}
     <CalendarDeleteDialog
       calendar={calDeleteDialog}
       onClose={() => (calDeleteDialog = null)}
     />
+    {/await}
   {/if}
 
   {#if icsImportOpen}
+    {#await import('../components/IcsImportModal.svelte') then { default: IcsImportModal }}
     <IcsImportModal
       initialPath={icsImportPath}
       onSubmit={(p) => void submitIcsImport(p)}
       onClose={() => (icsImportOpen = false)}
     />
+    {/await}
   {/if}
 
   {#if settingsOpen}
@@ -1350,20 +1349,25 @@
   {/if}
 
   {#if oauthWizardOpen}
+    {#await import('../components/OAuthWizardModal.svelte') then { default: OAuthWizardModal }}
     <OAuthWizardModal onClose={() => (oauthWizardOpen = false)} />
+    {/await}
   {/if}
 
   {#if appStore.pendingMigration}
+    {#await import('../components/MigrationModal.svelte') then { default: MigrationModal }}
     <MigrationModal
       prompt={appStore.pendingMigration}
       onDone={() => {
         appStore.pendingMigration = null;
       }}
     />
+    {/await}
   {/if}
 
   {#if pendingDeleteEvent}
     {@const ev = pendingDeleteEvent}
+    {#await import('../components/ScopeDialog.svelte') then { default: ScopeDialog }}
     <ScopeDialog
       mode="delete"
       allowThisAndFollowing={ev.canEditSchedule}
@@ -1373,18 +1377,22 @@
       }}
       onCancel={() => (pendingDeleteEvent = null)}
     />
+    {/await}
   {/if}
 
   {#if pendingMakeOneOff}
+    {#await import('../components/MakeOneOffDialog.svelte') then { default: MakeOneOffDialog }}
     <MakeOneOffDialog
       event={pendingMakeOneOff}
       onConfirm={executeMakeOneOff}
       onClose={() => (pendingMakeOneOff = null)}
     />
+    {/await}
   {/if}
 
   {#if pendingReschedule}
     {@const req = pendingReschedule}
+    {#await import('../components/ScopeDialog.svelte') then { default: ScopeDialog }}
     <ScopeDialog
       mode="edit"
       allowThisAndFollowing={req.ev.canEditSchedule}
@@ -1394,21 +1402,26 @@
       }}
       onCancel={() => (pendingReschedule = null)}
     />
+    {/await}
   {/if}
 
   {#if pendingBackupRestore}
+    {#await import('../components/BackupRestoreDialog.svelte') then { default: BackupRestoreDialog }}
     <BackupRestoreDialog
       path={pendingBackupRestore}
       onConfirm={executeRestoreBackup}
       onClose={() => (pendingBackupRestore = null)}
     />
+    {/await}
   {/if}
 
   {#if pendingRemoveAccount}
+    {#await import('../components/AccountDeleteDialog.svelte') then { default: AccountDeleteDialog }}
     <AccountDeleteDialog
       account={pendingRemoveAccount}
       onClose={() => (pendingRemoveAccount = null)}
     />
+    {/await}
   {/if}
 
   <UndoToast />
