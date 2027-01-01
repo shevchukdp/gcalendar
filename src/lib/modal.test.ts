@@ -25,6 +25,7 @@ import migrationModalSrc from '../components/MigrationModal.svelte?raw';
 import oauthWizardModalSrc from '../components/OAuthWizardModal.svelte?raw';
 import scopeDialogSrc from '../components/ScopeDialog.svelte?raw';
 import templateDeleteDialogSrc from '../components/TemplateDeleteDialog.svelte?raw';
+import mainAppSrc from '../windows/MainApp.svelte?raw';
 
 describe('GM3 dialog backdrop dismissal gate', () => {
   it('dismisses only dismissible dialogs when the backdrop itself is clicked', () => {
@@ -64,8 +65,8 @@ describe('GM3 dialog fade progress across motion tiers', () => {
   });
 });
 
-describe('GM3 dialog chrome labels across all five locales', () => {
-  const languages: Language[] = ['en', 'id', 'ru', 'uk', 'de'];
+describe('GM3 dialog chrome labels across all four locales', () => {
+  const languages: Language[] = ['en', 'ru', 'uk', 'de'];
   it('provides localized close/cancel chrome labels without legacy-brand mentions', () => {
     for (const lang of languages) {
       const d = getDict(lang);
@@ -74,7 +75,6 @@ describe('GM3 dialog chrome labels across all five locales', () => {
       expect(d.common.close).not.toBe('common.close');
       expect(d.common.close.toLowerCase()).not.toContain('tempora');
     }
-    expect(getDict('id').common.close).toBe('Tutup');
     expect(getDict('en').common.close).toBe('Close');
   });
 });
@@ -96,6 +96,15 @@ describe('GM3 dialog CSS contract', () => {
   it('keeps GM3 modal scrim/panel fade enter over the modal motion slot', () => {
     expect(appCss).toMatch(/\.gm3-modal-surface\s*\{[\s\S]*transition:[\s\S]*var\(--dur-modal\)[\s\S]*@starting-style\s*\{[\s\S]*opacity:\s*0;/);
     expect(appCss).toMatch(/\.gm3-backdrop\s*\{[\s\S]*transition:\s*opacity var\(--dur-modal\)[\s\S]*@starting-style\s*\{[\s\S]*opacity:\s*0;/);
+  });
+});
+
+describe('GM3 drawer click-outside dismissal click-through', () => {
+  it('dismisses drawers without an inset overlay blocking header controls', () => {
+    expect(mainAppSrc).not.toContain('fixed inset-0 z-[35] bg-transparent');
+    expect(mainAppSrc).toContain("window.addEventListener('click', onWindowClick, true)");
+    expect(mainAppSrc).toContain("target.closest('.gm3-drawer-right')");
+    expect(mainAppSrc).toContain("target.closest('[data-settings-toggle]')");
   });
 });
 

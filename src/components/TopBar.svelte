@@ -438,6 +438,7 @@
       onclick={onOpenSettings}
       title={d.topbar.settings}
       aria-label={d.topbar.settings}
+      data-settings-toggle="true"
       class="gm3-pressable gm3-hover-surface flex h-9 w-9 items-center justify-center rounded-full"
       style="color: var(--text-secondary);"
     >

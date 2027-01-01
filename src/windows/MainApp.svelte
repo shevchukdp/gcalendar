@@ -292,6 +292,14 @@
     };
     window.addEventListener('pointerdown', onPointerDown, true);
 
+    const onWindowClick = (e: MouseEvent) => {
+      const target = e.target instanceof Element ? e.target : null;
+      if (!target || target.closest('.gm3-drawer-right')) return;
+      if (settingsOpen && !target.closest('[data-settings-toggle]')) settingsOpen = false;
+      if (selectedEvent) closeDetail();
+    };
+    window.addEventListener('click', onWindowClick, true);
+
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -600,6 +608,7 @@
       currentMainEl?.removeEventListener('wheel', onMainWheel);
       window.removeEventListener('resize', onResize);
       window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('click', onWindowClick, true);
       window.removeEventListener('keydown', onKeyDown);
       dragUnlisten?.();
       cleanupStore?.();
@@ -1259,18 +1268,6 @@
       onEdit={openEditModal}
       onDelete={handleDeleteRequest}
     />
-  {/if}
-
-  <!-- Click-outside catcher closes Detail / Settings Sidebar first (#8) -->
-  {#if selectedEvent || settingsOpen}
-    <div
-      class="fixed inset-0 z-[35] bg-transparent"
-      aria-hidden="true"
-      onclick={() => {
-        if (settingsOpen) settingsOpen = false;
-        if (selectedEvent) closeDetail();
-      }}
-    ></div>
   {/if}
 
   <!-- Overlays -->
