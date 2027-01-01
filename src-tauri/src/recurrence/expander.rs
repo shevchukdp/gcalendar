@@ -164,6 +164,9 @@ struct MasterBuildContext {
     meeting_provider: Option<MeetingProvider>,
     effective_color_hex: String,
     can_edit_schedule: bool,
+    /// Precomputed `"{id}::"` prefix for `instance_key` so each occurrence only
+    /// pays for `start_at` plus one `push_str` of a cached prefix.
+    key_prefix: String,
 }
 
 impl MasterBuildContext {
@@ -187,8 +190,28 @@ impl MasterBuildContext {
             meeting_provider,
             effective_color_hex,
             can_edit_schedule,
+            key_prefix: build_key_prefix(&ev.id),
         }
     }
+}
+
+/// `"{id}::"` prefix for `instance_key`, precomputed once per master.
+#[inline]
+fn build_key_prefix(id: &str) -> String {
+    let mut prefix = String::with_capacity(id.len() + 2);
+    prefix.push_str(id);
+    prefix.push_str("::");
+    prefix
+}
+
+/// Build `instance_key` as `"{id}::{start_at}"` without `format!` machinery.
+/// Byte-for-byte identical to `format!("{}::{}", id, start_at)`.
+#[inline]
+fn build_instance_key(prefix: &str, start_at: &str) -> String {
+    let mut key = String::with_capacity(prefix.len() + start_at.len());
+    key.push_str(prefix);
+    key.push_str(start_at);
+    key
 }
 
 struct InstanceOverrides<'a> {
@@ -235,7 +258,7 @@ fn build_event_instance_inner(
     let meeting_provider = context.meeting_provider;
     let effective_color_hex = context.effective_color_hex.clone();
     let can_edit_schedule = context.can_edit_schedule;
-    let instance_key = format!("{}::{}", ev.id, start_at);
+    let instance_key = build_instance_key(&context.key_prefix, start_at);
 
     EventInstance {
         instance_key,
@@ -1888,5 +1911,194 @@ mod tests {
         let got2 = expand_events(&masters, &[], &calendars, rs, re, chrono_tz::UTC);
         assert_eq!(instance_fingerprint(&got), instance_fingerprint(&got2));
         assert_eq!(rrule_set_parse_count(), parses, "large expansion must stay cache-warm");
+    }
+
+    #[test]
+    fn instance_key_builder_matches_format_macro_byte_for_byte() {
+        // Old path: format!("{}::{}", id, start_at). New path: cached prefix +
+        // with_capacity builder. Must produce identical bytes in all cases,
+        // including ids containing "::" and non-ASCII content.
+        let cases = [
+            ("evt-cache-1", "2026-01-05T09:00:00Z"),
+            ("evt-cache-allday", "2026-01-05"),
+            ("id::with::colons", "2026-02-10T10:00:00Z"),
+            ("ünïcode-事件", "2026-03-01"),
+            ("", "2026-01-05T09:00:00Z"),
+            ("a", ""),
+        ];
+        for (id, start) in cases {
+            let prefix = build_key_prefix(id);
+            assert_eq!(prefix, format!("{}::", id));
+            let new_key = build_instance_key(&prefix, start);
+            let old_key = format!("{}::{}", id, start);
+            assert_eq!(new_key.as_bytes(), old_key.as_bytes());
+            assert_eq!(new_key, old_key);
+        }
+    }
+
+    #[test]
+    fn instance_keys_timed_allday_exception_override_exact_bytes() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = HashMap::new();
+        let (rs, re) = window();
+
+        // Timed master, no exceptions: occurrence keys use the overridden
+        // whole-second start, not the master's original start_at.
+        let master = fixture_event();
+        let got = expand_events(&vec![master.clone()], &[], &calendars, rs, re, chrono_tz::UTC);
+        let keys: Vec<&str> = got.iter().map(|i| i.instance_key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "evt-cache-1::2026-01-05T09:00:00Z",
+                "evt-cache-1::2026-01-12T09:00:00Z",
+                "evt-cache-1::2026-01-19T09:00:00Z",
+                "evt-cache-1::2026-01-26T09:00:00Z",
+            ]
+        );
+
+        // All-day master: date-only keys.
+        let all_day = all_day_fixture();
+        let got_ad = expand_events(&vec![all_day], &[], &calendars, rs, re, chrono_tz::UTC);
+        let keys_ad: Vec<&str> = got_ad.iter().map(|i| i.instance_key.as_str()).collect();
+        assert_eq!(
+            keys_ad,
+            vec![
+                "evt-cache-allday::2026-01-05",
+                "evt-cache-allday::2026-01-06",
+                "evt-cache-allday::2026-01-07",
+                "evt-cache-allday::2026-01-08",
+                "evt-cache-allday::2026-01-09",
+            ]
+        );
+
+        // Exceptions: exception instance keys use the exception's OWN id and
+        // overridden start (not the master id / original occurrence).
+        let exc = timed_exception(&master);
+        let got_ex = expand_events(
+            &vec![master.clone()],
+            &vec![exc],
+            &calendars,
+            rs,
+            re,
+            chrono_tz::UTC,
+        );
+        let moved = got_ex
+            .iter()
+            .find(|i| i.start_at == "2026-01-13T15:00:00Z")
+            .expect("moved instance");
+        assert_eq!(moved.instance_key, "exc-timed-1::2026-01-13T15:00:00Z");
+        // Master-path occurrence that survived keeps master id + occurrence start.
+        let plain = got_ex
+            .iter()
+            .find(|i| i.start_at == "2026-01-05T09:00:00Z")
+            .expect("plain instance");
+        assert_eq!(plain.instance_key, "evt-cache-1::2026-01-05T09:00:00Z");
+        // The overridden occurrence must be absent (replaced by exception).
+        assert!(!got_ex
+            .iter()
+            .any(|i| i.instance_key == "evt-cache-1::2026-01-12T09:00:00Z"));
+
+        // All-day exception: key uses exception id + its own date.
+        let ad_master = all_day_fixture();
+        let ad_exc = all_day_exception(&ad_master);
+        let got_ad_ex = expand_events(
+            &vec![ad_master],
+            &vec![ad_exc],
+            &calendars,
+            rs,
+            re,
+            chrono_tz::UTC,
+        );
+        let moved_ad = got_ad_ex
+            .iter()
+            .find(|i| i.start_at == "2026-01-08" && i.event_id == "exc-allday-1")
+            .expect("moved all-day instance");
+        assert_eq!(moved_ad.instance_key, "exc-allday-1::2026-01-08");
+
+        // Direct override path (occurrence materialization): key must track
+        // the OVERRIDDEN start, never the master's original start_at.
+        let mut master_rec = fixture_event();
+        master_rec.start_at = "2026-01-05T09:00:00Z".to_string();
+        let inst = build_event_instance_inner(
+            &master_rec,
+            None,
+            true,
+            false,
+            Some(&InstanceOverrides {
+                start_at: "2026-02-02T09:00:00Z",
+                end_at: "2026-02-02T10:00:00Z",
+                original_start_time: "2026-02-02T09:00:00Z",
+            }),
+            None,
+        );
+        assert_eq!(inst.instance_key, "evt-cache-1::2026-02-02T09:00:00Z");
+        assert_eq!(inst.start_at, "2026-02-02T09:00:00Z");
+    }
+
+    #[test]
+    fn instance_key_full_fingerprint_parity_fixtures() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = HashMap::new();
+        let (rs, re) = window();
+
+        // Timed master + timed exception + pass2 exception: full Debug
+        // fingerprint must match the independently-built expected set, and
+        // keys must be exactly the format!-derived bytes.
+        let master = fixture_event();
+        let exc = timed_exception(&master);
+        let pass2 = pass2_exception(&master);
+        let got = expand_events(
+            &vec![master.clone()],
+            &vec![exc.clone(), pass2.clone()],
+            &calendars,
+            rs,
+            re,
+            chrono_tz::UTC,
+        );
+        let mut expected = Vec::new();
+        for occ_str in [
+            "2026-01-05T09:00:00Z",
+            "2026-01-19T09:00:00Z",
+            "2026-01-26T09:00:00Z",
+        ] {
+            let occ = DateTime::parse_from_rfc3339(occ_str).unwrap().with_timezone(&Utc);
+            let end = (occ + Duration::hours(1)).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            expected.push(old_path_occurrence_instance(&master, None, occ_str, end));
+        }
+        expected.push(build_event_instance(&exc, None, true, true));
+        expected.push(build_event_instance(&pass2, None, true, true));
+        assert_eq!(full_fingerprint(&got), full_fingerprint(&expected));
+        // Explicit byte check of every emitted key against format!.
+        for inst in &got {
+            let old_key = format!("{}::{}", inst.event_id, inst.start_at);
+            assert_eq!(inst.instance_key.as_bytes(), old_key.as_bytes());
+        }
+
+        // All-day master + all-day exception.
+        let ad_master = all_day_fixture();
+        let ad_exc = all_day_exception(&ad_master);
+        let got_ad = expand_events(
+            &vec![ad_master.clone()],
+            &vec![ad_exc.clone()],
+            &calendars,
+            rs,
+            re,
+            chrono_tz::UTC,
+        );
+        let mut expected_ad = Vec::new();
+        for d in ["2026-01-05", "2026-01-06", "2026-01-08", "2026-01-09"] {
+            let start = NaiveDate::parse_from_str(d, "%Y-%m-%d").unwrap();
+            let end = (start + Duration::days(1)).format("%Y-%m-%d").to_string();
+            expected_ad.push(old_path_occurrence_instance(&ad_master, None, d, end));
+        }
+        expected_ad.push(build_event_instance(&ad_exc, None, true, true));
+        assert_eq!(full_fingerprint(&got_ad), full_fingerprint(&expected_ad));
+        for inst in &got_ad {
+            let old_key = format!("{}::{}", inst.event_id, inst.start_at);
+            assert_eq!(inst.instance_key.as_bytes(), old_key.as_bytes());
+        }
     }
 }
