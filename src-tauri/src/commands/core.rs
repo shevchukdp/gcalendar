@@ -48,7 +48,7 @@ fn now_utc_iso() -> String {
 }
 
 fn mint_account_id() -> String {
-    format!("acc-{}", Utc::now().timestamp_nanos_opt().unwrap_or_default())
+    format!("acc-{}", uuid::Uuid::new_v4())
 }
 
 fn list_accounts_impl(db: &Db) -> Result<Vec<AccountDto>, AppError> {
@@ -94,6 +94,10 @@ fn add_account_impl(
 }
 
 fn remove_account_impl(db: &Db, account_id: &str) -> Result<(), AppError> {
+    let account_id = account_id.trim();
+    if account_id.is_empty() {
+        return Err(AppError::validation("Account id is required"));
+    }
     db.remove_account(account_id)
 }
 
@@ -1610,6 +1614,8 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let dto = add_account_impl(&db, &input, "2026-12-31T20:00:00Z").unwrap();
         assert!(dto.id.starts_with("acc-"));
+        let tail = dto.id.strip_prefix("acc-").expect("acc- prefix");
+        assert_eq!(uuid::Uuid::parse_str(tail).expect("uuid tail").get_version_num(), 4);
         assert_eq!(dto.provider, "google");
         assert_eq!(dto.account_email, "me@example.com");
         assert_eq!(dto.display_name.as_deref(), Some("Me"));
@@ -1652,6 +1658,15 @@ mod tests {
     }
 
     #[test]
+    fn minted_account_ids_are_unique_uuid_v4_values() {
+        let first = mint_account_id();
+        let second = mint_account_id();
+        assert_ne!(first, second);
+        let first_tail = first.strip_prefix("acc-").expect("acc- prefix");
+        assert_eq!(uuid::Uuid::parse_str(first_tail).expect("uuid tail").get_version_num(), 4);
+    }
+
+    #[test]
     fn remove_account_impl_removes_added_account_and_keeps_defaults() {
         let db = Db::open_in_memory().unwrap();
         let input = AddAccountInput {
@@ -1666,5 +1681,8 @@ mod tests {
         assert!(listed.iter().all(|a| a.id != dto.id));
         assert!(listed.iter().any(|a| a.id == "local"));
         remove_account_impl(&db, "unknown-account").unwrap();
+        let err = remove_account_impl(&db, "   ").unwrap_err();
+        assert_eq!(err.code, crate::models::AppErrorCode::Validation);
+        assert_eq!(err.message, "Account id is required");
     }
 }
