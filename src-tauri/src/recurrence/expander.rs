@@ -8,7 +8,10 @@ use chrono::{DateTime, Duration, LocalResult, NaiveDate, NaiveDateTime, NaiveTim
 use chrono_tz::Tz;
 use rrule::RRuleSet;
 
-use crate::models::{AccessRole, CalendarRecord, EventInstance, EventRecord, EventStatus};
+use crate::models::{
+    AccessRole, CalendarRecord, EventInstance, EventRecord, EventStatus, MeetingProvider,
+    ReminderRule,
+};
 use crate::recurrence::meeting_url::extract_meeting_url;
 use crate::recurrence::reminders::resolve_effective_reminders;
 
@@ -150,6 +153,44 @@ pub fn effective_color_hex(color_id: Option<&str>, calendar_bg: &str) -> String 
 /// recurring occurrence from its master record. Lets us skip cloning the
 /// whole `EventRecord` (attendees, reminders, conference payloads, ...) just
 /// to patch three fields.
+/// Per-master, per-`expand_events`-call precomputed invariant fields.
+/// Everything here depends only on the master record and its calendar, not on
+/// the occurrence start/end, so we compute it once per master instead of once
+/// per occurrence. Not a global/static cache: calendar defaults, reminders and
+/// conference payloads can change between requests and exceptions differ.
+struct MasterBuildContext {
+    effective_reminders: Vec<ReminderRule>,
+    meeting_url: Option<String>,
+    meeting_provider: Option<MeetingProvider>,
+    effective_color_hex: String,
+    can_edit_schedule: bool,
+}
+
+impl MasterBuildContext {
+    fn compute(ev: &EventRecord, cal: Option<&CalendarRecord>) -> Self {
+        let effective_reminders = resolve_effective_reminders(ev, cal);
+        let (meeting_url, meeting_provider) = extract_meeting_url(
+            ev.conference_url.as_deref(),
+            ev.conference_data_json.as_deref(),
+            &ev.location,
+            &ev.description,
+        );
+        let cal_bg = cal.map(|c| c.background_color.as_str()).unwrap_or("#1A73E8");
+        let effective_color_hex = effective_color_hex(ev.color_id.as_deref(), cal_bg);
+        let can_edit_schedule = (ev.is_organizer || ev.guests_can_modify)
+            && cal.map_or(true, |c| {
+                !matches!(c.access_role, AccessRole::Reader | AccessRole::FreeBusyReader)
+            });
+        Self {
+            effective_reminders,
+            meeting_url,
+            meeting_provider,
+            effective_color_hex,
+            can_edit_schedule,
+        }
+    }
+}
+
 struct InstanceOverrides<'a> {
     start_at: &'a str,
     end_at: &'a str,
@@ -162,7 +203,7 @@ pub fn build_event_instance(
     is_recurring: bool,
     is_exception: bool,
 ) -> EventInstance {
-    build_event_instance_inner(ev, cal, is_recurring, is_exception, None)
+    build_event_instance_inner(ev, cal, is_recurring, is_exception, None, None)
 }
 
 fn build_event_instance_inner(
@@ -171,6 +212,7 @@ fn build_event_instance_inner(
     is_recurring: bool,
     is_exception: bool,
     overrides: Option<&InstanceOverrides<'_>>,
+    ctx: Option<&MasterBuildContext>,
 ) -> EventInstance {
     let start_at = overrides.map(|o| o.start_at).unwrap_or(ev.start_at.as_str());
     let end_at = overrides.map(|o| o.end_at).unwrap_or(ev.end_at.as_str());
@@ -178,15 +220,21 @@ fn build_event_instance_inner(
         Some(o) => Some(o.original_start_time.to_string()),
         None => ev.original_start_time.clone(),
     };
-    let effective_reminders = resolve_effective_reminders(ev, cal);
-    let (meeting_url, meeting_provider) = extract_meeting_url(
-        ev.conference_url.as_deref(),
-        ev.conference_data_json.as_deref(),
-        &ev.location,
-        &ev.description,
-    );
-    let cal_bg = cal.map(|c| c.background_color.as_str()).unwrap_or("#1A73E8");
-    let effective_color_hex = effective_color_hex(ev.color_id.as_deref(), cal_bg);
+    // When a precomputed per-master context is supplied we reuse it verbatim;
+    // otherwise compute exactly what the public entry point used to compute.
+    let owned_ctx;
+    let context = match ctx {
+        Some(c) => c,
+        None => {
+            owned_ctx = MasterBuildContext::compute(ev, cal);
+            &owned_ctx
+        }
+    };
+    let effective_reminders = context.effective_reminders.clone();
+    let meeting_url = context.meeting_url.clone();
+    let meeting_provider = context.meeting_provider;
+    let effective_color_hex = context.effective_color_hex.clone();
+    let can_edit_schedule = context.can_edit_schedule;
     let instance_key = format!("{}::{}", ev.id, start_at);
 
     EventInstance {
@@ -218,10 +266,7 @@ fn build_event_instance_inner(
         organizer_display_name: ev.organizer_display_name.clone(),
         is_organizer: ev.is_organizer,
         guests_can_modify: ev.guests_can_modify,
-        can_edit_schedule: (ev.is_organizer || ev.guests_can_modify)
-            && cal.map_or(true, |c| {
-                !matches!(c.access_role, AccessRole::Reader | AccessRole::FreeBusyReader)
-            }),
+        can_edit_schedule,
         self_rsvp: ev.self_rsvp,
         attendees: ev.attendees.clone(),
         meeting_url,
@@ -445,7 +490,7 @@ pub fn expand_events(
     }
 
     let mut emitted_exception_ids: HashSet<&str> = HashSet::new();
-    let mut instances: Vec<EventInstance> = Vec::new();
+    let mut instances: Vec<(DateTime<Utc>, EventInstance)> = Vec::new();
 
     for ev in masters_and_singles {
         if ev.deleted_at.is_some() || ev.status == EventStatus::Cancelled {
@@ -456,7 +501,7 @@ pub fn expand_events(
         if ev.rrule.is_none() {
             if let Some((start_utc, end_utc)) = event_utc_bounds(ev, local_tz) {
                 if end_utc > range_start && start_utc < range_end {
-                    instances.push(build_event_instance(ev, cal, false, false));
+                    push_sort_keyed(&mut instances, build_event_instance(ev, cal, false, false), start_utc, local_tz);
                 }
             }
             continue;
@@ -465,6 +510,8 @@ pub fn expand_events(
         let Some((set, ev_tz, master_duration, span_days)) = build_rrule_set(ev, local_tz) else {
             continue;
         };
+        // Invariant work for this master, computed once per expand_events call.
+        let master_ctx = MasterBuildContext::compute(ev, cal);
 
         let rrule_tz = rrule::Tz::from(ev_tz);
         let win_start = (range_start - master_duration - Duration::days(1)).with_timezone(&rrule_tz);
@@ -487,7 +534,7 @@ pub fn expand_events(
                         if let Some((ex_start, ex_end)) = event_utc_bounds(ex, local_tz) {
                             if ex_end > range_start && ex_start < range_end {
                                 let ex_cal = calendars.get(&ex.calendar_id).or(cal);
-                                instances.push(build_event_instance(ex, ex_cal, true, true));
+                                push_sort_keyed(&mut instances, build_event_instance(ex, ex_cal, true, true), ex_start, local_tz);
                             }
                         }
                     }
@@ -499,7 +546,7 @@ pub fn expand_events(
                         local_midnight_utc(&end_ymd, local_tz),
                     ) {
                         if e_utc > range_start && s_utc < range_end {
-                            instances.push(build_event_instance_inner(
+                            push_sort_keyed(&mut instances, build_event_instance_inner(
                                 ev,
                                 cal,
                                 true,
@@ -509,7 +556,8 @@ pub fn expand_events(
                                     end_at: &end_ymd,
                                     original_start_time: &key,
                                 }),
-                            ));
+                                Some(&master_ctx),
+                            ), s_utc, local_tz);
                         }
                     }
                 }
@@ -526,7 +574,7 @@ pub fn expand_events(
                         if let Some((ex_start, ex_end)) = event_utc_bounds(ex, local_tz) {
                             if ex_end > range_start && ex_start < range_end {
                                 let ex_cal = calendars.get(&ex.calendar_id).or(cal);
-                                instances.push(build_event_instance(ex, ex_cal, true, true));
+                                push_sort_keyed(&mut instances, build_event_instance(ex, ex_cal, true, true), ex_start, local_tz);
                             }
                         }
                     }
@@ -534,7 +582,13 @@ pub fn expand_events(
                     let occ_end_utc = occ_utc + master_duration;
                     if occ_end_utc > range_start && occ_utc < range_end {
                         let end_at = occ_end_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-                        instances.push(build_event_instance_inner(
+                        // Instance start_at is the whole-second `key`, so the
+                        // sort key must be the whole-second truncation of occ_utc
+                        // to match `event_sort_utc` exactly (RFC3339 nanos would
+                        // otherwise survive here but not in the stored string).
+                        let sort_key = DateTime::from_timestamp(occ_utc.timestamp(), 0)
+                            .unwrap_or(DateTime::<Utc>::MAX_UTC);
+                        push_sort_keyed(&mut instances, build_event_instance_inner(
                             ev,
                             cal,
                             true,
@@ -544,7 +598,8 @@ pub fn expand_events(
                                 end_at: &end_at,
                                 original_start_time: &key,
                             }),
-                        ));
+                            Some(&master_ctx),
+                        ), sort_key, local_tz);
                     }
                 }
             }
@@ -562,23 +617,37 @@ pub fn expand_events(
         if let Some((ex_start, ex_end)) = event_utc_bounds(ex, local_tz) {
             if ex_end > range_start && ex_start < range_end {
                 let cal = calendars.get(&ex.calendar_id);
-                instances.push(build_event_instance(ex, cal, true, true));
+                push_sort_keyed(&mut instances, build_event_instance(ex, cal, true, true), ex_start, local_tz);
             }
         }
     }
 
     instances.sort_by(|a, b| {
-        let a_start = event_sort_utc(a, local_tz);
-        let b_start = event_sort_utc(b, local_tz);
-        a_start
-            .cmp(&b_start)
-            .then_with(|| (!a.is_all_day).cmp(&(!b.is_all_day)))
-            .then_with(|| a.summary.cmp(&b.summary))
+        a.0.cmp(&b.0)
+            .then_with(|| (!a.1.is_all_day).cmp(&(!b.1.is_all_day)))
+            .then_with(|| a.1.summary.cmp(&b.1.summary))
     });
 
-    instances
+    instances.into_iter().map(|(_, inst)| inst).collect()
 }
 
+/// Push an instance with its precomputed primary sort key. The key MUST equal
+/// `event_sort_utc(&instance, local_tz)` — every call site reuses an already
+/// parsed timestamp that is identical to what `event_sort_utc` would recompute.
+fn push_sort_keyed(
+    instances: &mut Vec<(DateTime<Utc>, EventInstance)>,
+    inst: EventInstance,
+    key: DateTime<Utc>,
+    local_tz: Tz,
+) {
+    debug_assert_eq!(key, event_sort_utc(&inst, local_tz));
+    let _ = local_tz; // silence unused-variable lint in release builds
+    instances.push((key, inst));
+}
+
+// Used by the push-time debug assertion and by tests; in release builds the
+// assertion compiles out, so gate the helper to avoid dead-code warnings.
+#[cfg(any(test, debug_assertions))]
 fn event_sort_utc(inst: &EventInstance, local_tz: Tz) -> DateTime<Utc> {
     if inst.is_all_day {
         local_midnight_utc(&inst.start_at, local_tz).unwrap_or(DateTime::<Utc>::MAX_UTC)
@@ -1088,5 +1157,736 @@ mod tests {
         assert_eq!(before.len(), 5);
         assert_eq!(after.len(), 4);
         assert!(!after.iter().any(|i| i.start_at == "2026-01-07"));
+    }
+
+    use crate::models::{Attendee, ReminderMethod};
+
+    fn calendar_fixture() -> CalendarRecord {
+        CalendarRecord {
+            id: "cal-1".to_string(),
+            summary: "Fixture calendar".to_string(),
+            description: String::new(),
+            time_zone: "UTC".to_string(),
+            color_id: None,
+            background_color: "#123456".to_string(),
+            foreground_color: "#FFFFFF".to_string(),
+            access_role: AccessRole::Writer,
+            is_primary: true,
+            is_selected: true,
+            default_reminders: vec![ReminderRule {
+                method: ReminderMethod::Popup,
+                minutes: 10,
+            }],
+            all_day_default_reminders: vec![ReminderRule {
+                method: ReminderMethod::Email,
+                minutes: 1440,
+            }],
+            provenance: Provenance::Local,
+            has_sync_token: false,
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+            sync_token: None,
+            etag: None,
+            deleted_at: None,
+        }
+    }
+
+    fn calendar_map_with_role(role: AccessRole) -> HashMap<String, CalendarRecord> {
+        let mut cal = calendar_fixture();
+        cal.access_role = role;
+        let mut m = HashMap::new();
+        m.insert(cal.id.clone(), cal);
+        m
+    }
+
+    fn calendar_map() -> HashMap<String, CalendarRecord> {
+        calendar_map_with_role(AccessRole::Writer)
+    }
+
+    fn rich_master_fixture() -> EventRecord {
+        let mut ev = fixture_event();
+        ev.id = "evt-rich-1".to_string();
+        ev.summary = "Rich fixture".to_string();
+        ev.description = "standup notes with no links".to_string();
+        ev.location = "Room 42".to_string();
+        ev.color_id = Some("7".to_string());
+        ev.use_default_reminders = true;
+        ev.guests_can_modify = true;
+        ev.attendees = vec![Attendee {
+            email: "ann@example.com".to_string(),
+            display_name: Some("Ann".to_string()),
+            response_status: RsvpStatus::Accepted,
+            organizer: false,
+            is_self: false,
+            optional: false,
+        }];
+        ev.conference_data_json = Some(
+            r#"{"entryPoints":[{"entryPointType":"video","uri":"https://meet.google.com/abc-defg-hij"}]}"#
+                .to_string(),
+        );
+        ev
+    }
+
+    fn rich_all_day_fixture() -> EventRecord {
+        let mut ev = rich_master_fixture();
+        ev.id = "evt-rich-allday".to_string();
+        ev.start_at = "2026-01-05".to_string();
+        ev.end_at = "2026-01-06".to_string();
+        ev.is_all_day = true;
+        ev.rrule = Some("FREQ=DAILY;COUNT=5".to_string());
+        ev
+    }
+
+    fn rich_timed_exception(master: &EventRecord) -> EventRecord {
+        let mut ex = rich_master_fixture();
+        ex.id = "exc-rich-1".to_string();
+        ex.rrule = None;
+        ex.recurring_event_id = Some(master.id.clone());
+        ex.original_start_time = Some("2026-01-12T09:00:00Z".to_string());
+        ex.start_at = "2026-01-13T15:00:00Z".to_string();
+        ex.end_at = "2026-01-13T16:00:00Z".to_string();
+        ex.use_default_reminders = false;
+        ex.reminders_overrides = vec![];
+        // Exception builds its own meeting context: master's must not leak in.
+        ex.conference_data_json = None;
+        ex.conference_url = Some("https://meet.google.com/xyz-abcd-123".to_string());
+        ex.attendees = vec![];
+        ex.summary = "Rich moved".to_string();
+        ex
+    }
+
+    fn rich_pass2_exception(master: &EventRecord) -> EventRecord {
+        let mut ex = rich_timed_exception(master);
+        ex.id = "exc-rich-pass2".to_string();
+        ex.original_start_time = Some("2025-12-01T09:00:00Z".to_string());
+        ex.start_at = "2026-02-10T10:00:00Z".to_string();
+        ex.end_at = "2026-02-10T11:00:00Z".to_string();
+        ex.summary = "Rich rescheduled in".to_string();
+        ex
+    }
+
+    fn expected_timed_occurrences(
+        master: &EventRecord,
+        cal: Option<&CalendarRecord>,
+        occ_strs: &[&str],
+    ) -> Vec<EventInstance> {
+        let master_duration = Duration::hours(1);
+        let mut expected = Vec::new();
+        for occ_str in occ_strs {
+            let occ = DateTime::parse_from_rfc3339(occ_str).unwrap().with_timezone(&Utc);
+            let end = (occ + master_duration).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            expected.push(old_path_occurrence_instance(master, cal, occ_str, end));
+        }
+        expected
+    }
+
+    const TIMED_OCCS: [&str; 4] = [
+        "2026-01-05T09:00:00Z",
+        "2026-01-12T09:00:00Z",
+        "2026-01-19T09:00:00Z",
+        "2026-01-26T09:00:00Z",
+    ];
+
+    #[test]
+    fn rich_timed_with_calendar_matches_old_path() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = calendar_map();
+        let (rs, re) = window();
+        let master = rich_master_fixture();
+        let got = expand_events(&vec![master.clone()], &[], &calendars, rs, re, chrono_tz::UTC);
+
+        let expected = expected_timed_occurrences(&master, calendars.get("cal-1"), &TIMED_OCCS);
+        assert_eq!(full_fingerprint(&got), full_fingerprint(&expected));
+
+        // Spot-check the hoisted invariant fields themselves.
+        let plain = got
+            .iter()
+            .find(|i| i.start_at == "2026-01-05T09:00:00Z")
+            .expect("plain instance");
+        assert_eq!(
+            plain.effective_reminders,
+            vec![ReminderRule {
+                method: ReminderMethod::Popup,
+                minutes: 10,
+            }]
+        );
+        assert_eq!(
+            plain.meeting_url.as_deref(),
+            Some("https://meet.google.com/abc-defg-hij")
+        );
+        assert_eq!(plain.meeting_provider, Some(MeetingProvider::Meet));
+        assert_eq!(plain.effective_color_hex, "#039BE5"); // color_id "7"
+        assert!(plain.can_edit_schedule);
+        assert_eq!(plain.attendees.len(), 1);
+        // Every occurrence reuses the same hoisted values.
+        for inst in &got {
+            assert_eq!(inst.effective_reminders, plain.effective_reminders);
+            assert_eq!(inst.meeting_url, plain.meeting_url);
+            assert_eq!(inst.effective_color_hex, plain.effective_color_hex);
+            assert_eq!(inst.can_edit_schedule, plain.can_edit_schedule);
+        }
+    }
+
+    #[test]
+    fn rich_all_day_with_calendar_matches_old_path() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = calendar_map();
+        let (rs, re) = window();
+        let master = rich_all_day_fixture();
+        let got = expand_events(&vec![master.clone()], &[], &calendars, rs, re, chrono_tz::UTC);
+
+        let days = [
+            "2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09",
+        ];
+        let mut expected = Vec::new();
+        for d in days {
+            let start = NaiveDate::parse_from_str(d, "%Y-%m-%d").unwrap();
+            let end = (start + Duration::days(1)).format("%Y-%m-%d").to_string();
+            expected.push(old_path_occurrence_instance(
+                &master,
+                calendars.get("cal-1"),
+                d,
+                end,
+            ));
+        }
+        assert_eq!(full_fingerprint(&got), full_fingerprint(&expected));
+        // All-day default reminders come from the calendar's all-day list.
+        let first = got.iter().find(|i| i.start_at == "2026-01-05").unwrap();
+        assert_eq!(
+            first.effective_reminders,
+            vec![ReminderRule {
+                method: ReminderMethod::Email,
+                minutes: 1440,
+            }]
+        );
+    }
+
+    #[test]
+    fn rich_missing_calendar_matches_old_path() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = HashMap::new(); // no calendar entry for cal-1
+        let (rs, re) = window();
+        let master = rich_master_fixture();
+        let got = expand_events(&vec![master.clone()], &[], &calendars, rs, re, chrono_tz::UTC);
+
+        let expected = expected_timed_occurrences(&master, None, &TIMED_OCCS);
+        assert_eq!(full_fingerprint(&got), full_fingerprint(&expected));
+        let plain = got.iter().find(|i| i.start_at == "2026-01-05T09:00:00Z").unwrap();
+        // use_default_reminders=true but no calendar => silent, matching public API semantics.
+        assert!(plain.effective_reminders.is_empty());
+        // Missing calendar falls back to the default badge color and editable.
+        assert_eq!(plain.effective_color_hex, "#039BE5"); // color_id "7" still wins
+        assert!(plain.can_edit_schedule);
+    }
+
+    #[test]
+    fn rich_missing_calendar_no_color_id_falls_back_to_default_hex() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = HashMap::new();
+        let (rs, re) = window();
+        let mut master = rich_master_fixture();
+        master.color_id = None;
+        let got = expand_events(&vec![master.clone()], &[], &calendars, rs, re, chrono_tz::UTC);
+        let expected = expected_timed_occurrences(&master, None, &TIMED_OCCS);
+        assert_eq!(full_fingerprint(&got), full_fingerprint(&expected));
+        for inst in &got {
+            assert_eq!(inst.effective_color_hex, "#1A73E8");
+        }
+    }
+
+    #[test]
+    fn reader_and_freebusy_calendar_disable_can_edit_schedule_parity() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for role in [AccessRole::Reader, AccessRole::FreeBusyReader] {
+            rrule_set_cache_clear();
+            let calendars = calendar_map_with_role(role);
+            let (rs, re) = window();
+            let master = rich_master_fixture();
+            let got = expand_events(&vec![master.clone()], &[], &calendars, rs, re, chrono_tz::UTC);
+            let expected = expected_timed_occurrences(&master, calendars.get("cal-1"), &TIMED_OCCS);
+            assert_eq!(full_fingerprint(&got), full_fingerprint(&expected));
+            for inst in &got {
+                assert!(!inst.can_edit_schedule, "role {role:?} must disable editing");
+            }
+        }
+    }
+
+    #[test]
+    fn reminders_defaults_off_empty_and_non_empty_overrides_parity() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for overrides in [
+            vec![],
+            vec![ReminderRule {
+                method: ReminderMethod::Popup,
+                minutes: 42,
+            }],
+        ] {
+            rrule_set_cache_clear();
+            let calendars = calendar_map();
+            let (rs, re) = window();
+            let mut master = rich_master_fixture();
+            master.use_default_reminders = false;
+            master.reminders_overrides = overrides.clone();
+            let got = expand_events(&vec![master.clone()], &[], &calendars, rs, re, chrono_tz::UTC);
+            let expected = expected_timed_occurrences(&master, calendars.get("cal-1"), &TIMED_OCCS);
+            assert_eq!(full_fingerprint(&got), full_fingerprint(&expected));
+            for inst in &got {
+                assert_eq!(inst.effective_reminders, overrides);
+            }
+        }
+    }
+
+    #[test]
+    fn color_id_hex_passthrough_parity() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = calendar_map();
+        let (rs, re) = window();
+        let mut master = rich_master_fixture();
+        master.color_id = Some("#FF8800".to_string());
+        let got = expand_events(&vec![master.clone()], &[], &calendars, rs, re, chrono_tz::UTC);
+        let expected = expected_timed_occurrences(&master, calendars.get("cal-1"), &TIMED_OCCS);
+        assert_eq!(full_fingerprint(&got), full_fingerprint(&expected));
+        for inst in &got {
+            assert_eq!(inst.effective_color_hex, "#FF8800");
+        }
+    }
+
+    #[test]
+    fn conference_url_precedence_over_conference_data_json_parity() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = calendar_map();
+        let (rs, re) = window();
+        let mut master = rich_master_fixture();
+        master.conference_url = Some("https://zoom.us/j/9876543210".to_string());
+        let got = expand_events(&vec![master.clone()], &[], &calendars, rs, re, chrono_tz::UTC);
+        let expected = expected_timed_occurrences(&master, calendars.get("cal-1"), &TIMED_OCCS);
+        assert_eq!(full_fingerprint(&got), full_fingerprint(&expected));
+        for inst in &got {
+            assert_eq!(inst.meeting_url.as_deref(), Some("https://zoom.us/j/9876543210"));
+            assert_eq!(inst.meeting_provider, Some(MeetingProvider::Zoom));
+        }
+    }
+
+    #[test]
+    fn meeting_url_from_location_when_no_conference_fields_parity() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = calendar_map();
+        let (rs, re) = window();
+        let mut master = rich_master_fixture();
+        master.conference_data_json = None;
+        master.location = "Meet at https://teams.microsoft.com/l/meetup-join/abc".to_string();
+        master.description = String::new();
+        let got = expand_events(&vec![master.clone()], &[], &calendars, rs, re, chrono_tz::UTC);
+        let expected = expected_timed_occurrences(&master, calendars.get("cal-1"), &TIMED_OCCS);
+        assert_eq!(full_fingerprint(&got), full_fingerprint(&expected));
+        for inst in &got {
+            assert_eq!(
+                inst.meeting_url.as_deref(),
+                Some("https://teams.microsoft.com/l/meetup-join/abc")
+            );
+            assert_eq!(inst.meeting_provider, Some(MeetingProvider::Teams));
+        }
+    }
+
+    #[test]
+    fn exception_builds_own_context_not_master_hoisted_invariants() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = calendar_map();
+        let (rs, re) = window();
+        let master = rich_master_fixture();
+        let exc = rich_timed_exception(&master);
+        let got = expand_events(
+            &vec![master.clone()],
+            &vec![exc.clone()],
+            &calendars,
+            rs,
+            re,
+            chrono_tz::UTC,
+        );
+
+        let mut expected = expected_timed_occurrences(
+            &master,
+            calendars.get("cal-1"),
+            &[
+                "2026-01-05T09:00:00Z",
+                "2026-01-19T09:00:00Z",
+                "2026-01-26T09:00:00Z",
+            ],
+        );
+        expected.push(build_event_instance(&exc, calendars.get("cal-1"), true, true));
+        assert_eq!(full_fingerprint(&got), full_fingerprint(&expected));
+
+        let moved = got
+            .iter()
+            .find(|i| i.start_at == "2026-01-13T15:00:00Z")
+            .expect("moved instance");
+        // Master would resolve calendar default reminders + Meet from conference_data_json;
+        // the exception must NOT inherit either.
+        assert!(moved.effective_reminders.is_empty());
+        assert_eq!(
+            moved.meeting_url.as_deref(),
+            Some("https://meet.google.com/xyz-abcd-123")
+        );
+        assert!(moved.attendees.is_empty());
+        // Master-path occurrences still carry the hoisted values.
+        let plain = got.iter().find(|i| i.start_at == "2026-01-05T09:00:00Z").unwrap();
+        assert_eq!(plain.effective_reminders.len(), 1);
+        assert_eq!(
+            plain.meeting_url.as_deref(),
+            Some("https://meet.google.com/abc-defg-hij")
+        );
+    }
+
+    #[test]
+    fn rich_exception_and_pass2_match_old_path() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = calendar_map();
+        let (rs, re) = window();
+        let master = rich_master_fixture();
+        let exc = rich_timed_exception(&master);
+        let pass2 = rich_pass2_exception(&master);
+        let got = expand_events(
+            &vec![master.clone()],
+            &vec![exc.clone(), pass2.clone()],
+            &calendars,
+            rs,
+            re,
+            chrono_tz::UTC,
+        );
+
+        let mut expected = expected_timed_occurrences(
+            &master,
+            calendars.get("cal-1"),
+            &[
+                "2026-01-05T09:00:00Z",
+                "2026-01-19T09:00:00Z",
+                "2026-01-26T09:00:00Z",
+            ],
+        );
+        expected.push(build_event_instance(&exc, calendars.get("cal-1"), true, true));
+        expected.push(build_event_instance(&pass2, calendars.get("cal-1"), true, true));
+        assert_eq!(full_fingerprint(&got), full_fingerprint(&expected));
+        assert_eq!(got.len(), 5);
+        let pass2_inst = got
+            .iter()
+            .find(|i| i.start_at == "2026-02-10T10:00:00Z")
+            .expect("pass2 instance");
+        assert!(pass2_inst.is_exception);
+        assert_eq!(
+            pass2_inst.original_start_time.as_deref(),
+            Some("2025-12-01T09:00:00Z")
+        );
+    }
+
+    #[test]
+    fn rich_all_day_exception_matches_old_path() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = calendar_map();
+        let (rs, re) = window();
+        let master = rich_all_day_fixture();
+        let mut exc = rich_all_day_fixture();
+        exc.id = "exc-rich-allday".to_string();
+        exc.rrule = None;
+        exc.recurring_event_id = Some(master.id.clone());
+        exc.original_start_time = Some("2026-01-07".to_string());
+        exc.start_at = "2026-01-08".to_string();
+        exc.end_at = "2026-01-09".to_string();
+        exc.use_default_reminders = false;
+        exc.reminders_overrides = vec![ReminderRule {
+            method: ReminderMethod::Popup,
+            minutes: 30,
+        }];
+        exc.conference_data_json = None;
+        exc.summary = "Rich all-day moved".to_string();
+        let got = expand_events(
+            &vec![master.clone()],
+            &vec![exc.clone()],
+            &calendars,
+            rs,
+            re,
+            chrono_tz::UTC,
+        );
+
+        let days = ["2026-01-05", "2026-01-06", "2026-01-08", "2026-01-09"];
+        let mut expected = Vec::new();
+        for d in days {
+            let start = NaiveDate::parse_from_str(d, "%Y-%m-%d").unwrap();
+            let end = (start + Duration::days(1)).format("%Y-%m-%d").to_string();
+            expected.push(old_path_occurrence_instance(
+                &master,
+                calendars.get("cal-1"),
+                d,
+                end,
+            ));
+        }
+        expected.push(build_event_instance(&exc, calendars.get("cal-1"), true, true));
+        assert_eq!(full_fingerprint(&got), full_fingerprint(&expected));
+        assert_eq!(got.len(), 5);
+        // Exception carries its own override reminder, not the calendar all-day default.
+        let moved = got.iter().find(|i| i.start_at == "2026-01-08" && i.is_exception).unwrap();
+        assert_eq!(
+            moved.effective_reminders,
+            vec![ReminderRule {
+                method: ReminderMethod::Popup,
+                minutes: 30,
+            }]
+        );
+    }
+
+    #[test]
+    fn rich_fixture_stable_across_cache_warmup() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = calendar_map();
+        let (rs, re) = window();
+        let master = rich_master_fixture();
+        let exc = rich_timed_exception(&master);
+        let masters = vec![master];
+        let exceptions = vec![exc];
+        let first = expand_events(&masters, &exceptions, &calendars, rs, re, chrono_tz::UTC);
+        let second = expand_events(&masters, &exceptions, &calendars, rs, re, chrono_tz::UTC);
+        assert_eq!(full_fingerprint(&first), full_fingerprint(&second));
+        assert_eq!(rrule_set_parse_count(), 1, "second call must be cache-served");
+    }
+
+    fn old_comparator_sort(v: &mut Vec<EventInstance>, tz: Tz) {
+        // Reference implementation of the pre-decorate comparator.
+        v.sort_by(|a, b| {
+            event_sort_utc(a, tz)
+                .cmp(&event_sort_utc(b, tz))
+                .then_with(|| (!a.is_all_day).cmp(&(!b.is_all_day)))
+                .then_with(|| a.summary.cmp(&b.summary))
+        });
+    }
+
+    fn timed_single(id: &str, start: &str, end: &str, summary: &str) -> EventRecord {
+        let mut ev = fixture_event();
+        ev.id = id.to_string();
+        ev.rrule = None;
+        ev.start_at = start.to_string();
+        ev.end_at = end.to_string();
+        ev.summary = summary.to_string();
+        ev
+    }
+
+    fn all_day_single(id: &str, start: &str, end: &str, summary: &str) -> EventRecord {
+        let mut ev = all_day_fixture();
+        ev.id = id.to_string();
+        ev.rrule = None;
+        ev.start_at = start.to_string();
+        ev.end_at = end.to_string();
+        ev.summary = summary.to_string();
+        ev
+    }
+
+    fn assert_sorted_by_old_comparator(v: &[EventInstance], tz: Tz) {
+        for pair in v.windows(2) {
+            let ord = event_sort_utc(&pair[0], tz)
+                .cmp(&event_sort_utc(&pair[1], tz))
+                .then_with(|| (!pair[0].is_all_day).cmp(&(!pair[1].is_all_day)))
+                .then_with(|| pair[0].summary.cmp(&pair[1].summary));
+            assert!(ord != std::cmp::Ordering::Greater,
+                "instances out of order: {:?} ({}) before {:?} ({})",
+                pair[0].start_at, pair[0].summary, pair[1].start_at, pair[1].summary);
+        }
+    }
+
+    #[test]
+    fn ordering_matches_old_comparator_on_mixed_fixture() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = HashMap::new();
+        let (rs, re) = window();
+        let master = fixture_event();
+        let all_day = all_day_fixture();
+        let exc = timed_exception(&master);
+        // Unsorted singles interleaved with masters in reverse order.
+        let masters = vec![
+            timed_single("single-late", "2026-02-20T09:00:00Z", "2026-02-20T10:00:00Z", "Late single"),
+            all_day.clone(),
+            timed_single("single-early", "2026-01-02T09:00:00Z", "2026-01-02T10:00:00Z", "Early single"),
+            master.clone(),
+        ];
+        let exceptions = vec![exc];
+        let got = expand_events(&masters, &exceptions, &calendars, rs, re, chrono_tz::UTC);
+
+        assert_sorted_by_old_comparator(&got, chrono_tz::UTC);
+        // A stable old-comparator re-sort of the output must be a fixed point:
+        // equality proves the decorated-key order is consistent with the old one.
+        let mut resort = got.clone();
+        old_comparator_sort(&mut resort, chrono_tz::UTC);
+        assert_eq!(instance_fingerprint(&got), instance_fingerprint(&resort));
+        // Cache stays warm: a second identical call must not re-parse the RRULE.
+        let parses = rrule_set_parse_count();
+        let _ = expand_events(&masters, &exceptions, &calendars, rs, re, chrono_tz::UTC);
+        assert_eq!(rrule_set_parse_count(), parses);
+    }
+
+    #[test]
+    fn tied_start_time_breaks_by_summary() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = HashMap::new();
+        let (rs, re) = window();
+        // Insert Zeta first; Alpha must win the summary tiebreak.
+        let masters = vec![
+            timed_single("tie-zeta", "2026-01-15T09:00:00Z", "2026-01-15T10:00:00Z", "Zeta"),
+            timed_single("tie-alpha", "2026-01-15T09:00:00Z", "2026-01-15T10:00:00Z", "Alpha"),
+        ];
+        let got = expand_events(&masters, &[], &calendars, rs, re, chrono_tz::UTC);
+        let summaries: Vec<&str> = got.iter().map(|i| i.summary.as_str()).collect();
+        assert_eq!(summaries, vec!["Alpha", "Zeta"]);
+    }
+
+    #[test]
+    fn all_day_sorts_before_timed_at_same_instant() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = HashMap::new();
+        let (rs, re) = window();
+        let masters = vec![
+            timed_single("midnight-timed", "2026-01-05T00:00:00Z", "2026-01-05T01:00:00Z", "Timed"),
+            all_day_single("allday", "2026-01-05", "2026-01-06", "AllDay"),
+        ];
+        let got = expand_events(&masters, &[], &calendars, rs, re, chrono_tz::UTC);
+        assert_eq!(got[0].summary, "AllDay");
+        assert_eq!(got[1].summary, "Timed");
+    }
+
+    #[test]
+    fn exact_ties_preserve_insertion_order() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = HashMap::new();
+        let (rs, re) = window();
+        // Same start, same is_all_day, same summary: stable sort keeps input order.
+        let masters = vec![
+            timed_single("tie-b", "2026-01-15T09:00:00Z", "2026-01-15T10:00:00Z", "Same"),
+            timed_single("tie-a", "2026-01-15T09:00:00Z", "2026-01-15T10:00:00Z", "Same"),
+        ];
+        let got = expand_events(&masters, &[], &calendars, rs, re, chrono_tz::UTC);
+        let ids: Vec<&str> = got.iter().map(|i| i.event_id.as_str()).collect();
+        assert_eq!(ids, vec!["tie-b", "tie-a"]);
+    }
+
+    #[test]
+    fn fractional_second_single_orders_against_truncated_occurrence() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = HashMap::new();
+        let (rs, re) = window();
+        // Recurring master occurs 2026-01-05T09:00:00Z (stored whole-second).
+        // A fractional-second single at .100 must sort after it; one at
+        // a second before must sort before.
+        let masters = vec![
+            timed_single("frac-before", "2026-01-05T08:59:59.900Z", "2026-01-05T09:30:00Z", "Before"),
+            timed_single("frac-after", "2026-01-05T09:00:00.100Z", "2026-01-05T09:30:00Z", "After"),
+            {
+                let mut ev = fixture_event();
+                ev.rrule = Some("FREQ=DAILY;COUNT=1".to_string());
+                ev
+            },
+        ];
+        let got = expand_events(&masters, &[], &calendars, rs, re, chrono_tz::UTC);
+        assert_sorted_by_old_comparator(&got, chrono_tz::UTC);
+        let pos = |id: &str| got.iter().position(|i| i.event_id == id).unwrap();
+        let occ_pos = got.iter().position(|i| i.is_recurring && i.master_event_id.is_none()).unwrap();
+        assert!(pos("frac-before") < occ_pos);
+        assert!(pos("frac-after") > occ_pos);
+    }
+
+    #[test]
+    fn exception_reschedule_changes_sort_position() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = HashMap::new();
+        let (rs, re) = window();
+        let master = fixture_event();
+        let mut exc = timed_exception(&master);
+        // Move the 2nd occurrence far past the last master occurrence.
+        exc.start_at = "2026-02-25T09:00:00Z".to_string();
+        exc.end_at = "2026-02-25T10:00:00Z".to_string();
+        let got = expand_events(&vec![master.clone()], &vec![exc], &calendars, rs, re, chrono_tz::UTC);
+        assert_sorted_by_old_comparator(&got, chrono_tz::UTC);
+        assert_eq!(got.last().unwrap().summary, "Moved occurrence");
+        // And one moved before the first occurrence lands at the front.
+        let mut early = timed_exception(&master);
+        early.id = "exc-early".to_string();
+        early.start_at = "2026-01-02T09:00:00Z".to_string();
+        early.end_at = "2026-01-02T10:00:00Z".to_string();
+        let got2 = expand_events(&vec![master.clone()], &vec![early], &calendars, rs, re, chrono_tz::UTC);
+        assert_sorted_by_old_comparator(&got2, chrono_tz::UTC);
+        assert_eq!(got2.first().unwrap().summary, "Moved occurrence");
+    }
+
+    #[test]
+    fn large_window_sorted_fingerprint_parity() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = HashMap::new();
+        let (rs, re) = window();
+        let mut masters: Vec<EventRecord> = Vec::new();
+        // 3 recurring masters, staggered
+        for (i, (id, start, end, summary)) in [
+            ("bulk-a", "2026-01-05T09:00:00Z", "2026-01-05T10:00:00Z", "Bulk A"),
+            ("bulk-b", "2026-01-06T10:00:00Z", "2026-01-06T11:00:00Z", "Bulk B"),
+            ("bulk-c", "2026-01-07T11:00:00Z", "2026-01-07T12:00:00Z", "Bulk C"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut ev = fixture_event();
+            ev.id = id.to_string();
+            ev.start_at = start.to_string();
+            ev.end_at = end.to_string();
+            ev.summary = summary.to_string();
+            ev.rrule = Some("FREQ=DAILY;COUNT=40".to_string());
+            ev.updated_at = format!("2026-01-0{i}T00:00:00Z");
+            masters.push(ev);
+        }
+        // 60 timed singles spread across the window (unsorted insertion)
+        for i in 0..60 {
+            let month = if i % 2 == 0 { "01" } else { "02" };
+            let day = 1 + (i * 137) % 27 + 1;
+            let hour = 6 + (i * 7) % 14;
+            masters.push(timed_single(
+                &format!("bulk-single-{i}"),
+                &format!("2026-{month}-{day:02}T{hour:02}:00:00Z"),
+                &format!("2026-{month}-{day:02}T{hour:02}:30:00Z"),
+                &format!("Single {i:02}"),
+            ));
+        }
+        // 40 all-day singles
+        for i in 0..40 {
+            let d = 1 + (i * 11) % 28;
+            masters.push(all_day_single(
+                &format!("bulk-allday-{i}"),
+                &format!("2026-01-{d:02}"),
+                &format!("2026-01-{:02}", d + 1),
+                &format!("AllDay {i:02}"),
+            ));
+        }
+        // Unsorted masters_and_singles: reverse to stress insertion order.
+        masters.reverse();
+        let got = expand_events(&masters, &[], &calendars, rs, re, chrono_tz::UTC);
+
+        assert_sorted_by_old_comparator(&got, chrono_tz::UTC);
+        let mut resort = got.clone();
+        old_comparator_sort(&mut resort, chrono_tz::UTC);
+        assert_eq!(instance_fingerprint(&got), instance_fingerprint(&resort));
+        // Determinism across repeated calls + warm cache.
+        let parses = rrule_set_parse_count();
+        let got2 = expand_events(&masters, &[], &calendars, rs, re, chrono_tz::UTC);
+        assert_eq!(instance_fingerprint(&got), instance_fingerprint(&got2));
+        assert_eq!(rrule_set_parse_count(), parses, "large expansion must stay cache-warm");
     }
 }
