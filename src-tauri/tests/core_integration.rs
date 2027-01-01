@@ -17,7 +17,8 @@ use gcalendar_lib::google::migrate::{
     discard_local_data, handle_post_signin_demo_and_migration, migrate_local_to_google,
 };
 use gcalendar_lib::google::sync_worker::{
-    apply_pulled_event_with_lww_check, apply_pulled_task_with_lww_check, dismiss_conflict,
+    apply_pulled_event_with_lww_check, apply_pulled_events_with_lww_check,
+    apply_pulled_task_with_lww_check, apply_pulled_tasks_with_lww_check, dismiss_conflict,
     load_busy_ranges, restore_conflict, upsert_remote_calendars_preserving_prefs, SyncEndpoints,
     SyncEngine,
 };
@@ -7393,4 +7394,309 @@ fn legacy_indonesian_language_value_loads_as_english() {
     let mut settings = gcalendar_lib::models::AppSettings::default();
     settings.apply_patch(patch);
     assert_eq!(settings.language, Language::En);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// P1 28a — batch upsert (upsert_events_batch/upsert_tasks_batch + batch pull apply)
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn sample_task_record(id: &str, task_list_id: &str, title: &str) -> TaskRecord {
+    TaskRecord {
+        id: id.to_string(),
+        task_list_id: task_list_id.to_string(),
+        title: title.to_string(),
+        notes: String::new(),
+        due_date: None,
+        status: TaskStatus::NeedsAction,
+        completed_at: None,
+        position: "0001".to_string(),
+        parent_task_id: None,
+        provenance: Provenance::Google,
+        updated_at: "2026-12-02T00:00:00Z".to_string(),
+        etag: None,
+        deleted_at: None,
+    }
+}
+
+fn setup_batch_fixture(db: &Db) {
+    let cal = sample_calendar("cal_batch", "Batch Cal", vec![], vec![]);
+    db.upsert_calendar(&cal).unwrap();
+    db.upsert_task_list(&TaskListRecord {
+        id: "tl_batch".to_string(),
+        title: "Batch List".to_string(),
+        is_default: true,
+        provenance: Provenance::Google,
+        updated_at: "2026-12-02T00:00:00Z".to_string(),
+        etag: None,
+        deleted_at: None,
+    })
+    .unwrap();
+}
+
+#[test]
+fn batch_upsert_rolls_back_atomically_on_failure() {
+    let db = Db::open_in_memory().unwrap();
+    setup_batch_fixture(&db);
+
+    // Valid event + event referencing a missing calendar (FK violation) → whole batch rolls back.
+    let ev_ok = sample_event("ev_ok", "cal_batch", "Event Keep", "2026-12-02T02:00:00Z", "2026-12-02T03:00:00Z");
+    let ev_bad = sample_event("ev_bad", "cal_missing", "Event Boom", "2026-12-02T02:00:00Z", "2026-12-02T03:00:00Z");
+    let res = db.upsert_events_batch(&[ev_ok, ev_bad]);
+    assert!(res.is_err());
+    assert!(db.get_event("ev_ok").unwrap().is_none());
+    assert!(db.get_event("ev_bad").unwrap().is_none());
+
+    // Valid task + task referencing a missing task list → whole batch rolls back.
+    let task_ok = sample_task_record("task_ok", "tl_batch", "Task Keep");
+    let task_bad = sample_task_record("task_bad", "tl_missing", "Task Boom");
+    let res = db.upsert_tasks_batch(&[task_ok, task_bad]);
+    assert!(res.is_err());
+    assert!(db.get_task("task_ok").unwrap().is_none());
+    assert!(db.get_task("task_bad").unwrap().is_none());
+
+    // Batch with duplicate ids succeeds; last write wins.
+    let mut dup_a = sample_event("ev_dup", "cal_batch", "Dup V1", "2026-12-02T02:00:00Z", "2026-12-02T03:00:00Z");
+    dup_a.provenance = Provenance::Google;
+    let mut dup_b = dup_a.clone();
+    dup_b.summary = "Dup V2".to_string();
+    let changed = db.upsert_events_batch(&[dup_a, dup_b]).unwrap();
+    assert!(changed);
+    assert_eq!(db.get_event("ev_dup").unwrap().unwrap().summary, "Dup V2");
+
+    // Empty batch reports no change.
+    assert!(!db.upsert_events_batch(&[]).unwrap());
+    assert!(!db.upsert_tasks_batch(&[]).unwrap());
+}
+
+#[test]
+fn apply_pulled_events_batch_skips_pending_event_and_calendar() {
+    let db = Db::open_in_memory().unwrap();
+    setup_batch_fixture(&db);
+    let mut cal_pending = sample_calendar("cal_pending", "Pending Cal", vec![], vec![]);
+    cal_pending.provenance = Provenance::Google;
+    db.upsert_calendar(&cal_pending).unwrap();
+
+    // Local edit queued for event evt_p → remote pull must NOT overwrite it.
+    let mut local_ev = sample_event("evt_p", "cal_batch", "Local Summary", "2026-12-02T02:00:00Z", "2026-12-02T03:00:00Z");
+    local_ev.provenance = Provenance::Google;
+    db.upsert_event(&local_ev).unwrap();
+    db.enqueue_sync_ops(&[NewSyncQueueOp {
+        txn_group_id: "g_evt_p".to_string(),
+        step_index: 0,
+        entity_type: SyncQueueEntity::Event,
+        entity_id: "evt_p".to_string(),
+        action: SyncQueueAction::Patch,
+        payload_json: "{}".to_string(),
+    }])
+    .unwrap();
+    // Pending queue entry on the calendar itself → its events are skipped too.
+    db.enqueue_sync_ops(&[NewSyncQueueOp {
+        txn_group_id: "g_cal_p".to_string(),
+        step_index: 0,
+        entity_type: SyncQueueEntity::Calendar,
+        entity_id: "cal_pending".to_string(),
+        action: SyncQueueAction::Patch,
+        payload_json: "{}".to_string(),
+    }])
+    .unwrap();
+
+    let mut remote_evt_p = sample_event("evt_p", "cal_batch", "Remote Summary", "2026-12-02T02:00:00Z", "2026-12-02T03:00:00Z");
+    remote_evt_p.provenance = Provenance::Google;
+    let mut remote_cal_ev = sample_event("evt_cal", "cal_pending", "Remote Cal Event", "2026-12-02T02:00:00Z", "2026-12-02T03:00:00Z");
+    remote_cal_ev.provenance = Provenance::Google;
+    let mut remote_free = sample_event("evt_free", "cal_batch", "Free Event", "2026-12-02T02:00:00Z", "2026-12-02T03:00:00Z");
+    remote_free.provenance = Provenance::Google;
+
+    let now = Utc.with_ymd_and_hms(2026, 12, 10, 1, 0, 0).unwrap();
+    let changed = apply_pulled_events_with_lww_check(
+        &db,
+        vec![remote_evt_p, remote_cal_ev, remote_free],
+        now,
+    )
+    .unwrap();
+    assert!(changed);
+    assert_eq!(db.get_event("evt_p").unwrap().unwrap().summary, "Local Summary");
+    assert!(db.get_event("evt_cal").unwrap().is_none());
+    assert_eq!(db.get_event("evt_free").unwrap().unwrap().summary, "Free Event");
+}
+
+#[test]
+fn apply_pulled_tasks_batch_skips_pending_task() {
+    let db = Db::open_in_memory().unwrap();
+    setup_batch_fixture(&db);
+
+    let mut local_task = sample_task_record("task_p", "tl_batch", "Local Task");
+    local_task.updated_at = "2026-12-02T00:00:00Z".to_string();
+    db.upsert_task(&local_task).unwrap();
+    db.enqueue_sync_ops(&[NewSyncQueueOp {
+        txn_group_id: "g_task_p".to_string(),
+        step_index: 0,
+        entity_type: SyncQueueEntity::Task,
+        entity_id: "task_p".to_string(),
+        action: SyncQueueAction::Patch,
+        payload_json: "{}".to_string(),
+    }])
+    .unwrap();
+
+    let remote_pending = sample_task_record("task_p", "tl_batch", "Remote Task");
+    let remote_free = sample_task_record("task_free", "tl_batch", "Free Task");
+    let now = Utc.with_ymd_and_hms(2026, 12, 10, 1, 0, 0).unwrap();
+    let changed = apply_pulled_tasks_with_lww_check(&db, vec![remote_pending, remote_free], now).unwrap();
+    assert!(changed);
+    assert_eq!(db.get_task("task_p").unwrap().unwrap().title, "Local Task");
+    assert_eq!(db.get_task("task_free").unwrap().unwrap().title, "Free Task");
+
+    // Batch where every entity is pending reports no change.
+    let untouched = apply_pulled_tasks_with_lww_check(
+        &db,
+        vec![sample_task_record("task_p", "tl_batch", "Remote Again")],
+        now,
+    )
+    .unwrap();
+    assert!(!untouched);
+    assert_eq!(db.get_task("task_p").unwrap().unwrap().title, "Local Task");
+}
+
+#[test]
+fn batch_upserted_rows_are_found_by_fts() {
+    let db = Db::open_in_memory().unwrap();
+    setup_batch_fixture(&db);
+
+    let mut ev = sample_event("ev_fts_batch", "cal_batch", "QuixoticZebra Planning", "2026-12-02T02:00:00Z", "2026-12-02T03:00:00Z");
+    ev.description = "FtsBatchEventToken notes".to_string();
+    ev.provenance = Provenance::Google;
+    let task = sample_task_record("task_fts_batch", "tl_batch", "FtsBatchTaskToken write report");
+
+    assert!(db.upsert_events_batch(&[ev]).unwrap());
+    assert!(db.upsert_tasks_batch(&[task]).unwrap());
+
+    let res = db.search_fts("FtsBatchEventToken", 10).unwrap();
+    assert!(res.events.iter().any(|e| e.event_id == "ev_fts_batch"));
+    let res = db.search_fts("FtsBatchTaskToken", 10).unwrap();
+    assert!(res.tasks.iter().any(|t| t.id == "task_fts_batch"));
+}
+
+#[test]
+fn batch_apply_matches_row_by_row_on_fixture_n100() {
+    let db_rows = Db::open_in_memory().unwrap();
+    let db_batch = Db::open_in_memory().unwrap();
+    setup_batch_fixture(&db_rows);
+    setup_batch_fixture(&db_batch);
+    let now = Utc.with_ymd_and_hms(2026, 12, 10, 1, 0, 0).unwrap();
+
+    let events: Vec<EventRecord> = (0..100)
+        .map(|i| {
+            let mut ev = sample_event(
+                &format!("ev_parity_{i:03}"),
+                "cal_batch",
+                &format!("Parity Event {i:03}"),
+                "2026-12-02T02:00:00Z",
+                "2026-12-02T03:00:00Z",
+            );
+            ev.provenance = Provenance::Google;
+            ev.updated_at = format!("2026-12-02T00:{:02}:00Z", i % 60);
+            ev
+        })
+        .collect();
+    let tasks: Vec<TaskRecord> = (0..100)
+        .map(|i| sample_task_record(&format!("task_parity_{i:03}"), "tl_batch", &format!("Parity Task {i:03}")))
+        .collect();
+
+    let mut rows_changed = 0usize;
+    for ev in events.iter().cloned() {
+        if apply_pulled_event_with_lww_check(&db_rows, ev, now).unwrap() {
+            rows_changed += 1;
+        }
+    }
+    let batch_changed = apply_pulled_events_with_lww_check(&db_batch, events.clone(), now).unwrap();
+    assert_eq!(rows_changed, 100);
+    assert!(batch_changed);
+
+    let mut tasks_changed = 0usize;
+    for task in tasks.iter().cloned() {
+        if apply_pulled_task_with_lww_check(&db_rows, task, now).unwrap() {
+            tasks_changed += 1;
+        }
+    }
+    let tasks_batch_changed = apply_pulled_tasks_with_lww_check(&db_batch, tasks.clone(), now).unwrap();
+    assert_eq!(tasks_changed, 100);
+    assert!(tasks_batch_changed);
+
+    for ev in &events {
+        let a = serde_json::to_value(db_rows.get_event(&ev.id).unwrap().unwrap()).unwrap();
+        let b = serde_json::to_value(db_batch.get_event(&ev.id).unwrap().unwrap()).unwrap();
+        assert_eq!(a, b, "event parity mismatch for {}", ev.id);
+    }
+    for task in &tasks {
+        let a = serde_json::to_value(db_rows.get_task(&task.id).unwrap().unwrap()).unwrap();
+        let b = serde_json::to_value(db_batch.get_task(&task.id).unwrap().unwrap()).unwrap();
+        assert_eq!(a, b, "task parity mismatch for {}", task.id);
+    }
+}
+
+#[test]
+fn single_row_apply_functions_agree_with_batch_variants() {
+    let now = Utc.with_ymd_and_hms(2026, 12, 10, 1, 0, 0).unwrap();
+
+    // Pending-only page: both paths report no change and keep the local row.
+    let db_single = Db::open_in_memory().unwrap();
+    let db_batch = Db::open_in_memory().unwrap();
+    setup_batch_fixture(&db_single);
+    setup_batch_fixture(&db_batch);
+    for db in [&db_single, &db_batch] {
+        let mut local_ev = sample_event("evt_agree", "cal_batch", "Local Agree", "2026-12-02T02:00:00Z", "2026-12-02T03:00:00Z");
+        local_ev.provenance = Provenance::Google;
+        db.upsert_event(&local_ev).unwrap();
+        db.enqueue_sync_ops(&[NewSyncQueueOp {
+            txn_group_id: "g_agree".to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Event,
+            entity_id: "evt_agree".to_string(),
+            action: SyncQueueAction::Patch,
+            payload_json: "{}".to_string(),
+        }])
+        .unwrap();
+    }
+    let mut remote = sample_event("evt_agree", "cal_batch", "Remote Agree", "2026-12-02T02:00:00Z", "2026-12-02T03:00:00Z");
+    remote.provenance = Provenance::Google;
+    assert!(!apply_pulled_event_with_lww_check(&db_single, remote.clone(), now).unwrap());
+    assert!(!apply_pulled_events_with_lww_check(&db_batch, vec![remote], now).unwrap());
+    assert_eq!(db_single.get_event("evt_agree").unwrap().unwrap().summary, "Local Agree");
+    assert_eq!(db_batch.get_event("evt_agree").unwrap().unwrap().summary, "Local Agree");
+
+    // Free page: both paths report a change and write the row.
+    let db_single = Db::open_in_memory().unwrap();
+    let db_batch = Db::open_in_memory().unwrap();
+    setup_batch_fixture(&db_single);
+    setup_batch_fixture(&db_batch);
+    let mut remote_free = sample_event("evt_agree_free", "cal_batch", "Free Agree", "2026-12-02T02:00:00Z", "2026-12-02T03:00:00Z");
+    remote_free.provenance = Provenance::Google;
+    assert!(apply_pulled_event_with_lww_check(&db_single, remote_free.clone(), now).unwrap());
+    assert!(apply_pulled_events_with_lww_check(&db_batch, vec![remote_free], now).unwrap());
+    assert_eq!(
+        db_single.get_event("evt_agree_free").unwrap().unwrap().summary,
+        db_batch.get_event("evt_agree_free").unwrap().unwrap().summary
+    );
+
+    // Tasks: same agreement for pending and free rows.
+    let db_single = Db::open_in_memory().unwrap();
+    let db_batch = Db::open_in_memory().unwrap();
+    setup_batch_fixture(&db_single);
+    setup_batch_fixture(&db_batch);
+    for db in [&db_single, &db_batch] {
+        db.upsert_task(&sample_task_record("task_agree", "tl_batch", "Local Agree")).unwrap();
+        db.enqueue_sync_ops(&[NewSyncQueueOp {
+            txn_group_id: "g_task_agree".to_string(),
+            step_index: 0,
+            entity_type: SyncQueueEntity::Task,
+            entity_id: "task_agree".to_string(),
+            action: SyncQueueAction::Patch,
+            payload_json: "{}".to_string(),
+        }])
+        .unwrap();
+    }
+    assert!(!apply_pulled_task_with_lww_check(&db_single, sample_task_record("task_agree", "tl_batch", "Remote Agree"), now).unwrap());
+    assert!(!apply_pulled_tasks_with_lww_check(&db_batch, vec![sample_task_record("task_agree", "tl_batch", "Remote Agree")], now).unwrap());
+    assert_eq!(db_single.get_task("task_agree").unwrap().unwrap().title, "Local Agree");
+    assert_eq!(db_batch.get_task("task_agree").unwrap().unwrap().title, "Local Agree");
 }

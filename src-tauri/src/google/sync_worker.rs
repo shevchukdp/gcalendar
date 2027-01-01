@@ -1508,10 +1508,8 @@ impl SyncEngine {
                 }
             };
 
-            for remote_ev in page.events {
-                if apply_pulled_event_with_lww_check(&self.db, remote_ev, now)? {
-                    any_changed = true;
-                }
+            if apply_pulled_events_with_lww_check(&self.db, page.events, now)? {
+                any_changed = true;
             }
 
             if let Some(next_token) = page.next_sync_token {
@@ -1568,10 +1566,8 @@ impl SyncEngine {
                                 let _ = self
                                     .db
                                     .clear_sync_issue(SyncIssueScope::TaskList, &tl.id);
-                                for task in tasks {
-                                    if apply_pulled_task_with_lww_check(&self.db, task, now)? {
-                                        any_changed = true;
-                                    }
+                                if apply_pulled_tasks_with_lww_check(&self.db, tasks, now)? {
+                                    any_changed = true;
                                 }
                             }
                             Err(ApiError::Unauthorized(m)) => return Err(AppError::auth(m)),
@@ -1654,6 +1650,43 @@ pub fn load_busy_ranges(
     out
 }
 
+/// Batch variant of `apply_pulled_event_with_lww_check`: pre-fetches pending
+/// queue ids for the whole page in one SELECT per entity type, skips events
+/// whose own id OR resolved calendar id has a pending queue entry, then upserts
+/// the survivors in a single transaction. Returns true when at least one event
+/// was written. Per-row semantics match the single-row path.
+pub fn apply_pulled_events_with_lww_check(
+    db: &Db,
+    remote_events: Vec<EventRecord>,
+    _now: DateTime<Utc>,
+) -> Result<bool, AppError> {
+    if remote_events.is_empty() {
+        return Ok(false);
+    }
+    let resolved_cal_ids: Vec<String> = remote_events
+        .iter()
+        .map(|ev| db.resolve_calendar_id(&ev.calendar_id))
+        .collect();
+    let event_ids: Vec<&str> = remote_events.iter().map(|ev| ev.id.as_str()).collect();
+    let pending_events = db.pending_queue_entity_ids(SyncQueueEntity::Event, &event_ids)?;
+    let unique_cal_ids: Vec<&str> = {
+        let mut v: Vec<&str> = resolved_cal_ids.iter().map(String::as_str).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    let pending_cals = db.pending_queue_entity_ids(SyncQueueEntity::Calendar, &unique_cal_ids)?;
+    let to_upsert: Vec<EventRecord> = remote_events
+        .into_iter()
+        .zip(resolved_cal_ids.iter())
+        .filter(|(ev, cal_id)| {
+            !pending_events.contains(&ev.id) && !pending_cals.contains(*cal_id)
+        })
+        .map(|(ev, _)| ev)
+        .collect();
+    db.upsert_events_batch(&to_upsert)
+}
+
 pub fn apply_pulled_task_with_lww_check(
     db: &Db,
     remote_task: TaskRecord,
@@ -1664,6 +1697,27 @@ pub fn apply_pulled_task_with_lww_check(
     }
     db.upsert_task(&remote_task)?;
     Ok(true)
+}
+
+/// Batch variant of `apply_pulled_task_with_lww_check`: pre-fetches pending
+/// queue ids for the whole page in one SELECT, skips tasks with a pending
+/// queue entry, then upserts the survivors in a single transaction. Returns
+/// true when at least one task was written.
+pub fn apply_pulled_tasks_with_lww_check(
+    db: &Db,
+    remote_tasks: Vec<TaskRecord>,
+    _now: DateTime<Utc>,
+) -> Result<bool, AppError> {
+    if remote_tasks.is_empty() {
+        return Ok(false);
+    }
+    let task_ids: Vec<&str> = remote_tasks.iter().map(|t| t.id.as_str()).collect();
+    let pending = db.pending_queue_entity_ids(SyncQueueEntity::Task, &task_ids)?;
+    let to_upsert: Vec<TaskRecord> = remote_tasks
+        .into_iter()
+        .filter(|t| !pending.contains(&t.id))
+        .collect();
+    db.upsert_tasks_batch(&to_upsert)
 }
 
 pub fn restore_conflict(db: &Db, conflict_id: &str) -> Result<(), AppError> {

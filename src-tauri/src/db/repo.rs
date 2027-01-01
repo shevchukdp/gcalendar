@@ -1144,6 +1144,23 @@ impl Db {
         upsert_event_conn(&conn, ev)
     }
 
+    /// Batch variant of `upsert_event`: writes all events in one IMMEDIATE
+    /// transaction, reusing `upsert_event_conn` so INSERT ON CONFLICT/FTS
+    /// trigger semantics stay identical. On any failure the whole batch is
+    /// rolled back atomically. Returns true when at least one event was written.
+    pub fn upsert_events_batch(&self, events: &[EventRecord]) -> Result<bool, AppError> {
+        if events.is_empty() {
+            return Ok(false);
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for ev in events {
+            upsert_event_conn(&tx, ev)?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub fn apply_split_plan(&self, plan: &SplitPlan) -> Result<(), AppError> {
         let mut conn = self.lock_conn()?;
         let remap_snapshot = self
@@ -2015,6 +2032,23 @@ impl Db {
         upsert_task_conn(&conn, task)
     }
 
+    /// Batch variant of `upsert_task`: writes all tasks in one IMMEDIATE
+    /// transaction, reusing `upsert_task_conn` so INSERT ON CONFLICT/FTS
+    /// trigger semantics stay identical. On any failure the whole batch is
+    /// rolled back atomically. Returns true when at least one task was written.
+    pub fn upsert_tasks_batch(&self, tasks: &[TaskRecord]) -> Result<bool, AppError> {
+        if tasks.is_empty() {
+            return Ok(false);
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for task in tasks {
+            upsert_task_conn(&tx, task)?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     fn with_resolved_task_tx<T, F>(&self, raw_task_id: &str, f: F) -> Result<T, AppError>
     where
         F: FnOnce(&rusqlite::Transaction<'_>, &mut TaskRecord, &str) -> Result<T, AppError>,
@@ -2341,6 +2375,46 @@ impl Db {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Pre-fetch the set of entity ids that currently have a pending/in_flight/failed
+    /// queue entry, using one SELECT per 500-id chunk. Mirrors the per-row predicate
+    /// used by `has_pending_queue_for_entity` (which is kept for the single-row API).
+    pub fn pending_queue_entity_ids(
+        &self,
+        entity_type: SyncQueueEntity,
+        entity_ids: &[&str],
+    ) -> Result<HashSet<String>, AppError> {
+        let conn = self.lock_conn()?;
+        let mut out = HashSet::new();
+        let type_str = entity_type.as_str();
+        for chunk in entity_ids.chunks(500) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let placeholders = chunk
+                .iter()
+                .enumerate()
+                .map(|(i, _)| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT DISTINCT entity_id FROM sync_queue
+                 WHERE entity_type = ?1 AND status IN ('pending', 'in_flight', 'failed')
+                   AND entity_id IN ({placeholders})"
+            );
+            let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+            params_vec.push(&type_str);
+            for id in chunk {
+                params_vec.push(id);
+            }
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_vec.as_slice(), |r| r.get::<_, String>(0))?;
+            for row in rows {
+                out.insert(row?);
+            }
+        }
+        Ok(out)
     }
 
     pub fn has_pending_queue_for_entity(
