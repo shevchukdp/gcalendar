@@ -1,4 +1,8 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::sync::{Mutex, OnceLock};
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Duration, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
@@ -9,6 +13,120 @@ use crate::recurrence::meeting_url::extract_meeting_url;
 use crate::recurrence::reminders::resolve_effective_reminders;
 
 const MAX_OCCURRENCES_PER_WINDOW: u16 = 1000;
+const RRULE_SET_CACHE_CAP: usize = 128;
+
+/// Bounded in-memory cache of parsed `RRuleSet`s. Parsing an RRULE block is the
+/// hot path for every recurring master on every query window, so we memoize the
+/// build result keyed on every field that influences it.
+struct RRuleSetCacheEntry {
+    value: (RRuleSet, Tz, Duration, i64),
+    last_used: u64,
+}
+
+struct RRuleSetCache {
+    map: HashMap<String, RRuleSetCacheEntry>,
+    tick: u64,
+}
+
+impl RRuleSetCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::with_capacity(RRULE_SET_CACHE_CAP),
+            tick: 0,
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<(RRuleSet, Tz, Duration, i64)> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.map.get_mut(key)?;
+        entry.last_used = tick;
+        Some(entry.value.clone())
+    }
+
+    fn insert(&mut self, key: String, value: (RRuleSet, Tz, Duration, i64)) {
+        self.tick = self.tick.wrapping_add(1);
+        if self.map.len() >= RRULE_SET_CACHE_CAP && !self.map.contains_key(&key) {
+            if let Some(oldest_key) = self
+                .map
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.map.remove(&oldest_key);
+            }
+        }
+        self.map.insert(
+            key,
+            RRuleSetCacheEntry {
+                value,
+                last_used: self.tick,
+            },
+        );
+    }
+}
+
+static RRULE_SET_CACHE: OnceLock<Mutex<RRuleSetCache>> = OnceLock::new();
+
+fn rrule_set_cache() -> &'static Mutex<RRuleSetCache> {
+    RRULE_SET_CACHE.get_or_init(|| Mutex::new(RRuleSetCache::new()))
+}
+
+fn rrule_set_cache_lock() -> std::sync::MutexGuard<'static, RRuleSetCache> {
+    // Recover from poisoning: a panicking caller must not wedge the cache for
+    // everyone else. The cache holds no invariants beyond its own map, so the
+    // inner value is safe to reuse.
+    rrule_set_cache().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Key covers every input that influences the `RRuleSet` build result:
+/// identity, rrule string, bounds, tz/all-day interpretation, exdate/rdate
+/// contents, local tz fallback, and updated_at/etag so same-id edits that keep
+/// the same values in other fields still miss (defensive: values changed =>
+/// fresh parse).
+fn rrule_set_cache_key(ev: &EventRecord, local_tz: Tz) -> String {
+    fn push_field(buf: &mut String, field: &str) {
+        let _ = write!(buf, "{}:{}|", field.len(), field);
+    }
+    let mut key = String::with_capacity(256);
+    push_field(&mut key, local_tz.name());
+    push_field(&mut key, &ev.id);
+    push_field(&mut key, ev.rrule.as_deref().unwrap_or(""));
+    push_field(&mut key, &ev.start_at);
+    push_field(&mut key, &ev.end_at);
+    push_field(&mut key, &ev.start_tz);
+    push_field(&mut key, if ev.is_all_day { "1" } else { "0" });
+    push_field(&mut key, &ev.exdate.len().to_string());
+    for d in &ev.exdate {
+        push_field(&mut key, d);
+    }
+    push_field(&mut key, &ev.rdate.len().to_string());
+    for d in &ev.rdate {
+        push_field(&mut key, d);
+    }
+    push_field(&mut key, &ev.updated_at);
+    push_field(&mut key, ev.etag.as_deref().unwrap_or(""));
+    key
+}
+
+#[cfg(test)]
+static RRULE_SET_PARSE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn rrule_set_cache_clear() {
+    rrule_set_cache_lock().map.clear();
+    RRULE_SET_PARSE_COUNT.store(0, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(crate) fn rrule_set_cache_len() -> usize {
+    rrule_set_cache_lock().map.len()
+}
+
+#[cfg(test)]
+pub(crate) fn rrule_set_parse_count() -> u64 {
+    RRULE_SET_PARSE_COUNT.load(Ordering::SeqCst)
+}
 
 pub fn effective_color_hex(color_id: Option<&str>, calendar_bg: &str) -> String {
     match color_id {
@@ -189,6 +307,23 @@ pub(crate) fn normalize_rrule_for_rrule_crate(raw_rrule: &str, tz: Tz) -> String
 }
 
 pub(crate) fn build_rrule_set(
+    ev: &EventRecord,
+    local_tz: Tz,
+) -> Option<(RRuleSet, Tz, Duration, i64)> {
+    let key = rrule_set_cache_key(ev, local_tz);
+    if let Some(hit) = rrule_set_cache_lock().get(&key) {
+        return Some(hit);
+    }
+    let parsed = parse_rrule_set(ev, local_tz);
+    #[cfg(test)]
+    RRULE_SET_PARSE_COUNT.fetch_add(1, Ordering::SeqCst);
+    if let Some(value) = &parsed {
+        rrule_set_cache_lock().insert(key, value.clone());
+    }
+    parsed
+}
+
+fn parse_rrule_set(
     ev: &EventRecord,
     local_tz: Tz,
 ) -> Option<(RRuleSet, Tz, Duration, i64)> {
@@ -398,5 +533,286 @@ fn event_sort_utc(inst: &EventInstance, local_tz: Tz) -> DateTime<Utc> {
         local_midnight_utc(&inst.start_at, local_tz).unwrap_or(DateTime::<Utc>::MAX_UTC)
     } else {
         parse_rfc3339_utc(&inst.start_at).unwrap_or(DateTime::<Utc>::MAX_UTC)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{Provenance, RsvpStatus};
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn fixture_event() -> EventRecord {
+        EventRecord {
+            id: "evt-cache-1".to_string(),
+            calendar_id: "cal-1".to_string(),
+            ical_uid: Some("uid-cache-1@gcalendar.local".to_string()),
+            summary: "Cache fixture".to_string(),
+            description: String::new(),
+            location: String::new(),
+            start_at: "2026-01-05T09:00:00Z".to_string(),
+            end_at: "2026-01-05T10:00:00Z".to_string(),
+            start_tz: "UTC".to_string(),
+            end_tz: "UTC".to_string(),
+            is_all_day: false,
+            color_id: None,
+            status: EventStatus::Confirmed,
+            visibility: "default".to_string(),
+            transparency: "opaque".to_string(),
+            rrule: Some("FREQ=WEEKLY;COUNT=4".to_string()),
+            exdate: vec![],
+            rdate: vec![],
+            recurring_event_id: None,
+            original_start_time: None,
+            use_default_reminders: true,
+            reminders_overrides: vec![],
+            organizer_email: None,
+            organizer_display_name: None,
+            is_organizer: true,
+            guests_can_modify: false,
+            self_rsvp: RsvpStatus::Accepted,
+            attendees: vec![],
+            conference_url: None,
+            conference_data_json: None,
+            pending_meet: false,
+            pending_send_updates: None,
+            provenance: Provenance::Local,
+            etag: Some("etag-v1".to_string()),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+            deleted_at: None,
+        }
+    }
+
+    fn all_day_fixture() -> EventRecord {
+        let mut ev = fixture_event();
+        ev.id = "evt-cache-allday".to_string();
+        ev.start_at = "2026-01-05".to_string();
+        ev.end_at = "2026-01-06".to_string();
+        ev.is_all_day = true;
+        ev.rrule = Some("FREQ=DAILY;COUNT=5".to_string());
+        ev
+    }
+
+    fn window() -> (DateTime<Utc>, DateTime<Utc>) {
+        (
+            DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap().with_timezone(&Utc),
+            DateTime::parse_from_rfc3339("2026-03-01T00:00:00Z").unwrap().with_timezone(&Utc),
+        )
+    }
+
+    fn instance_fingerprint(v: &[EventInstance]) -> Vec<(String, String, String, bool)> {
+        v.iter()
+            .map(|i| {
+                (
+                    i.instance_key.clone(),
+                    i.start_at.clone(),
+                    i.end_at.clone(),
+                    i.is_recurring,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn expand_is_identical_before_and_after_cache_warmup() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let ev = fixture_event();
+        let calendars = HashMap::new();
+        let (rs, re) = window();
+        let masters = vec![ev.clone()];
+        let first = expand_events(&masters, &[], &calendars, rs, re, chrono_tz::UTC);
+        let second = expand_events(&masters, &[], &calendars, rs, re, chrono_tz::UTC);
+        assert_eq!(instance_fingerprint(&first), instance_fingerprint(&second));
+        assert!(!first.is_empty());
+        // First call misses, second call is served from cache.
+        assert_eq!(rrule_set_parse_count(), 1);
+    }
+
+    #[test]
+    fn edit_rrule_gets_fresh_result() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = HashMap::new();
+        let (rs, re) = window();
+        let ev = fixture_event();
+        let a = expand_events(&vec![ev.clone()], &[], &calendars, rs, re, chrono_tz::UTC);
+        let mut edited = ev.clone();
+        edited.rrule = Some("FREQ=WEEKLY;COUNT=2".to_string());
+        edited.updated_at = "2026-01-02T00:00:00Z".to_string();
+        let b = expand_events(&vec![edited], &[], &calendars, rs, re, chrono_tz::UTC);
+        assert_eq!(a.len(), 4);
+        assert_eq!(b.len(), 2);
+        assert_eq!(rrule_set_parse_count(), 2);
+    }
+
+    #[test]
+    fn edit_exdate_gets_fresh_result_no_stale() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = HashMap::new();
+        let (rs, re) = window();
+        let ev = fixture_event();
+        let before = expand_events(&vec![ev.clone()], &[], &calendars, rs, re, chrono_tz::UTC);
+        let mut edited = ev.clone();
+        edited.exdate = vec!["2026-01-12T09:00:00Z".to_string()];
+        edited.updated_at = "2026-01-02T00:00:00Z".to_string();
+        let after = expand_events(&vec![edited], &[], &calendars, rs, re, chrono_tz::UTC);
+        assert_eq!(before.len(), 4);
+        assert_eq!(after.len(), 3);
+        assert!(!after.iter().any(|i| i.start_at == "2026-01-12T09:00:00Z"));
+    }
+
+    #[test]
+    fn edit_rdate_gets_fresh_result() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = HashMap::new();
+        let (rs, re) = window();
+        let ev = fixture_event();
+        let before = expand_events(&vec![ev.clone()], &[], &calendars, rs, re, chrono_tz::UTC);
+        let mut edited = ev.clone();
+        edited.rdate = vec!["2026-02-10T09:00:00Z".to_string()];
+        edited.updated_at = "2026-01-02T00:00:00Z".to_string();
+        let after = expand_events(&vec![edited], &[], &calendars, rs, re, chrono_tz::UTC);
+        assert_eq!(after.len(), before.len() + 1);
+        assert!(after.iter().any(|i| i.start_at == "2026-02-10T09:00:00Z"));
+    }
+
+    #[test]
+    fn edit_start_tz_gets_fresh_result() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let ev = fixture_event();
+        let tz_a: Tz = "Europe/Kyiv".parse().unwrap();
+        let a = build_rrule_set(&ev, tz_a).expect("kyiv set");
+        let mut edited = ev.clone();
+        edited.start_tz = "America/New_York".to_string();
+        edited.end_tz = "America/New_York".to_string();
+        edited.updated_at = "2026-01-02T00:00:00Z".to_string();
+        let b = build_rrule_set(&edited, tz_a).expect("new york set");
+        assert_ne!(a.1, b.1);
+        assert_eq!(rrule_set_parse_count(), 2);
+    }
+
+    #[test]
+    fn local_tz_fallback_is_part_of_key() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let mut ev = fixture_event();
+        ev.start_tz = "Not/AZone".to_string(); // forces local_tz fallback
+        let kyiv: Tz = "Europe/Kyiv".parse().unwrap();
+        let utc = chrono_tz::UTC;
+        let a = build_rrule_set(&ev, kyiv).expect("kyiv fallback");
+        let b = build_rrule_set(&ev, utc).expect("utc fallback");
+        assert_eq!(a.1, kyiv);
+        assert_eq!(b.1, utc);
+        assert_eq!(rrule_set_parse_count(), 2);
+    }
+
+    #[test]
+    fn same_id_updated_at_only_change_misses_cache() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let ev = fixture_event();
+        let _ = build_rrule_set(&ev, chrono_tz::UTC);
+        let mut edited = ev.clone();
+        edited.updated_at = "2026-01-03T00:00:00Z".to_string();
+        let _ = build_rrule_set(&edited, chrono_tz::UTC);
+        assert_eq!(rrule_set_parse_count(), 2);
+        assert_eq!(rrule_set_cache_len(), 2);
+    }
+
+    #[test]
+    fn same_id_etag_only_change_misses_cache() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let ev = fixture_event();
+        let _ = build_rrule_set(&ev, chrono_tz::UTC);
+        let mut edited = ev.clone();
+        edited.etag = Some("etag-v2".to_string());
+        let _ = build_rrule_set(&edited, chrono_tz::UTC);
+        assert_eq!(rrule_set_parse_count(), 2);
+    }
+
+    #[test]
+    fn lru_cache_is_bounded_and_evicts_oldest() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        // Fill to capacity with distinct events.
+        for i in 0..RRULE_SET_CACHE_CAP {
+            let mut ev = fixture_event();
+            ev.id = format!("lru-{i}");
+            ev.updated_at = format!("2026-01-01T00:00:{i:02}Z");
+            let _ = build_rrule_set(&ev, chrono_tz::UTC);
+        }
+        assert_eq!(rrule_set_cache_len(), RRULE_SET_CACHE_CAP);
+        // Refresh entry 0 so entry 1 becomes the LRU victim.
+        let mut ev0 = fixture_event();
+        ev0.id = "lru-0".to_string();
+        ev0.updated_at = "2026-01-01T00:00:00Z".to_string();
+        let before = rrule_set_parse_count();
+        let _ = build_rrule_set(&ev0, chrono_tz::UTC);
+        assert_eq!(rrule_set_parse_count(), before, "entry 0 should be a cache hit");
+        // Insert one more distinct event; entry 1 should be evicted.
+        let mut ev_new = fixture_event();
+        ev_new.id = "lru-new".to_string();
+        ev_new.updated_at = "2026-01-02T00:00:00Z".to_string();
+        let _ = build_rrule_set(&ev_new, chrono_tz::UTC);
+        assert_eq!(rrule_set_cache_len(), RRULE_SET_CACHE_CAP);
+        // Entry 0 still cached (hit), entry 1 evicted (miss -> parse).
+        let before = rrule_set_parse_count();
+        let _ = build_rrule_set(&ev0, chrono_tz::UTC);
+        assert_eq!(rrule_set_parse_count(), before);
+        let mut ev1 = fixture_event();
+        ev1.id = "lru-1".to_string();
+        ev1.updated_at = "2026-01-01T00:00:01Z".to_string();
+        let _ = build_rrule_set(&ev1, chrono_tz::UTC);
+        assert_eq!(rrule_set_parse_count(), before + 1);
+    }
+
+    #[test]
+    fn invalid_rrule_returns_none_and_is_not_cached() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let mut ev = fixture_event();
+        ev.rrule = Some("FREQ=NOT_A_FREQ;COUNT=3".to_string());
+        assert!(build_rrule_set(&ev, chrono_tz::UTC).is_none());
+        assert_eq!(rrule_set_cache_len(), 0);
+        // And again — still None, still not cached.
+        assert!(build_rrule_set(&ev, chrono_tz::UTC).is_none());
+        assert_eq!(rrule_set_cache_len(), 0);
+    }
+
+    #[test]
+    fn all_day_fixture_expands_and_caches() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let ev = all_day_fixture();
+        let calendars = HashMap::new();
+        let (rs, re) = window();
+        let a = expand_events(&vec![ev.clone()], &[], &calendars, rs, re, "Europe/Kyiv".parse().unwrap());
+        let b = expand_events(&vec![ev], &[], &calendars, rs, re, "Europe/Kyiv".parse().unwrap());
+        assert_eq!(instance_fingerprint(&a), instance_fingerprint(&b));
+        assert_eq!(a.len(), 5);
+        assert_eq!(rrule_set_parse_count(), 1);
+    }
+
+    #[test]
+    fn all_day_exdate_edit_gets_fresh_result() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrule_set_cache_clear();
+        let calendars = HashMap::new();
+        let (rs, re) = window();
+        let ev = all_day_fixture();
+        let before = expand_events(&vec![ev.clone()], &[], &calendars, rs, re, chrono_tz::UTC);
+        let mut edited = ev.clone();
+        edited.exdate = vec!["2026-01-07".to_string()];
+        edited.updated_at = "2026-01-02T00:00:00Z".to_string();
+        let after = expand_events(&vec![edited], &[], &calendars, rs, re, chrono_tz::UTC);
+        assert_eq!(before.len(), 5);
+        assert_eq!(after.len(), 4);
+        assert!(!after.iter().any(|i| i.start_at == "2026-01-07"));
     }
 }
