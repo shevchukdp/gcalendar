@@ -83,7 +83,7 @@ jobs:
         run: npm run build
 
       - name: Build Tauri GUI shell release
-        run: cargo build --manifest-path src-tauri/Cargo.toml --release --locked
+        run: cargo build --manifest-path src-tauri/Cargo.toml --release --locked --features custom-protocol
 
       - name: Stage release package
         # Windows PowerShell 5.1 on purpose: exercises the same script path a
@@ -342,7 +342,7 @@ jobs:
         run: npm run build
 
       - name: Build Tauri GUI shell release
-        run: cargo build --manifest-path src-tauri/Cargo.toml --release --locked
+        run: cargo build --manifest-path src-tauri/Cargo.toml --release --locked --features custom-protocol
 
       # Tag resolution for the package name only (publishing moved to the
       # publish-release job, which owns the full guard and the release step).
@@ -399,7 +399,7 @@ jobs:
           stage_dir="release/${zip_name%.zip}"
           shell_bin="src-tauri/target/release/gcalendar"
           if [ ! -f "$shell_bin" ]; then
-            echo "::error::$shell_bin not found after cargo build --manifest-path src-tauri/Cargo.toml --release"
+            echo "::error::$shell_bin not found after cargo build --manifest-path src-tauri/Cargo.toml --release --locked --features custom-protocol"
             exit 1
           fi
           if [ ! -f README.md ] || [ ! -f LICENSE ]; then

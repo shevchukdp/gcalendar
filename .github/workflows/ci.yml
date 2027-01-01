@@ -79,11 +79,11 @@ jobs:
 
       - name: Test shell
         working-directory: src-tauri
-        run: cargo test --locked
+        run: cargo test --locked --features custom-protocol
 
       - name: Build shell release
         working-directory: src-tauri
-        run: cargo build --release --locked
+        run: cargo build --release --locked --features custom-protocol
 
   # Required status context: "Frontend mirror (SvelteKit / Vite)" (kept for main ruleset).
   frontend:
