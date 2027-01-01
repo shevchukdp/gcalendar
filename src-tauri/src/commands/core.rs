@@ -165,10 +165,6 @@ pub async fn get_bootstrap_state(
         .map_err(|_| AppError::internal("Focus lock poisoned"))?
         .take();
 
-    let _ = state.sync_tx.send(SyncSignal::PullNow {
-        reason: "window_open".to_string(),
-    });
-
     Ok(BootstrapStateDto {
         settings,
         calendars,
@@ -1044,10 +1040,11 @@ pub async fn update_settings(
     }
     if let Some(dto) = obsidian_dto {
         let _ = app.emit("gcal://obsidian-changed", &dto);
-        state.obsidian.send_reload(
+        state.obsidian.send_reload_with_scan(
             settings.obsidian_enabled,
             settings.obsidian_vault_path.clone(),
             settings.obsidian_note_folder.clone(),
+            false,
         );
     }
 

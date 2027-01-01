@@ -12,7 +12,6 @@
     formatTimeStr,
     i18n,
     inferPlatformLabel,
-    isSameLocalDay,
     obsidianErrorText,
     parseYmd,
     toLocalYmd,
@@ -50,7 +49,8 @@
   }: Props = $props();
 
   const d = $derived(i18n.dict);
-  const today = $derived(new Date(appStore.nowMs));
+  // Stable string, changes only when the local day changes — used for day highlighting
+  const todayYmd = $derived(toLocalYmd(new Date(appStore.nowMs)));
 
   let scrollEl: HTMLDivElement | undefined = $state();
   let didAutoScrollAll = false;
@@ -175,34 +175,60 @@
       0,
       0,
     );
-    const groups: AgendaGroup[] = [];
-
+    const daysLocal: Date[] = [];
+    const daysYmd: string[] = [];
+    const dayStartMsArr: number[] = [];
+    const dayEndMsArr: number[] = [];
+    const ymdToIdx = new Map<string, number>();
     for (let i = 0; i < 21; i++) {
       const day = addDaysLocal(start, i);
       const ymd = toLocalYmd(day);
-      const dayStartMs = day.getTime();
-      const dayEndMs = dayStartMs + 86_400_000;
-      const dayRows: AgendaRow[] = [];
+      daysLocal.push(day);
+      daysYmd.push(ymd);
+      dayStartMsArr.push(day.getTime());
+      dayEndMsArr.push(day.getTime() + 86_400_000);
+      ymdToIdx.set(ymd, i);
+    }
+    const dayRowsArr: AgendaRow[][] = Array.from({ length: 21 }, () => []);
 
-      for (const ev of appStore.events) {
-        let inDay = false;
-        if (ev.isAllDay) {
-          inDay = ev.startAt.slice(0, 10) <= ymd && ymd < ev.endAt.slice(0, 10);
-        } else {
-          const sMs = Date.parse(ev.startAt);
-          const eMs = Date.parse(ev.endAt);
-          inDay =
-            Number.isFinite(sMs) && Number.isFinite(eMs) && eMs > dayStartMs && sMs < dayEndMs;
-        }
-        if (inDay) {
-          dayRows.push({
-            kind: 'event',
-            ev,
-            isAllDay: ev.isAllDay,
-            minute: minuteFromDate(ev.startAt),
-          });
-        }
+    for (const ev of appStore.events) {
+      const evRow: AgendaRow = {
+        kind: 'event',
+        ev,
+        isAllDay: ev.isAllDay,
+        minute: minuteFromDate(ev.startAt),
+      };
+      let lo = -1;
+      let hi = -1;
+      if (ev.isAllDay) {
+        const s = ev.startAt.slice(0, 10);
+        const e = ev.endAt.slice(0, 10);
+        const firstYmd = daysYmd[0];
+        const lastYmd = daysYmd[20];
+        const loIdx = ymdToIdx.get(s);
+        lo = loIdx !== undefined ? loIdx : s < firstYmd ? 0 : 21;
+        const hiIdx = ymdToIdx.get(e);
+        hi = hiIdx !== undefined ? hiIdx - 1 : e > lastYmd ? 20 : -1;
+      } else {
+        const sMs = Date.parse(ev.startAt);
+        const eMs = Date.parse(ev.endAt);
+        if (!Number.isFinite(sMs) || !Number.isFinite(eMs)) continue;
+        // First day whose end is after the event start
+        lo = 0;
+        while (lo <= 20 && dayEndMsArr[lo] <= sMs) lo++;
+        // Last day whose start is before the event end
+        hi = 20;
+        while (hi >= 0 && dayStartMsArr[hi] >= eMs) hi--;
       }
+      for (let i = lo; i <= hi; i++) {
+        dayRowsArr[i].push(evRow);
+      }
+    }
+
+    const groups: AgendaGroup[] = [];
+    for (let i = 0; i < 21; i++) {
+      const ymd = daysYmd[i];
+      const dayRows = dayRowsArr[i];
       for (const vault of vaultEventsByYmd.get(ymd) ?? []) {
         dayRows.push({
           kind: 'vault',
@@ -212,7 +238,7 @@
       }
 
       if (dayRows.length > 0) {
-        groups.push({ date: day, ymd, rows: sortAgendaRows(dayRows) });
+        groups.push({ date: daysLocal[i], ymd, rows: sortAgendaRows(dayRows) });
       }
     }
     return groups;
@@ -230,7 +256,6 @@
 
   const vaultTasksInWindow: ObsidianTaskDto[] = $derived.by(() => {
     if (!obsEnabled || !obsSnapshot) return [];
-    const todayYmd = toLocalYmd(new Date(appStore.nowMs));
     const isAll = appStore.agendaScope === 'all';
     const startYmd = toLocalYmd(appStore.selectedDate);
     const endYmd = addDaysYmd(startYmd, 20);
@@ -356,7 +381,7 @@
     {:else}
       <div class="mx-auto max-w-4xl divide-y" style="border-color: var(--border-grid);">
         {#each groupedDays as grp (grp.ymd)}
-          {@const isTodayDay = isSameLocalDay(grp.date, today)}
+          {@const isTodayDay = grp.ymd === todayYmd}
           <div
             data-agenda-ymd={grp.ymd}
             class="flex flex-col gap-3 py-4 sm:flex-row sm:gap-6"

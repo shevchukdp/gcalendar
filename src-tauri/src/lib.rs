@@ -69,7 +69,7 @@ pub fn run() {
             let obsidian_tz: chrono_tz::Tz = local_tz.parse().unwrap_or(chrono_tz::UTC);
             let (obsidian, obsidian_rx) = obsidian::ObsidianHandle::new();
             let obsidian_enabled_before = settings.obsidian_enabled;
-            let _ = obsidian::apply_settings(
+            let _ = obsidian::prepare_startup_settings(
                 &mut settings,
                 &obsidian,
                 chrono::Utc::now(),
@@ -98,11 +98,13 @@ pub fn run() {
                 obsidian_rx,
                 local_tz,
             );
-            obsidian.send_reload(
-                settings.obsidian_enabled,
-                settings.obsidian_vault_path.clone(),
-                settings.obsidian_note_folder.clone(),
-            );
+            if settings.obsidian_enabled {
+                obsidian.send_reload(
+                    settings.obsidian_enabled,
+                    settings.obsidian_vault_path.clone(),
+                    settings.obsidian_note_folder.clone(),
+                );
+            }
             desktop::init_desktop(app.handle(), desktop_rx)
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
             Ok(())

@@ -8,7 +8,6 @@
     formatTimeStr,
     getMonthGridDates,
     i18n,
-    isSameLocalDay,
     toLocalYmd,
   } from '../lib/i18n.svelte';
   import type { EventInstance, TaskRecord } from '../lib/types';
@@ -30,11 +29,48 @@
   }: Props = $props();
 
   const d = $derived(i18n.dict);
-  const today = $derived(new Date(appStore.nowMs));
+  // Stable string, changes only when the local day changes — safe for day highlighting
+  const todayYmd = $derived(toLocalYmd(new Date(appStore.nowMs)));
 
   const gridDays = $derived(
     getMonthGridDates(appStore.selectedDate, appStore.settings.weekStartsOn),
   );
+
+  const eventsByYmd = $derived.by(() => {
+    const map = new Map<string, EventInstance[]>();
+    for (const day of gridDays) {
+      const dayYmd = toLocalYmd(day);
+      const dayStartMs = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, 0, 0, 0).getTime();
+      const dayEndMs = dayStartMs + 86_400_000;
+
+      const dayEvents = appStore.events.filter((ev) => {
+        if (ev.isAllDay) {
+          const s = ev.startAt.slice(0, 10);
+          const e = ev.endAt.slice(0, 10);
+          return s <= dayYmd && dayYmd < e;
+        }
+        const sMs = Date.parse(ev.startAt);
+        const eMs = Date.parse(ev.endAt);
+        return eMs > dayStartMs && sMs < dayEndMs;
+      });
+      map.set(dayYmd, dayEvents);
+    }
+    return map;
+  });
+
+  const tasksByYmd = $derived.by(() => {
+    const map = new Map<string, TaskRecord[]>();
+    if (!appStore.settings.showTasksInAllDay) return map;
+    const gridYmds = new Set(gridDays.map((day) => toLocalYmd(day)));
+    for (const t of appStore.tasks) {
+      const ymd = t.dueDate?.slice(0, 10);
+      if (!ymd || !gridYmds.has(ymd)) continue;
+      const list = map.get(ymd) ?? [];
+      list.push(t);
+      map.set(ymd, list);
+    }
+    return map;
+  });
 
   const weekdayHeaders = $derived.by(() => {
     const start = appStore.settings.weekStartsOn;
@@ -42,29 +78,6 @@
   });
 
   const maxChipsPerCell = $derived(appStore.settings.density === 'compact' ? 3 : 4);
-
-  function eventsForDay(day: Date): EventInstance[] {
-    const dayYmd = toLocalYmd(day);
-    const dayStartMs = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, 0, 0, 0).getTime();
-    const dayEndMs = dayStartMs + 86_400_000;
-
-    return appStore.events.filter((ev) => {
-      if (ev.isAllDay) {
-        const s = ev.startAt.slice(0, 10);
-        const e = ev.endAt.slice(0, 10);
-        return s <= dayYmd && dayYmd < e;
-      }
-      const sMs = Date.parse(ev.startAt);
-      const eMs = Date.parse(ev.endAt);
-      return eMs > dayStartMs && sMs < dayEndMs;
-    });
-  }
-
-  function tasksForDay(day: Date): TaskRecord[] {
-    if (!appStore.settings.showTasksInAllDay) return [];
-    const ymd = toLocalYmd(day);
-    return appStore.tasks.filter((t) => t.dueDate?.slice(0, 10) === ymd);
-  }
 
   let overflowDayYmd = $state<string | null>(null);
 </script>
@@ -90,9 +103,9 @@
     {#each gridDays as day (day.getTime())}
       {@const ymd = toLocalYmd(day)}
       {@const inMonth = day.getMonth() === appStore.selectedDate.getMonth()}
-      {@const isTodayDay = isSameLocalDay(day, today)}
-      {@const dayEvents = eventsForDay(day)}
-      {@const dayTasks = tasksForDay(day)}
+      {@const isTodayDay = ymd === todayYmd}
+      {@const dayEvents = eventsByYmd.get(ymd) ?? []}
+      {@const dayTasks = tasksByYmd.get(ymd) ?? []}
       {@const combinedCount = dayEvents.length + dayTasks.length}
       {@const visibleEvents = dayEvents.slice(0, maxChipsPerCell)}
       {@const remainingSlots = Math.max(0, maxChipsPerCell - visibleEvents.length)}

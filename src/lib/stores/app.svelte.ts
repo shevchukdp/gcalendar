@@ -311,6 +311,10 @@ class CalendarAppStore {
   private mediaQuery: MediaQueryList | null = null;
   private reducedMotionQuery: MediaQueryList | null = null;
   private windowKind: 'main' | 'popover' | 'quickadd' = 'main';
+  private dataChangedTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingDataScopes = new Set<string>();
+  private syncStatusTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingSyncStatus: SyncStatusDto | null = null;
 
   applyDocumentAttributes(): void {
     if (typeof document === 'undefined') return;
@@ -395,54 +399,14 @@ class CalendarAppStore {
   }
 
   private async setupTauriEventListeners(mode: 'main' | 'popover' | 'quickadd'): Promise<void> {
-    const un1 = await tauriEvents.onDataChanged(async (payload) => {
-      const scopes = payload.scopes;
-      const all = scopes.includes('all');
-      if (all || scopes.includes('accounts')) {
-        await this.refreshAccounts();
-      }
-      if (
-        all ||
-        scopes.includes('calendars') ||
-        (scopes.includes('tasks') && this.taskLists.length === 0)
-      ) {
-        const boot = await ipc.getBootstrapState();
-        this.calendars = boot.calendars;
-        this.taskLists = boot.taskLists;
-        if (!this.activeTaskListId || !boot.taskLists.some((l) => l.id === this.activeTaskListId)) {
-          const def = boot.taskLists.find((l) => l.isDefault) ?? boot.taskLists[0];
-          this.activeTaskListId = def?.id ?? '';
-        }
-        this.isDemoMode = boot.isDemoMode;
-      }
-      if (all || scopes.includes('events')) {
-        if (mode === 'main') {
-          await Promise.all([this.refreshEvents(), this.refreshUpNext()]);
-        } else if (mode === 'popover') {
-          await this.refreshUpNext();
-        }
-      }
-      if ((all || scopes.includes('tasks')) && mode === 'main') {
-        await this.refreshTasks();
-      }
-      if (mode === 'main') {
-        await this.refreshConflicts();
-        if (all || scopes.includes('calendars') || scopes.includes('events')) {
-          void this.refreshBusyRanges();
-        }
-      }
+    const un1 = await tauriEvents.onDataChanged((payload) => {
+      this.enqueueDataChanged(payload.scopes, mode);
     });
 
     const un2 = await tauriEvents.onSyncStatus((status) => {
       this.sync = status;
-      if (mode === 'main') {
-        void this.refreshSyncIssues();
-        void this.refreshSyncLogLines();
-        void this.refreshBusyRanges();
-        if (status.openConflictsCount !== this.openConflicts.length) {
-          void this.refreshConflicts();
-        }
-      }
+      if (mode !== 'main') return;
+      this.enqueueSyncStatusRefresh(status);
     });
 
     const un3 = await tauriEvents.onSettingsChanged((nextSettings) => {
@@ -544,6 +508,107 @@ class CalendarAppStore {
     this.unlisteners.push(un1, un2, un3, un4, un5, un6, un7, un8);
   }
 
+  private static readonly REFRESH_DEBOUNCE_MS = 120;
+
+  private enqueueDataChanged(
+    scopes: string[],
+    mode: 'main' | 'popover' | 'quickadd',
+  ): void {
+    for (const scope of scopes) {
+      this.pendingDataScopes.add(scope);
+    }
+    if (this.dataChangedTimer) return;
+    this.dataChangedTimer = setTimeout(() => {
+      this.dataChangedTimer = null;
+      const merged = [...this.pendingDataScopes];
+      this.pendingDataScopes.clear();
+      void this.flushDataChanged(merged, mode);
+    }, CalendarAppStore.REFRESH_DEBOUNCE_MS);
+  }
+
+  private async flushDataChanged(
+    scopes: string[],
+    mode: 'main' | 'popover' | 'quickadd',
+  ): Promise<void> {
+    const all = scopes.includes('all');
+    if (all || scopes.includes('accounts')) {
+      await this.refreshAccounts();
+    }
+    if (all || scopes.includes('calendars')) {
+      // No dedicated list-calendars IPC; bootstrap is the only calendar source.
+      try {
+        const boot = await ipc.getBootstrapState();
+        this.applyCalendarBootstrap(boot);
+      } catch {
+        // non-fatal: keep previously loaded calendars
+      }
+    } else if (scopes.includes('tasks') && this.taskLists.length === 0) {
+      // Tasks-only scope: avoid a full bootstrap; list task lists directly.
+      try {
+        this.taskLists = await ipc.listTaskLists();
+        this.fixActiveTaskListId();
+      } catch {
+        // non-fatal
+      }
+    }
+    if (all || scopes.includes('events')) {
+      if (mode === 'main') {
+        await Promise.all([this.refreshEvents(), this.refreshUpNext()]);
+      } else if (mode === 'popover') {
+        await this.refreshUpNext();
+      }
+    }
+    if ((all || scopes.includes('tasks')) && mode === 'main') {
+      await this.refreshTasks();
+    }
+    if (mode === 'main') {
+      if (all || scopes.includes('events') || scopes.includes('tasks')) {
+        await this.refreshConflicts();
+      }
+      if (all || scopes.includes('calendars') || scopes.includes('events')) {
+        void this.refreshBusyRanges();
+      }
+    }
+  }
+
+  private applyCalendarBootstrap(
+    boot: Awaited<ReturnType<typeof ipc.getBootstrapState>>,
+  ): void {
+    this.calendars = boot.calendars;
+    this.taskLists = boot.taskLists;
+    this.fixActiveTaskListId();
+    this.isDemoMode = boot.isDemoMode;
+  }
+
+  private fixActiveTaskListId(): void {
+    if (!this.activeTaskListId || !this.taskLists.some((l) => l.id === this.activeTaskListId)) {
+      const def = this.taskLists.find((l) => l.isDefault) ?? this.taskLists[0];
+      this.activeTaskListId = def?.id ?? '';
+    }
+  }
+
+  private enqueueSyncStatusRefresh(status: SyncStatusDto): void {
+    this.pendingSyncStatus = status;
+    if (this.syncStatusTimer) return;
+    this.syncStatusTimer = setTimeout(() => {
+      this.syncStatusTimer = null;
+      const latest = this.pendingSyncStatus;
+      this.pendingSyncStatus = null;
+      void this.flushSyncStatusRefresh(latest);
+    }, CalendarAppStore.REFRESH_DEBOUNCE_MS);
+  }
+
+  private async flushSyncStatusRefresh(status: SyncStatusDto | null): Promise<void> {
+    const pending: Promise<unknown>[] = [this.refreshSyncIssues(), this.refreshBusyRanges()];
+    if (this.settings.logWindow) {
+      pending.push(this.refreshSyncLogLines());
+    }
+    await Promise.all(pending);
+    if (status && status.openConflictsCount !== this.openConflicts.length) {
+      await this.refreshConflicts();
+    }
+  }
+
   private hydrateFromBootstrap(
     boot: Awaited<ReturnType<typeof ipc.getBootstrapState>>,
     mode: 'main' | 'popover' | 'quickadd',
@@ -584,6 +649,16 @@ class CalendarAppStore {
     }
     if (this.toastTimer) clearTimeout(this.toastTimer);
     if (this.toastCloseTimer) clearTimeout(this.toastCloseTimer);
+    if (this.dataChangedTimer) {
+      clearTimeout(this.dataChangedTimer);
+      this.dataChangedTimer = null;
+    }
+    if (this.syncStatusTimer) {
+      clearTimeout(this.syncStatusTimer);
+      this.syncStatusTimer = null;
+    }
+    this.pendingDataScopes.clear();
+    this.pendingSyncStatus = null;
     for (const un of this.unlisteners) {
       try {
         un();

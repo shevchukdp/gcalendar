@@ -84,6 +84,7 @@ pub enum ObsidianSignal {
         enabled: bool,
         vault_path: String,
         note_folder: String,
+        scan: bool,
     },
 }
 
@@ -133,10 +134,21 @@ impl ObsidianHandle {
     }
 
     pub fn send_reload(&self, enabled: bool, vault_path: String, note_folder: String) {
+        self.send_reload_with_scan(enabled, vault_path, note_folder, true);
+    }
+
+    pub fn send_reload_with_scan(
+        &self,
+        enabled: bool,
+        vault_path: String,
+        note_folder: String,
+        scan: bool,
+    ) {
         let _ = self.tx.send(ObsidianSignal::Reload {
             enabled,
             vault_path,
             note_folder,
+            scan,
         });
     }
 }
@@ -289,6 +301,43 @@ fn rescan_and_store(
     handle.status(true)
 }
 
+/// Lightweight startup gate used by `lib.rs` setup: validates the vault
+/// (exists + directory + `.obsidian/`) without scanning it, so window creation
+/// is not blocked on large vaults. The actual scan runs asynchronously in the
+/// obsidian worker when it receives the initial `Reload` signal. Same guard
+/// semantics as `apply_settings`: an empty or invalid vault path reverts
+/// `obsidian_enabled` to false and keeps the guard error inline. Returns the
+/// status without a snapshot.
+pub fn prepare_startup_settings(
+    settings: &mut AppSettings,
+    handle: &ObsidianHandle,
+    now: DateTime<Utc>,
+    tz: Tz,
+) -> ObsidianStatusDto {
+    let _ = (now, tz);
+    let vault_path = settings.obsidian_vault_path.trim().to_string();
+    if !settings.obsidian_enabled {
+        handle.set_data(None, None);
+        return handle.status(false);
+    }
+    if vault_path.is_empty() {
+        settings.obsidian_enabled = false;
+        handle.set_data(None, Some("obsidian.err_no_path"));
+        return handle.status(false);
+    }
+    match validate_vault(Path::new(&vault_path)) {
+        Ok(()) => {
+            handle.set_data(None, None);
+            handle.status(true)
+        }
+        Err(err) => {
+            settings.obsidian_enabled = false;
+            handle.set_data(None, Some(guard_error_key(err)));
+            handle.status(false)
+        }
+    }
+}
+
 /// Validation gate + scan used by boot and by Settings updates. Invalid vault
 /// paths revert `obsidian_enabled` to false and keep the guard error inline.
 pub fn apply_settings(
@@ -372,6 +421,7 @@ pub fn spawn_obsidian_worker(
                     enabled,
                     vault_path,
                     note_folder,
+                    scan,
                 }) => {
                     config = WorkerConfig {
                         enabled,
@@ -388,6 +438,21 @@ pub fn spawn_obsidian_worker(
                             vault.join(&config.note_folder)
                         };
                         watcher = VaultWatcher::start(std::slice::from_ref(&watch_root)).ok();
+                        if scan {
+                            // Initial scan, off the setup path: executed on
+                            // the worker thread. Invalid vaults surface the
+                            // guard error via the same rescan_and_store path
+                            // as debounced scans.
+                            let today = Utc::now().with_timezone(&tz).date_naive();
+                            let dto = rescan_and_store(
+                                &handle,
+                                true,
+                                &config.vault_path,
+                                &config.note_folder,
+                                today,
+                            );
+                            let _ = app.emit("gcal://obsidian-changed", &dto);
+                        }
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
@@ -438,10 +503,61 @@ mod tests {
     }
 
     #[test]
+    fn reload_signal_scan_flag_distinguishes_settings_update() {
+        let (handle, rx) = ObsidianHandle::new();
+        handle.send_reload_with_scan(true, "/vault".to_string(), String::new(), false);
+        match rx.recv().unwrap() {
+            ObsidianSignal::Reload { scan, .. } => assert!(!scan),
+        }
+        handle.send_reload(true, "/vault".to_string(), String::new());
+        match rx.recv().unwrap() {
+            ObsidianSignal::Reload { scan, .. } => assert!(scan),
+        }
+    }
+
+    #[test]
     fn guard_error_keys_match_the_obsidian_catalog() {
         assert_eq!(guard_error_key(VaultGuardError::PathMissing), "obsidian.err_not_found");
         assert_eq!(guard_error_key(VaultGuardError::NotADirectory), "obsidian.err_not_dir");
         assert_eq!(guard_error_key(VaultGuardError::NotAVault), "obsidian.err_not_vault");
+    }
+
+    #[test]
+    fn prepare_startup_settings_validates_without_scanning() {
+        let dir = temp_vault_dir("prepare");
+        std::fs::create_dir_all(dir.join(".obsidian")).unwrap();
+        std::fs::write(dir.join("2026-12-20.md"), "## 14:00 Standup\n").unwrap();
+
+        let (handle, _rx) = ObsidianHandle::new();
+        let now = Utc.with_ymd_and_hms(2026, 12, 20, 10, 0, 0).unwrap();
+
+        // Empty path reverts enabled + keeps the legacy inline error key.
+        let mut settings = AppSettings::default();
+        settings.obsidian_enabled = true;
+        let status = prepare_startup_settings(&mut settings, &handle, now, chrono_tz::UTC);
+        assert!(!settings.obsidian_enabled);
+        assert!(!status.enabled);
+        assert_eq!(status.vault_error.as_deref(), Some("obsidian.err_no_path"));
+        assert!(status.snapshot.is_none());
+
+        // Missing vault reverts enabled + guard error, no snapshot.
+        settings.obsidian_enabled = true;
+        settings.obsidian_vault_path = "/definitely/missing/vault".to_string();
+        let status = prepare_startup_settings(&mut settings, &handle, now, chrono_tz::UTC);
+        assert!(!settings.obsidian_enabled);
+        assert_eq!(status.vault_error.as_deref(), Some("obsidian.err_not_found"));
+        assert!(status.snapshot.is_none());
+
+        // Valid vault passes the gate without producing a snapshot.
+        settings.obsidian_enabled = true;
+        settings.obsidian_vault_path = dir.to_string_lossy().to_string();
+        let status = prepare_startup_settings(&mut settings, &handle, now, chrono_tz::UTC);
+        assert!(settings.obsidian_enabled);
+        assert!(status.enabled);
+        assert!(status.vault_error.is_none());
+        assert!(status.snapshot.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

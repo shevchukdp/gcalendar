@@ -7,7 +7,6 @@
     formatTimeStr,
     getWeekDates,
     i18n,
-    isSameLocalDay,
     pad2,
     toLocalYmd,
     toUtcRfc3339,
@@ -53,6 +52,9 @@
   const d = $derived(i18n.dict);
   const hourHeight = $derived(appStore.settings.density === 'compact' ? 44 : 60);
   const totalGridHeight = $derived(hourHeight * 24);
+  // Stable string, changes only when the local day changes — used for day highlighting
+  const todayYmd = $derived(toLocalYmd(new Date(appStore.nowMs)));
+  // Full Date kept for the real-time now indicator (needs hour/minute/second precision)
   const today = $derived(new Date(appStore.nowMs));
 
   const days = $derived.by(() => {
@@ -533,7 +535,7 @@
         style="grid-template-columns: repeat({days.length}, minmax(0, 1fr));"
       >
         {#each days as day (day.getTime())}
-          {@const isTodayDay = isSameLocalDay(day, today)}
+          {@const isTodayDay = toLocalYmd(day) === todayYmd}
           <div
             class="flex flex-col items-center justify-center border-r py-2.5 sm:py-3 last:border-r-0"
             style="border-color: var(--border-grid);"
@@ -700,7 +702,7 @@
         </div>
 
         {#each days as day, colIdx (day.getTime())}
-          {@const isTodayDay = isSameLocalDay(day, today)}
+          {@const isTodayDay = toLocalYmd(day) === todayYmd}
           {@const packed = packedByDay[colIdx] ?? []}
           {@const colDraft = getColumnDraft(day, colIdx)}
           <!-- svelte-ignore a11y_no_static_element_interactions -->
