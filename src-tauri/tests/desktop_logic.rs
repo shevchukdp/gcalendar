@@ -1482,3 +1482,12 @@ fn pointer_cleanup_on_destroy_window_failure_detaches_live_user_data() {
     // Failed DestroyWindow skips WM_NCDESTROY, so the attached pointer must be cleared explicitly.
     assert!(should_clear_user_data_on_destroy_failure(42, false));
 }
+
+#[cfg(feature = "custom-protocol")]
+#[test]
+fn production_build_enables_custom_protocol_feature() {
+    assert!(
+        !tauri::is_dev(),
+        "release builds must enable custom-protocol so windows load embedded dist/ instead of devUrl localhost:1420"
+    );
+}

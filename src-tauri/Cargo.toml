@@ -1,6 +1,6 @@
 [package]
 name = "gcalendar"
-version = "0.50.11"
+version = "0.50.12"
 description = "Standalone Windows 11 Google Calendar desktop app"
 authors = ["gcalendar contributors"]
 edition = "2024"
@@ -64,6 +64,9 @@ windows = { version = "0.62.2", features = [
     "Foundation_Collections",
     "UI_Notifications",
 ] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
 
 [profile.release]
 panic = "abort"

@@ -286,8 +286,9 @@ See [screenshots.md](screenshots.md) for details.
 ## Building from source & packaging
 
 See the [README](../README.md): `cargo test --workspace --locked`,
-`npm run build`, `cargo build --manifest-path src-tauri/Cargo.toml --release --locked`
-(produces `src-tauri/target/release/gcalendar.exe`), and
+`npm run build`, `cargo build --manifest-path src-tauri/Cargo.toml --release --locked --features custom-protocol`
+(produces `src-tauri/target/release/gcalendar.exe`; the `--features custom-protocol`
+flag is required so production windows load embedded `dist/` instead of `devUrl`), and
 `scripts/package.ps1` for the distributable zip
 (`release/gcalendar-<version>-win-x64.zip` + `SHA256SUMS.txt`). A headless
 screenshot can be regenerated with

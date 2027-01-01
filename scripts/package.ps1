@@ -15,7 +15,7 @@
     .NET so the output bytes are identical on both shells.
 
 .PARAMETER SkipBuild
-    Do not run `npm run build` + `cargo build --manifest-path src-tauri/Cargo.toml --release`;
+    Do not run `npm run build` + `cargo build --manifest-path src-tauri/Cargo.toml --release --locked --features custom-protocol`;
     package the existing src-tauri\target\release\gcalendar.exe as-is. The
     build is run at most once per invocation and never combined with a
     pre-build (callers that build first must pass this switch).
@@ -118,10 +118,10 @@ if (-not $SkipBuild) {
         if ($LASTEXITCODE -ne 0) {
             throw "npm run build failed with exit code $LASTEXITCODE"
         }
-        Write-Host '==> cargo build --manifest-path src-tauri/Cargo.toml --release --locked'
-        cargo build --manifest-path src-tauri/Cargo.toml --release --locked
+        Write-Host '==> cargo build --manifest-path src-tauri/Cargo.toml --release --locked --features custom-protocol'
+        cargo build --manifest-path src-tauri/Cargo.toml --release --locked --features custom-protocol
         if ($LASTEXITCODE -ne 0) {
-            throw "cargo build --manifest-path src-tauri/Cargo.toml --release --locked failed with exit code $LASTEXITCODE"
+            throw "cargo build --manifest-path src-tauri/Cargo.toml --release --locked --features custom-protocol failed with exit code $LASTEXITCODE"
         }
     }
     finally {

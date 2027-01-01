@@ -285,9 +285,15 @@ cargo build --workspace --release --locked
 npm ci; npx vitest run; npm run check; npm run build
 
 # Tauri GUI shell (standalone workspace; embeds dist via generate_context)
-cd src-tauri; cargo test --locked; cargo build --release --locked
+cd src-tauri; cargo test --locked --features custom-protocol; cargo build --release --locked --features custom-protocol
 # -> src-tauri\target\release\gcalendar.exe
 ```
+
+Always pass `--features custom-protocol` for release builds. Without it the
+Tauri shell compiles in dev mode (`tauri::is_dev()` stays true) and its windows
+load the Vite `devUrl` (`http://localhost:1420`) instead of the embedded
+`dist/`, so launching the packaged exe shows an Edge/WebView2
+`ERR_CONNECTION_REFUSED` page when no dev server is running.
 
 Optional live smoke tests call real Google APIs and are skipped unless
 `GCAL_LIVE=1` is set with a valid OAuth client:
@@ -309,7 +315,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 ```
 
 Builds the GM3 frontend (`npm run build`) and the Tauri GUI shell release
-binary (`cargo build --manifest-path src-tauri/Cargo.toml --release --locked`),
+binary (`cargo build --manifest-path src-tauri/Cargo.toml --release --locked --features custom-protocol`),
 then stages `release\gcalendar-<version>-win-x64\` (`gcalendar.exe`,
 `deskband11lib.dll` when built, `README.md`, `LICENSE`) plus
 `release\gcalendar-<version>-win-x64.zip` (the version resolved from root

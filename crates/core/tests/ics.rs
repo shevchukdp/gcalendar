@@ -65,7 +65,19 @@ fn export_master_form_passthroughs_rrule_exdate_rdate() {
     assert_eq!(ics.matches("END:VEVENT").count(), 1);
 
     assert!(ics.contains("UID:google-ev-1"));
-    assert!(ics.contains("DTSTAMP:2026"));
+    let stamp_line = ics
+        .lines()
+        .find(|line| line.starts_with("DTSTAMP:"))
+        .expect("DTSTAMP line");
+    let stamp = stamp_line
+        .strip_prefix("DTSTAMP:")
+        .unwrap()
+        .strip_suffix('Z')
+        .expect("DTSTAMP must end in Z");
+    assert_eq!(stamp.len(), 15);
+    assert!(stamp[..8].chars().all(|c| c.is_ascii_digit()));
+    assert_eq!(stamp.as_bytes()[8], b'T');
+    assert!(stamp[9..].chars().all(|c| c.is_ascii_digit()));
     assert!(ics.contains("DTSTART:20261215T090000"));
     assert!(ics.contains("DTEND:20261215T093000"));
     assert!(ics.contains("SUMMARY:Standup"));

@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.50.12] - 2027-01-01
+
+### Highlights
+
+- **The Windows app opens again.** The `v0.50.11` Windows package built the Tauri shell in development mode, so its window tried to load `http://localhost:1420` and showed an Edge `ERR_CONNECTION_REFUSED` error when no dev server was running. Release packages now embed the built interface and open normally.
+- **Local build commands and documentation updated.** The release, packaging and CI build commands now enable the embedded frontend so local builds behave the same as release packages.
+
+<details>
+<summary>Technical details (0.50.12)</summary>
+
+- `src-tauri/Cargo.toml`: added `[features] custom-protocol = ["tauri/custom-protocol"]`. Tauri's `is_dev()` is `!cfg!(feature = "custom-protocol")`; without it a plain `cargo build --release --locked` stayed in dev mode and `WebviewUrl::App("index.html")` resolved against `devUrl http://localhost:1420`.
+- `.github/workflows/release.yml`, `.github/workflows/ci.yml` and `scripts/package.ps1`: production Tauri builds now pass `--features custom-protocol`; the CI shell test step also enables the feature.
+- `src-tauri/tests/desktop_logic.rs`: added a feature-gated regression test asserting `!tauri::is_dev()` when `custom-protocol` is enabled.
+- `README.md` and `docs/USER-GUIDE.md`: documented the required flag and the localhost symptom when it is omitted.
+- `crates/core/tests/ics.rs`: made the ICS `DTSTAMP` assertion accept any current UTC timestamp instead of hardcoding year 2026, so the suite stays green across the year boundary.
+- `src-tauri/tauri.conf.json`: aligned the stale `0.50.4` version metadata with the release version `0.50.12`.
+- Bumped `package.json`, `package-lock.json`, root `Cargo.toml`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json` and all `gcalendar*` entries in both lockfiles from 0.50.11 to 0.50.12.
+
+</details>
+
 ## [0.50.11] - 2026-12-31
 
 ### Highlights
